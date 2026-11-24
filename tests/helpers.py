@@ -1,0 +1,75 @@
+"""Test isolation: temp database, temp lock dir, fake agents first on PATH.
+
+Nothing here touches database/state.db or ~/.local/state/xframe.
+"""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FAKES = ROOT / "tests" / "fakes"
+sys.path.insert(0, str(ROOT))
+
+
+class Sandbox:
+    """Context manager: sets env for fakes and gives a fresh db + workspace dir."""
+
+    def __init__(self, agents=("claude", "codex"), **env):
+        self.agents = agents
+        self.extra = env
+
+    def __enter__(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="xframe-test-"))
+        self.workspace = self.dir / "work"
+        self.workspace.mkdir()
+        (self.workspace / "note.txt").write_text("PLUM-204\n")
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        for agent in self.agents:
+            (self.bin / agent).symlink_to(FAKES / agent)
+        self.log = self.dir / "fake.log"
+        self.saved = dict(os.environ)
+        os.environ.update({
+            "PATH": f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "FAKE_STATE": str(self.dir / "fake-state"),
+            "FAKE_LOG": str(self.log),
+            "FAKE_DELAY": "0.002",
+            "XFRAME_STATE_DIR": str(self.dir / "state"),
+            **self.extra,
+        })
+        self.db_path = self.dir / "state.db"
+        self.db = sqlite3.connect(self.db_path)
+        self.db.row_factory = sqlite3.Row
+        return self
+
+    def __exit__(self, *exc):
+        self.db.close()
+        os.environ.clear()
+        os.environ.update(self.saved)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def turn_calls(self):
+        return [c for c in self.calls() if c["argv"][:1] == ["-p"] or c["argv"][:3] == ["exec", "resume", "--json"]]
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A zombie still answers signal 0; check its state.
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0]
+        return state != "Z"
+    except OSError:
+        return False

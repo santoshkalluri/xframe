@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -14,9 +15,8 @@ from pathlib import Path
 
 import sessions
 import tasks
-from terminal_ui import COMMANDS, choose, styled, workspace_header, workspace_input
-
-VERSION = "0.2.0"
+from terminal_ui import choose
+from version import VERSION
 
 ROOT = Path(__file__).resolve().parent
 APPS = ROOT / "playground" / "applications"
@@ -219,74 +219,27 @@ def benchmark_menu(db, db_path):
         guided_trial(db, db_path, run_id)
 
 
-def interactive(db, db_path):
+def interactive(db):
+    """The full-screen workspace, or plain line mode where it cannot run."""
     tasks.initialize(db)
     sessions.initialize(db)
-    active = None
-    workspace = str(Path.cwd())
-    agent = None
-    mode = "native"
-    counts = dict(db.execute("SELECT state, count(*) FROM tasks WHERE workspace=? GROUP BY state",
-                             (workspace,)))
-    recent = db.execute("""SELECT objective, state FROM tasks WHERE workspace=?
-                        ORDER BY (SELECT max(e.id) FROM task_events e WHERE e.task_id=tasks.id) DESC,
-                                 id DESC LIMIT 2""", (workspace,)).fetchall()
-    conversations = db.execute("""SELECT agent, title FROM agent_sessions WHERE workspace=?
-                               ORDER BY updated DESC LIMIT 3""", (workspace,)).fetchall()
-    workspace_header("v" + VERSION, counts, recent, conversations)
-    while True:
-        entry = workspace_input(mode, sessions.NAMES.get(agent), active)
-        if entry == "/":
-            index = choose("Commands", [f"{cmd}  {help_text}" for cmd, help_text in COMMANDS.items()])
-            entry = list(COMMANDS)[index] if index is not None else ""
-        if entry == "/exit":
-            return
-        if entry == "/embedded":
-            mode = "embedded"
-        elif entry == "/native":
-            if agent is None:
-                agent = sessions.select_agent()
-            if agent:
-                opened = sessions.open_session(db, agent=agent, native_id=active)
-                if opened:
-                    active = opened
-        elif entry in ("/agents", "/new"):
-            selected = sessions.select_agent()
-            if selected:
-                agent, active = selected, None
-                if entry == "/new" and mode == "native":
-                    active = sessions.open_session(db, agent=agent)
-        elif entry in ("/sessions", "/resume"):
-            selected = sessions.pick_session(db)
-            if selected:
-                resumed = selected if mode == "embedded" else sessions.open_session(db, native_id=selected)
-                if resumed:
-                    active = resumed
-                    agent = db.execute("SELECT agent FROM agent_sessions WHERE native_id=?",
-                                       (active,)).fetchone()[0]
-        elif entry == "/tasks":
-            tasks.browse(db)
-        elif entry == "/task":
-            objective = input("  Task objective: ").strip()
-            if objective:
-                tasks.new_task(db, objective, agent)
-        elif entry == "/benchmark":
-            benchmark_menu(db, db_path)
-        elif entry == "/help":
-            print("\n  " + styled("Workspace help", "1"))
-            for cmd, help_text in COMMANDS.items():
-                print(f"  {cmd:12} {help_text}")
-            print("  Type a message to talk to the selected agent. Use / to browse commands.")
-            print("  Inside an agent, use /model for model choices and /exit to return here.")
-        elif entry.startswith("/"):
-            print("  Unknown command. Use /help.")
-        elif entry:
-            if agent is None:
-                agent = sessions.select_agent()
-            if agent is not None:
-                opened = sessions.open_session(db, agent=agent, native_id=active, prompt=entry, mode=mode)
-                if opened:
-                    active = opened
+    plain = os.environ.get("TERM", "dumb") == "dumb" or os.environ.get("XFRAME_PLAIN")
+    if not plain:
+        try:
+            from ui.theme import detect_background
+            os.environ["XFRAME_BACKGROUND"] = detect_background()
+            from ui.app import XframeApp
+        except ModuleNotFoundError as exc:
+            if not (exc.name or "").startswith(("textual", "rich")):
+                raise
+            print("Textual is not installed; using plain line mode. "
+                  "Install requirements.txt for the full workspace.")
+            plain = True
+    if plain:
+        import linemode
+        linemode.run(db)
+        return
+    XframeApp(db).run()
 
 
 def main():
@@ -325,7 +278,7 @@ def main():
             evidence TEXT, answer TEXT, quote TEXT, scores TEXT)""")
         if args.action is None:
             try:
-                interactive(db, args.db)
+                interactive(db)
             except (EOFError, KeyboardInterrupt):
                 print()
             return

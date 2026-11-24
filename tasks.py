@@ -57,8 +57,22 @@ def browse(db, *, resume=False):
 def launch(db, task, history):
     notes = [entry["message"] for entry in history if entry["message"].startswith("Note: ")]
     prompt = "\n\n".join([task["objective"], *notes])
-    session_id = sessions.open_session(db, agent=task["agent"], workspace=task["workspace"],
-                                       prompt=prompt, task_id=task["id"])
+    try:
+        sessions.initialize(db)
+        row = db.execute("SELECT native_id FROM agent_sessions WHERE task_id=?", (task["id"],)).fetchone()
+        if row:
+            session_id, fresh, prompt = row[0], False, ""
+        else:
+            session_id = sessions.create_session(db, task["agent"], task["workspace"],
+                                                 sessions.title_for(prompt, task["agent"]), task["id"])
+            fresh = True
+        with sessions.session_lock(db, session_id) as lock_fds:
+            code = sessions.run_native(sessions.native_argv(task["agent"], session_id, fresh, prompt),
+                                       task["workspace"], lock_fds)
+        sessions.finish_session(db, session_id, code)
+    except (sessions.ProtocolError, OSError) as exc:
+        print(f"  Session error: {exc}")
+        session_id = None
     if session_id:
         with db:
             record(db, task["id"], f"Returned from session {session_id}")

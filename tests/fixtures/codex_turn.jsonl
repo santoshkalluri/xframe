@@ -1,0 +1,12 @@
+{"type":"thread.started","thread_id":"01a00000-0000-7000-8000-000000000002"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"`--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run without review for this invocation."}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"`--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run without review for this invocation."}}
+{"type":"item.completed","item":{"id":"item_2","type":"error","message":"loading hooks from both /home/user/.codex/hooks.json and /home/user/.codex/config.toml; prefer a single representation for this layer"}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"I’ll run the two commands separately, in order."}}
+{"type":"item.started","item":{"id":"item_4","type":"command_execution","command":"/bin/bash -lc 'frostkeep run -- cat note.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_4","type":"command_execution","command":"/bin/bash -lc 'frostkeep run -- cat note.txt'","aggregated_output":"PLUM-204\n","exit_code":0,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_5","type":"command_execution","command":"/bin/bash -lc 'frostkeep run -- cat missing.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_5","type":"command_execution","command":"/bin/bash -lc 'frostkeep run -- cat missing.txt'","aggregated_output":"cat: missing.txt: No such file or directory\n","exit_code":1,"status":"failed"}}
+{"type":"item.completed","item":{"id":"item_6","type":"agent_message","text":"- `note.txt` contained `PLUM-204`.\n- `cat missing.txt` failed because the file was missing."}}
+{"type":"turn.completed","usage":{"input_tokens":69178,"cached_input_tokens":43008,"cache_write_input_tokens":0,"output_tokens":93,"reasoning_output_tokens":0}}

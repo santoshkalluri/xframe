@@ -1,4 +1,7 @@
-"""Interactive sessions owned by the installed Claude Code and Codex clients."""
+"""Sessions owned by the installed Claude Code and Codex clients.
+
+This module does no printing. Callers decide how to show results.
+"""
 import contextlib
 import fcntl
 import functools
@@ -8,7 +11,6 @@ from pathlib import Path
 import selectors
 import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -16,24 +18,57 @@ import termios
 import time
 import uuid
 
-import embedded
-from terminal_ui import choose, fit, styled
+from version import VERSION
 
 NAMES = {"claude": "Claude Code", "codex": "Codex"}
+AGENTS = tuple(NAMES)
+
+
+class ProtocolError(RuntimeError):
+    pass
 
 
 def initialize(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS agent_sessions (
-        native_id TEXT PRIMARY KEY, agent TEXT NOT NULL, workspace TEXT NOT NULL,
-        title TEXT NOT NULL, task_id INTEGER UNIQUE, updated REAL NOT NULL,
-        last_exit INTEGER)""")
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS agent_sessions (
+            native_id TEXT PRIMARY KEY, agent TEXT NOT NULL, workspace TEXT NOT NULL,
+            title TEXT NOT NULL, task_id INTEGER UNIQUE, updated REAL NOT NULL,
+            last_exit INTEGER);
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS input_history (
+            id INTEGER PRIMARY KEY, workspace TEXT NOT NULL, text TEXT NOT NULL,
+            stamp REAL NOT NULL);
+    """)
+
+
+def setting(db, key, default=None):
+    row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(db, key, value):
+    with db:
+        db.execute("INSERT INTO settings(key, value) VALUES (?, ?) "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+
+def history(db, workspace, limit=200):
+    rows = db.execute("SELECT text FROM input_history WHERE workspace=? ORDER BY id DESC LIMIT ?",
+                      (workspace, limit)).fetchall()
+    return [row[0] for row in reversed(rows)]
+
+
+def remember_input(db, workspace, text):
+    with db:
+        db.execute("INSERT INTO input_history(workspace, text, stamp) VALUES (?, ?, ?)",
+                   (workspace, text, time.time()))
 
 
 @functools.lru_cache(maxsize=8)
 def _probe(agent, executable, modified):
     def output(*args):
         return subprocess.check_output([executable, *args], stderr=subprocess.STDOUT,
-                                       text=True, timeout=8)
+                                       stdin=subprocess.DEVNULL, text=True, timeout=8)
     version = output("--version").strip().splitlines()[-1]
     help_text = output("--help")
     if agent == "claude":
@@ -46,21 +81,43 @@ def _probe(agent, executable, modified):
         except subprocess.SubprocessError:
             stream = False
     return {"version": version, "sessions": supported, "embedded": stream, "model": "--model" in help_text,
-            "effort": "--effort" in help_text}
+            "effort": "--effort" in help_text, "installed": True}
 
 
-def capabilities(agent):
+def short_version(info):
+    version = info.get("version", "")
+    return version.removesuffix(" (Claude Code)").removeprefix("codex-cli ").strip()
+
+
+def capabilities(agent, db=None):
+    """Probe the installed CLI. With a database, reuse the answer until the binary changes."""
     executable = shutil.which(agent)
     if not executable:
-        return {"version": "missing from PATH", "sessions": False}
+        return {"version": "", "sessions": False, "embedded": False, "installed": False}
     try:
-        return _probe(agent, executable, os.stat(executable).st_mtime_ns)
+        modified = os.stat(executable).st_mtime_ns
+    except OSError as exc:
+        return {"version": "", "sessions": False, "embedded": False, "installed": False, "error": str(exc)}
+    key = f"probe:{agent}:{executable}:{modified}"
+    if db is not None:
+        cached = setting(db, key)
+        if cached:
+            return json.loads(cached)
+    try:
+        info = _probe(agent, executable, modified)
     except (OSError, subprocess.SubprocessError, IndexError) as exc:
-        return {"version": f"capability check failed: {exc}", "sessions": False}
+        return {"version": "", "sessions": False, "embedded": False, "installed": True,
+                "error": f"capability check failed: {exc}"}
+    if db is not None:
+        set_setting(db, key, json.dumps(info))
+    return info
 
 
-class ProtocolError(RuntimeError):
-    pass
+def store_probe(db, agent, info):
+    """Cache a probe made elsewhere (a worker thread cannot use the connection)."""
+    executable = shutil.which(agent)
+    if executable:
+        set_setting(db, f"probe:{agent}:{executable}:{os.stat(executable).st_mtime_ns}", json.dumps(info))
 
 
 def codex_thread(workspace, title):
@@ -99,7 +156,7 @@ def codex_thread(workspace, title):
 
         try:
             request(1, "initialize", {"clientInfo": {"name": "xframe", "title": "XFRAME",
-                                                      "version": "0.2.0"}})
+                                                      "version": VERSION}})
             send({"method": "initialized"})
             thread = request(2, "thread/start", {"cwd": workspace})["thread"]["id"]
             native_id = str(uuid.UUID(thread))
@@ -117,56 +174,107 @@ def codex_thread(workspace, title):
                     process.kill()
 
 
-def select_agent():
-    agents = list(NAMES)
-    features = [capabilities(agent) for agent in agents]
-    labels = []
-    for agent, info in zip(agents, features):
-        controls = [key for key in ("sessions", "embedded", "model", "effort") if info.get(key)]
-        version = info["version"].removesuffix(" (Claude Code)").removeprefix("codex-cli ")
-        labels.append(f"{NAMES[agent]:<14}{version:<12}  {', '.join(controls)}")
-    index = choose("Choose an agent", labels)
-    if index is None:
-        return None
-    if not features[index]["sessions"]:
-        print("  This CLI did not advertise managed session support.")
-        return None
-    return agents[index]
+def state_dir():
+    """Per-user state (session locks). XFRAME_STATE_DIR overrides it, for tests."""
+    override = os.environ.get("XFRAME_STATE_DIR")
+    return Path(override) if override else Path.home() / ".local/state/xframe"
+
+
+class SessionLock:
+    """Exclusive per-session lock in two places: per user, and next to the database."""
+
+    def __init__(self, db, native_id):
+        database = Path(db.execute("PRAGMA database_list").fetchone()[2])
+        self.paths = [directory / str(uuid.UUID(native_id)) for directory in
+                      (state_dir() / "session-locks", database.parent / (database.name + ".locks"))]
+        self.handles = []
+
+    def acquire(self):
+        try:
+            for path in self.paths:
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                handle = path.open("a")
+                self.handles.append(handle)
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise ProtocolError("This session is open in another XFRAME window.") from exc
+        except BaseException:
+            self.release()
+            raise
+        return tuple(handle.fileno() for handle in self.handles)
+
+    def release(self):
+        for handle in self.handles:
+            handle.close()
+        self.handles = []
 
 
 @contextlib.contextmanager
 def session_lock(db, native_id):
-    database = Path(db.execute("PRAGMA database_list").fetchone()[2])
-    directories = (Path.home() / ".local/state/xframe/session-locks",
-                   database.parent / (database.name + ".locks"))
-    with contextlib.ExitStack() as stack:
-        handles = []
-        for directory in directories:
-            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            handle = stack.enter_context((directory / str(uuid.UUID(native_id))).open("a"))
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise ProtocolError("This session is open in another XFRAME window.") from exc
-            handles.append(handle.fileno())
-        yield tuple(handles)
+    lock = SessionLock(db, native_id)
+    try:
+        yield lock.acquire()
+    finally:
+        lock.release()
 
 
-def native_terminal(agent, native_id, fresh, prompt, workspace, lock_fds, features):
+def title_for(prompt, agent):
+    return " ".join(prompt.split())[:72] or f"{NAMES[agent]} session"
+
+
+def reserve_id(agent, workspace, title):
+    """A new native ID. Codex needs a round trip to its app server (safe in a thread)."""
+    return str(uuid.uuid4()) if agent == "claude" else codex_thread(workspace, title)
+
+
+def create_session(db, agent, workspace, title, task_id=None, native_id=None):
+    """Reserve (unless given) and save a native ID."""
+    native_id = native_id or reserve_id(agent, workspace, title)
+    with db:
+        db.execute("INSERT INTO agent_sessions VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                   (native_id, agent, workspace, title, task_id, time.time()))
+    return native_id
+
+
+def get_session(db, native_id):
+    return db.execute("SELECT * FROM agent_sessions WHERE native_id=?", (native_id,)).fetchone()
+
+
+def list_sessions(db, workspace=None, limit=None):
+    query = "SELECT * FROM agent_sessions"
+    params = []
+    if workspace is not None:
+        query += " WHERE workspace=?"
+        params.append(workspace)
+    query += " ORDER BY updated DESC"
+    if limit is not None:
+        query += " LIMIT ?"
+        params.append(limit)
+    return db.execute(query, params).fetchall()
+
+
+def finish_session(db, native_id, code):
+    with db:
+        db.execute("UPDATE agent_sessions SET updated=?, last_exit=? WHERE native_id=?",
+                   (time.time(), code, native_id))
+
+
+def native_argv(agent, native_id, fresh, prompt=""):
     if agent == "claude":
         argv = ["claude", "--session-id" if fresh else "--resume", native_id]
     else:
         argv = ["codex", "resume", native_id]
     if prompt:
         argv.extend(["--", prompt])
-    print(f"  {NAMES[agent]}  {native_id}\n  Workspace  {workspace}", flush=True)
-    if features.get("model"):
-        print("  /model opens this CLI's picker, including any model-specific controls.", flush=True)
-    if features.get("effort"):
-        print("  Use /effort for supported reasoning levels.", flush=True)
-    print("  /exit returns to XFRAME.", flush=True)
-    # The foreground CLI receives terminal interrupts. The launcher waits for its exit.
+    return argv
+
+
+def run_native(argv, workspace, lock_fds):
+    """Run the interactive CLI in the foreground of this terminal and return its exit code."""
     tty_state = termios.tcgetattr(sys.stdin) if sys.stdin.isatty() else None
+    # The foreground CLI receives terminal interrupts; this process just waits.
+    # A Python handler (not SIG_IGN) so the child does not inherit "ignore".
     previous = signal.signal(signal.SIGINT, lambda *_: None)
     try:
         result = subprocess.run(argv, cwd=workspace, pass_fds=lock_fds, check=False)
@@ -174,72 +282,4 @@ def native_terminal(agent, native_id, fresh, prompt, workspace, lock_fds, featur
         signal.signal(signal.SIGINT, previous)
         if tty_state is not None:
             termios.tcsetattr(sys.stdin, termios.TCSANOW, tty_state)
-    if result.returncode and sys.stdout.isatty() and os.environ.get("TERM") != "dumb":
-        print("\033[?1049l\033[?2004l\033[?25h\033[0m", end="", flush=True)
     return result.returncode
-
-
-def open_session(db, *, agent=None, native_id=None, workspace=None, prompt="", task_id=None, mode="native"):
-    initialize(db)
-    if task_id is not None:
-        existing = db.execute("SELECT native_id FROM agent_sessions WHERE task_id=?", (task_id,)).fetchone()
-        if existing:
-            native_id, prompt = existing[0], ""
-    try:
-        fresh = native_id is None
-        if fresh:
-            workspace = str(Path(workspace or Path.cwd()).resolve())
-            available = capabilities(agent)
-            if mode == "embedded" and not available.get("embedded"):
-                raise ProtocolError(f"{agent} does not advertise embedded turns. Use /native.")
-            if not available["sessions"]:
-                raise ProtocolError(f"{agent} is unavailable or lacks native session support.")
-            title = " ".join(prompt.split())[:72] or f"{NAMES[agent]} session"
-            native_id = str(uuid.uuid4()) if agent == "claude" else codex_thread(workspace, title)
-        else:
-            row = db.execute("SELECT * FROM agent_sessions WHERE native_id=?", (native_id,)).fetchone()
-            if row is None:
-                raise ProtocolError("Unknown XFRAME session.")
-            agent, workspace = row["agent"], row["workspace"]
-        with session_lock(db, native_id) as lock_fds:
-            if fresh:
-                with db:
-                    db.execute("INSERT INTO agent_sessions VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                               (native_id, agent, workspace, title, task_id, time.time()))
-            features = capabilities(agent)
-            if not features["sessions"]:
-                raise ProtocolError(f"{agent}: {features['version']}. Session ID retained.")
-            if mode == "embedded":
-                if not features.get("embedded"):
-                    raise ProtocolError(f"{agent} does not advertise embedded turns. Use /native.")
-                path_width = max(1, shutil.get_terminal_size().columns - len(NAMES[agent]) - 7)
-                print("\n  " + styled(NAMES[agent], "1;36") + "   "
-                      + styled(fit(workspace, path_width)[0], "2"), flush=True)
-                code = embedded.run(agent, native_id, fresh, prompt, workspace, lock_fds)
-            else:
-                code = native_terminal(agent, native_id, fresh, prompt, workspace, lock_fds, features)
-            with db:
-                db.execute("UPDATE agent_sessions SET updated=?, last_exit=? WHERE native_id=?",
-                           (time.time(), code, native_id))
-            if code:
-                print(f"  {NAMES[agent]} exited with status {code}. "
-                      "See its diagnostic above. Use /sessions to retry this conversation.")
-        return native_id
-    except KeyboardInterrupt:
-        print("  Session launch interrupted.")
-        return None
-    except (ProtocolError, OSError, ValueError, KeyError, sqlite3.Error) as exc:
-        print(f"  Session error: {exc}")
-        return None
-
-
-def pick_session(db):
-    initialize(db)
-    rows = db.execute("SELECT * FROM agent_sessions ORDER BY updated DESC").fetchall()
-    if not rows:
-        print("  No saved agent sessions. Enter a prompt to start one.")
-        return None
-    labels = [f"{NAMES[r['agent']]}  {fit(r['title'], 38)[0]}  {r['native_id'][:8]}  {r['workspace']}"
-              for r in rows]
-    index = choose("Resume or switch agent session", labels)
-    return rows[index]["native_id"] if index is not None else None

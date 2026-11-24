@@ -1,72 +1,108 @@
 # xframe
 
-Run `xframe` in your project directory. Type a task at the prompt or press
-`/` to open the command menu. Type to filter, use the arrow keys to move, and
-press Enter to choose. Esc returns to the prompt. In a basic terminal,
-enter `/` followed by Enter for the numbered menu.
+Run `xframe` in your project directory. It opens a full-screen workspace where
+you talk to your installed Claude Code and Codex CLIs.
 
-## Working with agents
+The screen has three zones, top to bottom: the transcript, the input, and one
+status line. The input always sits at the bottom. The welcome block (wordmark,
+workspace, detected agent versions, recent conversations here) is the first
+thing in the transcript and scrolls away once you talk; it is never printed
+again.
 
-Enter a prompt at the workspace screen and choose Claude Code or Codex.
-XFRAME opens the installed CLI in the workspace. Keep typing there for
-multi-turn conversation. The CLI displays its streaming response, tool
-activity, approval prompts, and provider errors directly in your terminal.
+## Talking to an agent
 
-To chat inside XFRAME, enter `/embedded` and type a message. Use `/sessions`
-to select an existing conversation, or `/new` to choose an agent for a fresh
-one. In embedded mode the first message creates the new session. Each
-subsequent message resumes that exact ID in its saved working directory.
+Type a message and press Enter. The reply streams into the transcript. XFRAME
+uses the agent you used last (stored in SQLite), or the first one installed, so
+the first message never asks you to pick.
 
-Enter `/native` to open the selected conversation in the installed agent's
-interactive terminal. Use its model picker and approval dialogs as usual.
-Enter `/exit` there to return to XFRAME. If you entered from embedded mode,
-the next workspace message continues there. Ctrl+C during an embedded turn
-stops that turn and returns to the workspace prompt.
+- Agent text is shown as Markdown. Tool calls are single rows: name, a short
+  summary of the arguments, and a state mark (spinner while running, a quiet
+  check when done, a red mark and the first output lines when it failed).
+- A dim footer ends each turn: duration, tool count, and cost or tokens when
+  the agent's event stream reports them.
+- The status line shows: mode, agent, session id (or "new session"), and state.
+  On the right it shows only the keys that matter right now.
 
-Embedded turns run Claude's print mode or Codex's JSON event mode. Claude
-streams text deltas. Codex publishes completed messages and tool events.
-These modes follow each client's noninteractive permission behavior. Use
-Claude print mode in a trusted directory because it loads project hooks and
-MCP configuration without showing the interactive workspace trust dialog.
+### Keys
+
+    enter          send
+    ctrl+j         new line (also alt+enter, or a trailing \ then enter)
+    up / down      previous / next input (history is kept per workspace)
+    /              command list; type to filter, up/down, enter runs, tab completes
+    esc            interrupt the running turn; close a list
+    ctrl+t         open this conversation in the agent's own terminal (native)
+    pgup / pgdn    scroll the transcript; it follows new output unless you scrolled up
+    ctrl+c         interrupt, else clear the input, else press twice to exit
+    ctrl+d         exit when the input is empty
+
+### Commands
+
+    /new        start a new conversation
+    /sessions   resume a saved conversation (also /resume)
+    /agents     switch between Claude Code and Codex
+    /native     open this conversation in the agent's own terminal (ctrl+t)
+    /help       keys and commands
+    /exit       leave
+
+Lists (commands, sessions, agents) open directly above the input. The input
+becomes the filter: type to narrow, arrows to move, Enter to choose, Esc to
+close.
+
+### Embedded and native
+
+Embedded turns run one process per message:
+
+    claude -p --verbose --output-format stream-json --include-partial-messages (--session-id|--resume) ID -- PROMPT
+    codex exec resume --json ID -- PROMPT
+
+The first Claude turn uses `--session-id`, later turns `--resume`. If Claude
+reports the saved id as missing or as already in use, XFRAME switches the flag
+once and retries. Codex threads are reserved first through `codex app-server`.
+Esc stops a turn: XFRAME signals the agent's whole process group (SIGTERM,
+then SIGKILL after 1.5 s), releases the session lock, and marks the turn
+"interrupted". The next message continues the same session.
+
+Embedded turns follow each CLI's non-interactive permission rules, so a tool
+that needs approval is denied; XFRAME marks it and says so. Press ctrl+t to
+continue in the agent's own terminal, approve there, and type `/exit` to come
+back. XFRAME suspends itself, hands the terminal to the real CLI on the same
+session, and on return adds one line such as
+`returned from Claude Code · exit 0 · 3m12s`.
+
+Codex's exec mode refuses to run outside a trusted directory or git
+repository ("Not inside a trusted directory..."). XFRAME shows that error as
+reported; it does not pass `--skip-git-repo-check` for you.
+
+Agent output is untrusted: escape sequences and control characters are
+removed before display, and text is never interpreted as markup.
+
+XFRAME stores the native session UUID, agent, directory, short title,
+optional task link, last exit code, your input history and the last agent in
+SQLite. The agents own the full transcripts. A per-user lock guards each
+session id while either mode writes to it, including XFRAME windows using
+different databases.
 [Claude print mode](https://code.claude.com/docs/en/headless) ·
-[Codex noninteractive mode](https://developers.openai.com/codex/noninteractive/)
-
-- **Model and effort.** Open `/model` inside the agent. The native picker
-  lists the choices supported by your installation and account. Claude also
-  provides `/effort` on supported versions. Use the native session-only
-  selection when you want a temporary override.
-- **Interrupt and return.** Use the agent's interrupt key during a turn.
-  Enter `/exit` inside the agent to return to XFRAME. The next workspace
-  prompt continues the selected conversation. Entering `/exit` in XFRAME
-  closes the launcher.
-- **Create, switch, recover.** At the workspace screen, `/new` starts a
-  separate session, `/agents` selects an agent for the next new
-  conversation, and `/sessions` or `/resume` opens the session picker.
-  After a restart pick the saved conversation there. Rows include the
-  agent, title, ID prefix, and original working directory.
-- **Tracked tasks.** Use `/task` to create a task record and `/tasks` to
-  browse records. Opening its assigned agent reuses the conversation linked
-  to the task. Existing task records get a session link the first time they
-  open an agent under this release.
-- **Other commands.** `/benchmark` opens existing trials and `/help` lists
-  workspace commands.
-
-XFRAME stores the native session UUID, agent, directory, short title, optional
-task link, and last exit code in SQLite. The agents own the full transcripts.
-A per-user lock guards each native session ID while either mode has a
-writer, including XFRAME windows using different databases. The lock is
-released when the agent exits. Independently launched CLI commands do
-not participate in XFRAME's lock. Local deletion of native history can
-make a saved UUID unavailable. Authentication, quota messages, native history
-retention, and account recovery remain under the CLI's control.
-
-Claude sessions use `--session-id` on first launch and `--resume` on later
-visits. For Codex, XFRAME requests and names a thread through the installed
-app server's stdio protocol, then uses `codex resume UUID` for the actual
-interactive session. Both launches inherit the environment, configuration,
-permissions and working directory. XFRAME needs no separate API credentials.
-[Claude CLI reference](https://code.claude.com/docs/en/cli-reference) ·
+[Codex noninteractive mode](https://developers.openai.com/codex/noninteractive/) ·
 [Codex app server](https://developers.openai.com/codex/app-server/)
+
+### Terminals
+
+XFRAME uses the terminal's own background and palette: one accent (the
+terminal's green), red for errors, yellow for warnings, and greys for
+secondary text. It asks the terminal for its background colour at start (or
+reads `COLORFGBG`) so the grey levels stay in the right order on light
+themes. `NO_COLOR` is honoured. Narrow or short terminals get a one-line
+wordmark. Without a UTF-8 locale, plain ASCII glyphs are used.
+
+With `TERM=dumb`, or when Textual is not installed, XFRAME falls back to a
+plain line mode (`/agent codex`, `/resume ID`, `/sessions`, `/native`).
+Without a terminal and without a subcommand it prints `--help`.
+
+Environment: `XFRAME_STATE_DIR` (lock directory, default
+`~/.local/state/xframe`), `XFRAME_BACKGROUND=light|dark`, `XFRAME_ASCII=1`,
+`XFRAME_PLAIN=1` (force line mode).
+
+## Benchmark
 
 The benchmark measures whether a reader can predict how an existing
 worker behaves after a settings change and cite an observation that proves
@@ -74,7 +110,7 @@ its final answer. Two bundled Python applications expose the same interface.
 The controller records a prediction, executes the saved source in a fresh
 temporary directory, and scores the answer against a fixed answer key.
 
-Requires Python 3.10 or later. The interactive editor uses prompt_toolkit in the project's virtual environment.
+Requires Python 3.10 or later and Textual (requirements.txt) in the project's virtual environment.
 
 ## Command line
 
@@ -86,7 +122,7 @@ The executable is linked from `~/.local/bin/xframe`. To install from a new
 checkout, run the following in the project directory with ~/.local/bin on PATH.
 
     python3 -m venv .venv
-    .venv/bin/python -m pip install -r requirements.txt
+    uv pip install --python .venv/bin/python -r requirements.txt
     mkdir -p ~/.local/bin
     ln -s "$PWD/xframe" ~/.local/bin/xframe
 
@@ -134,3 +170,21 @@ start and finish timestamps include any operator delay.
 
 Benchmark trials use manual handoff. The fixture runner is for the bundled trusted
 examples.
+
+## Tests
+
+    cd tests && ../.venv/bin/python -m unittest
+
+The tests never touch database/state.db or ~/.local/state/xframe. They put
+fake `claude` and `codex` executables (tests/fakes) first on PATH. The fakes
+check their arguments the way XFRAME calls the real CLIs and replay streams
+recorded from the real CLIs (tests/fixtures). A switch picks the behaviour:
+normal, long markdown, tool failure, permission denied, non-zero exit, garbage
+lines, crash mid-stream, hang (with a child process), hang ignoring SIGTERM,
+rate limit, escape/markup injection, and a full-screen interactive form for
+the native handoff. Put `[fake:MODE]` in a message to pick one per turn.
+tests/test_tmux.py runs the installed `xframe` in a private tmux server.
+
+Screenshots: `XTERM_DIR=... .venv/bin/python tools/shots.py docs/screens`
+drives the app headless and renders PNGs through xterm.js (see
+tools/render_png.py).
