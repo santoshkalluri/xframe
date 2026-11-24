@@ -243,7 +243,8 @@ class ToolRow(Item):
     DEFAULT_CSS = """
     ToolRow > Vertical { width: 1fr; height: auto; }
     ToolRow .head { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    ToolRow .output { width: 1fr; height: auto; }
+    ToolRow .output { width: 1fr; height: auto; border-left: solid ansi_bright_black; padding: 0 0 0 1; }
+    ToolRow.ascii .output { border-left: ascii ansi_bright_black; }
     """
 
     def __init__(self, event, glyphs):
@@ -259,6 +260,8 @@ class ToolRow(Item):
         self.head_cell = Static(classes="head")
         self.output_cell = Static(classes="output")
         self.output_cell.display = False
+        if not glyphs.fancy:
+            self.add_class("ascii")
 
     def compose(self):
         yield self.glyph_cell
@@ -317,10 +320,10 @@ class ToolRow(Item):
             if extra > 0:
                 shown.append(f"{g.ellipsis} {extra} more line{'s' if extra > 1 else ''}")
             text = Text()
+            # The bar is the cell's left border, so wrapped lines keep it too.
             for index, line in enumerate(shown):
                 if index:
                     text.append("\n")
-                text.append(g.bar + " ", style=DIMMER)
                 text.append(cut(line, 400, g.ellipsis), style=DIM)
             self.output_cell.update(text)
         self.output_cell.display = bool(show)
@@ -336,17 +339,18 @@ class Line(Item):
     """
 
     def __init__(self, glyph, text, *, glyph_style=PLAIN, style=PLAIN, detail="", tight=False,
-                 single=False):
+                 single=False, body=None):
         classes = " ".join(c for c in ("tight" if tight else "", "single" if single else "") if c)
         super().__init__(classes=classes)
         self.glyph = Text(glyph, style=glyph_style)
         self.text = text if isinstance(text, Text) else plain(text, style)
+        self.body = body          # a laid-out version (columns that wrap in place), if any
         self.detail = detail
 
     def compose(self):
         yield Gutter(self.glyph)
         with Vertical():
-            yield Static(self.text, classes="main")
+            yield Static(self.body if self.body is not None else self.text, classes="main")
             if self.detail:
                 yield Static(plain(self.detail, DIMMER), classes="detail")
 
@@ -527,10 +531,10 @@ class Welcome(Static):
                     piece.append(" " + agent.version, style=DIM)
                 if not ready:
                     words = {"checking": "checking" + g.ellipsis}.get(agent.state, agent.state)
-                    if agent.state == "cannot start":
+                    if agent.state in ("cannot start", "limit reached", "did not answer"):
                         words = agent.reason
-                    elif agent.state == "limit reached":
-                        words = agent.reason
+                    elif agent.state == "login unknown":
+                        words = f"login unknown: {agent.reason}"
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append(words, style=DIMMER if quiet else (ERROR if agent.state == "limit reached"
                                                                     else WARN))
@@ -543,6 +547,19 @@ class Welcome(Static):
                 if agent.installed and shown and agent.state != "limit reached":
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append_text(shown)
+                if piece.cell_len > avail:
+                    # Too long for one line: wrap it under itself, never back to column 0.
+                    from rich.console import Console
+                    if used:
+                        out.append("\n")
+                        label("")
+                    for index, part in enumerate(piece.wrap(Console(width=avail), avail)):
+                        if index:
+                            out.append("\n")
+                            label("")
+                        out.append_text(part)
+                    used = avail
+                    continue
                 if used and used + 3 + piece.cell_len > avail:
                     out.append("\n")
                     label("")
@@ -643,3 +660,24 @@ class Rule(Widget):
 
     def render(self):
         return Text(self.glyph * self.size.width, style=DIMMER)
+
+
+def columns(sections, label_width=12):
+    """Headed blocks of label/value rows where a long value wraps under itself, never back
+    to column 0. sections: [(heading Text or None, [(label, value Text)])]."""
+    from rich.console import Group
+    from rich.table import Table
+    parts = []
+    for heading, rows in sections:
+        if heading is not None:
+            parts.append(heading)
+        table = Table.grid(padding=(0, 1))
+        table.add_column(width=1, no_wrap=True)
+        widest = max([Text(label).cell_len if isinstance(label, str) else label.cell_len
+                      for label, _ in rows] + [1])
+        table.add_column(width=max(label_width, min(widest, 24)), no_wrap=True)
+        table.add_column(ratio=1, overflow="fold")
+        for label, value in rows:
+            table.add_row("", label if isinstance(label, Text) else Text(label), value)
+        parts.append(table)
+    return Group(*parts)

@@ -34,7 +34,7 @@ import time
 
 import sessions
 from sessions import ProtocolError
-from textsafe import clean, one_line
+from textsafe import StreamCleaner, clean, one_line
 import usage
 
 LINE_LIMIT = 64 * 1024 * 1024
@@ -140,13 +140,13 @@ class Capabilities:
     name: str
     installed: Capability
     version: str = ""
-    sessions: Capability = field(default_factory=lambda: no("not checked"))
-    interactive: Capability = field(default_factory=lambda: no("not checked"))
-    native: Capability = field(default_factory=lambda: no("not checked"))
-    model: Capability = field(default_factory=lambda: no("not checked"))
-    effort: Capability = field(default_factory=lambda: no("not checked"))
-    usage: Capability = field(default_factory=lambda: no("not checked"))
-    interrupt: Capability = field(default_factory=lambda: no("not checked"))
+    sessions: Capability = field(default_factory=lambda: no(NOT_CHECKED))
+    interactive: Capability = field(default_factory=lambda: no(NOT_CHECKED))
+    native: Capability = field(default_factory=lambda: no(NOT_CHECKED))
+    model: Capability = field(default_factory=lambda: no(NOT_CHECKED))
+    effort: Capability = field(default_factory=lambda: no(NOT_CHECKED))
+    usage: Capability = field(default_factory=lambda: no(NOT_CHECKED))
+    interrupt: Capability = field(default_factory=lambda: no(NOT_CHECKED))
     model_aliases: tuple = ()
     effort_levels: tuple = ()
     problem: str = ""         # the CLI is installed but cannot be started (first useful error line)
@@ -158,6 +158,8 @@ class Capabilities:
     def refusal(self, what):
         """A plain sentence: '<what> is not supported by <name>: <reason>.'"""
         capability = getattr(self, what)
+        if capability.reason == NOT_CHECKED:       # unknown yet is never "not supported"
+            return f"{self.name} is still being checked; try again in a moment."
         if what == "installed":
             return f"{self.name} is not installed ({capability.reason})."
         return f"{self.WORDS[what].capitalize()} is not supported by {self.name}: {capability.reason}."
@@ -298,8 +300,9 @@ class AgentAdapter:
         except subprocess.CalledProcessError as exc:
             facts = {"error": "cannot start: " + first_error_line(exc.output, exc.returncode),
                      "probe": PROBE_VERSION}
-        except subprocess.TimeoutExpired:
-            facts = {"error": "cannot start: it did not answer --version in time", "probe": PROBE_VERSION}
+        except subprocess.TimeoutExpired as exc:
+            facts = {"error": f"did not answer `{' '.join(map(str, exc.cmd[1:])) or '--version'}` in "
+                              f"{exc.timeout:.0f} s", "noanswer": True, "probe": PROBE_VERSION}
         except OSError as exc:
             facts = {"error": f"cannot start: {exc.strerror or exc}", "probe": PROBE_VERSION}
         except (IndexError, ValueError) as exc:
@@ -307,6 +310,17 @@ class AgentAdapter:
                      "probe": PROBE_VERSION}
         self._facts[path] = facts
         return facts
+
+    def check_once(self, workspace=None):
+        """check(), once per run: a second caller (a message sent while the start-up check
+        still runs) waits for the first instead of probing again. Blocking: call it in a
+        thread, never from the screen's own loop."""
+        import threading
+        lock = self.__dict__.setdefault("_check_lock", threading.Lock())
+        with lock:
+            path = self.detect()
+            if not self.__dict__.get("_checked") or (path and self._facts.get(path) is None):
+                self.check(workspace)       # first time, or a different executable on PATH
 
     def check(self, workspace=None):
         """Everything slow, in one go (blocking; run it in a thread): probe, login state,
@@ -345,9 +359,10 @@ class AgentAdapter:
                    if row["agent"] == self.id and sessions.is_locked(row["native_id"])]
         rows = usage.latest(db, self.id)
         model, effort, source = self.current_model(db)
-        status = Status(self.id, self.name, bool(caps and caps.installed), caps.version if caps else "",
-                        running, rows, account=self.__dict__.get("_account"), model=model, effort=effort,
-                        model_source=source, turns_via=self.turns_via)
+        status = Status(self.id, self.name, bool(caps and caps.installed),
+                        one_line(caps.version, 60) if caps else "", running, rows,
+                        account=self.__dict__.get("_account"), model=one_line(model, 80),
+                        effort=one_line(effort, 40), model_source=source, turns_via=self.turns_via)
         account = status.account or {}
         limited = [r for r in rows if (r["status"] in usage.LIMITED or r["percent"] >= 100)
                    and (not r["resets_at"] or r["resets_at"] > time.time())]
@@ -356,10 +371,15 @@ class AgentAdapter:
         elif not caps.installed:
             status.state, status.reason = "not installed", caps.installed.reason
         elif caps.problem:
-            status.state, status.reason = "cannot start", caps.problem
+            noanswer = (self._facts.get(self.detect()) or {}).get("noanswer")
+            status.state, status.reason = ("did not answer" if noanswer else "cannot start"), caps.problem
         elif account.get("logged_in") is False:
             status.state = "not logged in"
             status.reason = f"{self.name} is not logged in {DASH} ctrl+t opens its terminal to log in"
+        elif account.get("logged_in") is None and account.get("reason"):
+            # The check failed: unknown is not ready. A turn may still be tried.
+            status.state = "login unknown"
+            status.reason = account["reason"]
         elif limited:
             when = usage.when_text(limited[0]["resets_at"])
             status.state = "limit reached"
@@ -377,6 +397,10 @@ class AgentAdapter:
     # -- what the agent's own terminal handles, and project trust -----------
     native_commands = frozenset()      # slash commands that live in the agent's own terminal
     models_from = "--help"              # where the offered model names come from
+    prompt_on_stdin = False             # True: turn_argv leaves the prompt out; it goes on stdin
+    probe_timeout = 8                   # seconds a --version / --help may take
+    keeps_partial_reply = None          # after an interrupt, does the agent keep the text it had
+                                        # streamed? True/False when measured, None when unknown
 
     def session_progress(self, native_id):
         """How far the agent's own record has got (None: no record). A native visit "sent
@@ -401,13 +425,27 @@ class AgentAdapter:
     turns_via = ""
 
     def trusted(self, path):
-        """Whether the agent's own record says this folder is trusted: True, False, or None
-        when it cannot be read reliably. Read-only."""
+        """Whether the agent's own record marks exactly this folder (or exactly its git root,
+        trust.covered) as trusted: True, False, or None when it cannot be read reliably.
+        Read-only. A trusted parent folder never counts."""
         return None
 
     def project_files(self, path):
-        """[(relative path, what it is)] this agent would load from the folder on a turn."""
+        """[trust.Item] this agent would load from the folder on a turn, with the details a
+        careful person checks (hooks, permissions, environment, commands it runs)."""
         return []
+
+    def outside_process(self, native_id):
+        """Best effort: "name (pid N)" of a live process XFRAME did not start whose command
+        line carries this session id anywhere (another terminal running the agent on it),
+        else None. Linux (/proc) only; an agent whose other process does not carry the id
+        (e.g. `claude --continue`) can override this."""
+        return sessions.outside_process(native_id)
+
+    def trust_side_effect(self, path):
+        """A plain sentence when starting a conversation here makes the agent write a trust
+        record of its own (shown by /trust before the user says yes), else None."""
+        return None
 
     session_record_supported = False
 
@@ -505,6 +543,7 @@ class Turn:
         tools = set()
         attempts = 0
         notices = set()
+        stream = StreamCleaner()     # deltas are raw: a sequence may be split between two
         try:
             while True:
                 attempts += 1
@@ -515,6 +554,14 @@ class Turn:
                         if isinstance(event, _Retry):
                             retry = event
                             break
+                        if isinstance(event, TextDelta):
+                            safe = stream.feed(event.text)
+                            if safe:
+                                yield TextDelta(safe)
+                            continue
+                        rest = stream.end()
+                        if rest:
+                            yield TextDelta(rest)
                         if isinstance(event, Notice):
                             # "Reconnecting... 2/5" and the like: one line per kind of message.
                             key = re.sub(r"\d+", "#", event.text)
@@ -538,11 +585,16 @@ class Turn:
 
     async def _attempt(self, started, tools):
         name = self.adapter.name
+        if self.interrupted:            # stopped before the agent existed: it never starts
+            yield Exit(None, time.monotonic() - started, interrupted=True)
+            return
         parser = self.adapter.parser(self.session_id, self.workspace)
+        on_stdin = self.adapter.prompt_on_stdin
         try:
             self.process = await asyncio.create_subprocess_exec(
                 *self.adapter.turn_argv(self.session_id, self.fresh, self.prompt, self.model, self.effort),
-                cwd=self.workspace, stdin=asyncio.subprocess.DEVNULL,
+                cwd=self.workspace,
+                stdin=asyncio.subprocess.PIPE if on_stdin else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, pass_fds=self.lock_fds, limit=LINE_LIMIT,
                 preexec_fn=die_with_parent)
@@ -550,6 +602,11 @@ class Turn:
             yield Error(f"Could not start {name}: {exc}")
             yield Exit(None, time.monotonic() - started)
             return
+        if on_stdin:
+            # The prompt goes on stdin: no size limit from the argument list, and not
+            # visible to other users in `ps`.
+            asyncio.create_task(self._feed_stdin(self.prompt)).add_done_callback(
+                lambda task: task.cancelled() or task.exception())
         stderr = bytearray()
         stderr_task = asyncio.create_task(self._drain(self.process.stderr, stderr))
         stop_task = asyncio.create_task(self._stop.wait())
@@ -652,6 +709,18 @@ class Turn:
                          f"from {name}", level="info")
         yield Exit(code, seconds, tools=len(tools))
 
+    async def _feed_stdin(self, text):
+        try:
+            self.process.stdin.write(text.encode("utf-8", "surrogateescape"))
+            await self.process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try:
+                self.process.stdin.close()
+            except (BrokenPipeError, ConnectionResetError, AttributeError):
+                pass
+
     async def _exited(self, limit=None):
         """The exit status once the process has exited (not waiting for its pipes, which a
         leftover background process may hold open), or None after `limit` seconds."""
@@ -703,6 +772,7 @@ def kill_group(group, number):
 
 
 DASH = "\u2014"
+NOT_CHECKED = "not checked yet"
 
 
 def first_error_line(output, code=None):

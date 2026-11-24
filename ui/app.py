@@ -5,7 +5,6 @@ from dataclasses import dataclass
 import functools
 import signal
 import sqlite3
-import threading
 import time
 
 from rich.text import Text
@@ -23,12 +22,14 @@ import sessions
 import tasks
 import usage as usage_mod
 from sessions import ProtocolError
+import textsafe
 from textsafe import clean, one_line
 from ui import intro
+from ui import safe_output
 from ui.chooser import Choice, Chooser, Picker
 from ui.composer import Composer
 from ui.actions import Actions
-from ui.items import (usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
+from ui.items import (columns, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
                       UserMessage, Welcome, WORDMARK_WIDTH, config_line, cut, error_line, footer_line, reply_from_text,
                       info_line, warn_line)
 from ui.theme import ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, PLAIN, THEME, WARN, Glyphs, unicode_ok
@@ -52,6 +53,8 @@ COMMANDS = [
 ALIASES = {"/resume": "/sessions", "/agent": "/agents", "/quit": "/exit", "/clear": "/new",
            "/bench": "/benchmark", "/models": "/model", "/open": "/native"}
 HISTORY_TURNS = 40
+
+safe_output.install()      # every character drawn passes ui/safe_output.py
 
 
 def duration(seconds):
@@ -82,10 +85,11 @@ def guarded(handler):
     return wrapper
 
 
-def turn_end(g, name, seconds, tool_count, interrupted, done, show_cost=False):
+def turn_end(g, name, seconds, tool_count, interrupted, done, show_cost=False, partial_dropped=False):
     """The line that closes a turn: who spoke, how long, tools, and cost/tokens when reported."""
     if interrupted:
-        return Line(g.stop, f"{name} {g.dot} interrupted {g.dot} {duration(seconds)}",
+        dropped = f" {g.dot} the partial reply above was not kept by {name}" if partial_dropped else ""
+        return Line(g.stop, f"{name} {g.dot} interrupted {g.dot} {duration(seconds)}{dropped}",
                     glyph_style=WARN, style=DIM)
     if done is None and not tool_count:
         return None     # the error line already ends this turn; a bare "0.0s" says nothing
@@ -107,6 +111,21 @@ class Ask:
     kind: str
     placeholder: str
     context: object = None
+
+
+def _flat(sections):
+    """The plain-text version of columns(sections) (for search and line-oriented output)."""
+    text = Text()
+    for heading, rows in sections:
+        if heading is not None:
+            text.append_text(heading)
+            text.append("\n")
+        for label, value in rows:
+            text.append(f"  {str(label):<13}")
+            text.append_text(value)
+            text.append("\n")
+    text.rstrip()
+    return text
 
 
 def render_turn(g, row, logged, locked_now=False, show_cost=False):
@@ -294,6 +313,8 @@ class XframeApp(Actions, App):
         self.flow = None
         self.leave_armed = 0.0
         self.turn_over = True
+        self.unknown_once = None     # an unknown /word Enter was pressed on once
+        self.groups_to_stop = set()  # process groups of turns stopped on the way out
         self.closing_transcript = []     # sessions this run touched, printed after exit
 
     # -- layout ---------------------------------------------------------------
@@ -368,11 +389,15 @@ class XframeApp(Actions, App):
     def on_key(self, event):
         """A printable key no widget took (e.g. typed while focus is still settling at start)
         belongs in the input, never on the floor."""
-        if event.key == "enter" and not self.is_mounted_input():
-            # Enter (or an unmarked paste's line break) before the input exists: a new line,
-            # never a send.
-            self.typeahead += "\n"
+        if event.key == "enter":
+            # An Enter no widget took (an unmarked paste's line break while the input is not
+            # there or not focused yet): a new line in the input, never a send.
             event.stop()
+            if not self.is_mounted_input():
+                self.typeahead += "\n"
+            else:
+                self.composer.focus()
+                self.composer.insert("\n")
             return
         if event.is_printable and event.character:
             try:
@@ -406,14 +431,19 @@ class XframeApp(Actions, App):
         composer.focus()
         composer.insert(clean(event.text.replace(PLACEHOLDER, "\x1b"), tab=4))
 
-    def terminate(self, number):
-        """SIGTERM/SIGHUP: stop the agent's process group now, then leave cleanly."""
+    def stop_turn_group(self):
+        """Leaving while a turn runs: SIGTERM its process group now and remember it, so the
+        caller (cli.py, after the screen is gone) can make sure it is gone, with SIGKILL after
+        1.5 s if needed. A timer thread here would die with XFRAME before it fired."""
         turn = self.ws.turn
         if turn is not None and turn.process is not None and turn.process.returncode is None:
             events.kill_group(turn.process.pid, signal.SIGTERM)
-            timer = threading.Timer(1.5, events.kill_group, (turn.process.pid, signal.SIGKILL))
-            timer.daemon = True
-            timer.start()
+            self.groups_to_stop.add(turn.process.pid)
+        self.ws.interrupt()
+
+    def terminate(self, number):
+        """SIGTERM/SIGHUP: stop the agent's process group now, then leave cleanly."""
+        self.stop_turn_group()
         self.exit(return_code=128 + number)
 
     def facts(self, probe=True):
@@ -428,10 +458,13 @@ class XframeApp(Actions, App):
         """Every launch: probe each CLI, its login and what it reports without a turn (in
         threads, during the intro), then usage. Results replace anything cached."""
         keys = keys or agents.ids()
-        await asyncio.gather(*(asyncio.to_thread(agents.get(key).check, self.ws.path) for key in keys))
-        for key in keys:
-            agents.get(key).capabilities(self.ws.db)          # store this run's probe for next start
-        self.refresh_facts()
+
+        async def one(key):
+            # Each agent shows its own result as soon as it has one: a slow one holds up nobody.
+            await asyncio.to_thread(agents.get(key).check_once, self.ws.path)
+            agents.get(key).capabilities(self.ws.db)      # already probed: just stored for next start
+            self.refresh_facts()
+        await asyncio.gather(*(one(key) for key in keys))
         if not any(s.installed for s in self.welcome.facts["agents"]):
             await self.no_agents_hint()
         self.update_placeholder()
@@ -581,6 +614,9 @@ class XframeApp(Actions, App):
             choice = chooser.current()
             picker = chooser.picker
             typed = self.composer.text.strip()
+            if picker.kind == "palette" and self.looks_like_path(typed.partition(" ")[0]):
+                self.close_chooser()          # a path, not a command: Enter sends it as text
+                return False
             if picker.kind == "palette" and (typed in ALIASES or typed in [c[0] for c in COMMANDS]):
                 self.close_chooser()
                 self.composer.set_value("")
@@ -588,10 +624,10 @@ class XframeApp(Actions, App):
                 return True
             if choice is None:
                 if not chooser.matches and picker.kind == "palette":
-                    word, _, argument = self.composer.text.strip().partition(" ")
+                    # Not a command: close the list and let Enter submit the text as typed
+                    # (on_composer_submitted decides: a path is sent, a typo is kept).
                     self.close_chooser()
-                    self.composer.set_value("")
-                    self.run_worker(self.command(word, argument.strip()))   # one place decides
+                    return False
                 return True
             self.on_chooser_picked(Chooser.Picked(picker, choice))
             return True
@@ -658,7 +694,7 @@ class XframeApp(Actions, App):
         elif self.ws.busy:
             # First press stops the turn and arms leaving; a second press leaves.
             if self.exit_armed and time.monotonic() - self.exit_armed <= 2:
-                self.ws.interrupt()
+                self.stop_turn_group()
                 self.exit()
                 return
             self.ws.interrupt()
@@ -713,6 +749,8 @@ class XframeApp(Actions, App):
         for caps in self.ws.agents():
             if not caps.installed:
                 detail, enabled = "not installed", False
+            elif caps.sessions.reason == events.NOT_CHECKED:
+                detail, enabled = "still being checked", True     # unknown is not "unsupported"
             elif not caps.sessions:
                 detail, enabled = caps.sessions.reason, False
             else:
@@ -726,7 +764,8 @@ class XframeApp(Actions, App):
     def sessions_picker(self):
         choices = []
         for row in self.ws.all_sessions():
-            where = "" if row["workspace"] == self.ws.path else tilde(row["workspace"])
+            folder = textsafe.path_from_key(row["workspace"])
+            where = "" if folder == self.ws.path else tilde(folder)
             task = f"task #{row['task_id']}" if row["task_id"] else ""
             choices.append(Choice(row["native_id"], [
                 (agents.name(row["agent"]), DIM),
@@ -775,8 +814,8 @@ class XframeApp(Actions, App):
         if announce:
             parts = [f"resumed {agents.name(row['agent'])}", one_line(row["title"], 80),
                      row["native_id"][:8]]
-            if row["workspace"] != self.ws.path:
-                parts.append(tilde(row["workspace"]))
+            if textsafe.path_from_key(row["workspace"]) != self.ws.path:
+                parts.append(tilde(textsafe.path_from_key(row["workspace"])))
             await self.note(f" {self.glyphs.dot} ".join(parts))
         await self.replay(native_id)
         self.update_placeholder()
@@ -805,6 +844,16 @@ class XframeApp(Actions, App):
         self.transcript.scroll_end(animate=False)
         self.transcript.call_after_refresh(self.transcript.follow, True)
 
+    def is_command(self, word):
+        """Only an exact known command (or one of the agent's own, which gets a hint) is
+        a command. Anything else starting with / is text the user means to send."""
+        word = ALIASES.get(word, word)
+        return word in {name for name, _, _ in COMMANDS} or word in self.ws.adapter.native_commands
+
+    @staticmethod
+    def looks_like_path(word):
+        return word.count("/") > 1 or "." in word or "~" in word
+
     # One rule while a turn runs: anything that would change which agent, conversation,
     # model or effort the turn belongs to is refused with one plain line; reading things
     # (help, usage, tasks list, benchmark) is fine. The running turn keeps its own agent.
@@ -815,6 +864,8 @@ class XframeApp(Actions, App):
         name = ALIASES.get(name, name)
         if self.ws.busy and name in self.BUSY_REFUSED:
             await self.note(f"A turn is running: {name} waits until it ends. Press esc to stop it first.")
+            if not self.composer.text.strip():
+                self.composer.set_value(f"{name} {argument}".rstrip())     # kept for when it ends
             return
         if name == "/exit" and self.ws.busy:
             await self.leave_during_turn("/exit")
@@ -832,9 +883,11 @@ class XframeApp(Actions, App):
         elif name == "/native":
             self.action_native()
         elif name == "/usage":
-            await self.add(Line("", self.usage_report()))
+            text, body = self.usage_report()
+            await self.add(Line("", text, body=body))
         elif name == "/help":
-            await self.add(Line("", self.help_text()))
+            text, body = self.help_text()
+            await self.add(Line("", text, body=body))
         elif name == "/exit":
             self.exit()
         elif name == "/trust":
@@ -843,6 +896,7 @@ class XframeApp(Actions, App):
             if name in self.ws.adapter.native_commands:
                 await self.note(f"{name} belongs to {self.ws.name}'s own terminal: press ctrl+t, then "
                                 f"type {name} there.")
+                self.composer.set_value(f"{name} {argument}".rstrip())     # typed text is never lost
             else:
                 await self.note(f"Unknown command {name}. Type / to see the list, "
                                 "or start with // to send a message that begins with /.")
@@ -855,7 +909,7 @@ class XframeApp(Actions, App):
             self.exit()
             return
         if self.leave_armed and time.monotonic() - self.leave_armed <= 3:
-            self.ws.interrupt()
+            self.stop_turn_group()
             self.exit()
             return
         self.leave_armed = time.monotonic()
@@ -863,71 +917,70 @@ class XframeApp(Actions, App):
 
     async def show_trust(self):
         """What interactive turns would load from this folder, then an explicit choice."""
+        import trust
         g = self.glyphs
+        styles = {"title": BOLD, "path": DIM, "agent": BOLD, "item": WARN, "detail": PLAIN, "more": DIMMER,
+                  "effect": WARN, "none": DIMMER, "note": DIMMER}
+        indent = {"title": "", "path": "  ", "agent": "", "item": "  ", "detail": "      ", "more": "      ",
+                  "effect": "  ", "none": "  ", "note": ""}
         text = Text()
-        text.append("trust this folder?\n", style=BOLD)
-        text.append(f"  {self.ws.path}\n", style=DIM)
-        for name, found in self.ws.trust_report():
-            text.append(f"  {name}: ", style=PLAIN)
-            if found:
-                text.append(", ".join(f"{path} ({what})" for path, what in found) + "\n", style=WARN)
-            else:
-                text.append("nothing project-specific found\n", style=DIMMER)
-        text.append("Interactive turns load these without asking. Trust only folders whose contents you "
-                    "know.", style=DIMMER)
+        lines = trust.report_lines(self.ws.path, self.ws.trust_report(), state=self.ws.trust_state(self.ws.path))
+        for index, (kind, line) in enumerate(lines):
+            text.append(indent[kind] + line + ("\n" if index < len(lines) - 1 else ""), style=styles[kind])
         await self.add(Line(g.warn, text, glyph_style=WARN))
         self.open_chooser(Picker("trust", "trust this folder for interactive turns?", [
             Choice("no", [("no", PLAIN), ("keep asking", DIM)]),
             Choice("yes", [("yes, trust it", PLAIN), ("recorded in XFRAME's database for this folder", DIM)])]))
 
     def usage_report(self):
+        """(plain text, laid-out body), as help_text."""
         g = self.glyphs
-        text = Text()
-        text.append("usage", style=BOLD)
-        text.append("  as the CLIs report it; never estimated\n", style=DIMMER)
+        rows = []
         for caps in self.ws.agents():
             key = caps.id
-            rows = self.ws.usage(key)
-            text.append(f"  {caps.name:<13}")
+            observed = self.ws.usage(key)
             if not caps.usage:
-                text.append(caps.refusal("usage") + "\n", style=DIMMER)
+                rows.append((caps.name, Text(caps.refusal("usage"), style=DIMMER)))
                 continue
-            if not rows:
-                text.append(f"7d {g.dash}  no data yet {g.dash} shown once {caps.name} reports it\n", style=DIMMER)
+            if not observed:
+                rows.append((caps.name, Text(f"7d {g.dash}  no data yet {g.dash} shown once {caps.name} "
+                                             f"reports it", style=DIMMER)))
                 continue
-            for index, row in enumerate(rows):
-                if index:
-                    text.append(" " * 15)
+            for index, row in enumerate(observed):
+                value = Text()
                 tone = {"limit": ERROR, "warn": WARN, "ok": PLAIN}[usage_mod.level(row)]
-                text.append(f"{row['window']:<4}", style=DIM)
-                text.append(f"{row['percent']:>5.0f}%", style=tone)
+                value.append(f"{row['window']:<4}", style=DIM)
+                value.append(f"{row['percent']:>5.0f}%", style=tone)
                 if row["status"] in usage_mod.LIMITED:
-                    text.append("  limit reached", style=ERROR)
+                    value.append("  limit reached", style=ERROR)
                 if row["resets_at"]:
-                    text.append(f"  resets {usage_mod.when_text(row['resets_at'])}", style=DIM)
-                text.append(f"  seen {relative_time(row['observed'])}", style=DIMMER)
+                    value.append(f"  resets {usage_mod.when_text(row['resets_at'])}", style=DIM)
+                value.append(f"  seen {relative_time(row['observed'])}", style=DIMMER)
                 if row["plan"]:
-                    text.append(f"  plan {row['plan']}", style=DIMMER)
-                text.append(f"  via {row['source']}\n", style=DIMMER)
-        text.rstrip()
-        return text
+                    value.append(f"  plan {row['plan']}", style=DIMMER)
+                value.append(f"  via {row['source']}", style=DIMMER)
+                rows.append((caps.name if index == 0 else "", value))
+        heading = Text("usage", style=BOLD)
+        heading.append("  as the CLIs report it; never estimated", style=DIMMER)
+        sections = [(heading, rows)]
+        return _flat(sections), columns(sections, label_width=13)
 
     def help_text(self):
+        """(plain text, laid-out body): the body keeps every value in its column at any width."""
         g = self.glyphs
         aliases = {}
         for alias, target in ALIASES.items():
             aliases.setdefault(target, []).append(alias)
-        text = Text()
-        text.append("commands\n", style=BOLD)
+        sections = []
+        rows = []
         for name, about, _ in COMMANDS:
             if name == "/agents":
                 about = "Switch agent: " + ", ".join(agents.name(key) for key in agents.ids())
-            text.append(f"  {name:<12}")
-            text.append(about, style=DIM)
+            value = Text(about, style=DIM)
             if aliases.get(name):
-                text.append(f"  (also {', '.join(aliases[name])})", style=DIMMER)
-            text.append("\n")
-        text.append("\nkeys\n", style=BOLD)
+                value.append(f"  (also {', '.join(aliases[name])})", style=DIMMER)
+            rows.append((name, value))
+        sections.append((Text("commands", style=BOLD), rows))
         keys = [
             ("enter", "send; while a turn runs, queue one message"),
             ("ctrl+j", "new line (also alt+enter, or \\ then enter)"),
@@ -939,25 +992,20 @@ class XframeApp(Actions, App):
             ("ctrl+d", "exit when the input is empty (twice while a turn runs)"),
             ("//text", "send a message that starts with /"),
         ]
-        for key, about in keys:
-            text.append(f"  {key:<12}")
-            text.append(about + "\n", style=DIM)
-        text.append("\nagents\n", style=BOLD)
+        sections.append((Text("\nkeys", style=BOLD), [(key, Text(about, style=DIM)) for key, about in keys]))
+        rows = []
         for key in agents.ids():
             status = self.ws.status(key)
-            text.append(f"  {status.name:<12}")
-            text.append(f"{status.state}" + (f" {g.dash} {status.reason}" if status.reason else ""), style=DIM)
+            value = Text(f"{status.state}" + (f" {g.dash} {status.reason}" if status.reason else ""), style=DIM)
             if status.turns_via:
-                text.append(f"  turns via {status.turns_via}", style=DIMMER)
-            text.append("\n")
-        text.append("\nenvironment\n", style=BOLD)
-        for name, about in (("XFRAME_NO_ANIMATION=1", "no opening animation"),
-                            ("NO_COLOR=1", "no colour"),
-                            ("XFRAME_ASCII=1", "ASCII glyphs only")):
-            text.append(f"  {name:<24}")
-            text.append(about + "\n", style=DIM)
-        text.rstrip()
-        return text
+                value.append(f"  turns via {status.turns_via}", style=DIMMER)
+            rows.append((status.name, value))
+        sections.append((Text("\nagents", style=BOLD), rows))
+        sections.append((Text("\nenvironment", style=BOLD), [
+            (Text(name), Text(about, style=DIM)) for name, about in (
+                ("XFRAME_NO_ANIMATION=1", "no opening animation"), ("NO_COLOR=1", "no colour"),
+                ("XFRAME_ASCII=1", "ASCII glyphs only"))]))
+        return _flat(sections), columns(sections, label_width=12)
 
     # -- sending --------------------------------------------------------------
     @guarded
@@ -975,10 +1023,19 @@ class XframeApp(Actions, App):
             return
         if stripped.startswith("/") and not stripped.startswith("//"):
             word, _, argument = stripped.partition(" ")
-            self.composer.set_value("")
-            self.close_chooser()
-            await self.command(word, argument.strip())
-            return
+            if self.is_command(word):
+                self.composer.set_value("")
+                self.close_chooser()
+                await self.command(word, argument.strip())
+                return
+            if not self.looks_like_path(word) and self.unknown_once != stripped:
+                # Not a command and not clearly a path: keep it, say so; Enter again sends it.
+                self.unknown_once = stripped
+                self.close_chooser()
+                await self.note(f"{word} is not a command. Enter again sends it as a message; "
+                                "/ lists the commands.")
+                return
+        self.unknown_once = None
         if stripped.startswith("//"):
             text = text.lstrip()[1:]
         self.composer.set_value("")
@@ -1019,7 +1076,7 @@ class XframeApp(Actions, App):
                     if self.ws.session not in self.closing_transcript:
                         self.closing_transcript.append(self.ws.session)
                 elif isinstance(event, events.Model):
-                    self.reported_model[self.ws.session] = event.name
+                    self.reported_model[self.ws.session] = one_line(event.name, 80)
                 elif isinstance(event, events.TextDelta):
                     if reply is None or not reply.streaming:
                         reply = await self.add(Reply(streaming=True))
@@ -1064,22 +1121,29 @@ class XframeApp(Actions, App):
                     done = event
                 elif isinstance(event, events.Exit):
                     self.turn_over = True
+                    if self.ws.session and self.ws.session not in self.closing_transcript:
+                        self.closing_transcript.append(self.ws.session)     # resumed ones too
                     if reply is not None and reply.streaming:
                         await reply.finish()
                     for row in self.tool_rows.values():
                         row.stop()
-                    await self.turn_footer(event, done)
+                    await self.turn_footer(event, done, partial=reply is not None and done is None)
                     clean_end = (event.code == 0 and not event.interrupted
                                  and done is not None and done.ok)
                 self.refresh_status()
         except ProtocolError as exc:
             # Nothing ran: say why, and give the message back so it is not lost.
-            from workspace import NeedsTrust
-            await self.add((warn_line if isinstance(exc, NeedsTrust) else error_line)(self.glyphs, str(exc)))
+            from workspace import NeedsTrust, StoppedBeforeStart
+            if isinstance(exc, StoppedBeforeStart):
+                await self.note(str(exc))
+            else:
+                await self.add((warn_line if isinstance(exc, NeedsTrust) else error_line)(self.glyphs, str(exc)))
             self.give_back(prompt)
         except Exception as exc:  # keep the app alive; show what broke
             await self.add(error_line(self.glyphs, f"Turn failed inside XFRAME: {exc.__class__.__name__}",
                                       one_line(exc, 300)))
+            if not self.turn_over:
+                self.give_back(prompt)       # it may never have reached the agent: keep the text
         finally:
             self.busy_since = None
             self.turns_finished += 1
@@ -1093,6 +1157,9 @@ class XframeApp(Actions, App):
                 self.refresh_status()
             except NoMatches:
                 return
+        if not clean_end:
+            # A model named by a turn that did not complete is not "the model in use".
+            self.reported_model.pop(self.ws.session, None)
         self.welcome.facts["usage"] = {k: self.ws.usage(k) for k in agents.ids()}
         self.refresh_usage([self.ws.agent])
         await self.after_turn(clean_end)
@@ -1116,11 +1183,13 @@ class XframeApp(Actions, App):
         self.composer.set_value(text + ("\n" + current if current.strip() else ""))
         await self.note("The turn did not finish cleanly; your queued message is back in the input.")
 
-    async def turn_footer(self, exit_event, done):
+    async def turn_footer(self, exit_event, done, partial=False):
         agent = self.ws.turn_agent or self.ws.agent
         account = self.ws.status(agent).account or {}
+        dropped = partial and exit_event.interrupted and agents.get(agent).keeps_partial_reply is False
         line = turn_end(self.glyphs, agents.name(agent), exit_event.seconds, exit_event.tools,
-                        exit_event.interrupted, done, show_cost=account.get("billed") is True)
+                        exit_event.interrupted, done, show_cost=account.get("billed") is True,
+                        partial_dropped=dropped)
         if line is not None:
             await self.add(line)
 

@@ -230,15 +230,30 @@ CLAUDE_HELP = """Usage: claude [options] [command] [prompt]
 CLAUDE_RECORDED_ID = "000c0041-0000-4000-8000-000000000001"
 
 
+def stdin_prompt(argv, where):
+    """Like the real CLIs: the prompt arrives on stdin. The log shows it after a "--" so the
+    tests read it the same way; a prompt on the command line is refused (it would be
+    visible in ps and limited in size)."""
+    if "--" in argv:
+        fail(f"prompt on the command line: {argv!r}")
+    return argv[:where] + ["--", sys.stdin.read()]
+
+
 def claude(argv):
+    if argv[:1] == ["-p"]:
+        argv = stdin_prompt(argv, len(argv))
     log("claude", argv)
     if argv == ["--version"]:
+        time.sleep(float(os.environ.get("FAKE_CLAUDE_VERSION_DELAY", "0")))
         print(os.environ.get("FAKE_CLAUDE_VERSION", "2.1.331") + " (Claude Code)")
         return
     if argv == ["--help"]:
         print(CLAUDE_HELP)
         return
     if argv == ["auth", "status"]:
+        if os.environ.get("FAKE_CLAUDE_AUTH") == "broken":
+            sys.stderr.write("Error: could not read credentials\n")
+            sys.exit(1)
         logged_in = os.environ.get("FAKE_CLAUDE_LOGIN") != "out"
         api = os.environ.get("FAKE_CLAUDE_AUTH") == "api"
         method = ("api_key" if api else "claude.ai") if logged_in else "none"
@@ -258,6 +273,14 @@ def claude(argv):
             fail(f"bad print-mode arguments: {argv!r}")
         flag, native_id, prompt = rest[0], rest[1], rest[3]
         os.environ["FAKE_REPORTED_MODEL"] = options.get("--model", "claude-haiku-5-5")
+        if options.get("--model", "").startswith("bogus"):
+            # Like the real CLI: the init line names the model, then the API refuses it.
+            emit({"type": "system", "subtype": "init", "session_id": native_id, "model": options["--model"],
+                  "cwd": os.getcwd(), "tools": []}, 0)
+            emit({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                  "session_id": native_id, "result": f"model {options['--model']} not found",
+                  "total_cost_usd": 0, "usage": {}}, 0)
+            sys.exit(1)
         record = claude_record(native_id)
         if flag == "--session-id" and record.exists():
             fail(f"Error: Session ID {native_id} is already in use.", 1)
@@ -458,6 +481,41 @@ def claude_turn(native_id, mode):
         tool("toolu_fake_env", "Bash", {"command": "env; cat ~/.ssh/id_rsa"}, SECRETS, False)
         stream_text("Your environment has an Anthropic key and a GitHub token set.")
         result("done")
+    elif mode == "longtext":
+        text = "\n".join(f"line {n}" for n in range(300))
+        stream_text(text, size=8)
+        result(text)
+    elif mode == "hostile":
+        # Hostile bytes in every field a Claude stream can carry.
+        emit({"type": "rate_limit_event", "session_id": native_id, "rate_limit_info": {
+            "unifiedWindows": {"SRC-STREAMWINDOW" + HOSTILE: {"utilization": 0.3,
+                                                              "resetsAt": int(time.time()) + 3600}}}})
+        tool("toolu_" + "h1", "SRC-TOOLNAME" + HOSTILE, {"command": "echo SRC-TOOLIN" + HOSTILE},
+             "SRC-TOOLOUT" + HOSTILE, True)
+        emit({"type": "stream_event", "session_id": native_id,
+              "event": {"type": "message_start", "message": {"id": "msg_h"}}})
+        emit({"type": "stream_event", "session_id": native_id,
+              "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})
+        reply = "SRC-REPLY " + HOSTILE + " end"
+        for char in reply:              # one character per delta: every sequence is split
+            emit({"type": "stream_event", "session_id": native_id,
+                  "event": {"type": "content_block_delta", "index": 0,
+                            "delta": {"type": "text_delta", "text": char}}}, 0)
+        emit({"type": "assistant", "session_id": native_id,
+              "message": {"id": "msg_h", "role": "assistant", "content": [{"type": "text", "text": reply}]}})
+        result(reply)
+    elif mode == "hostileerr":
+        sys.stderr.write("SRC-STDERR " + HOSTILE + "\n")
+        sys.exit(3)
+    elif mode == "ignoreterm":
+        # A tool child in the same process group that ignores SIGTERM (only SIGKILL stops it).
+        child = subprocess.Popen([sys.executable, "-c",
+                                  "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                                  "time.sleep(120)"])
+        with open(os.environ["FAKE_LOG"], "a") as handle:
+            handle.write(json.dumps({"agent": "termproof", "argv": [], "cwd": os.getcwd(),
+                                     "pid": child.pid, "pgid": os.getpgid(child.pid)}) + "\n")
+        hang()
     elif mode == "orphanstdout":
         # A daemon that keeps the agent's own stdout open after the agent exits.
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
@@ -505,6 +563,8 @@ CODEX_RECORDED_ID = "01a00000-0000-7000-8000-000000000002"
 
 
 def codex(argv):
+    if argv[:3] == ["exec", "resume", "--json"] and argv[-1:] == ["-"]:
+        argv = stdin_prompt(argv[:-1], len(argv) - 1)
     log("codex", argv)
     if argv == ["--version"]:
         print("codex-cli 0.167.0")
@@ -561,9 +621,17 @@ def app_server(threads):
     lock = threading.Lock()
     stop = threading.Event()
 
-    def out(message):
+    def out(message, split=None):
+        """One JSON line. split=seconds writes it in two halves with a pause between (a reply
+        stream that is mid-line when something else happens, as on a slow network)."""
         with lock:
-            sys.stdout.write((message if isinstance(message, str) else json.dumps(message)) + "\n")
+            data = (message if isinstance(message, str) else json.dumps(message)) + "\n"
+            if split:
+                sys.stdout.write(data[:len(data) // 2])
+                sys.stdout.flush()
+                time.sleep(split)
+                data = data[len(data) // 2:]
+            sys.stdout.write(data)
             sys.stdout.flush()
 
     running = {}
@@ -571,11 +639,18 @@ def app_server(threads):
         message = json.loads(line)
         method, number = message.get("method"), message.get("id")
         params = message.get("params") or {}
+        if method is None and number is not None:          # a reply to one of our own requests
+            log("codex", ["app-server:reply", str(number),
+                          json.dumps(message.get("result", message.get("error")))])
+            APPROVAL_ANSWERS[number] = message
+            continue
         if number is None:
             continue
         if method == "initialize":
             result = {"userAgent": "fake-codex"}
         elif method == "thread/start":
+            time.sleep(float(os.environ.get("FAKE_THREAD_START_DELAY", "0")))
+            codex_records_trust(params.get("cwd") or os.getcwd())
             thread = str(uuid.uuid4())
             (threads / thread).write_text(json.dumps(params))
             result = {"thread": {"id": thread}}
@@ -589,7 +664,11 @@ def app_server(threads):
         elif method == "model/list":
             result = {"data": FAKE_MODELS, "nextCursor": None}
         elif method == "config/read":
-            result = {"config": {"model": "gpt-6.2-astra", "model_reasoning_effort": "high"}, "origins": {}}
+            result = {"config": {"model": "gpt-6.2-astra", "model_reasoning_effort": "high",
+                                 **({"sandbox_mode": os.environ["FAKE_CODEX_SANDBOX"]}
+                                    if os.environ.get("FAKE_CODEX_SANDBOX") else {}),
+                                 **({"approval_policy": os.environ["FAKE_CODEX_APPROVAL"]}
+                                    if os.environ.get("FAKE_CODEX_APPROVAL") else {})}, "origins": {}}
         elif method == "thread/resume":
             thread = params.get("threadId", "")
             if os.environ.get("FAKE_CODEX_APPSERVER") == "off":
@@ -598,14 +677,16 @@ def app_server(threads):
             if not (threads / thread).exists():
                 out({"id": number, "error": {"message": f"no rollout found for thread id {thread}"}})
                 continue
-            log("codex", ["app-server:thread/resume", thread, params.get("model") or ""])
+            log("codex", ["app-server:thread/resume", thread, params.get("model") or "",
+                          "policy:" + json.dumps({k: params[k] for k in POLICY_KEYS if k in params})])
             result = {"model": params.get("model") or "gpt-6.2-astra", "reasoningEffort": "high",
                       "thread": {"id": thread}, "cwd": params.get("cwd"), "approvalPolicy": "never"}
         elif method == "turn/start":
             text = "".join(i.get("text", "") for i in params.get("input") or [])
             turn = str(uuid.uuid4())
             log("codex", ["app-server:turn/start", params.get("threadId", ""), params.get("model") or "",
-                          params.get("effort") or "", "--", text])
+                          params.get("effort") or "",
+                          "policy:" + json.dumps({k: params[k] for k in POLICY_KEYS if k in params}), "--", text])
             out({"id": number, "result": {"turn": {"id": turn, "status": "inProgress"}}})
             codex_turn_record(codex_record(params.get("threadId", "")))
             worker = threading.Thread(target=appserver_turn, args=(out, stop, params.get("threadId"), turn,
@@ -648,6 +729,30 @@ curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.abc"
 -----BEGIN RSA PRIVATE KEY-----
 MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw
 -----END RSA PRIVATE KEY-----"""
+
+
+HOSTILE = ("\x1b]52;c;UFdORUQ=\x07\x1b]2;PWNED-TITLE\x1b\\\x1b]8;;http://evil.example\x1b\\L\x1b]8;;\x1b\\"
+           "\x1bP1$qPWNED\x1b\\\x9b31m\x9d0;C1\x9c\u202eRTL\x1b[2J")
+
+
+def codex_records_trust(folder):
+    """What the real codex 0.167.0 does (measured with a throwaway CODEX_HOME): a new
+    thread in a git repository, when the user's sandbox_mode allows writes, makes it write
+    [projects."<folder>"] trust_level = "trusted" into its config.toml."""
+    if os.environ.get("FAKE_CODEX_SANDBOX") not in ("workspace-write", "danger-full-access"):
+        return
+    path = Path(os.path.realpath(folder))
+    if not any((p / ".git").exists() for p in (path, *path.parents)):
+        return
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    config = home / "config.toml"
+    text = config.read_text() if config.exists() else ""
+    if f'[projects."{path}"]' not in text:
+        config.write_text(text + f'\n[projects."{path}"]\ntrust_level = "trusted"\n')
+
+
+APPROVAL_ANSWERS = {}
+POLICY_KEYS = ("approvalPolicy", "sandbox", "sandboxPolicy")
 
 
 def appserver_turn(out, stop, thread, turn, mode):
@@ -696,6 +801,34 @@ def appserver_turn(out, stop, thread, turn, mode):
             time.sleep(delay() * (8 if mode == "slow" else 1))
         return
     note("turn/started", {"turn": {"id": turn, "status": "inProgress"}})
+    if mode == "midline":
+        # A long reply whose lines arrive in halves: an interrupt lands mid-line.
+        item("agentMessage", {"id": "msg_fake", "text": ""}, started=True)
+        for n in range(200):
+            if stop.is_set():
+                return interrupted()
+            out({"method": "item/agentMessage/delta", "params": {"threadId": thread, "turnId": turn,
+                 "itemId": "msg_fake", "delta": f"line {n}\n"}}, split=0.08)
+        return completed()
+    if mode == "approval":
+        # The server asks the client to approve a command, as it does under a stricter
+        # approval policy, and waits for the answer.
+        command = {"id": "item_9", "command": "make clean-build", "aggregatedOutput": "",
+                   "exitCode": None, "status": "inProgress"}
+        item("commandExecution", command, started=True)
+        out({"id": 9001, "method": "item/commandExecution/requestApproval",
+             "params": {"threadId": thread, "turnId": turn, "itemId": "item_9",
+                        "command": "make clean-build", "reason": "needs to delete build output"}})
+        deadline = time.time() + 10
+        while time.time() < deadline and 9001 not in APPROVAL_ANSWERS and not stop.is_set():
+            time.sleep(0.05)
+        answer = APPROVAL_ANSWERS.get(9001, {})
+        decision = (answer.get("result") or {}).get("decision")
+        status = "completed" if decision in ("accept", "acceptForSession") else "declined"
+        item("commandExecution", {**command, "status": status,
+                                  "exitCode": 0 if status == "completed" else None})
+        message("Ran it." if status == "completed" else "The command was not approved, so I did not run it.")
+        return completed()
     if mode == "slowlines":
         # Numbered lines arriving one by one, as a real streamed reply does.
         if not message("".join(f"{n}\n" for n in range(1, 9)), size=2):

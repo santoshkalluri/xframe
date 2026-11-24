@@ -2,6 +2,7 @@
 
 from datetime import datetime
 
+from textsafe import path_key, stored
 import sessions
 
 # Stored states today are 'open' and 'closed'. Later lifecycle states slot in here.
@@ -23,13 +24,13 @@ def initialize(db):
 
 def record(db, task_id, message):
     db.execute("INSERT INTO task_events(task_id, stamp, message) VALUES (?, ?, ?)",
-               (task_id, datetime.now().astimezone().isoformat(timespec="seconds"), message))
+               stored((task_id, datetime.now().astimezone().isoformat(timespec="seconds"), message)))
 
 
 def create(db, objective, workspace, agent):
     with db:
         task_id = db.execute("INSERT INTO tasks(objective, workspace, agent) VALUES (?, ?, ?)",
-                             (objective, workspace, agent)).lastrowid
+                             stored((objective, path_key(workspace), agent))).lastrowid
         record(db, task_id, "Task created")
     return task_id
 
@@ -60,7 +61,7 @@ def listing(db, workspace=None):
     params = ()
     if workspace is not None:
         query += " WHERE workspace=?"
-        params = (workspace,)
+        params = (path_key(workspace),)
     query += f" ORDER BY (state IN ({','.join('?' * len(FINISHED))})), last DESC, id DESC"
     params = (*params, *sorted(FINISHED))
     return db.execute(query, params).fetchall()
@@ -106,11 +107,11 @@ def prompt(db, task_id):
 def summary(db, workspace):
     """(open, finished, running): running = unfinished tasks whose session is locked right now."""
     counts = dict(db.execute("SELECT state, count(*) FROM tasks WHERE workspace=? GROUP BY state",
-                             (workspace,)).fetchall())
+                             (path_key(workspace),)).fetchall())
     finished = sum(n for state, n in counts.items() if state in FINISHED)
     running = 0
     for row in db.execute("""SELECT s.native_id, t.state FROM agent_sessions s JOIN tasks t
-                             ON t.id=s.task_id WHERE t.workspace=?""", (workspace,)).fetchall():
+                             ON t.id=s.task_id WHERE t.workspace=?""", (path_key(workspace),)).fetchall():
         if row[1] not in FINISHED and sessions.is_locked(row[0]):
             running += 1
     return sum(counts.values()) - finished, finished, running

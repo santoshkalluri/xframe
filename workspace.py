@@ -13,7 +13,9 @@ import agents
 from agents import base as events
 import history
 import sessions
+import trust
 import tasks
+import textsafe
 import usage
 from sessions import ProtocolError
 
@@ -42,6 +44,8 @@ class Workspace:
         self.fresh = False           # True until the first turn or native run on a new id
         self.turn = None
         self.turn_agent = None       # the agent of the running turn (never relabelled mid-turn)
+        self.sending = False         # from Enter until the turn ends (busy)
+        self.stop_requested = False  # Esc before the agent's process existed
         self.agent = self._initial_agent()
 
     # -- agents ---------------------------------------------------------------
@@ -62,12 +66,23 @@ class Workspace:
                 return key
         return saved if agents.known(saved) else agents.ids()[0]
 
-    def agents(self, probe=True):
-        """Capability reports for every registered agent (None entries while not probed yet)."""
-        return [agents.get(key).capabilities(self.db, probe) for key in agents.ids()]
+    def agents(self):
+        """Capability reports for every registered agent, without probing (see agent_info)."""
+        return [self.agent_info(key) for key in agents.ids()]
 
     def agent_info(self, key=None):
-        return agents.get(key or self.agent).capabilities(self.db)
+        """The capability report without probing (never blocks the screen): this run's
+        check, the stored one from the last run, or one that says "still being checked"."""
+        adapter = agents.get(key or self.agent)
+        caps = adapter.capabilities(self.db, probe=False)
+        if caps is None:
+            from agents.base import Capabilities, yes
+            caps = Capabilities(adapter.id, adapter.name, yes())
+        return caps
+
+    async def ensure_checked(self, key=None):
+        """Wait (without blocking the screen) for this agent's start-up check."""
+        await asyncio.to_thread(agents.get(key or self.agent).check_once, self.path)
 
     def model(self, key=None):
         return sessions.setting(self.db, f"model:{key or self.agent}") or None
@@ -77,6 +92,8 @@ class Workspace:
 
     def set_model(self, value, key=None):
         sessions.set_setting(self.db, f"model:{key or self.agent}", value or "")
+        # Whatever was seen before this choice no longer says what the next turn uses.
+        sessions.set_setting(self.db, f"model-seen-after:{key or self.agent}", str(time.time()))
 
     def set_effort(self, value, key=None):
         sessions.set_setting(self.db, f"effort:{key or self.agent}", value or "")
@@ -141,36 +158,63 @@ class Workspace:
 
     def _session_workspace(self):
         row = self.session_row()
-        return row["workspace"] if row else self.path
+        return textsafe.path_from_key(row["workspace"]) if row else self.path
 
     # -- folder trust ----------------------------------------------------------
+    def trust_state(self, path=None):
+        """("xframe" | "agent" | "changed" | "replaced" | "no"): why this folder does or does
+        not count as trusted for the current agent. See trust.py for the rules."""
+        folder = trust.real(path or self._session_workspace())
+        record = sessions.folder_record(self.db, folder)
+        if record is not None:
+            if record["identity"] != trust.identity(folder):
+                state = "replaced"
+            elif record["fingerprint"] != trust.fingerprint(self._all_items(folder)):
+                state = "changed"
+            else:
+                return "xframe"
+        else:
+            state = "no"
+        if self.adapter.trusted(folder) is True:
+            return "agent"
+        return state
+
     def trusted(self, path=None):
-        """xframe's own recorded decision, or the agent's own record (read-only). Never automatic."""
-        folder = str(Path(path or self._session_workspace()).resolve())
-        if sessions.folder_trusted(self.db, folder):
-            return True
-        return self.adapter.trusted(folder) is True
+        return self.trust_state(path) in ("xframe", "agent")
+
+    def _all_items(self, folder):
+        return [item for key in agents.ids() for item in agents.get(key).project_files(folder)]
 
     def trust_report(self, path=None):
-        """What each agent would load from the folder on an interactive turn."""
-        folder = str(Path(path or self.path).resolve())
-        return [(agents.name(key), agents.get(key).project_files(folder)) for key in agents.ids()]
+        """[(agent name, [trust.Item], side effect sentence or None)] for the folder."""
+        folder = trust.real(path or self.path)
+        return [(agents.name(key), agents.get(key).project_files(folder), agents.get(key).trust_side_effect(folder))
+                for key in agents.ids()]
 
     def trust(self, path=None):
-        folder = str(Path(path or self.path).resolve())
-        files = [f"{name}: {relative}" for name, found in self.trust_report(folder) for relative, _ in found]
-        sessions.trust_folder(self.db, folder, files)
+        """Record the user's yes for exactly this folder, bound to what /trust showed."""
+        folder = trust.real(path or self.path)
+        items = self._all_items(folder)
+        files = [f"{name}: {item.path}" for name, found, _ in self.trust_report(folder) for item in found]
+        sessions.trust_folder(self.db, folder, files, trust.identity(folder), trust.fingerprint(items))
 
     def _require_trust(self):
-        if self.trusted():
+        state = self.trust_state()
+        if state in ("xframe", "agent"):
             return
         name = self.name
+        if state == "changed":
+            raise NeedsTrust("Not sent: this folder's project files changed since you trusted it. "
+                             "/trust shows them again.")
+        if state == "replaced":
+            raise NeedsTrust("Not sent: this is not the folder you trusted (it was replaced or moved). "
+                             "/trust shows what it would load.")
         raise NeedsTrust(f"Not sent: this folder is not trusted for {name}, and a turn would load its project "
                          f"files without asking. ctrl+t opens {name}'s terminal (it asks), or /trust "
                          f"shows what would load.")
 
     def _refuse_outside_writer(self, native_id):
-        holder = sessions.outside_process(native_id)
+        holder = self.adapter.outside_process(native_id)
         if holder:
             raise ProtocolError(f"This session is open in another program: {holder}. Close it first.")
 
@@ -179,8 +223,9 @@ class Workspace:
             return None
         task = tasks.get(self.db, self.task) if self.task else None
         title = sessions.title_for(task["objective"] if task else prompt, self.name)
-        workspace = task["workspace"] if task else self.path
+        workspace = textsafe.path_from_key(task["workspace"]) if task else self.path
         native_id = await asyncio.to_thread(self.adapter.start_session, workspace, title)
+        self._stopped_before_start()     # Esc while the session was being created: keep nothing
         await sessions.save_session(self.db, self.agent, workspace, title, self.task, native_id)
         if task:
             try:
@@ -192,7 +237,24 @@ class Workspace:
         return SessionStarted(native_id)
 
     async def send(self, prompt):
-        """Run one interactive turn, log it, and yield its events. Raises ProtocolError before it starts."""
+        """Run one interactive turn, log it, and yield its events. Raises ProtocolError before it
+        starts (the message never reached the agent; the caller gives it back to the user)."""
+        if self.sending:
+            raise ProtocolError(BUSY)
+        self.sending, self.stop_requested = True, False
+        try:
+            async for event in self._send(prompt):
+                yield event
+        finally:
+            self.sending = False
+
+    def _stopped_before_start(self):
+        if self.stop_requested:
+            raise StoppedBeforeStart("Stopped before it started: nothing was sent. Your message is back in "
+                                     "the input.")
+
+    async def _send(self, prompt):
+        await self.ensure_checked()
         caps = self.check("sessions", "interactive")
         status = self.status()
         if status.state == "not logged in":
@@ -202,14 +264,17 @@ class Workspace:
         if started:
             yield started
         native_id = self.session
+        self._stopped_before_start()
         lock = sessions.SessionLock(self.db, native_id)
         lock.acquire()
         try:
             self._refuse_outside_writer(native_id)
+            self.fresh = self.adapter.fresh(native_id, self.fresh)
+            self._require_trust()        # again, as late as possible before the agent starts
+            self._stopped_before_start()
         except ProtocolError:
             lock.release()
             raise
-        self.fresh = self.adapter.fresh(native_id, self.fresh)
         log = history.TurnLog(self.db, native_id, self.agent, self.task)
         log.event("user", text=prompt)
         recorder = Recorder(log)
@@ -281,14 +346,20 @@ class Workspace:
         return usage.latest(self.db, agent or self.agent)
 
     def interrupt(self):
+        """Stop the running turn. Before the agent's process exists (the session is still
+        being created) the request is kept, and the turn then never starts."""
         if self.turn is not None:
             self.turn.adapter.interrupt(self.turn)
+            return True
+        if self.sending:
+            self.stop_requested = True
             return True
         return False
 
     @property
     def busy(self):
-        return self.turn is not None
+        """From Enter until the turn has ended, including while its session is created."""
+        return self.sending or self.turn is not None
 
     # -- native handoff -------------------------------------------------------
     async def prepare_native(self):
@@ -296,8 +367,15 @@ class Workspace:
         the agent's own session record had got before the visit (None when there is none)."""
         if self.busy:
             raise ProtocolError(BUSY)
+        await self.ensure_checked()
         caps = self.check("sessions", "native")
         if self.session is None:
+            effect = self.adapter.trust_side_effect(self._session_workspace())
+            if effect and self.trust_state() not in ("xframe", "agent"):
+                # Starting the conversation would make the agent record this folder as
+                # trusted before its own terminal could ask.
+                raise NeedsTrust(f"Not opened: {effect} /trust shows what this folder would load and "
+                                 f"asks first.")
             await self._ensure_session(f"{self.name} session")
         lock = sessions.SessionLock(self.db, self.session)
         lock.acquire()
@@ -347,6 +425,10 @@ class Workspace:
 
 class NeedsTrust(ProtocolError):
     """The folder is not trusted for interactive turns yet (shown as a warning, not an error)."""
+
+
+class StoppedBeforeStart(ProtocolError):
+    """Esc arrived before the agent's process existed: the turn never started."""
 
 
 BUSY = "A turn is running. Press esc to stop it first."
@@ -416,8 +498,10 @@ def relative_time(stamp, now=None):
 
 
 def tilde(path):
+    """A folder for display: ~ for home, escape sequences and controls removed."""
     path = Path(path)
     try:
-        return "~/" + str(path.relative_to(Path.home())) if path != Path.home() else "~"
+        shown = "~/" + str(path.relative_to(Path.home())) if path != Path.home() else "~"
     except ValueError:
-        return str(path)
+        shown = str(path)
+    return textsafe.one_line(shown)

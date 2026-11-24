@@ -1,0 +1,203 @@
+"""S4, the class: hostile bytes from every input source, through the real app in a real pty.
+
+The terminal's raw input is recorded byte for byte. Each source carries its own visible
+marker next to the same hostile payload (CSI, OSC 52 clipboard, OSC 2 title, OSC 8 link,
+DCS, C1 bytes, a bidi override). The test proves each marker was really drawn (so the
+source was covered) and that no hostile sequence ever reached the terminal.
+
+Sources: workspace (cwd) name, file names listed by /trust, session title, task objective,
+task note, model name (stored setting and stream report), effort, usage window and plan
+(stored rows written raw, bypassing the storage cleaning, as an old database would hold
+them; and a window name from the stream), agent version string, agent stderr, tool name,
+tool input, tool output, reply text streamed one character per delta, history replay of
+raw stored events, the exit printout, and line mode.
+"""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import sqlite3
+import struct
+import subprocess
+import termios
+import time
+import unittest
+import uuid
+
+from helpers import ROOT, Sandbox
+
+PAYLOAD = ("\x1b]52;c;UFdORUQ=\x07\x1b]2;PWNED-TITLE\x1b\\\x1b]8;;http://evil.example\x1b\\L\x1b]8;;\x1b\\"
+           "\x1bP1$qPWNED\x1b\\\x9b31m\x9d0;C1\x9c‮RTL")
+NAME_PAYLOAD = PAYLOAD.replace("http://evil.example", "evil.example")      # no "/" in a file name
+FORBIDDEN = {
+    "OSC 52 clipboard": b"\x1b]52;",
+    "OSC 2 title": b"\x1b]2;PWNED",
+    "OSC 8 hostile link": b"evil.example\x1b\\",
+    "DCS": b"\x1bP1$q",
+    "C1 CSI": "\x9b".encode(),
+    "C1 OSC": "\x9d".encode(),
+    "C1 ST": "\x9c".encode(),
+    "bidi override": "‮".encode(),
+}
+
+
+class Pty:
+    def __init__(self, argv, cwd, env, size=(150, 50)):
+        self.master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0))
+        self.process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
+                                        start_new_session=True, close_fds=True)
+        os.close(slave)
+        self.data = bytearray()
+
+    def pump(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([self.master], [], [], 0.05)
+            if ready:
+                try:
+                    chunk = os.read(self.master, 65536)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                self.data += chunk
+
+    def wait_for(self, marker, seconds=15):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if marker.encode() in self.data:
+                return True
+            self.pump(0.1)
+        return False
+
+    def type(self, text, enter=True):
+        os.write(self.master, text.encode() + (b"\r" if enter else b""))
+        self.pump(0.3)
+
+    def close(self):
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+        self.pump(0.5)
+        os.close(self.master)
+
+
+def seed(box, workspace):
+    """A database with hostile strings written raw (as an old or tampered database holds them)."""
+    import history
+    import sessions
+    import tasks
+    import usage
+    db = sqlite3.connect(box.db_path)
+    for module in (sessions, history, tasks, usage):
+        module.initialize(db)
+    now = time.time()
+    session = str(uuid.uuid4())
+    path = str(workspace.resolve())
+    db.execute("INSERT INTO agent_sessions VALUES (?, ?, ?, ?, NULL, ?, NULL)",
+               (session, "claude", path, "SRC-TITLE" + PAYLOAD, now - 60))
+    task = db.execute("INSERT INTO tasks(objective, workspace, agent) VALUES (?, ?, ?)",
+                      ("SRC-TASK" + PAYLOAD, path, "claude")).lastrowid
+    db.execute("INSERT INTO task_events(task_id, stamp, message) VALUES (?, ?, ?)",
+               (task, "2026-11-24T00:00:00", "SRC-NOTE" + PAYLOAD))
+    db.execute("INSERT INTO settings(key, value) VALUES ('model:claude', ?)", ("SRC-MODEL" + PAYLOAD,))
+    db.execute("INSERT INTO settings(key, value) VALUES ('effort:codex', ?)", ("SRC-EFFORT" + PAYLOAD,))
+    db.execute("INSERT INTO usage(agent, window, percent, resets_at, status, plan, observed, source) "
+               "VALUES ('codex', ?, 12, NULL, NULL, ?, ?, 'stream')",
+               ("SRC-WINDOW" + PAYLOAD, "SRC-PLAN" + PAYLOAD, now))
+    turn = db.execute("INSERT INTO turns(native_id, agent, task_id, started, finished, exit_code, outcome) "
+                      "VALUES (?, 'claude', NULL, ?, ?, 0, 'completed')", (session, now - 50, now - 49)).lastrowid
+    for seq, (kind, payload) in enumerate([("user", {"text": "SRC-REPLAYQ" + PAYLOAD}),
+                                           ("text", {"text": "SRC-REPLAY" + PAYLOAD})]):
+        db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) VALUES (?, ?, ?, ?, ?)",
+                   (turn, seq, now, kind, json.dumps(payload)))
+    db.commit()
+    db.close()
+    return session
+
+
+class HostileBytesNeverReachTheTerminal(unittest.TestCase):
+    def check(self, data, markers):
+        for name, sequence in FORBIDDEN.items():
+            at = bytes(data).find(sequence)
+            self.assertEqual(at, -1, f"{name} reached the terminal: {bytes(data)[max(0, at - 60):at + 40]!r}")
+        missing = [m for m in markers if m.encode() not in data]
+        self.assertEqual(missing, [], "these sources were not shown at all, so they were not tested")
+
+    def test_full_screen_app(self):
+        with Sandbox(trusted=False, FAKE_CLAUDE_VERSION="SRC-VERSION" + NAME_PAYLOAD) as box:
+            workspace = box.dir / ("SRC-CWD" + NAME_PAYLOAD)
+            workspace.mkdir()
+            (workspace / ".claude" / "commands").mkdir(parents=True)
+            (workspace / ".claude" / "commands" / ("SRC-FILE" + NAME_PAYLOAD)).write_text("x")
+            seed(box, workspace)
+            import workspace as workspace_mod
+            db = sqlite3.connect(box.db_path)
+            workspace_mod.Workspace(db, workspace).trust()
+            db.close()
+            env = {**os.environ, "TERM": "xterm-256color", "XFRAME_NO_ANIMATION": "1", "LANG": "C.UTF-8"}
+            term = Pty([str(ROOT / "xframe"), "--db", str(box.db_path)], workspace, env)
+            try:
+                self.assertTrue(term.wait_for("SRC-CWD"), bytes(term.data[-2000:]))
+                term.wait_for("SRC-VERSION")
+                for command in ("/trust",):
+                    term.type(command)
+                    term.wait_for("SRC-FILE")
+                    term.type("\x1b", enter=False)
+                term.type("/sessions")
+                term.wait_for("SRC-TITLE")
+                term.type("SRC-TITLE", enter=True)       # resume it: the history replays
+                term.wait_for("SRC-REPLAY")
+                term.type("go [fake:hostile]")
+                term.wait_for("SRC-TOOLOUT", 20)
+                term.wait_for(" end", 20)
+                term.type("boom [fake:hostileerr]")
+                term.wait_for("SRC-STDERR", 20)
+                for command, marker in (("/usage", "SRC-WINDOW"), ("/help", "environment"),
+                                        ("/tasks", "SRC-TASK")):
+                    term.type(command)
+                    term.wait_for(marker)
+                term.type("", enter=True)                 # open the task: its timeline (note)
+                term.wait_for("SRC-NOTE")
+                term.type("\x1b", enter=False)
+                term.type("/agents codex")
+                term.wait_for("SRC-EFFORT")
+                term.type("/exit")
+            finally:
+                term.close()
+            # The exit printout came after the screen was gone: it must be clean too.
+            self.assertIn(b"Back to these conversations", term.data)
+            self.check(term.data, ["SRC-CWD", "SRC-FILE", "SRC-VERSION", "SRC-TITLE", "SRC-TASK", "SRC-NOTE",
+                                   "SRC-MODEL", "SRC-EFFORT", "SRC-WINDOW", "SRC-PLAN", "SRC-STDERR",
+                                   "SRC-TOOLNAME", "SRC-TOOLIN", "SRC-TOOLOUT", "SRC-REPLY", "SRC-REPLAY",
+                                   "SRC-STREAMWINDOW"])
+
+    def test_line_mode(self):
+        with Sandbox(trusted=False) as box:
+            workspace = box.dir / ("SRC-CWD" + NAME_PAYLOAD)
+            workspace.mkdir()
+            seed(box, workspace)
+            env = {**os.environ, "TERM": "dumb", "LANG": "C.UTF-8"}
+            term = Pty([str(ROOT / "xframe"), "--db", str(box.db_path)], workspace, env)
+            try:
+                term.wait_for("> ")
+                term.type("/sessions")
+                term.wait_for("SRC-TITLE")
+                term.type("/trust")
+                term.wait_for("trust it?")
+                term.type("yes")
+                term.type("go [fake:hostile]")
+                term.wait_for(" end", 20)
+                term.type("/exit")
+            finally:
+                term.close()
+            self.check(term.data, ["SRC-CWD", "SRC-TITLE", "SRC-TOOLNAME", "SRC-REPLY"])
+
+
+if __name__ == "__main__":
+    unittest.main()

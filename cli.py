@@ -84,6 +84,12 @@ def open_workspace_db(path):
         usage.initialize(db)
         db.execute("PRAGMA journal_mode=WAL")
         db.commit()
+        # A real write, rolled back: BEGIN IMMEDIATE alone passes on a WAL database whose
+        # files are read-only, and the first message would fail instead.
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT INTO settings(key, value) VALUES ('write-check', '1') "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        db.rollback()
         sessions.make_private(path)
         return db, None
     except (sqlite3.Error, OSError) as exc:
@@ -95,6 +101,29 @@ def open_workspace_db(path):
         return None, f"xframe: cannot use the database {path}: {reason}."
     finally:
         os.umask(previous_umask)
+
+
+def stop_groups(groups, grace=1.5):
+    """Make sure the process groups of turns stopped on the way out are gone: they had
+    SIGTERM; whatever is left after `grace` seconds gets SIGKILL (a tool child that ignores
+    SIGTERM). Runs before XFRAME exits, so it cannot be skipped."""
+    import signal
+    import time
+    deadline = time.monotonic() + grace
+    alive = set(groups)
+    while alive and time.monotonic() < deadline:
+        for group in list(alive):
+            try:
+                os.killpg(group, 0)
+            except (ProcessLookupError, PermissionError):
+                alive.discard(group)
+        if alive:
+            time.sleep(0.05)
+    for group in alive:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def interactive(db):
@@ -120,6 +149,7 @@ def interactive(db):
         return 0
     app = XframeApp(db, typeahead=typeahead)
     app.run()
+    stop_groups(app.groups_to_stop)
     code = app.return_code or 0
     if code == 0 and app.closing_transcript:
         # Leave this run's conversations in the terminal's own scrollback.
@@ -161,7 +191,8 @@ def main():
     if args.action is None:
         db, problem = open_workspace_db(args.db)
         if problem:
-            print(problem, file=sys.stderr)
+            from textsafe import clean
+            print(clean(problem), file=sys.stderr)
             sys.exit(1)
         code = 0
         try:

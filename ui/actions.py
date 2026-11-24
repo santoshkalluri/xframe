@@ -236,7 +236,8 @@ class Actions:
         await self.note(f"model for {name}: {value or 'CLI default'} {self.glyphs.dot} from the next turn")
 
     async def set_effort(self, value):
-        levels = self.ws.agent_info().effort_levels
+        # The levels the chosen model supports (Codex says so per model), not every level.
+        levels = self.ws.adapter.effort_levels_for(self.ws.model() or None, self.ws.agent_info())
         if value and value not in levels:
             await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"))
             return

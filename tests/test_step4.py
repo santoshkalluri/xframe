@@ -116,7 +116,7 @@ class StatusTruth(unittest.TestCase):
             for command in ("/login", "/logout", "/doctor"):
                 self.assertIn(f"{command} belongs to Claude Code's own terminal: press ctrl+t", text)
                 self.assertNotIn(f"Unknown command {command}", text)
-            self.assertIn("Unknown command /nosuchthing", text)
+            self.assertIn("/nosuchthing is not a command", text)
             self.assertEqual(box.turn_calls(), [])
 
     def test_repeated_reconnect_messages_collapse(self):
@@ -380,8 +380,9 @@ class TrustGate(unittest.TestCase):
                 self.assertIn("ctrl+t opens", refused_text)
                 self.assertIn("/trust shows what would load", refused_text)
                 self.assertEqual(kept, "hello")
-                self.assertIn(".claude/settings.json (project settings with hooks: UserPromptSubmit)", report)
-                self.assertIn("AGENTS.md (instructions)", report)
+                self.assertIn(".claude/settings.json  (project settings)", report)
+                self.assertIn("hook UserPromptSubmit: touch RAN", report)
+                self.assertIn("AGENTS.md  (instructions)", report)
                 self.assertEqual(len(box.turn_calls()), 1)               # only after /trust
                 self.assertEqual(box.db.execute("SELECT count(*) FROM trusted_folders").fetchone()[0], 1)
 
@@ -394,7 +395,11 @@ class TrustGate(unittest.TestCase):
                 asyncio.run(drain(ws, "hi"))
             (box.claude_home / ".claude.json").write_text(json.dumps(
                 {"projects": {str(box.workspace.parent.resolve()): {"hasTrustDialogAccepted": True}}}))
-            asyncio.run(drain(ws, "hi"))                                # a trusted parent covers it
+            with self.assertRaises(NeedsTrust):                         # step 5: a parent never counts
+                asyncio.run(drain(ws, "hi"))
+            (box.claude_home / ".claude.json").write_text(json.dumps(
+                {"projects": {str(box.workspace.resolve()): {"hasTrustDialogAccepted": True}}}))
+            asyncio.run(drain(ws, "hi"))                                # exactly this folder does
             self.assertEqual(len(box.turn_calls()), 1)
             self.assertFalse(before)
 

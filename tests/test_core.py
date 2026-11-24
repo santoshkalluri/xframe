@@ -64,11 +64,17 @@ class ParserTest(unittest.TestCase):
         self.assertTrue(kinds(events, ev.Done)[0].ok)
 
     def test_streamed_deltas_are_cleaned_before_they_reach_the_ui(self):
+        # The parser passes deltas raw; Turn.events cleans them as one stream, so a
+        # sequence split between two deltas is removed whole (see test_step5).
+        from textsafe import StreamCleaner
         parser = claude.Parser("s", "/tmp")
-        events = parser.feed({"type": "stream_event", "event": {
-            "type": "content_block_delta", "delta": {"type": "text_delta",
-                                                     "text": "a\x1b[2Jb\x1b]0;t\x07c\x9b1m"}}})
-        self.assertEqual(events[0].text, "abc")
+        stream = StreamCleaner()
+        shown = ""
+        for part in ("a\x1b[2Jb\x1b]0;t", "\x07c\x9b1", "m"):
+            events = parser.feed({"type": "stream_event", "event": {
+                "type": "content_block_delta", "delta": {"type": "text_delta", "text": part}}})
+            shown += stream.feed(events[0].text)
+        self.assertEqual(shown + stream.end(), "abc")
 
     def test_wrong_session_id_is_refused(self):
         parser = claude.Parser("11111111-1111-1111-1111-111111111111", "/tmp")
@@ -93,7 +99,7 @@ class TurnTest(unittest.TestCase):
                     self.assertEqual(calls[0]["argv"][5:7], ["--session-id", native])
                     self.assertEqual(calls[1]["argv"][5:7], ["--resume", native])
                 else:
-                    self.assertEqual(calls[0]["argv"], ["app-server:turn/start", native, "", "", "--", "hello"])
+                    self.assertEqual(calls[0]["argv"], ["app-server:turn/start", native, "", "", "policy:{}", "--", "hello"])
                     # the thread was reserved through the app server first
                     self.assertIn(["app-server"], [c["argv"] for c in box.calls()])
                 self.assertEqual({c["cwd"] for c in calls}, {str(box.workspace)})
@@ -123,7 +129,7 @@ class TurnTest(unittest.TestCase):
             os.environ["CLAUDE_CONFIG_DIR"] = str(config)
             ws = Workspace(box.db, box.workspace)
             ws.set_agent("claude")
-            sessions.trust_folder(box.db, str(box.workspace.resolve()), [])
+            ws.trust()                                  # what /trust records
             native = sessions.create_session(box.db, "claude", str(box.workspace), "x",
                                              native_id=str(__import__("uuid").uuid4()))
             ws.resume(native)

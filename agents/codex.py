@@ -31,6 +31,8 @@ from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Done, Error, Ex
                          ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, die_with_parent,
                          first_error_line, model_options, no, short_path, yes)
 from textsafe import clean, one_line
+import redact
+import trust
 import usage
 from version import VERSION
 
@@ -236,6 +238,8 @@ def tool_from_item(item, workspace, completed):
         return None
     if not completed and status in (None, "inProgress"):
         state = "running"
+    elif status == "declined":
+        state = "denied"            # not approved (by the user's policy or by XFRAME declining)
     else:
         state = "error" if failed else "ok"
     return Tool(item.get("id", ""), name, summary, state, clean(output))
@@ -256,6 +260,9 @@ class AppServerTurn(Turn):
         self._stop.set()
 
     async def _attempt(self, started, tools):
+        if self.interrupted:            # stopped before the app server existed: nothing starts
+            yield Exit(None, time.monotonic() - started, interrupted=True)
+            return
         try:
             async for event in self._app_server(started, tools):
                 yield event
@@ -289,8 +296,9 @@ class AppServerTurn(Turn):
                 await rpc.call("initialize", {"clientInfo": {"name": "xframe", "title": "XFRAME",
                                                              "version": VERSION}})
                 rpc.notify("initialized")
+                # No approval policy or sandbox is sent: the user's own Codex config applies.
                 resumed = await rpc.call("thread/resume", {
-                    "threadId": self.session_id, "cwd": self.workspace, "approvalPolicy": "never",
+                    "threadId": self.session_id, "cwd": self.workspace,
                     **({"model": self.model} if self.model else {})})
             except _RpcError as exc:
                 raise _Fallback(str(exc))
@@ -300,8 +308,7 @@ class AppServerTurn(Turn):
             effort = self.effort or resumed.get("reasoningEffort")
             if model:
                 yield Model(one_line(model + (f" · {effort}" if effort else ""), 80))
-            params = {"threadId": self.session_id, "input": [{"type": "text", "text": self.prompt}],
-                      "approvalPolicy": "never"}
+            params = {"threadId": self.session_id, "input": [{"type": "text", "text": self.prompt}]}
             if self.model:
                 params["model"] = self.model
             if self.effort:
@@ -331,18 +338,17 @@ class AppServerTurn(Turn):
                 method = message.get("method")
                 params = message.get("params") or {}
                 if "id" in message and method:            # a request from the server (approval, input)
-                    rpc.send({"id": message["id"], "error": {"code": -32000, "message":
-                              "XFRAME cannot answer this in an interactive turn; open the native terminal"}})
-                    if method not in replied:
-                        replied.add(method)
-                        yield Notice(f"{name} asked for approval ({method}); interactive turns cannot "
-                                     "answer. ctrl+t opens its terminal, where it can.")
+                    answer, notice = _answer_request(name, method, params)
+                    rpc.send({"id": message["id"], **answer})
+                    if notice and notice not in replied:
+                        replied.add(notice)
+                        yield Notice(notice, "warn")
                     continue
                 if params.get("turnId") not in (None, turn_id) or params.get("threadId") not in (
                         None, self.session_id):
                     continue
                 if method == "item/agentMessage/delta":
-                    yield TextDelta(clean(params.get("delta", "")))
+                    yield TextDelta(params.get("delta", ""))    # cleaned as a stream in Turn.events
                 elif method in ("item/started", "item/completed"):
                     item = params.get("item") or {}
                     if item.get("type") == "agentMessage" and method == "item/completed":
@@ -406,6 +412,34 @@ class AppServerTurn(Turn):
         yield Exit(0 if done is not None else code, seconds, tools=len(tools))
 
 
+APPROVALS = {
+    # method: (reply that declines, what it asked for)
+    "item/commandExecution/requestApproval": ({"decision": "decline"}, "to run"),
+    "item/fileChange/requestApproval": ({"decision": "decline"}, "to change files"),
+    "execCommandApproval": ({"decision": "denied"}, "to run"),
+    "applyPatchApproval": ({"decision": "denied"}, "to change files"),
+}
+
+
+def _answer_request(name, method, params):
+    """The reply to a request from the app server, and the line to show. An approval is
+    never given from here: it is declined (the turn goes on without it) and the user is
+    told plainly, with the way to approve it in Codex's own terminal."""
+    if method in APPROVALS:
+        reply, what = APPROVALS[method]
+        command = params.get("command")
+        if isinstance(command, list):
+            command = " ".join(str(part) for part in command)
+        subject = f" `{one_line(command, 120)}`" if command else ""
+        reason = f" ({one_line(params['reason'], 120)})" if params.get("reason") else ""
+        return ({"result": reply},
+                f"{name} asked for approval {what}{subject}{reason}. Declined: an interactive turn does "
+                f"not approve anything. ctrl+t opens {name}'s terminal, where you can approve it.")
+    return ({"error": {"code": -32000, "message": "XFRAME cannot answer this in an interactive turn"}},
+            f"{name} asked for input ({one_line(method, 60)}) that an interactive turn cannot give. "
+            f"ctrl+t opens its terminal, where it can.")
+
+
 def _collect(task):
     """Read a background task's outcome so a late error is never reported as unretrieved."""
     if not task.cancelled():
@@ -427,6 +461,7 @@ class _Rpc:
         self.process = process
         self.number = 0
         self.pending = []      # notifications read while waiting for a response
+        self._reader = None    # the read in progress, kept across calls
 
     def send(self, message):
         try:
@@ -437,11 +472,8 @@ class _Rpc:
     def notify(self, method, params=None):
         self.send({"method": method, **({"params": params} if params is not None else {})})
 
-    async def _line(self, timeout=None):
-        try:
-            line = await asyncio.wait_for(self.process.stdout.readline(), timeout)
-        except asyncio.TimeoutError:
-            return None
+    async def _line(self):
+        line = await self.process.stdout.readline()
         if not line:
             raise _RpcError("the app server closed")
         try:
@@ -450,13 +482,33 @@ class _Rpc:
             return {"_unreadable": line[:300].decode("utf-8", "replace")}
         return message if isinstance(message, dict) else {"_unreadable": str(message)[:300]}
 
+    async def _read(self, timeout=None, stop=None):
+        """The next line, or None when the timeout passes or stop is set. The read itself is
+        never cancelled half-way (that would lose part of a line, and a new read would find
+        the old one still waiting on the stream); it is kept for the next call instead."""
+        if self._reader is None:
+            self._reader = asyncio.ensure_future(self._line())
+            self._reader.add_done_callback(_collect)
+        waiting = {self._reader}
+        stopper = None
+        if stop is not None:
+            stopper = asyncio.ensure_future(stop.wait())
+            waiting.add(stopper)
+        done, _ = await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if stopper is not None:
+            stopper.cancel()
+        if self._reader not in done:
+            return None
+        reader, self._reader = self._reader, None
+        return reader.result()
+
     async def call(self, method, params, timeout=30):
         self.number += 1
         number = self.number
         self.send({"id": number, "method": method, "params": params})
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            message = await self._line(max(0.05, deadline - time.monotonic()))
+            message = await self._read(max(0.05, deadline - time.monotonic()))
             if message is None:
                 break
             if message.get("id") == number and "method" not in message:
@@ -471,26 +523,15 @@ class _Rpc:
         """The next server message, or None when stop is set or the timeout passes."""
         if self.pending:
             return self.pending.pop(0)
-        reader = asyncio.ensure_future(self._line(timeout))
-        reader.add_done_callback(_collect)
-        waiting = {reader}
-        stopper = None
-        if stop is not None:
-            stopper = asyncio.ensure_future(stop.wait())
-            waiting.add(stopper)
-        done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
-        if stopper is not None:
-            stopper.cancel()
-        if reader in done:
-            try:
-                return reader.result()
-            except _RpcError:
-                return {"method": "turn/completed", "params": {"turn": {"status": "failed",
-                        "error": {"message": "the app server closed before the turn finished"}}}}
-        reader.cancel()
-        return None
+        try:
+            return await self._read(timeout, stop)
+        except _RpcError:
+            return {"method": "turn/completed", "params": {"turn": {"status": "failed",
+                    "error": {"message": "the app server closed before the turn finished"}}}}
 
     def close(self):
+        if self._reader is not None and not self._reader.done():
+            self._reader.cancel()
         try:
             self.process.stdin.close()
         except (RuntimeError, OSError):
@@ -505,7 +546,7 @@ class Codex(AgentAdapter):
     def probe(self, path):
         def output(*args):
             return subprocess.check_output([path, *args], stderr=subprocess.STDOUT,
-                                           stdin=subprocess.DEVNULL, text=True, timeout=8)
+                                           stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout)
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
         sessions = "resume" in help_text and "app-server" in help_text
@@ -564,10 +605,13 @@ class Codex(AgentAdapter):
                 config = config.get("config") or {}
                 info["configured_model"] = config.get("model") or ""
                 info["configured_effort"] = config.get("model_reasoning_effort") or ""
-        except (ProtocolError, OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError):
-            pass
+                info["configured_sandbox"] = config.get("sandbox_mode") or ""
+                info["configured_approval"] = config.get("approval_policy") or ""
+        except (ProtocolError, OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+            info["error"] = one_line(exc, 120) or exc.__class__.__name__
         self._server_info = info
-        self._account = self._account_from(info.get("account")) if "account" in info else None
+        self._account = (self._account_from(info["account"]) if "account" in info else
+                         {"logged_in": None, "reason": f"its app server did not answer: {info.get('error', '?')}"})
         self._checked = True
         return facts
 
@@ -576,13 +620,13 @@ class Codex(AgentAdapter):
         try:
             with AppServer(workspace, timeout=15) as server:
                 return self._account_from(server.request("account/read", {}))
-        except (ProtocolError, OSError, ValueError, subprocess.SubprocessError):
-            return None
+        except (ProtocolError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            return {"logged_in": None, "reason": f"account/read failed: {one_line(exc, 120)}"}
 
     @staticmethod
     def _account_from(result):
         if not isinstance(result, dict) or "account" not in result:
-            return None
+            return {"logged_in": None, "reason": "account/read gave no account field"}
         account = result.get("account")
         if not account:
             return {"logged_in": False, "method": "", "plan": "", "billed": None}
@@ -614,37 +658,59 @@ class Codex(AgentAdapter):
     def _home(self):
         return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
-    def trusted(self, path):
-        """Codex records trust as [projects."<folder>"] trust_level = "trusted" in config.toml
-        (read only, never written)."""
+    def _config(self):
         import tomllib
+        with open(self._home() / "config.toml", "rb") as handle:
+            return tomllib.load(handle)
+
+    def trusted(self, path):
+        """Codex records trust as [projects."<folder>"] trust_level = "trusted" in its
+        config.toml (read only here). Codex counts the folder itself or the root of its git
+        repository; XFRAME counts exactly those too, never a parent."""
         try:
-            with open(self._home() / "config.toml", "rb") as handle:
-                projects = tomllib.load(handle).get("projects") or {}
+            projects = self._config().get("projects") or {}
         except FileNotFoundError:
             return False
         except (OSError, ValueError):
             return None
-        # Codex trusts the folder itself or the root of the git repository it is in, not
-        # any parent: a plain folder under a trusted /tmp is refused by `codex exec`.
-        folder = Path(path).resolve()
-        candidates = [folder]
-        for parent in (folder, *folder.parents):
-            if (parent / ".git").exists():
-                candidates.append(parent)
-                break
-        for candidate in candidates:
-            entry = projects.get(str(candidate))
-            if isinstance(entry, dict) and entry.get("trust_level") == "trusted":
-                return True
-        return False
+        recorded = {key for key, entry in projects.items()
+                    if isinstance(entry, dict) and entry.get("trust_level") == "trusted"}
+        return trust.covered(path, recorded)
+
+    def trust_side_effect(self, path):
+        """Measured with codex 0.167.0 (throwaway CODEX_HOME): starting a new thread
+        (app-server thread/start, also `codex exec`) in a git repository while the user's
+        sandbox_mode is workspace-write or danger-full-access makes Codex write
+        [projects."<folder>"] trust_level = "trusted" into its config.toml. Not in a plain
+        folder, not with a read-only sandbox, not on resume. Returns the plain sentence
+        to show before that happens, or None."""
+        if trust.git_root(path) is None or self.trusted(path):
+            return None
+        sandbox = (self.__dict__.get("_server_info") or {}).get("configured_sandbox")
+        if sandbox == "read-only":
+            return None
+        maybe = "" if sandbox in ("workspace-write", "danger-full-access") else " (if your sandbox allows writes)"
+        return (f"Codex will record this folder as trusted in its own config "
+                f"({self._home() / 'config.toml'}) when the first conversation starts here{maybe}.")
 
     def project_files(self, path):
-        root = Path(path)
-        return [(relative, what) for relative, what in
-                (("AGENTS.md", "instructions"), ("AGENTS.override.md", "instructions (override)"),
-                 (".codex/config.toml", "project config"), (".codex", "project Codex folder"))
-                if (root / relative).exists()]
+        """What a Codex turn in this folder would load: AGENTS.md files from the git root
+        down to the folder, and project .codex/ config."""
+        folder = Path(trust.real(path))
+        root = trust.git_root(folder)
+        items = []
+        for parent in reversed(trust.up_to(folder, root) if root else [folder]):
+            for name in ("AGENTS.override.md", "AGENTS.md"):
+                candidate = parent / name
+                if candidate.is_file():
+                    items.append(trust.Item(str(candidate), "instructions", [_line_count(candidate)]))
+                    break               # Codex reads the override instead of AGENTS.md
+            config = parent / ".codex" / "config.toml"
+            if config.is_file():
+                items.append(trust.Item(str(config), "project config", _codex_config_details(config)))
+            elif (parent / ".codex").is_dir():
+                items.append(trust.Item(str(parent / ".codex"), "project Codex folder", _names_in(parent / ".codex")))
+        return items
 
     session_record_supported = True
 
@@ -673,7 +739,12 @@ class Codex(AgentAdapter):
             argv += ["--model", model]
         if effort:
             argv += ["-c", f"model_reasoning_effort={effort}"]
-        return [*argv, native_id, "--", prompt]
+        return [*argv, native_id, "-"]      # "-": the prompt is read from stdin
+
+    prompt_on_stdin = True
+    # Measured (codex 0.167.0 app-server, turn/interrupt mid-reply): the rollout keeps the
+    # user message and a turn_aborted event, none of the streamed reply.
+    keeps_partial_reply = False
 
     def parser(self, native_id, workspace):
         return Parser(native_id, workspace)
@@ -697,3 +768,51 @@ class Codex(AgentAdapter):
         if effort:
             argv += ["-c", f"model_reasoning_effort={effort}"]
         return [*argv, native_id]
+
+
+def _line_count(path):
+    try:
+        count = sum(1 for _ in open(path, 'rb'))
+        return f"{count} line{'s' if count != 1 else ''}"
+    except OSError:
+        return "(unreadable)"
+
+
+def _names_in(folder):
+    try:
+        names = sorted(p.name for p in Path(folder).iterdir())
+    except OSError:
+        return ["(unreadable)"]
+    return [trust.short(", ".join(names), 100)] if names else ["(empty)"]
+
+
+def _codex_config_details(path):
+    import tomllib
+    try:
+        with open(path, "rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, ValueError):
+        return ["(unreadable: it will still be loaded)"]
+    lines = []
+    for name, server in (data.get("mcp_servers") or {}).items():
+        if isinstance(server, dict):
+            command = " ".join(str(p) for p in [server.get("command") or server.get("url") or "?",
+                                                 *(server.get("args") or [])])
+            lines.append(f"MCP server {trust.short(name, 30)}: {trust.short(command)}")
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    for event, groups in hooks.items():
+        for group in groups if isinstance(groups, list) else []:
+            for hook in (group.get("hooks") if isinstance(group, dict) else None) or []:
+                if isinstance(hook, dict) and hook.get("command"):
+                    lines.append(f"hook {event}: {trust.short(hook['command'])}")
+    for key in ("sandbox_mode", "approval_policy", "model_provider", "model"):
+        if data.get(key):
+            lines.append(f"sets {key} = {trust.short(data[key], 60)}")
+    for key, value in (data.get("shell_environment_policy") or {}).get("set", {}).items() \
+            if isinstance(data.get("shell_environment_policy"), dict) else []:
+        lines.append(f"sets {trust.short(key, 40)}={trust.short(redact.text(str(value)), 60)}")
+    other = sorted(set(data) - {"mcp_servers", "hooks", "sandbox_mode", "approval_policy",
+                                "model_provider", "model", "shell_environment_policy"})
+    if other:
+        lines.append("other settings: " + trust.short(", ".join(other), 80))
+    return lines or ["(empty)"]

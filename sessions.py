@@ -12,6 +12,8 @@ import subprocess
 import sys
 import termios
 import time
+
+from textsafe import path_key, stored
 import uuid
 
 
@@ -32,6 +34,10 @@ def initialize(db):
             id INTEGER PRIMARY KEY, workspace TEXT NOT NULL, text TEXT NOT NULL,
             stamp REAL NOT NULL);
     """)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(trusted_folders)")}
+    for column in ("identity", "fingerprint"):
+        if column not in columns:      # a decision from before these existed is re-asked
+            db.execute(f"ALTER TABLE trusted_folders ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
 
 
 def setting(db, key, default=None):
@@ -44,7 +50,7 @@ def set_setting(db, key, value):
     try:
         with db:
             db.execute("INSERT INTO settings(key, value) VALUES (?, ?) "
-                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", stored((key, value)))
         return True
     except sqlite3.Error:
         return False
@@ -52,7 +58,7 @@ def set_setting(db, key, value):
 
 def history(db, workspace, limit=200):
     rows = db.execute("SELECT text FROM input_history WHERE workspace=? ORDER BY id DESC LIMIT ?",
-                      (workspace, limit)).fetchall()
+                      (path_key(workspace), limit)).fetchall()
     return [row[0] for row in reversed(rows)]
 
 
@@ -61,7 +67,7 @@ def remember_input(db, workspace, text):
     try:
         with db:
             db.execute("INSERT INTO input_history(workspace, text, stamp) VALUES (?, ?, ?)",
-                       (workspace, redact.text(text), time.time()))
+                       stored((path_key(workspace), redact.text(text), time.time())))
     except sqlite3.Error:
         pass     # input history is a convenience; never block a message on it
 
@@ -77,7 +83,12 @@ class SessionLock:
 
     def __init__(self, db, native_id):
         database = Path(db.execute("PRAGMA database_list").fetchone()[2])
-        self.paths = [directory / str(uuid.UUID(native_id)) for directory in
+        try:
+            native_id = str(uuid.UUID(str(native_id)))
+        except ValueError:
+            raise ProtocolError(f"This conversation's stored id ({str(native_id)[:40]!r}) is not a valid session "
+                                f"id, so it cannot be continued. /new starts a new conversation.") from None
+        self.paths = [directory / native_id for directory in
                       (state_dir() / "session-locks", database.parent / (database.name + ".locks"))]
         self.handles = []
 
@@ -118,7 +129,7 @@ def create_session(db, agent, workspace, title, task_id=None, native_id=None):
         native_id = agents.get(agent).start_session(workspace, title)
     with db:
         db.execute("INSERT INTO agent_sessions VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                   (native_id, agent, workspace, title, task_id, time.time()))
+                   stored((native_id, agent, path_key(workspace), title, task_id, time.time())))
     return native_id
 
 
@@ -151,18 +162,22 @@ def forget_session(db, native_id):
         pass
 
 
-def folder_trusted(db, path):
+def folder_record(db, path):
+    """XFRAME's own /trust decision for exactly this folder: {identity, fingerprint} or None."""
     try:
-        return db.execute("SELECT 1 FROM trusted_folders WHERE path=?", (path,)).fetchone() is not None
+        row = db.execute("SELECT identity, fingerprint FROM trusted_folders WHERE path=?",
+                         (path_key(path),)).fetchone()
     except sqlite3.Error:
-        return False
+        return None
+    return None if row is None else {"identity": row[0] or "", "fingerprint": row[1] or ""}
 
 
-def trust_folder(db, path, files):
+def trust_folder(db, path, files, identity="", fingerprint=""):
     with db:
-        db.execute("INSERT INTO trusted_folders(path, trusted_at, files) VALUES (?, ?, ?) "
-                   "ON CONFLICT(path) DO UPDATE SET trusted_at=excluded.trusted_at, files=excluded.files",
-                   (path, time.time(), "\n".join(files)))
+        db.execute("INSERT INTO trusted_folders(path, trusted_at, files, identity, fingerprint) "
+                   "VALUES (?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET trusted_at=excluded.trusted_at, "
+                   "files=excluded.files, identity=excluded.identity, fingerprint=excluded.fingerprint",
+                   stored((path_key(path), time.time(), "\n".join(files), identity, fingerprint)))
 
 
 def outside_process(native_id):
@@ -188,7 +203,8 @@ def _outside(entries, mine, native_id):
                 parent = int(handle.read().rsplit(b")", 1)[1].split()[1])
         except (OSError, IndexError, ValueError):
             continue
-        if parent in mine or not any(native_id.encode() == arg for arg in argv):
+        # Anywhere in the command line: `--resume ID`, `--resume=ID`, `-rID`, a quoted script...
+        if parent in mine or native_id.encode() not in b"\0".join(argv):
             continue
         name = os.path.basename(argv[0].decode(errors="replace")) or "a process"
         return f"{name} (pid {entry.name})"
@@ -204,7 +220,7 @@ def list_sessions(db, workspace=None, limit=None):
     params = []
     if workspace is not None:
         query += " WHERE workspace=?"
-        params.append(workspace)
+        params.append(path_key(workspace))
     query += " ORDER BY updated DESC"
     if limit is not None:
         query += " LIMIT ?"

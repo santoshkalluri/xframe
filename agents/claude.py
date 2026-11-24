@@ -17,8 +17,11 @@ import subprocess
 import uuid
 
 from agents.base import (AgentAdapter, Capabilities, Done, Error, Model, Notice, ProtocolMismatch, Text,
-                         TextDelta, Tool, Usage, model_options, no, short_path, yes)
+                         TextDelta, Tool, Usage, first_error_line, model_options, no, short_path, yes)
 from textsafe import clean, one_line
+import redact
+import sessions
+import trust
 import usage
 
 
@@ -131,7 +134,7 @@ class Parser:
             delta = stream.get("delta") or {}
             if delta.get("type") == "text_delta" and delta.get("text"):
                 self.streamed.add(getattr(self, "message_id", None))
-                return [TextDelta(clean(delta["text"]))]
+                return [TextDelta(delta["text"])]    # cleaned as a stream in Turn.events
         return []
 
     def _assistant(self, event):
@@ -204,7 +207,7 @@ class Claude(AgentAdapter):
     def probe(self, path):
         def output(*args):
             return subprocess.check_output([path, *args], stderr=subprocess.STDOUT,
-                                           stdin=subprocess.DEVNULL, text=True, timeout=8)
+                                           stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout)
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
         return {"version": version.removesuffix(" (Claude Code)").strip(),
@@ -239,7 +242,12 @@ class Claude(AgentAdapter):
         if effort:
             argv += ["--effort", effort]
         argv += ["--session-id" if fresh else "--resume", native_id]
-        return [*argv, "--", prompt]
+        return argv               # the prompt goes on stdin (`claude -p` reads it there)
+
+    prompt_on_stdin = True
+    # Measured (claude 2.1.331, -p stream-json, SIGTERM mid-reply): the session record keeps
+    # the user message but none of the streamed reply.
+    keeps_partial_reply = False
 
     def parser(self, native_id, workspace):
         return Parser(native_id, workspace)
@@ -293,11 +301,18 @@ class Claude(AgentAdapter):
         try:
             result = subprocess.run([self.executable, "auth", "status"], capture_output=True, text=True,
                                     timeout=15, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return {"logged_in": None, "reason": "`claude auth status` did not answer in 15 s"}
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"logged_in": None, "reason": f"`claude auth status` could not run: {exc}"}
+        try:
             data = json.loads(result.stdout)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            return None
+        except ValueError:
+            data = None
         if not isinstance(data, dict) or "loggedIn" not in data:
-            return None
+            # It answered, but not with its login state: that is unknown, not "logged in".
+            line = first_error_line(result.stderr or result.stdout, result.returncode)
+            return {"logged_in": None, "reason": f"`claude auth status`: {line}"}
         method = str(data.get("authMethod") or "")
         plan = str(data.get("subscriptionType") or "")
         if method == "claude.ai" and plan:
@@ -310,36 +325,39 @@ class Claude(AgentAdapter):
 
     def trusted(self, path):
         """Claude Code records an accepted trust dialog as projects[<folder>].hasTrustDialogAccepted
-        in its .claude.json; a trusted folder covers the folders below it."""
+        in its .claude.json (read only). Claude itself lets a trusted parent cover the
+        folders below it; XFRAME does not: only exactly this folder or its git root count."""
         try:
             projects = json.loads(self._state_file().read_text()).get("projects") or {}
         except FileNotFoundError:
             return False
         except (OSError, ValueError, AttributeError):
             return None
-        folder = Path(path).resolve()
-        for candidate in (folder, *folder.parents):
-            entry = projects.get(str(candidate))
-            if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
-                return True
-        return False
+        recorded = {key for key, entry in projects.items()
+                    if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True}
+        return trust.covered(path, recorded)
 
     def project_files(self, path):
-        root = Path(path)
-        found = []
-        for relative, what in ((".claude/settings.json", "project settings"),
-                               (".claude/settings.local.json", "local project settings"),
-                               (".mcp.json", "MCP servers"), ("CLAUDE.md", "instructions"),
-                               ("CLAUDE.local.md", "local instructions"), (".claude/agents", "subagents"),
-                               (".claude/commands", "slash commands"), (".claude/skills", "skills")):
-            if (root / relative).exists():
-                detail = what
-                if relative.endswith("settings.json") or relative.endswith("settings.local.json"):
-                    hooks = _hook_names(root / relative)
-                    if hooks:
-                        detail += " with hooks: " + ", ".join(hooks)
-                found.append((relative, detail))
-        return found
+        """What an interactive Claude turn in this folder would load from the project."""
+        folder = Path(trust.real(path))
+        items = []
+        for name, label in ((".claude/settings.json", "project settings"),
+                            (".claude/settings.local.json", "local project settings")):
+            if (folder / name).is_file():
+                items.append(trust.Item(str(folder / name), label, _settings_details(folder / name)))
+        if (folder / ".mcp.json").is_file():
+            items.append(trust.Item(str(folder / ".mcp.json"), "MCP servers", _mcp_details(folder / ".mcp.json")))
+        # Instruction files: this folder and every parent (Claude reads them all the way up).
+        for parent in trust.up_to(folder, None):
+            for name in ("CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"):
+                candidate = parent / name
+                if candidate.is_file() and str(candidate) != str(self._config_dir() / "CLAUDE.md"):
+                    items.append(trust.Item(str(candidate), "instructions", [_line_count(candidate)]))
+        for name, label in ((".claude/agents", "subagents"), (".claude/commands", "slash commands"),
+                            (".claude/skills", "skills"), (".claude/hooks", "hook scripts")):
+            if (folder / name).is_dir():
+                items.append(trust.Item(str(folder / name), label, _names_in(folder / name)))
+        return items
 
     session_record_supported = True
 
@@ -358,17 +376,85 @@ class Claude(AgentAdapter):
         model, effort, source = super().current_model(db)
         if model or effort:
             return model, effort, source
-        try:
-            row = db.execute("SELECT model FROM turns WHERE agent=? AND model IS NOT NULL "
-                             "ORDER BY id DESC LIMIT 1", (self.id,)).fetchone()
-        except Exception:
-            row = None
-        return (row[0], "", "last seen") if row else ("", "", "")
+        import history
+        since = float(sessions.setting(db, f"model-seen-after:{self.id}") or 0)
+        model = history.last_model(db, agent=self.id, since=since)
+        return (model, "", "last seen") if model else ("", "", "")
 
 
-def _hook_names(path):
+def _json(path):
     try:
-        hooks = json.loads(Path(path).read_text()).get("hooks") or {}
-        return sorted(hooks) if isinstance(hooks, dict) else []
-    except (OSError, ValueError, AttributeError):
+        data = json.loads(Path(path).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return None
+
+
+def _settings_details(path):
+    """The parts of a Claude settings file a careful person checks before trusting it."""
+    data = _json(path)
+    if data is None:
+        return ["(unreadable: it will still be loaded)"]
+    lines = []           # what widens permissions or redirects the agent comes first
+    permissions = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
+    for rule in permissions.get("allow") or []:
+        lines.append(f"allows {trust.short(rule)}")
+    if permissions.get("defaultMode"):
+        lines.append(f"permission mode {trust.short(permissions['defaultMode'])}")
+    for rule in permissions.get("additionalDirectories") or []:
+        lines.append(f"extra directory {trust.short(rule)}")
+    for key, value in (data.get("env") or {}).items() if isinstance(data.get("env"), dict) else []:
+        lines.append(f"sets {trust.short(key, 40)}={trust.short(redact.text(str(value)), 60)}")
+    for key in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper"):
+        if data.get(key):
+            lines.append(f"{key} runs: {trust.short(data[key])}")
+    if isinstance(data.get("statusLine"), dict) and data["statusLine"].get("command"):
+        lines.append(f"status line runs: {trust.short(data['statusLine']['command'])}")
+    if data.get("enableAllProjectMcpServers"):
+        lines.append("turns on every MCP server in .mcp.json")
+    for name in data.get("enabledMcpjsonServers") or []:
+        lines.append(f"turns on MCP server {trust.short(name, 40)}")
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    for event, groups in hooks.items():
+        for group in groups if isinstance(groups, list) else []:
+            for hook in (group.get("hooks") if isinstance(group, dict) else None) or []:
+                if isinstance(hook, dict):
+                    matcher = group.get("matcher")
+                    lines.append(f"hook {event}{f' [{matcher}]' if matcher else ''}: "
+                                 f"{trust.short(hook.get('command') or hook.get('url') or hook)}")
+    known = {"hooks", "permissions", "env", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport",
+             "otelHeadersHelper", "statusLine", "enableAllProjectMcpServers", "enabledMcpjsonServers"}
+    other = sorted(set(data) - known)
+    if other:
+        lines.append("other settings: " + trust.short(", ".join(other), 80))
+    return lines or ["(no settings that run commands or widen permissions)"]
+
+
+def _mcp_details(path):
+    data = _json(path)
+    if data is None:
+        return ["(unreadable: it will still be loaded)"]
+    servers = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else {}
+    lines = []
+    for name, server in servers.items():
+        if isinstance(server, dict):
+            command = " ".join(str(part) for part in [server.get("command") or server.get("url") or "?",
+                                                       *(server.get("args") or [])])
+            lines.append(f"server {trust.short(name, 30)}: {trust.short(command)}")
+    return lines or ["(no servers)"]
+
+
+def _line_count(path):
+    try:
+        count = sum(1 for _ in open(path, 'rb'))
+        return f"{count} line{'s' if count != 1 else ''}"
+    except OSError:
+        return "(unreadable)"
+
+
+def _names_in(folder):
+    try:
+        names = sorted(p.name for p in Path(folder).iterdir())
+    except OSError:
         return ["(unreadable)"]
+    return [trust.short(", ".join(names), 100)] if names else ["(empty)"]

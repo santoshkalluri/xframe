@@ -33,12 +33,21 @@ belong to that turn's agent. On a narrow terminal whole items drop out; words
 are never cut.
 
 The state of each agent comes from what it says at every launch, checked in
-the background: not installed · cannot start (with the first useful line of
-its error) · not logged in (`claude auth status`, Codex `account/read`) ·
-limit reached (with the reset time) · ready. The dot on the welcome line is
-green only when the agent is ready. A message to an agent that is not logged
-in is not sent; ctrl+t opens its terminal to log in. Slash commands that live
-in an agent's own terminal (`/login`, `/mcp`, `/doctor` …) get a ctrl+t hint.
+the background, each agent on its own (a slow one holds up nobody, and no
+check ever runs on the screen's own loop): checking · not installed · cannot
+start (with the first useful line of its error) · did not answer (a probe
+that took longer than 8 s) · not logged in (`claude auth status`, Codex
+`account/read`) · login unknown (that check failed; the reason is shown, a
+turn may still be tried) · limit reached (with the reset time) · ready. The
+dot on the welcome line is green only when the agent is ready. A message sent
+while an agent is still being checked waits for that check. A message to an
+agent that is not logged in is not sent; ctrl+t opens its terminal to log in.
+
+Only an exact command is a command. A message that starts with a path
+(`/etc/hosts has a weird line`) is sent as a message; an unknown `/word`
+stays in the input with a hint, and Enter again sends it. Slash commands that
+live in an agent's own terminal (`/login`, `/mcp`, `/doctor` …) get a ctrl+t
+hint and stay in the input. XFRAME never clears text it did not act on.
 
 ### Keys
 
@@ -120,33 +129,79 @@ screen comes back.
 ## Trust
 
 An interactive turn runs the agent without its own prompts, so it would load
-the folder's project files (Claude: `.claude/settings.json` hooks, `.mcp.json`,
-`CLAUDE.md`, `.claude/agents|commands|skills`; Codex: `AGENTS.md`, `.codex/`)
-without asking. XFRAME sends nothing in a folder until it knows the folder is
-trusted: the agent's own record counts (Claude's `hasTrustDialogAccepted` for
-the folder or a parent in `~/.claude.json`; Codex's `trust_level = "trusted"`
-in `~/.codex/config.toml` for the folder itself or its git repository root;
-Codex, unlike Claude, does not trust a plain folder because a parent is
-trusted), read only, never written. Otherwise one amber line
-offers ctrl+t (the agent's own terminal asks) or `/trust`, which lists what
-would load and records your yes in XFRAME's database for that folder. Line
-mode has `/trust` too. Nothing is trusted automatically.
+the folder's project files without asking: Claude's `.claude/settings.json`
+(hooks, permission rules, environment, helper and status-line commands),
+`.mcp.json`, `CLAUDE.md` files up the tree, `.claude/agents|commands|skills`;
+Codex's `AGENTS.md` files from the git root down, `.codex/`. XFRAME sends
+nothing in a folder until the folder counts as trusted, and that is decided
+strictly (being stricter than the agent is fine, looser is not):
+
+- you said yes in XFRAME's `/trust` for exactly this folder (compared as a
+  resolved real path, so symlinks and `..` do not matter), and it is still the
+  folder you saw: the same folder (not one replaced under the same name) with
+  the same project files (a hash of every file `/trust` listed). Any change asks
+  again; or
+- the agent's own record marks exactly this folder, or exactly the root of its
+  git repository, as trusted (Claude: `hasTrustDialogAccepted` in
+  `~/.claude.json`; Codex: `trust_level = "trusted"` in `~/.codex/config.toml`),
+  read only, never written by XFRAME. A trusted parent folder never counts:
+  Claude itself treats a trusted `/tmp` or home folder as covering every folder
+  below it; XFRAME does not. A repository nested in a trusted one, or a git
+  worktree, has its own root and is not covered.
+
+The check runs again right before the agent starts. Otherwise one amber line
+offers ctrl+t (the agent's own terminal asks) or `/trust`, which shows, per
+agent, every hook with its command, permission rules that allow or bypass,
+environment overrides, commands the settings run, MCP servers with their
+commands and the instruction files, then asks (no is the default). Line mode
+has `/trust` too. Nothing is trusted automatically.
+
+Codex writes its own trust record in one case (measured with codex 0.167.0 in a
+throwaway `CODEX_HOME`): when a new conversation starts in a git repository and
+your Codex `sandbox_mode` is `workspace-write` or `danger-full-access`, Codex adds
+`[projects."<folder>"] trust_level = "trusted"` to its `config.toml` (app-server
+`thread/start`, and `codex exec`; not on resume, not in a plain folder, not with
+a read-only sandbox). XFRAME therefore never starts a Codex conversation there
+before your yes in `/trust`, which says so in plain words; ctrl+t is refused for
+a new Codex conversation in such a folder for the same reason.
 
 Esc stops a turn: the agent's whole process group gets SIGTERM, then SIGKILL
 after 1.5 s; the session lock is released; the next message continues the
-same session. If XFRAME gets SIGTERM or SIGHUP it does the same and restores
-the terminal. If XFRAME is killed with SIGKILL, the agent gets SIGKILL too
+same session. Esc right after Enter, while the conversation is still being
+created, stops the turn before the agent starts: nothing is sent and the
+message goes back into the input. Claude and Codex both keep none of a reply
+that was streaming when it was stopped (measured: their session records keep
+the question, not the partial answer), so the footer says the partial reply
+above was not kept. If XFRAME gets SIGTERM or SIGHUP, or you leave during a
+turn, the turn's process group gets SIGTERM and, before XFRAME exits, SIGKILL
+for whatever is left after 1.5 s; the terminal is restored. If XFRAME is killed with SIGKILL, the agent gets SIGKILL too
 (Linux parent-death signal), but processes the agent started itself may keep
 running, and the terminal is left as it was (run `reset`).
 
-Interactive turns cannot ask for permission; a denied tool is marked and
-ctrl+t continues natively where you can approve. `codex exec` refuses folders
-that are neither trusted nor a git repository; XFRAME says so and does not
-pass `--skip-git-repo-check` for you.
+XFRAME adds no permission or sandbox setting of its own: no approval policy
+or sandbox is sent to Codex (your Codex config applies), and Claude gets no
+permission flag. Interactive turns cannot ask you for permission: a Claude tool
+that needs it is marked denied; when Codex asks for an approval, XFRAME declines
+it, the turn goes on without it, and one line says what was asked and that
+ctrl+t opens Codex's terminal where you can approve it. `codex exec` refuses
+folders that are neither trusted nor a git repository; XFRAME says so and does
+not pass `--skip-git-repo-check` for you.
 
-Agent output is untrusted: escape sequences, control characters and
-bidirectional overrides are removed (also from pasted text), and no text is
-read as markup.
+Prompts are sent on stdin (`claude -p`, `codex exec ... -`) or inside the app
+server's own message, never on the command line: no size limit from the
+argument list, and other users cannot read them with `ps`. A message that never
+reached the agent (refused, stopped before it started, or failing inside XFRAME)
+goes back into the input.
+
+Nothing from outside reaches the terminal as a control sequence. Every
+character drawn passes one place (`ui/safe_output.py`, the last step before the
+screen is written) that removes C0/C1 control characters, DEL and bidirectional
+overrides and drops hyperlinks; text is also cleaned where it arrives (agent
+output, streamed as one stream so a sequence split between two chunks is
+removed whole), where it is stored (the database holds no control bytes; a
+folder path that contains them is stored in a reversible encoded form) and
+where it is read back. Line mode and the exit printout write through the same
+cleaner. Nothing is read as markup.
 
 ## What is stored
 
@@ -173,8 +228,9 @@ blocks reads. History writes never stop a turn: if the disk is full or the
 database is locked, the turn goes on and one warning says history is not being
 saved. Starting a conversation while another process holds the database
 retries for a few seconds, then says so and keeps your message in the input.
-A read-only or locked database at start gives a plain message instead of a
-crash.
+A read-only or locked database is refused at start with a plain message (the
+check is a real write, rolled back, so a WAL database with read-only files is
+caught too); use `--db PATH` for another file.
 
 Sessions are guarded by a per-user lock (`~/.local/state/xframe`, or
 `XFRAME_STATE_DIR`) and a lock next to the database; a second window on the
@@ -182,8 +238,9 @@ same session is refused, interactive or native. Interactive turns do not
 inherit the lock, so a process the agent leaves running (a daemon started by
 a tool) does not keep the session locked; the native terminal does inherit it
 while it runs. XFRAME also refuses a session whose id is on the command line of
-a live process it did not start (e.g. `claude --resume ID` in another
-terminal), naming that process. That check is best effort: it reads `/proc`
+a live process it did not start whose command line carries the session id
+anywhere (`claude --resume ID`, `--resume=ID`, …) in another terminal, naming
+that process. That check is best effort: it reads `/proc`
 (Linux only), sees only your own processes, and misses a program that opened
 the session without the id on its command line (such as `claude --continue`).
 
@@ -222,7 +279,7 @@ Pastes stay pastes: a bracketed paste that contains escape sequences (a
 coloured log line) arrives whole, in order, with the sequences removed, and is
 never sent by itself, also when it arrives during the opening animation.
 
-After a normal exit, this run's conversations are printed once to the
+After a normal exit, every conversation that got a turn in this run (new or resumed) is printed once to the
 terminal in a compact plain form (from the redacted log; at most 400 lines,
 with a note when more were cut; no colour with `NO_COLOR` or when not a
 terminal), with one line on how to get back to them (`xframe`, then
@@ -232,7 +289,10 @@ printout is a record to scroll back to, not a way to continue.
 
 Limits: no history for native turns; replay shows at most the last 40 turns;
 one reply is shown up to 200,000 characters (the log keeps up to 1,000,000);
-one queued message at a time.
+one queued message at a time. XFRAME sets no execution or resource limits of
+its own (time, tokens, cost, processes) on what an agent does in a turn: those
+belong to the controller planned for roadmap phase 2; today the agent's own
+settings and Esc are the only limits.
 
 ## Benchmark
 

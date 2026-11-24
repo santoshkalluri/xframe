@@ -8,6 +8,8 @@ window in SQLite with when it was seen, and judges the level from those numbers 
 import sqlite3
 import time
 
+from textsafe import one_line, stored
+
 
 NAMES = {"seven_day": "7d", "five_hour": "5h"}
 LIMITED = ("rejected", "limited")
@@ -47,7 +49,8 @@ def store(db, agent, observations, source):
                               resets_at=excluded.resets_at, status=excluded.status,
                               plan=coalesce(excluded.plan, usage.plan), observed=excluded.observed,
                               source=excluded.source""",
-                           (agent, o["window"], o["percent"], o["resets_at"], o["status"], o["plan"], now, source))
+                           stored((agent, o["window"], o["percent"], o["resets_at"], o["status"], o["plan"],
+                                   now, source)))
         return True
     except sqlite3.Error:
         return False
@@ -59,6 +62,9 @@ def latest(db, agent):
         rows = db.execute("SELECT * FROM usage WHERE agent=?", (agent,)).fetchall()
     except sqlite3.Error:
         return []
+    # Text read back is shown: an old database may still hold escape sequences.
+    rows = [{key: one_line(row[key]) if isinstance(row[key], str) else row[key] for key in row.keys()}
+            for row in rows]
 
     def span(row):
         name = row["window"]

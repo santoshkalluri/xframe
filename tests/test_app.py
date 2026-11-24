@@ -277,8 +277,10 @@ class PaletteTest(unittest.TestCase):
                     await ready(pilot, app)
                     await pilot.press(*"/zzz", "enter")
                     await pilot.pause(0.2)
-                    return plain_screen(app)
-            self.assertIn("Unknown command", asyncio.run(scenario()))
+                    return plain_screen(app), app.composer.text
+            screen, kept = asyncio.run(scenario())
+            self.assertIn("/zzz is not a command", screen)
+            self.assertEqual(kept, "/zzz")                       # typed text is never thrown away
 
 
 class NativeHeadlessTest(unittest.TestCase):

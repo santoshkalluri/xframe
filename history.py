@@ -17,6 +17,7 @@ import sqlite3
 import time
 
 import redact
+import textsafe
 
 
 def initialize(db):
@@ -74,13 +75,13 @@ class TurnLog:
         self.seq += 1
         seq = self.seq
 
-        stored = redact.deep(payload)       # secrets never reach the database
+        payload = textsafe.stored(redact.deep(payload))   # no secrets, no control bytes stored
 
         def write():
             with self.db:
                 self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
                                 "VALUES (?, ?, ?, ?, ?)",
-                                (self.turn_id, seq, time.time(), kind, json.dumps(stored)))
+                                (self.turn_id, seq, time.time(), kind, json.dumps(payload)))
         self._try(write)
 
     def model(self, name):
@@ -93,7 +94,7 @@ class TurnLog:
 
     def _update(self, columns, *values):
         with self.db:
-            self.db.execute(f"UPDATE turns SET {columns} WHERE id=?", (*values, self.turn_id))
+            self.db.execute(f"UPDATE turns SET {columns} WHERE id=?", (*textsafe.stored(values), self.turn_id))
 
 
 def load(db, native_id, max_turns=40):
@@ -103,17 +104,21 @@ def load(db, native_id, max_turns=40):
                       (native_id, max_turns)).fetchall()[::-1]
     result = []
     for row in rows:
-        events = [(kind, json.loads(payload)) for kind, payload in db.execute(
+        # Cleaned again on the way out: a database from before storage cleaning may hold escapes.
+        events = [(kind, textsafe.stored(json.loads(payload))) for kind, payload in db.execute(
             "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (row["id"],))]
         result.append((row, events))
     return result, max(0, total - len(rows))
 
 
-def last_model(db, native_id):
-    """The model the stream last reported for this session, or None."""
+def last_model(db, native_id=None, agent=None, since=0.0):
+    """The model the stream last reported on a turn that completed: for this session, or
+    for this agent (any session) since a moment. None when there is none. A model named
+    by a turn that failed (e.g. one that does not exist) is never reported as seen."""
+    where, values = ("native_id=?", [native_id]) if native_id else ("agent=?", [agent])
     try:
-        row = db.execute("SELECT model FROM turns WHERE native_id=? AND model IS NOT NULL "
-                         "ORDER BY id DESC LIMIT 1", (native_id,)).fetchone()
+        row = db.execute(f"SELECT model FROM turns WHERE {where} AND model IS NOT NULL AND outcome='completed' "
+                         "AND started>=? ORDER BY id DESC LIMIT 1", (*values, since)).fetchone()
     except sqlite3.Error:
         return None
     return row[0] if row else None

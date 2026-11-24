@@ -202,7 +202,7 @@ class InputAttacks(unittest.TestCase):
                 return nothing, unknown
             nothing, unknown = run_app(box, (110, 30), scenario)
             self.assertEqual(nothing, [])
-            self.assertIn("Unknown command /unknown", unknown)
+            self.assertIn("/unknown is not a command", unknown)          # kept, not sent, not lost
             self.assertEqual(box.turn_calls()[-1]["argv"][-1], "/compact is a word I mean literally")
 
     def test_ctrl_c_and_ctrl_d_in_every_state(self):

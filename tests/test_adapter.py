@@ -28,7 +28,8 @@ class EchoSeamTest(unittest.TestCase):
             # (what /trust records); an agent without any record is never trusted by itself.
             import sessions
             sessions.initialize(box.db)
-            sessions.trust_folder(box.db, str(box.workspace.resolve()), [])
+            import workspace
+            workspace.Workspace(box.db, box.workspace).trust()
 
             async def scenario(pilot, app):
                 welcome = plain_screen(app)
