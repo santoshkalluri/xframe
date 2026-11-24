@@ -99,4 +99,5 @@ def main():
     (HERE / "opening.bin").write_bytes(blob)
 
 
-main()
+if __name__ == "__main__":
+    main()

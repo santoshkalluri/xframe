@@ -108,4 +108,5 @@ def main():
     print("  \x1b[1mAGENT ORCHESTRATION FRAMEWORK\x1b[0m")
 
 
-main()
+if __name__ == "__main__":
+    main()

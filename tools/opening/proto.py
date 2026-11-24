@@ -17,6 +17,13 @@ if not Path(FONT).exists():
     FONT = "/usr/share/fonts/truetype/noto/NotoSansDisplay-Black.ttf"
 
 
+STYLE = {}                               # overrides for one variant; see samples.py
+
+
+def S(key, default):
+    return STYLE.get(key, default)
+
+
 def hexrgb(h):
     h = h.lstrip("#")
     return np.array([int(h[i:i + 2], 16) for i in (0, 2, 4)], float) / 255
@@ -63,55 +70,78 @@ def shift(a, dx, dy):
 
 
 def build(W, H):
-    """Layers at W*SS x H*SS. Returns dict of float masks."""
+    """Layers at W*SS x H*SS. Returns dict of float masks.
+    One word, XFRAME, in one typeface; by default the X sits inside four corner brackets
+    that hug it and FRAME follows with the normal letter gap: [X]FRAME, no hole between."""
     w, h = W * SS, H * SS
     u = SS                                # one logical pixel
-    L = {}
-    # ---- emblem: an X inside four corner brackets ----------------------------
-    small = H < 20                        # the 8-row logo: less margin, thinner 3D edge, no haze
-    L["small"] = small
-    size = H - (3 if small else 6)        # emblem box in logical px
-    ex, ey = (1, 1) if small else (3, 3)
-    box = Image.new("L", (w, h), 0)
-    d = ImageDraw.Draw(box)
-    x0, y0, x1, y1 = ex * u, ey * u, (ex + size) * u, (ey + size) * u
-    t = int((1.2 if small else 1.6) * u)  # bracket thickness
-    arm = int(size * 0.30 * u)            # bracket arm length
-    for cx, cy, sx, sy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
-        d.rectangle(sorted_box(cx, cy, cx + sx * arm, cy + sy * t), fill=255)
-        d.rectangle(sorted_box(cx, cy, cx + sx * t, cy + sy * arm), fill=255)
-    L["brackets"] = np.asarray(box, float) / 255
-    inset = int(size * 0.20 * u)
-    thick = int(size * 0.20 * u)
-    for name, (ax, ay, bx, by) in (("x1", (x0 + inset, y0 + inset, x1 - inset, y1 - inset)),
-                                   ("x2", (x1 - inset, y0 + inset, x0 + inset, y1 - inset))):
+    small = H < 20                        # the short logos: less margin, thinner 3D edge, no haze
+    mode = S("brackets", "corners")       # corners | glyph | none | block
+    t = int((1.0 if small else 1.5) * u)  # bracket thickness
+    inner = int((0.8 if small else 1.4) * u)   # air between the X and its brackets
+    gap = int(S("gap", 1.0) * u)          # between letters, and between the bracket and F
+    left = int(1.0 * u)
+    px = int((H - (4 if small else 9)) * u * 1.40 * S("scale", 1.0))
+    probe = ImageDraw.Draw(Image.new("L", (w, h), 0))
+    word_text = S("word", "FRAME")
+    x_text = S("x", "X")
+    while True:                           # largest size whose whole mark fits the width
+        L = {"small": small}
+        font = ImageFont.truetype(S("font", FONT), px)
+        bbox = probe.textbbox((0, 0), x_text + word_text, font=font)
+        ty = (h - (bbox[3] - bbox[1])) // 2 - bbox[1] - int((0.4 if small else 0.8) * u)
+        L["word_top"], L["word_bot"] = (ty + bbox[1]) / u, (ty + bbox[3]) / u
+        zero = np.zeros((h, w))
+        if mode == "glyph":               # real [ and ] of the typeface
+            im = Image.new("L", (w, h), 0)
+            d = ImageDraw.Draw(im)
+            d.text((left, ty), "[", font=font, fill=255)
+            gx = left + d.textlength("[", font=font) + gap // 2
+            rb = gx + d.textlength(x_text, font=font) + gap // 2
+            d.text((rb, ty), "]", font=font, fill=255)
+            L["brackets"] = np.asarray(im, float) / 255
+            x0, x1 = left, int(rb + d.textlength("]", font=font))
+            y0, y1 = int(ty + bbox[1]), int(ty + bbox[3])
+        elif mode == "none":
+            gx = left
+            L["brackets"] = zero
+            gb = probe.textbbox((gx, ty), x_text, font=font)
+            x0, x1, y0, y1 = left, int(gb[2]), int(gb[1]), int(gb[3])
+        else:                             # corners, or a filled block behind the X
+            gx = left + t + inner
+            gb = probe.textbbox((gx, ty), x_text, font=font)
+            x0, x1 = left, int(gb[2] + inner + t)
+            y0, y1 = max(int(gb[1] - inner - t), 0), min(int(gb[3] + inner + t), h - int(1.2 * u))
+            box = Image.new("L", (w, h), 0)
+            d = ImageDraw.Draw(box)
+            if mode == "block":
+                d.rounded_rectangle((x0, y0, x1, y1), radius=int(1.2 * u), fill=255)
+            else:
+                arm_x, arm_y = int((x1 - x0) * 0.30), int((y1 - y0) * 0.30)
+                for cx, cy, sx, sy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
+                    d.rectangle(sorted_box(cx, cy, cx + sx * arm_x, cy + sy * t), fill=255)
+                    d.rectangle(sorted_box(cx, cy, cx + sx * t, cy + sy * arm_y), fill=255)
+            L["brackets"] = np.asarray(box, float) / 255
         im = Image.new("L", (w, h), 0)
-        ImageDraw.Draw(im).line((ax, ay, bx, by), fill=255, width=thick)
-        L[name] = np.asarray(im, float) / 255
-    L["emblem_box"] = (ex, ey, size)
-    # ---- wordmark: FRAME -----------------------------------------------------
-    tx = (ex + size + 6) * u
-    avail = (W - 5) * u - tx
-    gap = int(1.0 * u)
-    px = int((H - (4 if small else 9)) * u * 1.40)
-    im = Image.new("L", (w, h), 0)
-    d = ImageDraw.Draw(im)
-    while True:                           # largest size whose word fits the width
-        font = ImageFont.truetype(FONT, px)
-        width = sum(d.textlength(ch, font=font) for ch in "FRAME") + 4 * gap
-        if width <= avail:
-            break
+        ImageDraw.Draw(im).text((gx, ty), x_text, font=font, fill=255)
+        glyph = np.asarray(im, float) / 255
+        if mode == "block":               # the X is cut out of the block
+            glyph, L["brackets"] = np.clip(L["brackets"] - glyph, 0, 1), zero
+        L["x1"] = L["x2"] = glyph
+        L["emblem_box"] = (x0 / u, y0 / u, max(x1 - x0, y1 - y0) / u)
+        L["emblem_rect"] = (x0, y0, x1, y1)
+        tx = x1 + gap
+        im = Image.new("L", (w, h), 0)
+        d = ImageDraw.Draw(im)
+        x = tx
+        for ch in word_text:
+            d.text((x, ty), ch, font=font, fill=255)
+            x += d.textlength(ch, font=font) + gap
+        L["word"] = np.asarray(im, float) / 255
+        L["word_x0"], L["word_x1"] = tx / u, x / u
+        if x <= (W - 2) * u or px <= 8:
+            return L
         px -= 2
-    bbox = d.textbbox((0, 0), "FRAME", font=font)
-    ty = (h - (bbox[3] - bbox[1])) // 2 - bbox[1] - int((0.4 if small else 0.8) * u)
-    L["word_top"], L["word_bot"] = (ty + bbox[1]) / u, (ty + bbox[3]) / u
-    x = tx
-    for ch in "FRAME":
-        d.text((x, ty), ch, font=font, fill=255)
-        x += d.textlength(ch, font=font) + gap
-    L["word"] = np.asarray(im, float) / 255
-    L["word_x0"], L["word_x1"] = tx / u, x / u
-    return L
 
 
 def sorted_box(ax, ay, bx, by):
@@ -131,12 +161,14 @@ def shade(L, W, H, bg, t=None):
 
     canvas = np.zeros((h, w, 3)) + bg
     ex, ey, size = L["emblem_box"]
-    cx, cy = (ex + size / 2) * u, (ey + size / 2) * u
+    rx0, ry0, rx1, ry1 = L["emblem_rect"]
+    cx, cy = (rx0 + rx1) / 2, (ry0 + ry1) / 2
+    hw, hh = (rx1 - rx0) / 2, (ry1 - ry0) / 2
 
     # --- reveal masks ---------------------------------------------------------
     pb = ease(0.00, 0.35)                 # brackets grow out of the corners
     reach = np.maximum(np.abs(xx - cx), np.abs(yy - cy)) / (size / 2 * u)
-    edge = 1 - np.minimum(np.abs(np.abs(xx - cx) - size / 2 * u), np.abs(np.abs(yy - cy) - size / 2 * u)) / (size * 0.32 * u)
+    edge = 1 - np.minimum(np.abs(np.abs(xx - cx) - hw), np.abs(np.abs(yy - cy) - hh)) / (size * 0.32 * u)
     brackets = L["brackets"] * (edge > 1 - pb * 1.05)
     p1, p2 = ease(0.12, 0.38), ease(0.24, 0.50)
     d1 = ((xx - cx) + (yy - cy)) / (size * u) + 0.5       # along stroke 1
@@ -156,7 +188,12 @@ def shade(L, W, H, bg, t=None):
     # the rainbow: hue runs left to right over the whole logo, red at the X to violet at the E.
     # While it plays the colours slide along and settle.
     span = (L["word_x1"] * u - ex * u)
-    hue = (xx - ex * u) / span * 0.80 + (yy / h) * 0.04 - 0.30 * (1 - ease(0.2, 1.5))
+    gy = (yy - L["word_top"] * u) / ((L["word_bot"] - L["word_top"]) * u)
+    gyc = np.clip(gy, 0, 1)
+    along = gyc if S("hue", "x") == "y" else (xx - ex * u) / span + (yy / h) * 0.05
+    hue = S("hue_from", 0.0) + along * S("hue_span", 0.80) - 0.30 * (1 - ease(0.2, 1.5))
+    flat, neon = S("flat", False), S("neon", False)
+    glow = glow * (0 if flat else S("glow", 1.0))
     canvas += glow[..., None] * hsv(hue, 0.85, 1.0) * (0.9 + 0.25 * ease(1.0, 1.2) * (1 - ease(1.2, 1.5)))
 
     # --- extrusion (down-right) ----------------------------------------------
@@ -165,21 +202,37 @@ def shade(L, W, H, bg, t=None):
         for i in range(1, int(depth * u) + 1):
             out = np.maximum(out, shift(mask, i, i))
         return out
-    for mask, depth in ((word, 1.0 if L["small"] else 2.2), (xmask, 0.8 if L["small"] else 1.8)):
+    for mask, depth in (() if flat or neon else ((word, 1.0 if L["small"] else 2.2), (xmask, 0.8 if L["small"] else 1.8))):
         ext = np.clip(extrude(mask, depth) - mask, 0, 1)
         col = hsv(hue, 0.90, 0.34 - 0.14 * (yy / h))
         canvas = canvas * (1 - ext[..., None]) + col * ext[..., None]
 
     # --- faces ----------------------------------------------------------------
-    gy = (yy - L["word_top"] * u) / ((L["word_bot"] - L["word_top"]) * u)
-    gyc = np.clip(gy, 0, 1)
     word_col = hsv(hue, np.clip(0.30 + 0.75 * gyc, 0, 0.95), 1.0 - 0.22 * gyc)
     top = np.clip(word - shift(word, 0, int(0.9 * u)), 0, 1)             # top edge light
-    word_col = word_col * (1 - 0.55 * top[..., None]) + 0.55 * top[..., None]
+    light = 0.0 if flat or neon else 0.55
+    word_col = word_col * (1 - light * top[..., None]) + light * top[..., None]
+    if flat:
+        word_col = hsv(hue, 0.78, 1.0)
+    if neon:                              # dark letters with a bright rim
+        def rim(mask):
+            inside = mask
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                inside = np.minimum(inside, shift(mask, dx * int(0.9 * u), dy * int(0.9 * u)))
+            return np.clip(mask - inside, 0, 1)
+        r = rim(word)[..., None]
+        word_col = hsv(hue, 0.85, 0.20) * (1 - r) + hsv(hue, 0.45, 1.0) * r
     canvas = canvas * (1 - word[..., None]) + word_col * word[..., None]
 
     gd = np.clip(((xx - cx) + (yy - cy)) / (size * u) + 0.5, 0, 1)
     x_col = hsv(hue, np.clip(0.05 + 1.1 * gd, 0, 0.92), 1.0 - 0.15 * gd)
+    if S("x_white", False):
+        x_col = np.zeros_like(x_col) + (1.0 - 0.25 * gyc)[..., None]
+    if flat:
+        x_col = hsv(hue, 0.78, 1.0)
+    if neon:
+        r = rim(xmask)[..., None]
+        x_col = hsv(hue, 0.85, 0.20) * (1 - r) + hsv(hue, 0.45, 1.0) * r
     canvas = canvas * (1 - xmask[..., None]) + x_col * xmask[..., None]
     b_col = hsv(hue + 0.04, 0.55 + 0.25 * (yy / h), 1.0 - 0.18 * (yy / h))
     canvas = canvas * (1 - brackets[..., None]) + b_col * brackets[..., None]
