@@ -52,6 +52,19 @@ class Composer(TextArea):
         last = self.document.line_count - 1
         self.move_cursor((last, len(self.document.get_line(last))))
 
+    async def _on_paste(self, event):
+        """Pasted text may carry escape sequences or control characters: keep only text.
+
+        Textual also calls TextArea._on_paste (it walks the class tree) unless the
+        default is prevented, so this handler inserts and stops it.
+        """
+        from textsafe import clean
+        self.app.finish_intro()
+        event.prevent_default()
+        event.stop()
+        if result := self._replace_via_keyboard(clean(event.text, tab=4), *self.selection):
+            self.move_cursor(result.end_location)
+
     async def _on_key(self, event):
         key = event.key
         if self.app.composer_key(key):
@@ -84,7 +97,7 @@ class Composer(TextArea):
             event.prevent_default()
             self.history_step(1)
             return
-        await super()._on_key(event)
+        # Everything else: Textual calls TextArea._on_key next (it walks the class tree).
 
     def history_step(self, step):
         if self.position is None:

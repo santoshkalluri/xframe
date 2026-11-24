@@ -2,27 +2,92 @@
 
 All agent and user text arrives here already cleaned (textsafe.clean) and is
 always wrapped in rich Text objects, so markup in it is never interpreted.
+Each item can describe itself as a history record and be rebuilt from one.
 """
 
+from pygments.token import Token
+from rich.segment import Segment, Segments
+from rich.style import Style
 from rich.text import Text
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.highlight import HighlightTheme
+from textual.scrollbar import ScrollBarRender
 from textual.widget import Widget
 from textual.widgets import Markdown, Static
+from textual.widgets._markdown import MarkdownFence
 
 from textsafe import clean, one_line
-from ui.chooser import cell_pad
-from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, PLAIN, WARN,
-                      WARN_BOLD)
-from version import VERSION
 from terminal_ui import SUBTITLE, WORDMARK
+from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, PLAIN, WARN,
+                      WARN_BOLD, WARN_DIM)
+from ui.intro import EDGE
+from version import VERSION
 from workspace import relative_time, tilde
 
 WORDMARK_WIDTH = max(len(line) for line in WORDMARK)
+
+# How a stored task state looks: (label, style). Unknown states show as stored, dim.
+TASK_LOOK = {"open": ("open", ACCENT), "closed": ("done", DIMMER)}
+
+
+def usage_text(rows, g, ages=True, limit=2):
+    """'7d 18%' per reported window (shortest first), coloured by level; age when old. Empty if unknown."""
+    import time as _time
+    import usage as _usage
+    out = Text()
+    for row in list(rows)[:limit]:
+        if out:
+            out.append("  ")
+        tone = {"limit": ERROR, "warn": WARN, "ok": DIM}[_usage.level(row)]
+        out.append(f"{row['window']} ", style=DIMMER)
+        out.append(f"{row['percent']:.0f}%", style=tone)
+    if out and ages:
+        newest = max(row["observed"] for row in list(rows)[:limit])
+        if _time.time() - newest > 3600:
+            out.append(f" {g.dot} {relative_time(newest)}", style=DIMMER)
+    return out
+
+
+def task_look(state):
+    return TASK_LOOK.get(state, (str(state).lower().replace("_", " "), DIM))
 
 
 def plain(text, style=PLAIN):
     """Agent or user text as a Text object: never parsed as markup."""
     return Text(clean(text), style=style)
+
+
+def cells(text):
+    return Text(str(text)).cell_len
+
+
+def cut(text, width, ellipsis="…"):
+    """Fit text into width display cells, ending with an ellipsis when cut."""
+    value = Text(str(text))
+    if value.cell_len <= width:
+        return value.plain
+    value.truncate(max(0, width - cells(ellipsis)))
+    return value.plain + ellipsis
+
+
+def pad(text, width, ellipsis="…"):
+    value = cut(text, width, ellipsis)
+    return value + " " * max(0, width - cells(value))
+
+
+def middle(text, width, ellipsis="…"):
+    """Shorten in the middle (for paths): keep the start and the end."""
+    text = str(text)
+    if cells(text) <= width:
+        return text
+    keep = max(1, width - cells(ellipsis))
+    head = keep // 3
+    tail = keep - head
+    start = cut(text, head, "")
+    end = text
+    while cells(end) > tail:
+        end = end[1:]
+    return start + ellipsis + end
 
 
 class Gutter(Static):
@@ -49,37 +114,86 @@ class UserMessage(Item):
         yield Static(plain(self.text), classes="body")
 
 
+class MonoCode(HighlightTheme):
+    """One-accent rule: no colours in code, only weight and the dim level."""
+    STYLES = {
+        Token.Keyword: "bold",
+        Token.Keyword.Constant: "bold",
+        Token.Keyword.Namespace: "bold",
+        Token.Keyword.Type: "bold",
+        Token.Comment: "dim italic",
+        Token.Literal.String: "dim",
+        Token.Literal.String.Doc: "dim italic",
+        Token.Generic.Strong: "bold",
+        Token.Generic.Emph: "italic",
+    }
+
+
+class MonoFence(MarkdownFence):
+    @classmethod
+    def highlight(cls, code, language, ansi=False, dark=False):
+        from textual.highlight import highlight
+        return highlight(code, language=language or None, theme=MonoCode)
+
+
 class QuietMarkdown(Markdown):
     """Agent replies: headings and emphasis by weight only, quiet code blocks."""
+    BLOCKS = {**Markdown.BLOCKS, "fence": MonoFence, "code_block": MonoFence}
+    # One blank line between top-level blocks, put above each block except the first.
+    # ':first-child' stays true while a reply streams in (':last-child' went stale and
+    # dropped gaps). The '.level-0' class outranks Textual's own 'Markdown > MarkdownParagraph'.
     DEFAULT_CSS = """
     QuietMarkdown { padding: 0; margin: 0; }
-    QuietMarkdown MarkdownHeader { margin: 1 0 0 0; }
+    QuietMarkdown > MarkdownBlock.level-0 { margin: 1 0 0 0; }
+    QuietMarkdown > MarkdownBlock.level-0:first-child { margin: 0 0 0 0; }
     QuietMarkdown MarkdownH1 { content-align: left top; text-style: bold underline; }
-    QuietMarkdown > MarkdownBlock:first-child { margin-top: 0; }
-    QuietMarkdown > MarkdownBlock:last-child { margin-bottom: 0; }
-    QuietMarkdown MarkdownFence { margin: 0 0 1 0; padding: 0 0 0 2; }
-    QuietMarkdown MarkdownFence > Label,
-    QuietMarkdown MarkdownFence:ansi > Label { padding: 0; }
-    QuietMarkdown MarkdownFence:ansi { margin: 0 0 1 0; }
+    QuietMarkdown MonoFence, QuietMarkdown MonoFence:ansi {
+        padding: 0 0 0 2; background: ansi_default; color: ansi_default; }
+    QuietMarkdown MonoFence > Label, QuietMarkdown MonoFence:ansi > Label { padding: 0; }
     QuietMarkdown MarkdownBlockQuote { border-left: outer ansi_bright_black !important; padding: 0 0 0 1;
-                                       margin: 0 0 1 0; background: ansi_default; }
+                                       background: ansi_default; }
     QuietMarkdown MarkdownBullet { color: ansi_bright_black !important; }
     QuietMarkdown MarkdownHorizontalRule { border-bottom: solid ansi_bright_black; }
     QuietMarkdown MarkdownBlock:dark > .code_inline,
     QuietMarkdown MarkdownBlock:light > .code_inline,
     QuietMarkdown MarkdownBlock > .code_inline { text-style: bold; color: ansi_default; background: ansi_default; }
     QuietMarkdown MarkdownTableContent > .header { color: ansi_default; }
+    QuietMarkdown MarkdownTable, QuietMarkdown MarkdownTable:light { background: ansi_default; }
+    QuietMarkdown MarkdownTableContent { keyline: thin ansi_bright_black; }
     """
 
 
+def parser():
+    """GFM-like Markdown for agent replies.
+
+    No auto-linking ('worker.py' is a file name, not a web address), and a single
+    newline is a line break, as terminal agents show it (Markdown would join the lines).
+    """
+    from markdown_it import MarkdownIt
+
+    def line_breaks(state):
+        for token in state.tokens:
+            for child in token.children or ():
+                if child.type == "softbreak":
+                    child.type = "hardbreak"
+    md = MarkdownIt("gfm-like", {"linkify": False})
+    md.core.ruler.push("xframe_line_breaks", line_breaks)
+    return md
+
+
 class Reply(Item):
-    """One segment of agent text, streamed as Markdown."""
+    """One segment of agent text, streamed as Markdown.
+
+    The view keeps at most LIMIT characters of one segment so a runaway agent cannot
+    freeze the screen; the full text still goes to the history log (up to its own cap).
+    """
+    LIMIT = 200_000
 
     def __init__(self, streaming):
         super().__init__()
         self.streaming = streaming     # opened by deltas, waiting for its final text
         self.source = ""
-        self.markdown = QuietMarkdown(open_links=False, classes="body")
+        self.markdown = QuietMarkdown(open_links=False, classes="body", parser_factory=parser)
         self.stream = None
 
     def compose(self):
@@ -87,10 +201,19 @@ class Reply(Item):
         yield self.markdown
 
     async def write(self, delta):
+        before = len(self.source)
+        self.source += delta
+        if before >= self.LIMIT:
+            return
         if self.stream is None:
             self.stream = Markdown.get_stream(self.markdown)
-        self.source += delta
-        await self.stream.write(delta)
+        await self.stream.write(delta[: self.LIMIT - before])
+
+    def shown(self, text):
+        if len(text) <= self.LIMIT:
+            return text
+        hidden = len(text) - self.LIMIT
+        return text[: self.LIMIT] + f"\n\n*… {hidden:,} more characters not shown here*\n"
 
     async def finish(self, text=None):
         """Flush the stream; the final text, when given, is authoritative."""
@@ -99,9 +222,9 @@ class Reply(Item):
             self.stream = None
         if text is not None and text != self.source:
             self.source = text
-            await self.markdown.update(text)
-        elif self.source and self.markdown.source != self.source:
-            await self.markdown.update(self.source)
+            await self.markdown.update(self.shown(text))
+        elif self.source and self.markdown.source != self.shown(self.source):
+            await self.markdown.update(self.shown(self.source))
         self.streaming = False
 
 
@@ -156,11 +279,11 @@ class ToolRow(Item):
     def tick(self, frame):
         if self.state == "running":
             self.frame = frame
-            self.glyph_cell.update(Text(self.glyphs.spinner[frame % len(self.glyphs.spinner)], style=ACCENT))
+            self.glyph_cell.update(Text(self.glyphs.spin(frame), style=ACCENT))
 
     def refresh_view(self):
         g = self.glyphs
-        glyph = {"running": Text(g.spinner[self.frame % len(g.spinner)], style=ACCENT),
+        glyph = {"running": Text(g.spin(self.frame), style=ACCENT),
                  "ok": Text(g.ok, style=DIMMER),
                  "error": Text(g.fail, style=ERROR_BOLD),
                  "denied": Text(g.denied, style=WARN_BOLD),
@@ -180,23 +303,32 @@ class ToolRow(Item):
         if show:
             lines = [line.rstrip() for line in clean(self.output).splitlines() if line.strip()]
             extra = len(lines) - 3
-            text = Text("\n".join(lines[:3]), style=DIMMER)
+            shown = lines[:3]
             if extra > 0:
-                text.append(f"\n{g.ellipsis} {extra} more line{'s' if extra > 1 else ''}", style=DIMMER)
+                shown.append(f"{g.ellipsis} {extra} more line{'s' if extra > 1 else ''}")
+            text = Text()
+            for index, line in enumerate(shown):
+                if index:
+                    text.append("\n")
+                text.append(g.bar + " ", style=DIMMER)
+                text.append(cut(line, 400, g.ellipsis), style=DIM)
             self.output_cell.update(text)
         self.output_cell.display = bool(show)
 
 
 class Line(Item):
-    """A one-line note with optional detail lines: errors, warnings, info, turn footers."""
+    """A note with optional detail lines: errors, warnings, info, turn footers."""
     DEFAULT_CSS = """
     Line > Vertical { width: 1fr; height: auto; }
     Line .main { width: 1fr; height: auto; }
+    Line.single .main { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     Line .detail { width: 1fr; height: auto; }
     """
 
-    def __init__(self, glyph, text, *, glyph_style=PLAIN, style=PLAIN, detail="", tight=False):
-        super().__init__(classes="tight" if tight else "")
+    def __init__(self, glyph, text, *, glyph_style=PLAIN, style=PLAIN, detail="", tight=False,
+                 single=False):
+        classes = " ".join(c for c in ("tight" if tight else "", "single" if single else "") if c)
+        super().__init__(classes=classes)
         self.glyph = Text(glyph, style=glyph_style)
         self.text = text if isinstance(text, Text) else plain(text, style)
         self.detail = detail
@@ -217,28 +349,51 @@ def warn_line(glyphs, text):
     return Line(glyphs.warn, text, glyph_style=WARN_BOLD, style=WARN)
 
 
+def config_line(glyphs, text):
+    """An agent's own configuration warning: one dim amber line."""
+    return Line(glyphs.warn, text, glyph_style=WARN_DIM, style=WARN_DIM, single=True)
+
+
 def info_line(glyphs, text, tight=False):
     return Line("", text, style=DIM, tight=tight)
 
 
-def footer_text(glyphs, parts):
-    return Text(f" {glyphs.dot} ".join(parts), style=DIMMER)
+def footer_line(glyphs, parts):
+    return Line("", Text(f" {glyphs.dot} ".join(parts), style=DIMMER))
+
+
+def reply_from_text(text):
+    """A finished reply (history replay, benchmark packet)."""
+    reply = Reply(streaming=False)
+    reply.source = text
+    reply.markdown = QuietMarkdown(reply.shown(text), open_links=False, classes="body", parser_factory=parser)
+    return reply
 
 
 class Welcome(Static):
-    """Wordmark plus real facts. Lays itself out for the width it has."""
+    """Wordmark plus a real overview of the workspace. Lays itself out for its width.
+
+    facts: {"agents": [Agent] or None while probing, "recent": [session rows],
+            "tasks": (open, done, running), "recent_tasks": [task rows]}
+    Empty sections are left out.
+    """
     DEFAULT_CSS = "Welcome { width: 1fr; height: auto; padding: 1 0 0 0; }"
 
-    def __init__(self, glyphs, workspace_path, agents=None, recent=()):
+    HEADER = len(WORDMARK) + 2        # wordmark, subtitle line, blank line
+
+    def __init__(self, glyphs, workspace_path, facts):
         super().__init__()
         self.glyphs = glyphs
         self.workspace_path = workspace_path
-        self.agents = agents      # None while the probe runs
-        self.recent = list(recent)
+        self.facts = facts
+        self.intro = None                 # ui.intro.Intro while the opening animation plays
 
-    def set_facts(self, agents, recent):
-        self.agents = agents
-        self.recent = list(recent)
+    @property
+    def agents(self):
+        return self.facts.get("agents")
+
+    def set_facts(self, facts):
+        self.facts = facts
         self.refresh(layout=True)
 
     def big(self, width):
@@ -246,6 +401,48 @@ class Welcome(Static):
                 and self.app.size.height >= 22)
 
     def render(self):
+        text = self.full()
+        if self.intro is None:
+            return text
+        width = max(10, self.size.width or self.app.size.width)
+        if not self.big(width):
+            self.intro.finish()
+            return text
+        return self.animated(text)
+
+    def animated(self, text):
+        """The same lines (same height, nothing below moves), partly revealed."""
+        lines = text.split("\n")
+        self.intro.rows = max(0, len(lines) - self.HEADER)
+        columns, subtitle, shown, fresh = self.intro.frame()
+        out = []
+        for index, line in enumerate(lines):
+            if index < len(WORDMARK):
+                visible = line[: 2 + columns]
+                if columns < self.intro.width:
+                    edge = max(2, 2 + columns - EDGE)
+                    visible.stylize(DIM, edge, 2 + columns)
+                out.append(visible)
+            elif index == len(WORDMARK):
+                if subtitle == "hidden":
+                    out.append(Text(""))
+                else:
+                    if subtitle == "dim":
+                        line.stylize(DIM)
+                    out.append(line)
+            elif index < self.HEADER:
+                out.append(line)
+            else:
+                row = index - self.HEADER
+                if row >= shown:
+                    out.append(Text(""))
+                else:
+                    if fresh and row == shown - 1:
+                        line.stylize(DIM)
+                    out.append(line)
+        return Text("\n", no_wrap=True, overflow="ellipsis").join(out)
+
+    def full(self):
         width = max(10, self.size.width or self.app.size.width)
         g = self.glyphs
         out = Text(no_wrap=True, overflow="ellipsis")
@@ -257,59 +454,136 @@ class Welcome(Static):
             out.append("   v" + VERSION + "\n", style=DIMMER)
         else:
             out.append(gutter + "XFRAME", style=ACCENT_BOLD)
-            rest = width - 2 - 6
             subtitle = "  " + SUBTITLE.lower()
             version = "  v" + VERSION
-            if rest >= len(subtitle) + len(version):
+            if width - 8 >= len(subtitle) + len(version):
                 out.append(subtitle, style=ACCENT)
-            out.append(version + "\n", style=DIMMER)
+            if width - 8 >= len(version):
+                out.append(version, style=DIMMER)
+            out.append("\n")
         out.append("\n")
 
-        label_width = 11
-        avail = width - 2 - label_width
+        label_width = 11 if width >= 40 else 0
+        avail = max(4, width - 2 - label_width)
 
-        def rows(label, table):
-            """table: list of rows of (text, style). Columns line up; the widest gives way."""
-            if not table:
+        def label(text):
+            out.append(gutter + (text if label_width else "").ljust(label_width), style=DIMMER)
+
+        def table(name, rows):
+            """rows: lists of (text, style). Columns line up; the widest gives way, never wraps."""
+            if not rows:
                 return
-            columns = max(len(r) for r in table)
-            widths = [max(Text(str(r[c][0])).cell_len if c < len(r) else 0 for r in table)
-                      for c in range(columns)]
+            columns = max(len(r) for r in rows)
+            widths = [max(cells(r[c][0]) if c < len(r) else 0 for r in rows) for c in range(columns)]
             while sum(widths) + 2 * (columns - 1) > avail and max(widths) > 6:
                 widths[widths.index(max(widths))] -= 1
-            for index, cells in enumerate(table):
-                out.append(gutter + (label if index == 0 else "").ljust(label_width), style=DIMMER)
-                for column, (text, style) in enumerate(cells):
-                    last = column == len(cells) - 1
-                    cell = cell_pad(text, widths[column], g.ellipsis)
-                    out.append(cell.rstrip() if last else cell + "  ", style=style)
+            for index, row in enumerate(rows):
+                label(name if index == 0 else "")
+                used = 0
+                for column, (text, style) in enumerate(row):
+                    last = column == len(row) - 1
+                    room = min(widths[column], avail - used)
+                    if room <= 0:
+                        break
+                    cell = cut(text, room, g.ellipsis) if last else pad(text, room, g.ellipsis)
+                    out.append(cell, style=style)
+                    used += cells(cell)
+                    if not last and used + 2 <= avail:
+                        out.append("  ")
+                        used += 2
                 out.append("\n")
 
-        rows("workspace", [[(tilde(self.workspace_path), PLAIN)]])
-        if self.agents is None:
-            rows("agents", [[("detecting" + g.ellipsis, DIMMER)]])
+        label("workspace")
+        out.append(middle(tilde(self.workspace_path), avail, g.ellipsis) + "\n")
+
+        agents = self.facts.get("agents")
+        label("agents")
+        if agents is None:
+            out.append("detecting" + g.ellipsis + "\n", style=DIMMER)
         else:
-            table = []
-            for agent in self.agents:
-                if agent.installed and agent.version:
-                    detail = (agent.version, DIM)
-                elif agent.installed:
-                    detail = (agent.error or "version unknown", WARN)
-                else:
-                    detail = ("not installed", DIMMER)
-                table.append([(agent.name, PLAIN if agent.installed else DIMMER), detail])
-            rows("agents", table)
-        if self.recent:
+            used = 0
+            for agent in agents:
+                ready = agent.installed and agent.sessions
+                detail = agent.version if ready else ("not installed" if not agent.installed
+                                                      else (agent.error or "no session support"))
+                piece = Text()
+                piece.append(g.dot_on if ready else g.dot_off, style=ACCENT if ready else DIMMER)
+                piece.append(" " + agent.name, style=PLAIN if ready else DIMMER)
+                piece.append(" " + detail, style=DIM if ready else DIMMER)
+                shown = usage_text((self.facts.get("usage") or {}).get(agent.key, ()), g)
+                if ready and shown:
+                    piece.append(f" {g.dot} ", style=DIMMER)
+                    piece.append_text(shown)
+                if used and used + 3 + piece.cell_len > avail:
+                    out.append("\n")
+                    label("")
+                    used = 0
+                elif used:
+                    out.append("   ")
+                    used += 3
+                out.append_text(piece)
+                used += piece.cell_len
+            out.append("\n")
+
+        open_count, done_count, running = self.facts.get("tasks", (0, 0, 0))
+        recent_tasks = self.facts.get("recent_tasks") or []
+        if open_count or done_count:
+            label("tasks")
+            parts = [f"{open_count} open", f"{done_count} completed"]
+            if running:
+                parts.append(f"{running} running")
+            out.append(f" {g.dot} ".join(parts) + "\n", style=DIM)
             names = {"claude": "Claude Code", "codex": "Codex"}
-            table = []
-            for item in self.recent:
-                cells = [(names.get(item["agent"], item["agent"]), DIM), (one_line(item["title"], 200), PLAIN)]
+            rows = []
+            for task in recent_tasks:
+                state_label, state_style = task_look(task["state"])
+                row = [(state_label, state_style), (one_line(task["objective"], 200), PLAIN)]
                 if avail >= 60:
-                    cells += [(item["native_id"][:8], DIMMER), (relative_time(item["updated"]), DIMMER)]
-                table.append(cells)
-            rows("recent", table)
+                    row.append((names.get(task["agent"], task["agent"]), DIMMER))
+                rows.append(row)
+            table("", rows)
+
+        recent = self.facts.get("recent") or []
+        if recent:
+            names = {"claude": "Claude Code", "codex": "Codex"}
+            rows = []
+            for item in recent:
+                row = [(names.get(item["agent"], item["agent"]), DIM), (one_line(item["title"], 200), PLAIN)]
+                if avail >= 60:
+                    row += [(item["native_id"][:8], DIMMER), (relative_time(item["updated"]), DIMMER)]
+                rows.append(row)
+            table("recent", rows)
         out.rstrip()
         return out
+
+
+class QuietScrollBar(ScrollBarRender):
+    """One column: a thin dim line for the thumb, no track."""
+    GLYPH = "│"
+
+    @classmethod
+    def render_bar(cls, size=25, virtual_size=50, window_size=20, position=0, thickness=1,
+                   vertical=True, back_color=None, bar_color=None):
+        if not vertical:
+            return super().render_bar(size, virtual_size, window_size, position, thickness,
+                                      vertical, back_color, bar_color)
+        blank = " " * thickness
+        if window_size and size and virtual_size and size != virtual_size and virtual_size > window_size:
+            thumb = max(1, round(window_size * size / virtual_size))
+            start = round((size - thumb) * position / (virtual_size - window_size))
+            start = max(0, min(size - thumb, start))
+            up = Segment(blank, Style(meta={"@mouse.down": "scroll_up"}))
+            down = Segment(blank, Style(meta={"@mouse.down": "scroll_down"}))
+            bar = Segment(cls.GLYPH * thickness, Style(color=bar_color, dim=True,
+                                                       meta={"@mouse.down": "grab"}))
+            segments = [up] * start + [bar] * thumb + [down] * (size - start - thumb)
+        else:
+            segments = [Segment(blank)] * int(size)
+        return Segments(segments, new_lines=True)
+
+
+class AsciiScrollBar(QuietScrollBar):
+    GLYPH = "|"
 
 
 class Transcript(VerticalScroll):
@@ -334,7 +608,7 @@ class Transcript(VerticalScroll):
 
 class Rule(Widget):
     """A full-width hairline."""
-    DEFAULT_CSS = "Rule { height: 1; width: 1fr; color: ansi_bright_black; }"
+    DEFAULT_CSS = "Rule { height: 1; width: 1fr; }"
 
     def __init__(self, glyph, **kwargs):
         super().__init__(**kwargs)

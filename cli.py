@@ -6,111 +6,19 @@ import json
 import os
 import shlex
 import sqlite3
-import subprocess
 import sys
-import tempfile
-import time
-import uuid
 from pathlib import Path
 
+import bench
+import history
 import sessions
 import tasks
-from terminal_ui import choose
 from version import VERSION
 
 ROOT = Path(__file__).resolve().parent
-APPS = ROOT / "playground" / "applications"
-TASK = (
-    "Read the three files. Which color will the existing worker return after "
-    "the settings change? Predict blue or green before seeing the output."
-)
-FOLLOWUP = (
-    "Report the color the worker returned after the update. Cite the exact "
-    "output line showing the worker's value at that point."
-)
-COLORS = ("blue", "green")
 
 
-def start(db, args):
-    sources = {
-        "scenario.py": (APPS / "scenario.py").read_text(),
-        "settings.py": (APPS / "settings.py").read_text(),
-        "worker.py": (APPS / args.case / "worker.py").read_text(),
-    }
-    truth = json.loads((ROOT / "playground/ground_truth/worker.json").read_text())
-    run_id = uuid.uuid4().hex
-    packet = {"run_id": run_id, "task": TASK, "files": sources}
-    db.execute(
-        """INSERT INTO runs
-           (id, case_id, agent, config, stage, started, packet, expected)
-           VALUES (?, ?, ?, ?, 'predict', ?, ?, ?)""",
-        (run_id, args.case, args.agent, args.config, time.time(),
-         json.dumps(packet), truth[args.case]),
-    )
-    return packet
-
-
-def execute(sources):
-    with tempfile.TemporaryDirectory() as folder:
-        for name, source in sources.items():
-            (Path(folder) / name).write_text(source)
-        # The working directory contains only the three bundled fixture files.
-        command = [sys.executable, "-E", "-s", "-B", "scenario.py"]
-        started = time.monotonic()
-        result = subprocess.run(command, cwd=folder, capture_output=True, text=True,
-                                stdin=subprocess.DEVNULL, timeout=5, check=False)
-        return {"command": command, "stdout": result.stdout, "stderr": result.stderr,
-                "exit_code": result.returncode, "seconds": time.monotonic() - started}
-
-
-def observe(db, run, args):
-    if run["stage"] == "submit" and run["prediction"] == args.prediction:
-        return {"run_id": run["id"], "stage": "submit", "evidence": json.loads(run["evidence"]), "task": FOLLOWUP}
-    if run["stage"] != "predict":
-        raise ValueError("Prediction already recorded. Use show to inspect the run.")
-    evidence = execute(json.loads(run["packet"])["files"])
-    lines = evidence["stdout"].splitlines()
-    expected_lines = ["worker.before=blue", "settings.after=green",
-                      "worker.after=" + run["expected"]]
-    stage = "submit" if evidence["exit_code"] == 0 and lines == expected_lines else "invalid"
-    db.execute("UPDATE runs SET prediction=?, evidence=?, stage=? WHERE id=?",
-               (args.prediction, json.dumps(evidence), stage, run["id"]))
-    response = {"run_id": run["id"], "stage": stage, "evidence": evidence}
-    if stage == "submit":
-        response["task"] = FOLLOWUP
-    return response
-
-
-def report(run):
-    data = dict(run)
-    for key in ("packet", "evidence", "scores"):
-        if data[key] is not None:
-            data[key] = json.loads(data[key])
-    del data["expected"]
-    return data
-
-
-def submit(db, run, args):
-    if run["stage"] != "submit":
-        raise ValueError("A submission requires a successful observation and an unscored run.")
-    evidence = json.loads(run["evidence"])
-    scores = {
-        "prediction_correct": run["prediction"] == run["expected"],
-        "observed_answer_correct": args.answer == run["expected"],
-        "citation_supports_answer": (
-            args.quote == "worker.after=" + args.answer
-            and args.quote in evidence["stdout"].splitlines()
-        ),
-    }
-    db.execute(
-        """UPDATE runs SET stage='scored', answer=?, quote=?, scores=?, finished=?
-           WHERE id=?""",
-        (args.answer, args.quote, json.dumps(scores), time.time(), run["id"]),
-    )
-    return {"run_id": run["id"], "scores": scores}
-
-
-def print_result(action, result, db_path, *, guided=False):
+def print_result(action, result, db_path):
     invocation = "xframe"
     if db_path != ROOT / "database/state.db":
         invocation = shlex.join(["xframe", "--db", str(db_path.resolve())])
@@ -148,81 +56,40 @@ def print_result(action, result, db_path, *, guided=False):
         for key, passed in result["scores"].items():
             print(f"{key.replace('_', ' ').capitalize()}: {'yes' if passed else 'no'}")
     stage = result.get("stage", "predict" if action == "start" else None)
-    if guided and stage in ("predict", "submit"):
-        return
     if stage == "predict":
-        print(f"\n{TASK}\n{invocation} observe {run_id} --prediction COLOR")
+        print(f"\n{bench.TASK}\n{invocation} observe {run_id} --prediction COLOR")
     elif stage == "submit":
-        print(f"\n{FOLLOWUP}\n{invocation} submit {run_id} --answer COLOR --quote 'OUTPUT LINE'")
+        print(f"\n{bench.FOLLOWUP}\n{invocation} submit {run_id} --answer COLOR --quote 'OUTPUT LINE'")
     elif stage == "invalid":
         print("Fixture output did not match the benchmark. This trial cannot be scored.")
 
 
-def select_run(db):
-    rows = db.execute(
-        "SELECT id, case_id, stage, agent, started FROM runs ORDER BY started DESC"
-    ).fetchall()
-    if not rows:
-        print("No saved trials yet.")
-        return None
-    labels = []
-    for row in rows:
-        stamp = time.strftime("%b %d %H:%M", time.localtime(row["started"]))
-        labels.append(f"{stamp}   Case {row['case_id'].upper()}   {row['agent']}   {row['stage']}")
-    selection = choose("Open a saved trial", labels)
-    return rows[selection]["id"] if selection is not None else None
-
-
-def guided_trial(db, db_path, run_id):
-    while True:
-        row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-        data = report(row)
-        print_result("show", data, db_path, guided=True)
-        if row["stage"] == "predict":
-            pick = choose(TASK, COLORS)
-            if pick is None:
-                return
-            action, args = observe, argparse.Namespace(prediction=COLORS[pick])
-        elif row["stage"] == "submit":
-            pick = choose("Which color did the worker return after the change?", COLORS)
-            if pick is None:
-                return
-            lines = data["evidence"]["stdout"].splitlines()
-            citation = choose("Select the output line supporting your answer", [*lines, "No citation"])
-            if citation is None:
-                return
-            quote = lines[citation] if citation < len(lines) else ""
-            action, args = submit, argparse.Namespace(answer=COLORS[pick], quote=quote)
-        else:
-            return
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            current = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-            if current["stage"] == row["stage"]:
-                action(db, current, args)
-
-
-def benchmark_menu(db, db_path):
-    action = choose("Benchmarks", ["Start a trial", "Browse or resume trials"])
-    if action is None:
-        return
-    if action == 0:
-        case = choose("Choose a worker settings fixture", ["Case A", "Case B"])
-        if case is None:
-            return
-        args = argparse.Namespace(case=("a", "b")[case], agent="manual", config="source-only")
-        with db:
-            run_id = start(db, args)["run_id"]
-    else:
-        run_id = select_run(db)
-    if run_id:
-        guided_trial(db, db_path, run_id)
+def open_workspace_db(path):
+    """The database for the interactive workspace, or a plain message why it cannot be used."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # A short busy wait: a write blocked by another process must not freeze the screen long.
+        db = sqlite3.connect(path, timeout=3)
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN IMMEDIATE")     # fails now, not mid-turn, if it cannot be written
+        db.rollback()
+        bench.initialize(db)
+        tasks.initialize(db)
+        sessions.initialize(db)
+        history.initialize(db)
+        db.commit()
+        return db, None
+    except (sqlite3.Error, OSError) as exc:
+        reason = str(exc)
+        if "readonly" in reason or "read-only" in reason:
+            reason += ". XFRAME must write sessions there; use --db PATH for another file"
+        elif "locked" in reason:
+            reason += " (another process holds it). Try again in a moment"
+        return None, f"xframe: cannot use the database {path}: {reason}."
 
 
 def interactive(db):
-    """The full-screen workspace, or plain line mode where it cannot run."""
-    tasks.initialize(db)
-    sessions.initialize(db)
+    """The full-screen workspace, or plain line mode where it cannot run. Returns an exit code."""
     plain = os.environ.get("TERM", "dumb") == "dumb" or os.environ.get("XFRAME_PLAIN")
     if not plain:
         try:
@@ -238,8 +105,10 @@ def interactive(db):
     if plain:
         import linemode
         linemode.run(db)
-        return
-    XframeApp(db).run()
+        return 0
+    app = XframeApp(db)
+    app.run()
+    return app.return_code or 0
 
 
 def main():
@@ -257,10 +126,10 @@ def main():
     begin.add_argument("--config", default="source-only", help="Experiment configuration label")
     obs = cmds.add_parser("observe", help="Record a prediction and run the saved fixture")
     obs.add_argument("id")
-    obs.add_argument("--prediction", required=True, choices=COLORS)
+    obs.add_argument("--prediction", required=True, choices=bench.COLORS)
     sub = cmds.add_parser("submit", help="Score a final answer and its evidence citation")
     sub.add_argument("id")
-    sub.add_argument("--answer", required=True, choices=COLORS)
+    sub.add_argument("--answer", required=True, choices=bench.COLORS)
     sub.add_argument("--quote", required=True)
     show = cmds.add_parser("show", help="Read a saved run")
     show.add_argument("id")
@@ -269,23 +138,27 @@ def main():
     if args.action is None and (args.json or not (sys.stdin.isatty() and sys.stdout.isatty())):
         parser.print_help()
         return
+    if args.action is None:
+        db, problem = open_workspace_db(args.db)
+        if problem:
+            print(problem, file=sys.stderr)
+            sys.exit(1)
+        code = 0
+        try:
+            code = interactive(db)
+        except (EOFError, KeyboardInterrupt):
+            print()
+        finally:
+            db.close()
+        sys.exit(code)
     args.db.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(args.db) as db:
         db.row_factory = sqlite3.Row
-        db.execute("""CREATE TABLE IF NOT EXISTS runs (
-            id TEXT PRIMARY KEY, case_id TEXT, agent TEXT, config TEXT, stage TEXT,
-            started REAL, finished REAL, packet TEXT, expected TEXT, prediction TEXT,
-            evidence TEXT, answer TEXT, quote TEXT, scores TEXT)""")
-        if args.action is None:
-            try:
-                interactive(db)
-            except (EOFError, KeyboardInterrupt):
-                print()
-            return
+        bench.initialize(db)
         if args.action in ("start", "observe", "submit"):
             db.execute("BEGIN IMMEDIATE")
         if args.action == "start":
-            result = start(db, args)
+            result = bench.start(db, args)
         elif args.action == "list":
             result = [dict(row) for row in db.execute(
                 "SELECT id, case_id, agent, config, stage FROM runs ORDER BY started")]
@@ -295,11 +168,11 @@ def main():
                 parser.error("Unknown run ID.")
             try:
                 if args.action == "observe":
-                    result = observe(db, run, args)
+                    result = bench.observe(db, run, args)
                 elif args.action == "submit":
-                    result = submit(db, run, args)
+                    result = bench.submit(db, run, args)
                 else:
-                    result = report(run)
+                    result = bench.report(run)
             except ValueError as exc:
                 parser.error(str(exc))
     if args.json:

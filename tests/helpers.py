@@ -40,6 +40,7 @@ class Sandbox:
             "FAKE_LOG": str(self.log),
             "FAKE_DELAY": "0.002",
             "XFRAME_STATE_DIR": str(self.dir / "state"),
+            "XFRAME_NO_ANIMATION": "1",
             **self.extra,
         })
         self.db_path = self.dir / "state.db"

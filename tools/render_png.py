@@ -7,7 +7,8 @@ cells, like VTE does, so the wordmark looks the way it does in a terminal.
 Usage: python3 tools/render_png.py JOBS.json
 JOBS.json: [{"ansi": path, "cols": 120, "rows": 34, "theme": "aubergine", "out": path}, ...]
 Needs XTERM_DIR pointing at an unpacked @xterm/xterm 5.5 package that also
-holds lib/addon-canvas.js (from @xterm/addon-canvas 0.7), and the Python
+holds lib/addon-canvas.js (@xterm/addon-canvas 0.7) and lib/addon-unicode11.js
+(@xterm/addon-unicode11 0.8), and the Python
 playwright package with its Chromium.
 """
 
@@ -42,7 +43,8 @@ def main():
     jobs = json.loads(Path(sys.argv[1]).read_text())
     base = Path(os.environ["XTERM_DIR"])
     css = (base / "css/xterm.css").read_text()
-    script = (base / "lib/xterm.js").read_text() + "\n" + (base / "lib/addon-canvas.js").read_text()
+    script = "\n".join((base / "lib" / name).read_text()
+                       for name in ("xterm.js", "addon-canvas.js", "addon-unicode11.js"))
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         for job in jobs:
@@ -63,6 +65,8 @@ def main():
                 scrollback: 0}});
             term.open(document.getElementById('t'));
             term.loadAddon(new CanvasAddon.CanvasAddon());
+            term.loadAddon(new Unicode11Addon.Unicode11Addon());
+            term.unicode.activeVersion = '11';     // the widths modern terminals (VTE) use
             term.write({json.dumps(data)}, () => {{ window.rendered = true; }});
             </script></body></html>"""
             page.set_content(html)

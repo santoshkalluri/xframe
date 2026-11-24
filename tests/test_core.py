@@ -120,7 +120,7 @@ class TurnTest(unittest.TestCase):
         cases = {
             "exit": "exited with status 2",
             "crash": "was stopped by SIGKILL",
-            "limit": "weekly limit",
+            "limit": "usage limit is reached; it resets",
         }
         for mode, text in cases.items():
             with self.subTest(mode=mode), Sandbox() as box:
@@ -130,6 +130,8 @@ class TurnTest(unittest.TestCase):
                 errors = kinds(events, embedded.Error)
                 self.assertEqual(len(errors), 1, events)
                 self.assertIn(text, errors[0].text)
+                if mode == "limit":
+                    self.assertIn("weekly limit", errors[0].detail)     # the CLI's own words stay
                 self.assertIsInstance(events[-1], embedded.Exit)
                 self.assertFalse(ws.busy)
 
@@ -255,8 +257,12 @@ class LockTest(unittest.TestCase):
             self.assertEqual(sessions.state_dir(), box.dir / "state")
             sessions.initialize(box.db)
             native = sessions.create_session(box.db, "claude", str(box.workspace), "t")
-            with sessions.session_lock(box.db, native):
+            lock = sessions.SessionLock(box.db, native)
+            lock.acquire()
+            try:
                 self.assertTrue((box.dir / "state" / "session-locks" / native).exists())
+            finally:
+                lock.release()
             self.assertFalse(Path.home().joinpath(".local/state/xframe/session-locks", native).exists())
 
 

@@ -7,6 +7,7 @@ arrows move, Enter picks, Tab completes (palette), Esc closes.
 from dataclasses import dataclass, field
 
 from rich.text import Text
+from textual.message import Message
 from textual.widget import Widget
 
 from ui.theme import ACCENT_BOLD, DIM, DIMMER
@@ -67,8 +68,16 @@ def cell_pad(text, width, ellipsis):
 
 
 class Chooser(Widget):
+    """Line 0: a full-width hairline. Line 1: title. Then the rows."""
     DEFAULT_CSS = "Chooser { height: auto; width: 1fr; }"
     MAX_ROWS = 8
+    HEAD = 2
+
+    class Picked(Message):
+        def __init__(self, picker, choice):
+            super().__init__()
+            self.picker = picker
+            self.choice = choice
 
     def __init__(self, glyphs, **kwargs):
         super().__init__(**kwargs)
@@ -134,13 +143,32 @@ class Chooser(Widget):
         return None
 
     def visible_rows(self):
-        space = max(3, (self.app.size.height - 6) // 2)
+        # Leave the transcript at least a few rows; the overlay never takes over a small screen.
+        space = max(1, (self.app.size.height - 6) // 2)
         return max(1, min(self.MAX_ROWS, space, len(self.matches) or 1))
 
     def get_content_height(self, container, viewport, width):
         if self.picker is None:
             return 0
-        return 1 + self.visible_rows()
+        return self.HEAD + self.visible_rows()
+
+    def on_click(self, event):
+        row = event.y - self.HEAD
+        if self.picker is None or row < 0 or not self.matches:
+            return
+        index = self.top + row
+        if index < len(self.matches) and self.matches[index].enabled:
+            self.index = index
+            self.refresh()
+            self.post_message(self.Picked(self.picker, self.matches[index]))
+
+    def on_mouse_scroll_down(self, event):
+        event.stop()
+        self.move(1)
+
+    def on_mouse_scroll_up(self, event):
+        event.stop()
+        self.move(-1)
 
     def render(self):
         g = self.glyphs
@@ -148,6 +176,7 @@ class Chooser(Widget):
         out = Text(no_wrap=True, overflow="crop")
         if self.picker is None:
             return out
+        out.append(g.rule * width + "\n", style=DIMMER)
         title = Text("  " + self.picker.title, style=DIM)
         if len(self.matches) > self.visible_rows():
             count = f"{self.index + 1}/{len(self.matches)}"

@@ -1,10 +1,11 @@
-"""Operator-driven task sessions and review history."""
+"""Tracked tasks and their timeline. No printing here."""
+
+from datetime import datetime
 
 import sessions
-from datetime import datetime
-from pathlib import Path
 
-from terminal_ui import choose
+# Stored states today are 'open' and 'closed'. Later lifecycle states slot in here.
+FINISHED = {"closed", "completed", "cancelled"}
 
 
 def initialize(db):
@@ -25,83 +26,90 @@ def record(db, task_id, message):
                (task_id, datetime.now().astimezone().isoformat(timespec="seconds"), message))
 
 
-def new_task(db, objective, agent=None):
-    if agent is None:
-        index = choose("Assign task", ["Claude Code", "Codex"])
-        if index is None:
-            return
-        agent = ("claude", "codex")[index]
+def create(db, objective, workspace, agent):
     with db:
-        task_id = db.execute(
-            "INSERT INTO tasks(objective, workspace, agent) VALUES (?, ?, ?)",
-            (objective, str(Path.cwd()), agent),
-        ).lastrowid
+        task_id = db.execute("INSERT INTO tasks(objective, workspace, agent) VALUES (?, ?, ?)",
+                             (objective, workspace, agent)).lastrowid
         record(db, task_id, "Task created")
-    task_view(db, task_id)
+    return task_id
 
 
-def browse(db, *, resume=False):
-    if resume:
-        rows = db.execute("SELECT * FROM tasks WHERE workspace=? AND state='open' ORDER BY id DESC",
-                          (str(Path.cwd()),)).fetchall()
-    else:
-        rows = db.execute("SELECT * FROM tasks ORDER BY (state='closed'), id DESC").fetchall()
-    if not rows:
-        print("\n  No open tasks here." if resume else "\n  No saved tasks yet.")
-        return
-    index = choose("Saved tasks", [f"#{r['id']}  {r['state']}  {r['objective']}" for r in rows])
-    if index is not None:
-        task_view(db, rows[index]["id"])
+def get(db, task_id):
+    return db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
 
 
-def launch(db, task, history):
-    notes = [entry["message"] for entry in history if entry["message"].startswith("Note: ")]
-    prompt = "\n\n".join([task["objective"], *notes])
+def events(db, task_id):
+    return db.execute("SELECT stamp, message FROM task_events WHERE task_id=? ORDER BY id",
+                      (task_id,)).fetchall()
+
+
+def last_activity(db, task_id):
+    row = db.execute("SELECT max(stamp) FROM task_events WHERE task_id=?", (task_id,)).fetchone()
+    if not row or not row[0]:
+        return None
     try:
-        sessions.initialize(db)
-        row = db.execute("SELECT native_id FROM agent_sessions WHERE task_id=?", (task["id"],)).fetchone()
-        if row:
-            session_id, fresh, prompt = row[0], False, ""
-        else:
-            session_id = sessions.create_session(db, task["agent"], task["workspace"],
-                                                 sessions.title_for(prompt, task["agent"]), task["id"])
-            fresh = True
-        with sessions.session_lock(db, session_id) as lock_fds:
-            code = sessions.run_native(sessions.native_argv(task["agent"], session_id, fresh, prompt),
-                                       task["workspace"], lock_fds)
-        sessions.finish_session(db, session_id, code)
-    except (sessions.ProtocolError, OSError) as exc:
-        print(f"  Session error: {exc}")
-        session_id = None
-    if session_id:
-        with db:
-            record(db, task["id"], f"Returned from session {session_id}")
+        return datetime.fromisoformat(row[0]).timestamp()
+    except ValueError:
+        return None
 
 
-def task_view(db, task_id):
-    while True:
-        task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-        history = db.execute("SELECT stamp, message FROM task_events WHERE task_id=? ORDER BY id",
-                             (task_id,)).fetchall()
-        print(f"\n  Task #{task_id}   {task['state'].upper()}\n  {task['objective']}")
-        print(f"  {task['agent']}   {task['workspace']}\n")
-        for event in history:
-            print(f"  {event['stamp'][:16].replace('T', ' ')}  {event['message']}")
-        if task["state"] == "closed":
-            return
-        pick = choose("Task actions", ["Open assigned agent", "Add progress note",
-                                       "Finish after review", "Back to workspace"])
-        if pick in (None, 3):
-            return
-        if pick == 0:
-            launch(db, task, history)
-            continue
-        question = "Review result" if pick == 2 else "Progress or work remaining"
-        note = input(f"  {question} (Enter to cancel)\n  > ").strip()
-        if note:
-            with db:
-                if pick == 2:
-                    db.execute("UPDATE tasks SET state='closed' WHERE id=?", (task_id,))
-                    record(db, task_id, "Review: " + note)
-                else:
-                    record(db, task_id, "Note: " + note)
+def listing(db, workspace=None):
+    """Open first, then by latest activity."""
+    query = """SELECT tasks.*, (SELECT max(id) FROM task_events e WHERE e.task_id=tasks.id) AS last
+               FROM tasks"""
+    params = ()
+    if workspace is not None:
+        query += " WHERE workspace=?"
+        params = (workspace,)
+    query += f" ORDER BY (state IN ({','.join('?' * len(FINISHED))})), last DESC, id DESC"
+    params = (*params, *sorted(FINISHED))
+    return db.execute(query, params).fetchall()
+
+
+def add_note(db, task_id, note):
+    with db:
+        record(db, task_id, "Note: " + note)
+
+
+def finish(db, task_id, review):
+    with db:
+        db.execute("UPDATE tasks SET state='closed' WHERE id=?", (task_id,))
+        record(db, task_id, "Review: " + review)
+
+
+def reopen(db, task_id):
+    with db:
+        db.execute("UPDATE tasks SET state='open' WHERE id=?", (task_id,))
+        record(db, task_id, "Reopened")
+
+
+def assign(db, task_id, agent):
+    with db:
+        db.execute("UPDATE tasks SET agent=? WHERE id=?", (agent, task_id))
+        record(db, task_id, f"Assigned to {sessions.NAMES[agent]}")
+
+
+def linked_session(db, task_id):
+    """The session opened for this task, if any (agent_sessions.task_id)."""
+    sessions.initialize(db)
+    return db.execute("SELECT * FROM agent_sessions WHERE task_id=?", (task_id,)).fetchone()
+
+
+def prompt(db, task_id):
+    """The first message for a task's new session: the objective and the notes so far."""
+    task = get(db, task_id)
+    notes = [e["message"][6:] for e in events(db, task_id) if e["message"].startswith("Note: ")]
+    return "\n\n".join([task["objective"], *notes])
+
+
+def summary(db, workspace):
+    """(open, finished, running): running = unfinished tasks whose session is locked right now."""
+    counts = dict(db.execute("SELECT state, count(*) FROM tasks WHERE workspace=? GROUP BY state",
+                             (workspace,)).fetchall())
+    finished = sum(n for state, n in counts.items() if state in FINISHED)
+    running = 0
+    for row in db.execute("""SELECT s.native_id, t.state FROM agent_sessions s JOIN tasks t
+                             ON t.id=s.task_id WHERE t.workspace=?""", (workspace,)).fetchall():
+        if row[1] not in FINISHED and sessions.is_locked(row[0]):
+            running += 1
+    return sum(counts.values()) - finished, finished, running

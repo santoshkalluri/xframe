@@ -21,6 +21,7 @@ from pathlib import Path
 
 from sessions import NAMES
 from textsafe import clean, one_line
+import usage
 
 LINE_LIMIT = 64 * 1024 * 1024
 STDERR_KEEP = 16 * 1024
@@ -51,7 +52,19 @@ class Tool:
 @dataclass
 class Notice:
     text: str
-    level: str = "warn"      # warn, info
+    level: str = "warn"      # warn, info, config (an agent's own configuration warning)
+
+
+@dataclass
+class Usage:
+    """Plan usage the stream reported: [{window, percent, resets_at, status, plan}]."""
+    observations: list
+
+
+@dataclass
+class Model:
+    """The model the agent's stream reported for this turn."""
+    name: str
 
 
 @dataclass
@@ -140,7 +153,6 @@ class ClaudeParser:
         self.session_id = session_id
         self.workspace = workspace
         self.streamed = set()      # message ids whose text came as deltas
-        self.shown_text = False
         self.shown_errors = set()
         self.tools = {}
         self.missing_session = False
@@ -149,6 +161,8 @@ class ClaudeParser:
         if event.get("session_id") not in (None, self.session_id):
             raise ProtocolMismatch("Claude returned a different session ID.")
         kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init" and event.get("model"):
+            return [Model(one_line(event["model"], 80))]
         if kind == "stream_event":
             return self._stream(event.get("event") or {})
         if kind == "assistant":
@@ -158,9 +172,8 @@ class ClaudeParser:
         if kind == "result":
             return self._result(event)
         if kind == "rate_limit_event":
-            info = event.get("rate_limit_info") or {}
-            if info.get("status") not in (None, "allowed", "allowed_warning"):
-                return [Notice(one_line(f"Rate limit: {info.get('status')}"))]
+            observations = usage.from_claude(event.get("rate_limit_info"))
+            return [Usage(observations)] if observations else []
         return []
 
     def _stream(self, stream):
@@ -176,7 +189,6 @@ class ClaudeParser:
             delta = stream.get("delta") or {}
             if delta.get("type") == "text_delta" and delta.get("text"):
                 self.streamed.add(getattr(self, "message_id", None))
-                self.shown_text = True
                 return [TextDelta(clean(delta["text"]))]
         return []
 
@@ -194,7 +206,6 @@ class ClaudeParser:
                     out.append(Error(one_line(text, 600)))
                 else:
                     out.append(Text(text))
-                self.shown_text = True
             elif block.get("type") == "tool_use" and block.get("id"):
                 name = block.get("name", "tool")
                 self.tools[block["id"]] = name
@@ -225,7 +236,7 @@ class ClaudeParser:
             out.append(Tool(tool_id, one_line(name, 60), state="denied",
                             output="Permission denied"))
         if event.get("permission_denials"):
-            out.append(Notice("Embedded turns cannot ask for permission. "
+            out.append(Notice("Interactive turns cannot ask for permission. "
                               "Open the agent natively (ctrl+t) to approve tools."))
         if event.get("is_error"):
             message = one_line(event.get("result") or text or "The turn failed.", 600)
@@ -277,7 +288,7 @@ class CodexParser:
         if kind == "agent_message":
             return [Text(clean(item.get("text", "")))] if completed else []
         if kind == "error":
-            return [Notice(one_line(item.get("message", ""), 600))] if completed else []
+            return [Notice(one_line(item.get("message", ""), 600), "config")] if completed else []
         if kind not in self.TOOL_TYPES:
             return []
         status = item.get("status")
@@ -311,20 +322,34 @@ class CodexParser:
         return [Tool(item.get("id", ""), self.TOOL_TYPES[kind], summary, state, clean(output))]
 
 
-def build_argv(agent, session_id, fresh, prompt):
+def build_argv(agent, session_id, fresh, prompt, model=None, effort=None):
+    """Model and effort are passed only when the user set them (flags checked against --help)."""
     if agent == "claude":
-        argv = ["claude", "-p", "--verbose", "--output-format", "stream-json",
-                "--include-partial-messages", "--session-id" if fresh else "--resume", session_id]
+        argv = ["claude", "-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages"]
+        if model:
+            argv += ["--model", model]
+        if effort:
+            argv += ["--effort", effort]
+        argv += ["--session-id" if fresh else "--resume", session_id]
     else:
-        argv = ["codex", "exec", "resume", "--json", session_id]
+        argv = ["codex", "exec", "resume", "--json"]
+        if model:
+            argv += ["--model", model]
+        argv.append(session_id)
     return [*argv, "--", prompt]
+
+
+UNTRUSTED = ("Codex will not run here: this folder is not trusted and is not a git repository. "
+             "ctrl+t opens Codex's own terminal, where you can trust it.")
 
 
 class Turn:
     """One embedded turn: start the agent, parse its stream, stop it on request."""
 
-    def __init__(self, agent, session_id, fresh, prompt, workspace, lock_fds=()):
+    def __init__(self, agent, session_id, fresh, prompt, workspace, lock_fds=(), model=None, effort=None):
         self.agent = agent
+        self.model = model
+        self.effort = effort
         self.session_id = session_id
         self.fresh = fresh
         self.prompt = prompt
@@ -381,10 +406,11 @@ class Turn:
         parser = (ClaudeParser if self.agent == "claude" else CodexParser)(self.session_id, self.workspace)
         try:
             self.process = await asyncio.create_subprocess_exec(
-                *build_argv(self.agent, self.session_id, self.fresh, self.prompt),
+                *build_argv(self.agent, self.session_id, self.fresh, self.prompt, self.model, self.effort),
                 cwd=self.workspace, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                start_new_session=True, pass_fds=self.lock_fds, limit=LINE_LIMIT)
+                start_new_session=True, pass_fds=self.lock_fds, limit=LINE_LIMIT,
+                preexec_fn=die_with_parent)
         except OSError as exc:
             yield Error(f"Could not start {name}: {exc}")
             yield Exit(None, time.monotonic() - started)
@@ -420,7 +446,7 @@ class Turn:
                     if not isinstance(event, dict):
                         raise ValueError("not an object")
                 except ValueError:
-                    garbage.append(text)
+                    garbage.append(text[:300])
                     continue
                 try:
                     parsed = parser.feed(event)
@@ -473,6 +499,8 @@ class Turn:
         unreadable = "\n".join(one_line(g, 300) for g in garbage[-3:])
         if fatal:
             yield Error(fatal)
+        elif code and self.agent == "codex" and "Not inside a trusted directory" in tail:
+            yield Notice(UNTRUSTED)
         elif code and (done is None or done.ok):
             yield Error(f"{name} {_exit_words(code)}", detail=_last_lines(tail, 6) or unreadable)
         elif done is None:
@@ -505,6 +533,27 @@ class Turn:
 @dataclass
 class _Retry:
     fresh: bool = field(default=False)
+
+
+def die_with_parent():
+    """Linux: the agent gets SIGKILL if XFRAME itself is killed (even by SIGKILL).
+
+    It runs in its own session so Esc can stop its whole group; without this an
+    XFRAME killed with SIGKILL would leave it running. Its own children are not
+    covered by this (they are only stopped by the group kill on interrupt/exit).
+    """
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
+def kill_group(group, number):
+    try:
+        os.killpg(group, number)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def _kill_group(group):

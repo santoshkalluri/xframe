@@ -1,2 +1,3 @@
 recorded 2026-11-23: claude 2.1.331 (ANTHROPIC_MODEL=claude-haiku-5-5), codex-cli 0.167.0; workspace /tmp/tmp.aapID4vNJk with note.txt=PLUM-204; claude ids: 000c0041-0000-4000-8000-000000000001; codex thread 01a00000-0000-7000-8000-000000000002
+codex_rate_limits_read.json: real response of codex app-server account/rateLimits/read, 2026-11-23, codex-cli 0.167.0 (account and credit ids scrubbed)
 All files here were sanitised for publication: ids, paths, signatures, the credit balance, and the lists of tools, skills, plugins and MCP servers are made up. The event order and shapes are as recorded.

@@ -1,0 +1,343 @@
+"""Tasks, benchmark trials, and model/effort choices: actions that use the same overlay.
+
+Mixed into XframeApp; uses its add/note/open_chooser/ask plumbing.
+"""
+
+import argparse
+from datetime import datetime
+import json
+import time
+
+from rich.text import Text
+
+import bench
+import tasks
+from sessions import NAMES
+from textsafe import clean, one_line
+from ui.chooser import Choice, Picker
+from ui.items import Line, error_line, reply_from_text, task_look
+from ui.theme import ACCENT, BOLD, DIM, DIMMER, ERROR_BOLD, PLAIN
+from workspace import relative_time
+
+
+def short_stamp(stamp):
+    try:
+        return datetime.fromisoformat(stamp).strftime("%b %d %H:%M")
+    except ValueError:
+        return stamp[:16]
+
+
+class Actions:
+    # -- dispatch -------------------------------------------------------------
+    async def extra_command(self, name, argument):
+        if name == "/task":
+            if argument:
+                await self.create_task(argument)
+            else:
+                self.start_ask("task", f"What should {NAMES[self.ws.agent]} do? "
+                                       "enter creates the task, esc cancels")
+            return True
+        if name == "/tasks":
+            self.open_chooser(self.tasks_picker())
+            return True
+        if name == "/benchmark":
+            self.open_chooser(self.bench_picker())
+            return True
+        if name == "/model":
+            if argument:
+                await self.set_model(argument)
+            else:
+                self.open_chooser(self.model_picker())
+            return True
+        if name == "/effort":
+            levels = self.ws.agent_info().effort_levels
+            if not levels:
+                await self.note(f"{NAMES[self.ws.agent]}'s help does not list an effort option.")
+            elif argument:
+                await self.set_effort(argument)
+            else:
+                self.open_chooser(self.effort_picker())
+            return True
+        return False
+
+    def start_ask(self, kind, placeholder, context=None):
+        from ui.app import Ask
+        self.ask = Ask(kind, placeholder, context)
+        self.composer.set_value("")
+        self.update_placeholder()
+        self.refresh_status()
+
+    async def ask_answered(self, ask, value):
+        if not value:
+            await self.note("Nothing entered; cancelled.")
+            return
+        if ask.kind == "task":
+            await self.create_task(value)
+        elif ask.kind == "note":
+            tasks.add_note(self.ws.db, ask.context, value)
+            await self.show_task(ask.context)
+        elif ask.kind == "review":
+            tasks.finish(self.ws.db, ask.context, value)
+            if self.ws.task == ask.context:
+                self.ws.task = None
+            await self.show_task(ask.context)
+        elif ask.kind == "model":
+            await self.set_model(value)
+
+    async def extra_picked(self, kind, value, picker):
+        if kind == "tasks":
+            await self.show_task(value)
+        elif kind == "task-actions":
+            await self.task_action(*value)
+        elif kind == "bench":
+            await self.bench_open(value)
+        elif kind in ("bench-predict", "bench-answer", "bench-quote"):
+            await self.bench_step(kind, value, picker)
+        elif kind == "model":
+            if value is None:
+                self.start_ask("model", f"Model name for {NAMES[self.ws.agent]}, "
+                                        "as its --model option takes it")
+            else:
+                await self.set_model(value)
+        elif kind == "effort":
+            await self.set_effort(value)
+
+    # -- tasks ----------------------------------------------------------------
+    async def create_task(self, objective):
+        task_id = tasks.create(self.ws.db, objective, self.ws.path, self.ws.agent)
+        await self.show_task(task_id)
+
+    def tasks_picker(self):
+        choices = []
+        for row in tasks.listing(self.ws.db):
+            label, style = task_look(row["state"])
+            last = tasks.last_activity(self.ws.db, row["id"])
+            choices.append(Choice(row["id"], [
+                (label, style),
+                (f"#{row['id']}", DIMMER),
+                (one_line(row["objective"], 200), PLAIN),
+                (NAMES.get(row["agent"], row["agent"]), DIM),
+                (relative_time(last) if last else "", DIMMER)],
+                search=row["workspace"], name_column=2))
+        return Picker("tasks", "tasks", choices, empty="no tasks yet · /task creates one")
+
+    async def show_task(self, task_id):
+        task = tasks.get(self.ws.db, task_id)
+        if task is None:
+            await self.add(error_line(self.glyphs, f"Task #{task_id} no longer exists."))
+            return
+        g = self.glyphs
+        label, style = task_look(task["state"])
+        text = Text()
+        text.append(f"task #{task_id}", style=BOLD)
+        text.append(f"  {label}", style=style)
+        text.append(f"  {g.dot}  {NAMES.get(task['agent'], task['agent'])}", style=DIM)
+        linked = tasks.linked_session(self.ws.db, task_id)
+        if linked:
+            text.append(f"  {g.dot}  session {linked['native_id'][:8]}", style=DIMMER)
+        text.append("\n")
+        text.append(clean(task["objective"]))
+        for event in tasks.events(self.ws.db, task_id):
+            text.append("\n")
+            text.append(f"{short_stamp(event['stamp']):<14}", style=DIMMER)
+            text.append(clean(event["message"]), style=DIM)
+        await self.add(Line(g.bar, text, glyph_style=DIMMER))
+        self.open_chooser(self.task_actions(task))
+
+    def task_actions(self, task):
+        task_id = task["id"]
+        name = NAMES.get(task["agent"], task["agent"])
+        rows = []
+        if task["state"] not in tasks.FINISHED:
+            linked = tasks.linked_session(self.ws.db, task_id)
+            rows.append(Choice(("open", task_id), [(f"open in {name}", PLAIN),
+                                                   ("continue its conversation" if linked
+                                                    else "start a conversation for it", DIM)]))
+            rows.append(Choice(("note", task_id), [("add a note", PLAIN), ("progress or what is left", DIM)]))
+            rows.append(Choice(("finish", task_id), [("finish", PLAIN), ("close it with a review line", DIM)]))
+            for other in NAMES:
+                if other != task["agent"]:
+                    rows.append(Choice(("assign", task_id, other), [(f"assign to {NAMES[other]}", PLAIN),
+                                                                    ("change the agent", DIM)]))
+        else:
+            rows.append(Choice(("reopen", task_id), [("reopen", PLAIN), ("mark it open again", DIM)]))
+        rows.append(Choice(("back",), [("back", PLAIN), ("close this list", DIM)]))
+        return Picker("task-actions", f"task #{task_id}", rows)
+
+    async def task_action(self, action, task_id=None, extra=None):
+        if action == "back":
+            return
+        if action == "note":
+            self.start_ask("note", f"Note for task #{task_id}; enter saves, esc cancels", task_id)
+        elif action == "finish":
+            self.start_ask("review", f"Review line for task #{task_id}; enter closes it, esc cancels", task_id)
+        elif action == "reopen":
+            tasks.reopen(self.ws.db, task_id)
+            await self.show_task(task_id)
+        elif action == "assign":
+            tasks.assign(self.ws.db, task_id, extra)
+            await self.show_task(task_id)
+        elif action == "open":
+            await self.open_task(task_id)
+
+    async def open_task(self, task_id):
+        if self.ws.busy:
+            await self.note("A turn is running. Press esc to interrupt it first.")
+            return
+        task = tasks.get(self.ws.db, task_id)
+        linked = tasks.linked_session(self.ws.db, task_id)
+        with self.ws.db:
+            tasks.record(self.ws.db, task_id, f"Opened in {NAMES[task['agent']]}")
+        if linked:
+            await self.resume_session(linked["native_id"])
+        else:
+            self.ws.set_agent(task["agent"])
+            self.ws.new_conversation()
+            self.ws.task = task_id
+            await self.note(f"task #{task_id} {self.glyphs.dot} new conversation with "
+                            f"{NAMES[task['agent']]} {self.glyphs.dot} the objective and notes are "
+                            "in the input; enter sends")
+            self.composer.set_value(tasks.prompt(self.ws.db, task_id))
+        self.update_placeholder()
+
+    # -- model and effort -----------------------------------------------------
+    def model_picker(self):
+        info = self.ws.agent_info()
+        current = self.ws.model() or ""
+        rows = [Choice("", [("CLI default", PLAIN), ("let the CLI choose", DIM),
+                            ("current" if not current else "", DIMMER)])]
+        for alias in info.model_aliases:
+            rows.append(Choice(alias, [(alias, PLAIN), (f"listed by {info.name} --help", DIM),
+                                       ("current" if alias == current else "", DIMMER)]))
+        if current and current not in info.model_aliases:
+            rows.append(Choice(current, [(current, PLAIN), ("set by you", DIM), ("current", DIMMER)]))
+        rows.append(Choice(None, [("other" + self.glyphs.ellipsis, PLAIN), ("type a model name", DIM), ("", DIMMER)]))
+        return Picker("model", f"model for {info.name}", rows)
+
+    def effort_picker(self):
+        info = self.ws.agent_info()
+        current = self.ws.effort() or ""
+        rows = [Choice("", [("CLI default", PLAIN), ("current" if not current else "", DIMMER)])]
+        for level in info.effort_levels:
+            rows.append(Choice(level, [(level, PLAIN), ("current" if level == current else "", DIMMER)]))
+        return Picker("effort", f"effort for {info.name}", rows)
+
+    async def set_model(self, value):
+        value = one_line(value, 120)
+        if value and not all(c.isalnum() or c in "-_.:/[]@" for c in value):
+            await self.add(error_line(self.glyphs, f"Not a model name: {value!r}"))
+            return
+        self.ws.set_model(value)
+        name = NAMES[self.ws.agent]
+        await self.note(f"model for {name}: {value or 'CLI default'} {self.glyphs.dot} from the next turn")
+
+    async def set_effort(self, value):
+        levels = self.ws.agent_info().effort_levels
+        if value and value not in levels:
+            await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"))
+            return
+        self.ws.set_effort(value)
+        await self.note(f"effort for {NAMES[self.ws.agent]}: {value or 'CLI default'} "
+                        f"{self.glyphs.dot} from the next turn")
+
+    # -- benchmark ------------------------------------------------------------
+    def bench_picker(self):
+        bench.initialize(self.ws.db)
+        rows = [Choice(("new", "a"), [("new trial", PLAIN), ("case A", DIM), ("", DIMMER), ("", DIMMER)]),
+                Choice(("new", "b"), [("new trial", PLAIN), ("case B", DIM), ("", DIMMER), ("", DIMMER)])]
+        for run in bench.runs(self.ws.db):
+            stamp = time.strftime("%b %d %H:%M", time.localtime(run["started"]))
+            rows.append(Choice(("open", run["id"]), [(run["id"][:8], DIMMER), (f"case {run['case_id'].upper()}", DIM),
+                                                     (run["stage"], PLAIN), (stamp, DIMMER)],
+                               search=run["agent"] + " " + run["config"]))
+        return Picker("bench", "benchmark trials", rows)
+
+    async def bench_open(self, value):
+        if value[0] == "new":
+            with self.ws.db:
+                self.ws.db.execute("BEGIN IMMEDIATE")
+                run_id = bench.start(self.ws.db, argparse.Namespace(case=value[1], agent="manual",
+                                                                    config="source-only"))["run_id"]
+        else:
+            run_id = value[1]
+        await self.bench_show(run_id, packet=True)
+
+    def bench_run(self, run_id):
+        return self.ws.db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+
+    async def bench_show(self, run_id, packet=False):
+        run = self.bench_run(run_id)
+        data = bench.report(run)
+        g = self.glyphs
+        head = Text()
+        head.append(f"trial {run_id[:8]}", style=BOLD)
+        head.append(f"  case {run['case_id'].upper()}  {g.dot}  {run['stage']}", style=DIM)
+        await self.add(Line(g.bar, head, glyph_style=DIMMER))
+        if packet:
+            parts = [data["packet"]["task"]]
+            for name, source in data["packet"]["files"].items():
+                parts.append(f"**{name}**\n\n```python\n{source.rstrip()}\n```")
+            await self.add(reply_from_text("\n\n".join(parts)))
+        if data.get("evidence"):
+            await self.bench_output(data)
+        if data.get("scores"):
+            await self.bench_scores(data)
+        if run["stage"] == "predict":
+            self.flow = {"run": run_id, "stage": "predict"}
+            self.open_chooser(Picker("bench-predict", "your prediction: which colour will the worker return?",
+                                     [Choice(c, [(c, PLAIN)]) for c in bench.COLORS]))
+        elif run["stage"] == "submit":
+            self.flow = {"run": run_id, "stage": "submit"}
+            self.open_chooser(Picker("bench-answer", "which colour did the worker return after the change?",
+                                     [Choice(c, [(c, PLAIN)]) for c in bench.COLORS]))
+        elif run["stage"] == "invalid":
+            await self.add(error_line(g, "The fixture output did not match the benchmark. "
+                                         "This trial cannot be scored."))
+
+    async def bench_output(self, data):
+        evidence = data["evidence"]
+        output = evidence["stdout"].rstrip() + ("\n" + evidence["stderr"].rstrip() if evidence["stderr"] else "")
+        text = (f"recorded output of scenario.py (exit {evidence['exit_code']}, "
+                f"{evidence['seconds']:.2f}s)\n\n```\n{output}\n```")
+        if data["stage"] == "submit":
+            text += "\n\n" + bench.FOLLOWUP
+        await self.add(reply_from_text(text))
+
+    async def bench_scores(self, data):
+        g = self.glyphs
+        text = Text()
+        for index, (key, passed) in enumerate(data["scores"].items()):
+            if index:
+                text.append("\n")
+            text.append((g.ok if passed else g.fail) + " ", style=ACCENT if passed else ERROR_BOLD)
+            text.append(key.replace("_", " "), style=PLAIN if passed else DIM)
+        if data.get("answer"):
+            text.append(f"\nanswer {data['answer']}  {g.dot}  cited {json.dumps(data.get('quote') or '')}",
+                        style=DIMMER)
+        await self.add(Line("", text))
+
+    async def bench_step(self, kind, value, picker):
+        flow = self.flow or {}
+        run_id = flow.get("run")
+        if not run_id:
+            return
+        if kind == "bench-predict":
+            result = bench.step(self.ws.db, run_id, "predict", bench.observe,
+                                argparse.Namespace(prediction=value))
+            if result is None:
+                await self.note("This trial changed in another window; showing it as it is now.")
+            await self.note(f"prediction {value}")
+            await self.bench_show(run_id)
+        elif kind == "bench-answer":
+            flow["answer"] = value
+            lines = json.loads(self.bench_run(run_id)["evidence"])["stdout"].splitlines()
+            rows = [Choice(line, [(line, PLAIN)]) for line in lines]
+            rows.append(Choice("", [("no citation", DIM)]))
+            self.open_chooser(Picker("bench-quote", "which output line supports your answer?", rows))
+        elif kind == "bench-quote":
+            result = bench.step(self.ws.db, run_id, "submit", bench.submit,
+                                argparse.Namespace(answer=flow.get("answer"), quote=value))
+            if result is None:
+                await self.note("This trial changed in another window; showing it as it is now.")
+            self.flow = None
+            await self.bench_scores(bench.report(self.bench_run(run_id)))

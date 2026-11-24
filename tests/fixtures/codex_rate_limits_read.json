@@ -1,0 +1,82 @@
+{
+ "id": 2,
+ "result": {
+  "ordinaryUsageAllowed": true,
+  "rateLimits": {
+   "limitId": "codex",
+   "limitName": null,
+   "normalModelSlug": null,
+   "primary": {
+    "usedPercent": 18,
+    "windowDurationMins": 10080,
+    "resetsAt": 1795613742
+   },
+   "secondary": null,
+   "credits": {
+    "hasCredits": true,
+    "unlimited": false,
+    "balance": "12500.0000000000"
+   },
+   "individualLimit": null,
+   "spendControlReached": false,
+   "planType": "pro",
+   "rateLimitReachedType": null
+  },
+  "rateLimitsByLimitId": {
+   "codex": {
+    "limitId": "codex",
+    "limitName": null,
+    "normalModelSlug": null,
+    "primary": {
+     "usedPercent": 18,
+     "windowDurationMins": 10080,
+     "resetsAt": 1795613742
+    },
+    "secondary": null,
+    "credits": {
+     "hasCredits": true,
+     "unlimited": false,
+     "balance": "12500.0000000000"
+    },
+    "individualLimit": null,
+    "spendControlReached": false,
+    "planType": "pro",
+    "rateLimitReachedType": null
+   }
+  },
+  "rateLimitResetCredits": {
+   "availableCount": 3,
+   "credits": [
+    {
+     "id": "RateLimitResetCredit_scrubbed",
+     "resetType": "codexRateLimits",
+     "status": "available",
+     "grantedAt": 1793476946,
+     "expiresAt": 1796068946,
+     "title": "Full reset",
+     "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+    },
+    {
+     "id": "RateLimitResetCredit_scrubbed",
+     "resetType": "codexRateLimits",
+     "status": "available",
+     "grantedAt": 1793572514,
+     "expiresAt": 1796164514,
+     "title": "Full reset",
+     "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+    },
+    {
+     "id": "RateLimitResetCredit_scrubbed",
+     "resetType": "codexRateLimits",
+     "status": "available",
+     "grantedAt": 1794522584,
+     "expiresAt": 1797114584,
+     "title": "Full reset",
+     "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+    }
+   ]
+  },
+  "accountId": "00000000-0000-0000-0000-000000000000",
+  "rateLimitUpsell": null
+ }
+}

@@ -1,0 +1,115 @@
+"""Event log of interactive turns: what the agent CLI reported, per session and attempt.
+
+One row per turn (an execution attempt) and one row per event in it. Only what
+the CLI streams really expose is stored; nothing is invented. Turns typed in
+the agent's own terminal are not captured: a "native" turn row records only
+that the native terminal ran, when, and its exit code.
+
+Outcomes: running (not finished yet, or XFRAME died), completed, failed,
+interrupted, crashed (no result from the agent, or killed by a signal), native.
+
+Writes never raise: a full disk or a locked database must not break a running
+turn. The caller gets the error message instead.
+"""
+
+import json
+import sqlite3
+import time
+
+
+def initialize(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS turns (
+            id INTEGER PRIMARY KEY, native_id TEXT NOT NULL, agent TEXT NOT NULL,
+            task_id INTEGER, model TEXT, started REAL NOT NULL, finished REAL,
+            exit_code INTEGER, outcome TEXT NOT NULL DEFAULT 'running');
+        CREATE INDEX IF NOT EXISTS turns_session ON turns(native_id, id);
+        CREATE TABLE IF NOT EXISTS turn_events (
+            id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id),
+            seq INTEGER NOT NULL, stamp REAL NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS turn_events_turn ON turn_events(turn_id, seq);
+    """)
+
+
+def outcome(code, interrupted, done):
+    """How a turn ended. A turn without the agent's own result is never 'completed'."""
+    if interrupted:
+        return "interrupted"
+    if code is None or code < 0 or done is None:
+        return "crashed"
+    if code == 0 and done.ok:
+        return "completed"
+    return "failed"
+
+
+class TurnLog:
+    """Writes one turn. Every method swallows database errors and remembers the first one."""
+
+    def __init__(self, db, native_id, agent, task_id=None, kind="interactive"):
+        self.db = db
+        self.turn_id = None
+        self.seq = 0
+        self.error = None
+        self._try(lambda: self._open(native_id, agent, task_id, kind))
+
+    def _open(self, native_id, agent, task_id, kind):
+        with self.db:
+            self.turn_id = self.db.execute(
+                "INSERT INTO turns(native_id, agent, task_id, started, outcome) VALUES (?, ?, ?, ?, ?)",
+                (native_id, agent, task_id, time.time(), "native" if kind == "native" else "running"),
+            ).lastrowid
+
+    def _try(self, action):
+        try:
+            action()
+        except sqlite3.Error as exc:
+            if self.error is None:
+                self.error = str(exc)
+
+    def event(self, kind, **payload):
+        if self.turn_id is None or self.error:
+            return
+        self.seq += 1
+        seq = self.seq
+
+        def write():
+            with self.db:
+                self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (self.turn_id, seq, time.time(), kind, json.dumps(payload)))
+        self._try(write)
+
+    def model(self, name):
+        if self.turn_id is not None and not self.error:
+            self._try(lambda: self._update("model=?", name))
+
+    def finish(self, code, result):
+        if self.turn_id is not None:
+            self._try(lambda: self._update("finished=?, exit_code=?, outcome=?", time.time(), code, result))
+
+    def _update(self, columns, *values):
+        with self.db:
+            self.db.execute(f"UPDATE turns SET {columns} WHERE id=?", (*values, self.turn_id))
+
+
+def load(db, native_id, max_turns=40):
+    """The last max_turns turns: [(turn row, [(kind, payload)])], and how many older ones were left out."""
+    total = db.execute("SELECT count(*) FROM turns WHERE native_id=?", (native_id,)).fetchone()[0]
+    rows = db.execute("SELECT * FROM turns WHERE native_id=? ORDER BY id DESC LIMIT ?",
+                      (native_id, max_turns)).fetchall()[::-1]
+    result = []
+    for row in rows:
+        events = [(kind, json.loads(payload)) for kind, payload in db.execute(
+            "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (row["id"],))]
+        result.append((row, events))
+    return result, max(0, total - len(rows))
+
+
+def last_model(db, native_id):
+    """The model the stream last reported for this session, or None."""
+    try:
+        row = db.execute("SELECT model FROM turns WHERE native_id=? AND model IS NOT NULL "
+                         "ORDER BY id DESC LIMIT 1", (native_id,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row else None

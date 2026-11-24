@@ -1,0 +1,298 @@
+"""Phase 2 features: event-log history and replay, tasks, benchmark, model/effort, queue, aliases."""
+
+import argparse
+import asyncio
+import json
+import subprocess
+import unittest
+
+from helpers import ROOT, Sandbox
+from test_app import items, plain_screen, ready, send, until
+
+import bench  # noqa: E402
+import history  # noqa: E402
+import sessions  # noqa: E402
+import tasks  # noqa: E402
+from ui.app import XframeApp  # noqa: E402
+from ui.items import Line, ToolRow, UserMessage  # noqa: E402
+from workspace import Workspace  # noqa: E402
+
+
+def run_app(box, size, scenario):
+    async def main():
+        app = XframeApp(box.db, box.workspace)
+        async with app.run_test(size=size) as pilot:
+            await ready(pilot, app)
+            return await scenario(pilot, app)
+    return asyncio.run(main())
+
+
+class HistoryTest(unittest.TestCase):
+    def test_turns_are_logged_as_events_with_honest_outcomes(self):
+        with Sandbox() as box:
+            ws = Workspace(box.db, box.workspace)
+            ws.set_agent("claude")
+
+            async def drain(prompt, interrupt=False):
+                task = asyncio.create_task(self._drain(ws, prompt))
+                if interrupt:
+                    while not [c for c in box.calls() if c["agent"] == "grandchild"]:
+                        await asyncio.sleep(0.05)
+                    ws.interrupt()
+                return await task
+            asyncio.run(drain("ok [fake:normal]"))
+            asyncio.run(drain("boom [fake:crash]"))
+            asyncio.run(drain("wait [fake:hang]", interrupt=True))
+            asyncio.run(drain("bad [fake:exit]"))
+            rows = box.db.execute("SELECT * FROM turns ORDER BY id").fetchall()
+            self.assertEqual([r["outcome"] for r in rows], ["completed", "crashed", "interrupted", "crashed"])
+            self.assertEqual(rows[0]["model"], "claude-haiku-5-5")      # reported by the stream
+            self.assertTrue(all(r["finished"] >= r["started"] for r in rows))
+            kinds = [k for k, in box.db.execute(
+                "SELECT kind FROM turn_events WHERE turn_id=? ORDER BY seq", (rows[0]["id"],))]
+            self.assertEqual(kinds[0], "user")
+            self.assertIn("tool_start", kinds)
+            self.assertIn("tool_end", kinds)
+            self.assertEqual(kinds[-2:], ["result", "exit"])
+            ends = [json.loads(p) for p, in box.db.execute(
+                "SELECT payload FROM turn_events WHERE turn_id=? AND kind='tool_end'", (rows[0]["id"],))]
+            self.assertEqual(sorted(e["state"] for e in ends), ["error", "ok"])
+            self.assertTrue(any("File does not exist" in e["output"] for e in ends))
+
+    async def _drain(self, ws, prompt):
+        return [e async for e in ws.send(prompt)]
+
+    def test_replay_after_restart_native_marker_and_cap(self):
+        with Sandbox() as box:
+            async def first(pilot, app):
+                await send(pilot, app, "remember the word MAPLE [fake:toolfail]")
+                await send(pilot, app, "second turn [fake:normal]")
+                return app.ws.session
+            session = run_app(box, (120, 40), first)
+            # a native run in between, and a turn that never finished (XFRAME died)
+            log = history.TurnLog(box.db, session, "claude", kind="native")
+            log.finish(0, "native")
+            history.TurnLog(box.db, session, "claude").event("user", text="lost turn")
+
+            async def second(pilot, app):
+                app.composer.set_value("/sessions")
+                await pilot.press("enter")
+                await pilot.press(*session[:8], "enter")
+                await pilot.pause(0.4)
+                notes = " ".join(str(line.text) for line in items(app, Line))
+                return plain_screen(app) + notes, items(app, UserMessage), items(app, ToolRow)
+            screen, users, rows = run_app(box, (120, 60), second)
+            self.assertIn("remember the word MAPLE", screen)
+            self.assertIn("continued in Claude Code's terminal", screen)
+            self.assertIn("never finished", screen)
+            self.assertIn("Claude Code · ", screen)      # footer rebuilt from the logged result
+            self.assertEqual(len(users), 3)
+            self.assertIn("error", [r.state for r in rows])
+            # cap: only the last turns load, and the screen says so
+            for number in range(45):
+                history.TurnLog(box.db, session, "claude").event("user", text=f"old {number}")
+            screen, users, _ = run_app(box, (120, 60), second)
+            self.assertIn("earlier turns not shown", screen)
+            self.assertEqual(len(users), 40)
+
+
+class TaskTest(unittest.TestCase):
+    def test_create_note_open_finish_survive_restart(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                app.composer.set_value("/task")
+                await pilot.press("enter")
+                await pilot.press(*"Fix the parser", "enter")
+                await pilot.pause(0.2)
+                self.assertEqual(app.chooser.picker.kind, "task-actions")
+                await pilot.press("down", "enter")                       # add a note
+                await pilot.press(*"repro in tests", "enter")
+                await pilot.pause(0.2)
+                await pilot.press("enter")                                # open in Claude Code
+                await pilot.pause(0.2)
+                draft = app.composer.text
+                status = plain_screen(app).splitlines()[-1]
+                await pilot.press("enter")                                # send the prefilled prompt
+                await until(pilot, lambda: app.turns_finished > 0)
+                return draft, status, app.ws.session
+            draft, status, session = run_app(box, (120, 40), scenario)
+            self.assertEqual(draft, "Fix the parser\n\nrepro in tests")
+            self.assertIn("task #1", status)
+            self.assertEqual(sessions.get_session(box.db, session)["task_id"], 1)
+            events = [e["message"] for e in tasks.events(box.db, 1)]
+            self.assertEqual(events[:3], ["Task created", "Note: repro in tests", "Opened in Claude Code"])
+            self.assertTrue(events[3].startswith("Started Claude Code session"))
+
+            async def later(pilot, app):                                  # a new app: restart
+                app.composer.set_value("/tasks")
+                await pilot.press("enter")
+                await pilot.press("enter")                                # task view
+                await pilot.pause(0.2)
+                view = plain_screen(app)
+                await pilot.press("enter")                                # open: reuses the session
+                await pilot.pause(0.3)
+                reused = app.ws.session
+                app.composer.set_value("/tasks")
+                await pilot.press("enter", "enter")
+                await pilot.press("down", "down", "enter")                # finish
+                await pilot.press(*"works now", "enter")
+                await pilot.pause(0.2)
+                return view, reused, plain_screen(app)
+            view, reused, finished = run_app(box, (120, 40), later)
+            self.assertIn("Fix the parser", view)
+            self.assertIn("Note: repro in tests", view)
+            self.assertEqual(reused, session)
+            self.assertIn("Review: works now", finished)
+            self.assertEqual(tasks.get(box.db, 1)["state"], "closed")
+
+    def test_unknown_future_state_is_shown_as_stored(self):
+        with Sandbox() as box:
+            tasks.initialize(box.db)
+            task_id = tasks.create(box.db, "Later lifecycle", str(box.workspace), "codex")
+            with box.db:
+                box.db.execute("UPDATE tasks SET state='AWAITING_REVIEW' WHERE id=?", (task_id,))
+
+            async def scenario(pilot, app):
+                app.composer.set_value("/tasks")
+                await pilot.press("enter")
+                await pilot.pause(0.2)
+                return plain_screen(app)
+            screen = run_app(box, (120, 34), scenario)
+            self.assertIn("awaiting review", screen)
+            self.assertIn("1 open", screen)
+
+
+class BenchmarkTest(unittest.TestCase):
+    def test_ui_trial_matches_the_cli_rules(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                app.composer.set_value("/benchmark")
+                await pilot.press("enter")
+                await pilot.press("down", "enter")                        # new trial, case B
+                await pilot.pause(0.3)
+                packet = plain_screen(app)
+                await pilot.press("enter")                                # predict blue
+                await until(pilot, lambda: app.chooser.is_open and app.chooser.picker.kind == "bench-answer")
+                await pilot.press("enter")                                # answer blue
+                await pilot.pause(0.2)
+                await pilot.press("down", "down", "enter")                # cite worker.after=blue
+                await pilot.pause(0.4)
+                return packet, plain_screen(app)
+            packet, scored = run_app(box, (120, 60), scenario)
+            self.assertIn("worker.py", packet)
+            self.assertIn("Predict blue or green", packet)
+            run = box.db.execute("SELECT * FROM runs").fetchone()
+            self.assertEqual((run["case_id"], run["stage"], run["prediction"], run["answer"], run["quote"]),
+                             ("b", "scored", "blue", "blue", "worker.after=blue"))
+            self.assertEqual(json.loads(run["scores"]), {"prediction_correct": True,
+                                                         "observed_answer_correct": True,
+                                                         "citation_supports_answer": True})
+            self.assertIn("citation supports answer", scored)
+            # the CLI reads the same row the same way
+            out = subprocess.run([str(ROOT / "xframe"), "--json", "--db", str(box.db_path), "show", run["id"]],
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(json.loads(out.stdout)["scores"], json.loads(run["scores"]))
+
+    def test_stage_guard_refuses_a_stale_step(self):
+        with Sandbox() as box:
+            bench.initialize(box.db)
+            with box.db:
+                run_id = bench.start(box.db, argparse.Namespace(case="a", agent="m", config="c"))["run_id"]
+            observe = argparse.Namespace(prediction="blue")
+            self.assertIsNotNone(bench.step(box.db, run_id, "predict", bench.observe, observe))
+            self.assertIsNone(bench.step(box.db, run_id, "predict", bench.observe, observe))
+
+
+class ModelTest(unittest.TestCase):
+    def test_model_and_effort_reach_the_cli_only_when_set(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await send(pilot, app, "default")
+                default_status = plain_screen(app).splitlines()[-1]
+                app.composer.set_value("/models")                          # the document's name
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                labels = [c.cells[0][0] for c in app.chooser.matches]
+                await pilot.press(*"sonnet", "enter")
+                app.composer.set_value("/effort high")
+                await pilot.press("enter")
+                await send(pilot, app, "with model")
+                app.ws.set_agent("codex")
+                app.composer.set_value("/effort")
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                codex_effort = plain_screen(app)
+                app.composer.set_value("/model gpt-6.2-astra")
+                await pilot.press("enter")
+                await send(pilot, app, "codex with model")
+                codex_status = plain_screen(app).splitlines()[-1]
+                return labels, default_status, codex_effort, codex_status
+            labels, default_status, codex_effort, codex_status = run_app(box, (130, 40), scenario)
+            self.assertEqual(labels, ["CLI default", "fable", "opus", "sonnet", "other…"])
+            self.assertIn("claude-haiku-5-5", default_status)                # reported by the stream
+            calls = box.turn_calls()
+            self.assertNotIn("--model", calls[0]["argv"])
+            self.assertEqual(calls[1]["argv"][5:9], ["--model", "sonnet", "--effort", "high"])
+            self.assertEqual(calls[2]["argv"][3:5], ["--model", "gpt-6.2-astra"])
+            self.assertIn("does not list an effort option", codex_effort)
+            self.assertIn("gpt-6.2-astra", codex_status)                      # set by the user
+
+
+class MarkdownTest(unittest.TestCase):
+    def test_single_newlines_stay_line_breaks(self):
+        from ui.items import parser
+        children = parser().parse("FIRST: A\nSECOND: B")[1].children
+        self.assertEqual([c.type for c in children], ["text", "hardbreak", "text"])
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await send(pilot, app, "show [fake:lines]")
+                return plain_screen(app)
+            lines = [line.strip() for line in run_app(box, (140, 40), scenario).splitlines()]
+            self.assertIn("FIRST: LANTERN", lines)
+            self.assertIn("SECOND: COBALT", lines)
+
+
+    def test_one_blank_line_between_items_and_between_blocks(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await send(pilot, app, "spacing [fake:showcase]")
+                return plain_screen(app)
+            lines = run_app(box, (120, 60), scenario).splitlines()
+            user = next(i for i, line in enumerate(lines) if line.startswith("❯ spacing"))
+            plan = next(i for i, line in enumerate(lines) if "Plan for the parser fix" in line)
+            steps = next(i for i, line in enumerate(lines) if "The bug is in how" in line)
+            listing = next(i for i, line in enumerate(lines) if "1. Keep the unfinished" in line)
+            footer = next(i for i, line in enumerate(lines) if line.strip().startswith("Claude Code ·"))
+            final = next(i for i, line in enumerate(lines) if "must stay visible" in line)
+            self.assertEqual(lines[user + 1].strip(), "")          # one gap, then the tool rows
+            self.assertTrue(lines[user + 2].strip())
+            self.assertEqual(lines[plan - 1].strip(), "")
+            self.assertTrue(lines[plan - 2].strip())                # not two blank lines above the reply
+            self.assertEqual(steps, plan + 2)                       # one gap after a heading too
+            self.assertEqual(listing, steps + 2)                    # one gap between blocks
+            self.assertEqual(footer, final + 2)                     # one gap before the footer
+
+
+class AliasTest(unittest.TestCase):
+    def test_open_and_models_from_the_document(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await pilot.press(*"/open", "enter")
+                await until(pilot, lambda: "Native handoff needs a real terminal" in plain_screen(app))
+                return True
+            self.assertTrue(run_app(box, (120, 34), scenario))
+
+    def test_untrusted_codex_folder_says_what_to_do(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                app.ws.set_agent("codex")
+                await send(pilot, app, "hi [fake:untrusted]")
+                return plain_screen(app)
+            screen = run_app(box, (140, 34), scenario)
+            self.assertIn("not trusted", screen)
+            self.assertIn("ctrl+t opens Codex's own terminal", screen)
+            self.assertNotIn("exited with status", screen)
+
+
+if __name__ == "__main__":
+    unittest.main()

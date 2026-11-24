@@ -7,11 +7,9 @@ Colour rules:
   - Red only for errors, yellow (amber) only for warnings and permission.
 """
 
-import locale
 import os
 import re
 import select
-import sys
 
 from rich.style import Style
 from textual.theme import Theme
@@ -73,6 +71,12 @@ THEME = Theme(
         "markdown-h6-color": "ansi_default",
         "markdown-h6-background": "ansi_default",
         "markdown-h6-text-style": "bold",
+        "link-color": "ansi_default",
+        "link-background": "ansi_default",
+        "link-style": "underline",
+        "link-color-hover": "ansi_default",
+        "link-background-hover": "ansi_default",
+        "link-style-hover": "underline",
         "footer-background": "ansi_default",
         "footer-key-foreground": "ansi_green",
     },
@@ -93,15 +97,21 @@ ERROR = Style(color="red")
 ERROR_BOLD = Style(color="red", bold=True)
 WARN = Style(color="yellow")
 WARN_BOLD = Style(color="yellow", bold=True)
+WARN_DIM = Style(color="yellow", dim=True)
 
 
 def unicode_ok():
+    """UTF-8 glyphs only when the locale says UTF-8.
+
+    Python switches to UTF-8 even under LANG=C (PEP 538), so its stdout encoding
+    says nothing about the terminal; the locale variables do.
+    """
     if os.environ.get("XFRAME_ASCII"):
         return False
     if os.environ.get("TERM", "") in ("dumb", "linux", "vt100", "vt220"):
         return False
-    encoding = (getattr(sys.stdout, "encoding", None) or locale.getpreferredencoding(False) or "")
-    return encoding.lower().replace("-", "").replace("_", "") in ("utf8", "utf8mb4")
+    value = (os.environ.get("LC_ALL") or os.environ.get("LC_CTYPE") or os.environ.get("LANG") or "")
+    return "utf-8" in value.lower() or "utf8" in value.lower()
 
 
 class Glyphs:
@@ -119,8 +129,16 @@ class Glyphs:
         self.ellipsis = "…" if fancy else "..."
         self.up_down = "↑↓" if fancy else "up/down"
         self.enter = "enter"
-        self.spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if fancy else "|/-\\"
-        self.branch = "└" if fancy else "`"
+        # Geometric quarter circles read well in common monospace fonts (braille dots do not).
+        self.spinner = "◐◓◑◒" if fancy else "|/-\\"
+        self.dot_on = "●" if fancy else "*"
+        self.dot_off = "○" if fancy else "o"
+        self.bar = "│" if fancy else "|"
+        self.dash = "—" if fancy else "-"
+
+    def spin(self, frame):
+        """One spinner frame; the app ticks every 80 ms, a frame lasts two ticks."""
+        return self.spinner[(frame // 2) % len(self.spinner)]
 
 
 def detect_background(timeout=0.2):

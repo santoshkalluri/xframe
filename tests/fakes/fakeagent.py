@@ -121,6 +121,23 @@ def lines(chunks):
 
 That is the whole change. The final line of this reply must stay visible."""
 
+UNICODE_REPLY = ("修复完成 ✅ — the naïve parser now keeps 最后一行.\n\n"
+                 "| file | 状态 |\n|---|---|\n| 文档.md | ✓ ok |\n| café.py | ✗ 失败 |\n\n"
+                 "e\u0301 (combining) · 👩‍💻 (joined emoji)")
+LONG_LINE = "A" * 5000
+HUGE = "\n".join(f"line {number:05d} of the very long reply" for number in range(20000))
+TABLES = """| name | value | note |
+|------|------:|------|
+| alpha | 1 | first |
+| beta | 22 | second, longer note |
+
+1. outer one
+   - inner a
+     - deeper i
+   - inner b
+2. outer two
+"""
+
 INJECT = ("Markup test: [red]not red[/] [bold]not bold[/bold] [/] [link=http://x]x[/link] "
           "and escapes: \x1b[2Jcleared? \x1b]0;pwned-title\x07 \x1b[31mred?\x1b[0m "
           "bell\x07 backspace\x08 c1\x9b31m done.\n\n`[dim]code[/dim]`")
@@ -138,6 +155,13 @@ def interactive(agent, native_id):
     out.write(f"  FAKE {agent.upper()} INTERACTIVE\r\n\r\n  session {native_id}\r\n"
               f"  cwd {os.getcwd()}\r\n\r\n  press any key to exit\r\n")
     out.flush()
+    if os.environ.get("FAKE_NATIVE_CRASH"):
+        # Turn on mouse reporting and bracketed paste, then die without restoring anything.
+        out.write("\x1b[?1000h\x1b[?1006h\x1b[?2004h")
+        out.flush()
+        tty.setraw(sys.stdin)
+        time.sleep(0.5)
+        os.kill(os.getpid(), signal.SIGKILL)
     try:
         tty.setraw(sys.stdin)
         import select
@@ -160,8 +184,12 @@ CLAUDE_HELP = """Usage: claude [options] [command] [prompt]
   --verbose                   Verbose output
   --session-id <uuid>         Use a specific session ID
   -r, --resume [value]        Resume a conversation
-  --model <model>             Model for the current session
-  --effort <level>            Effort level
+  --effort <level>                      Effort level for the current session
+                                        (low, medium, high, xhigh, max)
+  --model <model>                       Model for the current session. Use an
+                                        alias for the latest model (e.g.
+                                        'fable', 'opus', or 'sonnet') or a
+                                        model's full name.
 """
 CLAUDE_RECORDED_ID = "000c0041-0000-4000-8000-000000000001"
 
@@ -178,10 +206,17 @@ def claude(argv):
     sessions.mkdir(exist_ok=True)
     if argv and argv[0] == "-p":
         head = ["-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages"]
-        if (len(argv) != 9 or argv[:5] != head or argv[5] not in ("--session-id", "--resume")
-                or not valid_uuid(argv[6]) or argv[7] != "--"):
+        rest = argv[5:]
+        options = {}
+        while rest[:1] and rest[0] in ("--model", "--effort") and len(rest) > 1:
+            options[rest[0]] = rest[1]
+            rest = rest[2:]
+        if (argv[:5] != head or len(rest) != 4 or rest[0] not in ("--session-id", "--resume")
+                or not valid_uuid(rest[1]) or rest[2] != "--"
+                or options.get("--effort", "low") not in ("low", "medium", "high", "xhigh", "max")):
             fail(f"bad print-mode arguments: {argv!r}")
-        flag, native_id, prompt = argv[5], argv[6], argv[8]
+        flag, native_id, prompt = rest[0], rest[1], rest[3]
+        os.environ["FAKE_REPORTED_MODEL"] = options.get("--model", "claude-haiku-5-5")
         record = sessions / native_id
         if flag == "--session-id" and record.exists():
             fail(f"Error: Session ID {native_id} is already in use.", 1)
@@ -204,7 +239,11 @@ def claude(argv):
 
 def claude_turn(native_id, mode):
     recorded = fixture_lines("claude_turn.jsonl", {CLAUDE_RECORDED_ID: native_id,
-                                                   RECORDED_WORKSPACE: os.getcwd()})
+                                                   RECORDED_WORKSPACE: os.getcwd(),
+                                                   '"utilization":0.01': '"utilization":'
+                                                   + os.environ.get("FAKE_CLAUDE_UTIL", "0.01"),
+                                                   "claude-haiku-5-5": os.environ.get("FAKE_REPORTED_MODEL",
+                                                                                      "claude-haiku-5-5")})
     init = recorded[0]
 
     def result(text, *, is_error=False, denials=(), cost=0.0042):
@@ -297,12 +336,68 @@ def claude_turn(native_id, mode):
     elif mode == "exit":
         sys.stderr.write("node:internal/process: uncaught exception\nError: fake fatal failure\n")
         sys.exit(2)
+    elif mode == "unicode":
+        tool("toolu_fake_uni", "Read", {"file_path": os.path.join(os.getcwd(), "文档/naïve 🐛.md")},
+             "", False)
+        stream_text(UNICODE_REPLY)
+        result(UNICODE_REPLY)
+    elif mode == "longline":
+        stream_text(LONG_LINE, size=500)
+        result(LONG_LINE)
+    elif mode == "huge":
+        text = HUGE
+        stream_text(text, size=8000)
+        result("huge")
+    elif mode == "tables":
+        stream_text(TABLES, size=20)
+        result(TABLES)
+    elif mode == "fence":
+        stream_text("Here is the start of the file:\n\n```python\ndef unfinished():\n    return 1\n", size=10)
+        hang()
+    elif mode == "flood":
+        # 50 MB on stdout: one giant non-JSON line, then many valid-but-pointless events.
+        sys.stdout.write("x" * (40 * 1024 * 1024) + "\n")
+        filler = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"},
+                             "pad": "y" * 1000})
+        for _ in range(10 * 1024):
+            sys.stdout.write(filler + "\n")
+        sys.stdout.flush()
+        stream_text("Still here after the flood.")
+        result("done")
+    elif mode == "lines":
+        stream_text("FIRST: LANTERN\nSECOND: COBALT", size=7)
+        result("FIRST: LANTERN\nSECOND: COBALT")
+    elif mode == "badusage":
+        for info in ({"unifiedWindows": {"seven_day": {"utilization": "lots"}}}, {"unifiedWindows": None},
+                     "not a dict", {"unifiedWindows": {"five_hour": {"utilization": 0.5, "resetsAt": "soon"}}}):
+            emit({"type": "rate_limit_event", "session_id": native_id, "rate_limit_info": info})
+        stream_text("Odd usage events were skipped.")
+        result("done")
+    elif mode == "unknown":
+        emit({"type": "brand_new_event", "data": {"nested": [1, 2, 3]}})
+        emit({"type": "stream_event", "session_id": native_id, "event": {"type": "future_block_kind"}})
+        emit({"type": "assistant", "session_id": native_id,
+              "message": {"id": "m", "content": [{"type": "hologram", "data": 1}]}})
+        stream_text("Unknown events were ignored.")
+        result("done")
+    elif mode == "noresult":
+        stream_text("I will stop without a result event.")
+        sys.exit(0)
+    elif mode == "stderr":
+        sys.stderr.write("Error: API key expired. Run claude login.\n")
+        sys.exit(1)
     elif mode == "hang":
         hang()
     elif mode == "stubborn":
         hang(stubborn=True)
     elif mode == "limit":
         message = "You've hit your weekly limit · resets 8pm (America/Los_Angeles)"
+        resets = int(time.time()) + 3 * 3600
+        emit({"type": "rate_limit_event", "session_id": native_id, "uuid": "u",
+              "rate_limit_info": {"status": "rejected", "resetsAt": resets, "rateLimitType": "seven_day",
+                                  "overageStatus": "rejected", "isUsingOverage": False,
+                                  "unifiedWindows": {"seven_day": {"utilization": 1.0, "resetsAt": resets,
+                                                                   "status": "rejected"}}}})
         emit({"type": "assistant", "session_id": native_id, "error": "rate_limit",
               "message": {"id": "msg_fake_limit", "role": "assistant",
                           "content": [{"type": "text", "text": message}]}})
@@ -326,7 +421,13 @@ Commands:
 Options:
   -m, --model <MODEL>  Model the agent should use
 """
-CODEX_EXEC_RESUME_HELP = "Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]\n  --json  Print events to stdout as JSONL\n"
+CODEX_EXEC_RESUME_HELP = """Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]
+  -m, --model <MODEL>
+          Model the agent should use
+
+      --json
+          Print events to stdout as JSONL
+"""
 CODEX_RECORDED_ID = "01a00000-0000-7000-8000-000000000002"
 
 
@@ -347,11 +448,16 @@ def codex(argv):
         app_server(threads)
         return
     if argv[:3] == ["exec", "resume", "--json"]:
-        if len(argv) != 6 or not valid_uuid(argv[3]) or argv[4] != "--":
+        rest = argv[3:]
+        if rest[:1] == ["--model"] and len(rest) > 1:
+            rest = rest[2:]
+        if len(rest) != 3 or not valid_uuid(rest[0]) or rest[1] != "--":
             fail(f"bad exec arguments: {argv!r}")
-        if not (threads / argv[3]).exists():
-            fail(f"Error: thread/resume: no rollout found for thread id {argv[3]}", 1)
-        codex_turn(argv[3], mode_for(argv[5]))
+        if not (threads / rest[0]).exists():
+            fail(f"Error: thread/resume: no rollout found for thread id {rest[0]}", 1)
+        if mode_for(rest[2]) == "untrusted":
+            fail("Not inside a trusted directory and --skip-git-repo-check was not specified.", 1)
+        codex_turn(rest[0], mode_for(rest[2]))
         return
     if argv[:1] == ["resume"] and len(argv) in (2, 4) and valid_uuid(argv[1]):
         if not (threads / argv[1]).exists():
@@ -374,6 +480,22 @@ def app_server(threads):
             result = {"thread": {"id": thread}}
         elif method == "thread/name/set":
             result = {}
+        elif method == "account/rateLimits/read":
+            shape = os.environ.get("FAKE_CODEX_RATE", "normal")
+            if shape == "error":
+                print(json.dumps({"id": number, "error": {"message": "not signed in"}}), flush=True)
+                continue
+            result = json.loads((FIXTURES / "codex_rate_limits_read.json").read_text())["result"]
+            limits = result["rateLimits"]
+            limits["primary"]["usedPercent"] = float(os.environ.get("FAKE_CODEX_USED", "18"))
+            if shape == "limited":
+                limits["primary"]["usedPercent"] = 100.0
+                limits["rateLimitReachedType"] = "rate_limit_reached"
+            elif shape == "fivehour":
+                limits["secondary"] = {"usedPercent": 42.0, "windowDurationMins": 300,
+                                       "resetsAt": int(time.time()) + 7200}
+            elif shape == "garbage":
+                result["rateLimits"] = {"primary": {"usedPercent": "eighteen"}, "secondary": [1, 2]}
         else:
             print(json.dumps({"id": number, "error": {"message": f"unknown method {method}"}}), flush=True)
             continue

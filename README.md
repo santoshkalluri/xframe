@@ -1,190 +1,190 @@
 # xframe
 
-Run `xframe` in your project directory. It opens a full-screen workspace where
-you talk to your installed Claude Code and Codex CLIs.
+Run `xframe` in a project directory. It opens a full-screen workspace for the
+Claude Code and Codex CLIs you already have installed. Three zones, top to
+bottom: the transcript, the input, and one status line.
 
-The screen has three zones, top to bottom: the transcript, the input, and one
-status line. The input always sits at the bottom. The welcome block (wordmark,
-workspace, detected agent versions, recent conversations here) is the first
-thing in the transcript and scrolls away once you talk; it is never printed
-again.
+The transcript starts with the wordmark and an overview of the workspace:
+the path, each agent with its detected version (or "not installed"), task
+counts and recent tasks, and recent conversations here. Empty sections are
+left out. The overview scrolls away as you talk; it is never printed again.
 
 ## Talking to an agent
 
-Type a message and press Enter. The reply streams into the transcript. XFRAME
-uses the agent you used last (stored in SQLite), or the first one installed, so
-the first message never asks you to pick.
+Type and press Enter. This is **interactive** mode: the reply streams into the
+transcript as Markdown. Tool calls are single rows: name, a short summary of
+the arguments, and a mark (spinner while running, a check when done, a red
+mark and the first output lines when it failed). Each turn ends with a dim
+line: agent, duration, tools, and cost or tokens when the CLI reports them.
 
-- Agent text is shown as Markdown. Tool calls are single rows: name, a short
-  summary of the arguments, and a state mark (spinner while running, a quiet
-  check when done, a red mark and the first output lines when it failed).
-- A dim footer ends each turn: duration, tool count, and cost or tokens when
-  the agent's event stream reports them.
-- The status line shows: mode, agent, session id (or "new session"), and state.
-  On the right it shows only the keys that matter right now.
+The first message goes to the agent you used last, or the first one
+installed. **Native** mode (ctrl+t, `/native`, `/open`) hands the terminal to the
+real CLI on the same session; exit it (`/exit` there) to come back.
+
+The status line shows agent · model (once the stream reports one, or you set
+one) · session id · task · state, and on the right only the keys that matter
+now. On a narrow terminal whole items drop out; words are never cut.
 
 ### Keys
 
-    enter          send
-    ctrl+j         new line (also alt+enter, or a trailing \ then enter)
-    up / down      previous / next input (history is kept per workspace)
-    /              command list; type to filter, up/down, enter runs, tab completes
-    esc            interrupt the running turn; close a list
-    ctrl+t         open this conversation in the agent's own terminal (native)
-    pgup / pgdn    scroll the transcript; it follows new output unless you scrolled up
-    ctrl+c         interrupt, else clear the input, else press twice to exit
+    enter          send; while a turn runs, queue one message (sent when the turn ends cleanly)
+    ctrl+j         new line (also alt+enter, or \ then enter)
+    up / down      previous / next input (kept per workspace)
+    /              command list: type to filter, up/down, enter runs, tab completes
+    esc            close a list; drop the queued message; interrupt the turn
+    ctrl+t         native: open this conversation in the agent's own terminal
+    pgup / pgdn    scroll; the transcript follows new output unless you scrolled up
+    ctrl+c         interrupt, else clear the input, else twice to exit
     ctrl+d         exit when the input is empty
+    //text         send a message that starts with /
 
 ### Commands
 
-    /new        start a new conversation
-    /sessions   resume a saved conversation (also /resume)
-    /agents     switch between Claude Code and Codex
-    /native     open this conversation in the agent's own terminal (ctrl+t)
-    /help       keys and commands
-    /exit       leave
+    /new                start a new conversation
+    /sessions           resume a saved conversation (also /resume); its history is shown again
+    /agents             switch between Claude Code and Codex
+    /model              model for interactive turns (also /models)
+    /effort             effort level (only for a CLI whose help lists one: Claude Code)
+    /task [objective]   create a tracked task for the current agent
+    /tasks              browse tasks; a task opens its timeline and actions
+    /benchmark          start or reopen a benchmark trial
+    /native             open the agent's own terminal (also /open)
+    /usage              plan usage per agent: window, percent, reset time, when it was seen, plan
+    /help               keys and commands
+    /exit               leave
 
-Lists (commands, sessions, agents) open directly above the input. The input
-becomes the filter: type to narrow, arrows to move, Enter to choose, Esc to
-close.
+Lists open directly above the input. The input is the filter; arrows or the
+mouse wheel move, Enter or a click picks, Esc closes.
 
-### Embedded and native
+## Plan usage
 
-Embedded turns run one process per message:
+XFRAME shows the 7-day (and, when reported, 5-hour) usage of each agent: on
+the welcome agents line, in the status line for the current agent, and in full
+with `/usage`. Amber from 80%, red from 95% or when the CLI says the limit is
+reached; an old number shows its age ("7d 18% · 3h ago"). Numbers come only
+from what the CLIs report, never estimated:
 
-    claude -p --verbose --output-format stream-json --include-partial-messages (--session-id|--resume) ID -- PROMPT
-    codex exec resume --json ID -- PROMPT
+- Claude Code: the `rate_limit_event` lines of its stream (`utilization` is a
+  0–1 fraction per the CLI's own schema). Known only after a turn.
+- Codex: `account/rateLimits/read` of `codex app-server` (its documented
+  protocol), read at start and after each Codex turn, without spending a turn.
 
-The first Claude turn uses `--session-id`, later turns `--resume`. If Claude
-reports the saved id as missing or as already in use, XFRAME switches the flag
-once and retries. Codex threads are reserved first through `codex app-server`.
-Esc stops a turn: XFRAME signals the agent's whole process group (SIGTERM,
-then SIGKILL after 1.5 s), releases the session lock, and marks the turn
-"interrupted". The next message continues the same session.
+No credential files, private web endpoints or interactive screens are read.
+When a turn fails because a limit is reached, the error line names the window
+and the reset time from the event.
 
-Embedded turns follow each CLI's non-interactive permission rules, so a tool
-that needs approval is denied; XFRAME marks it and says so. Press ctrl+t to
-continue in the agent's own terminal, approve there, and type `/exit` to come
-back. XFRAME suspends itself, hands the terminal to the real CLI on the same
-session, and on return adds one line such as
-`returned from Claude Code · exit 0 · 3m12s`.
+## How turns run
 
-Codex's exec mode refuses to run outside a trusted directory or git
-repository ("Not inside a trusted directory..."). XFRAME shows that error as
-reported; it does not pass `--skip-git-repo-check` for you.
+    claude -p --verbose --output-format stream-json --include-partial-messages [--model M] [--effort E] (--session-id|--resume) ID -- PROMPT
+    codex exec resume --json [--model M] ID -- PROMPT
 
-Agent output is untrusted: escape sequences and control characters are
-removed before display, and text is never interpreted as markup.
+`--model` and `--effort` are passed only when you set them, and only the
+options each CLI's `--help` lists (Claude: `--model` with its listed aliases,
+`--effort`; Codex: `--model`, no effort option). The first Claude turn uses
+`--session-id`, later ones `--resume`; if Claude says the id is missing or
+already in use, XFRAME switches once and retries. Codex threads are reserved
+through `codex app-server` first.
 
-XFRAME stores the native session UUID, agent, directory, short title,
-optional task link, last exit code, your input history and the last agent in
-SQLite. The agents own the full transcripts. A per-user lock guards each
-session id while either mode writes to it, including XFRAME windows using
-different databases.
-[Claude print mode](https://code.claude.com/docs/en/headless) ·
-[Codex noninteractive mode](https://developers.openai.com/codex/noninteractive/) ·
-[Codex app server](https://developers.openai.com/codex/app-server/)
+Esc stops a turn: the agent's whole process group gets SIGTERM, then SIGKILL
+after 1.5 s; the session lock is released; the next message continues the
+same session. If XFRAME gets SIGTERM or SIGHUP it does the same and restores
+the terminal. If XFRAME is killed with SIGKILL, the agent gets SIGKILL too
+(Linux parent-death signal), but processes the agent started itself may keep
+running, and the terminal is left as it was (run `reset`).
 
-### Terminals
+Interactive turns cannot ask for permission; a denied tool is marked and
+ctrl+t continues natively where you can approve. Codex refuses folders that
+are neither trusted nor a git repository; XFRAME says so and does not pass
+`--skip-git-repo-check` for you.
 
-XFRAME uses the terminal's own background and palette: one accent (the
-terminal's green), red for errors, yellow for warnings, and greys for
-secondary text. It asks the terminal for its background colour at start (or
-reads `COLORFGBG`) so the grey levels stay in the right order on light
-themes. `NO_COLOR` is honoured. Narrow or short terminals get a one-line
-wordmark. Without a UTF-8 locale, plain ASCII glyphs are used.
+Agent output is untrusted: escape sequences, control characters and
+bidirectional overrides are removed (also from pasted text), and no text is
+read as markup.
 
-With `TERM=dumb`, or when Textual is not installed, XFRAME falls back to a
-plain line mode (`/agent codex`, `/resume ID`, `/sessions`, `/native`).
-Without a terminal and without a subcommand it prints `--help`.
+## What is stored
 
-Environment: `XFRAME_STATE_DIR` (lock directory, default
-`~/.local/state/xframe`), `XFRAME_BACKGROUND=light|dark`, `XFRAME_ASCII=1`,
-`XFRAME_PLAIN=1` (force line mode).
+SQLite (`database/state.db`, or `--db PATH`):
+
+- `agent_sessions`: native session id, agent, directory, title, task link, last exit.
+- `turns` and `turn_events`: every interactive turn as an event log (user text,
+  final reply text, tool start/end with status and output, notices, errors,
+  model and usage as reported, exit), with how it ended: completed, failed,
+  interrupted, or crashed (no result from the agent). Resuming a conversation
+  replays its last 40 turns from this log. Turns typed in the native terminal
+  are not captured; a dim line marks where they happened.
+- `tasks` and `task_events`: objectives, agent, state, timeline.
+- `usage`: the latest reported usage per agent and window, with when it was
+  seen (each observation is also in the turn's event log).
+- `runs`: benchmark trials. `settings`: last agent, model and effort per agent,
+  probe cache. `input_history`.
+
+The database uses WAL mode so another process writing never blocks reads.
+History writes never stop a turn: if the disk is full or the database is
+locked, the turn goes on and one warning says history is not being saved. A
+read-only or locked database at start gives a plain message instead of a
+crash. Sessions are guarded by a per-user lock (`~/.local/state/xframe`, or
+`XFRAME_STATE_DIR`) and a lock next to the database; a second window on the
+same session is refused, interactive or native.
+
+## Terminals
+
+XFRAME uses the terminal's own background and palette: one accent (green),
+red for errors, yellow for warnings, greys for secondary text; the grey levels
+swap on a light background (asked from the terminal at start).
+
+The opening animation (the wordmark wipes in, then the subtitle and the
+overview settle) plays once per launch, about a second; any key skips it and
+still reaches the input. Agent probing and usage reads run while it plays. It
+is off with `NO_COLOR`, ASCII glyphs, small terminals (one-line mark) and
+`XFRAME_NO_ANIMATION=1`. It stays on for 16-colour terminals: it uses only
+the ANSI green and the dim attribute, which look the same there.
+
+Fallbacks: `NO_COLOR` (no colour, no animation), a non-UTF-8 locale or
+`XFRAME_ASCII=1` (ASCII glyphs and a one-line mark), small terminals (one-line
+mark), `TERM=dumb` or no Textual (a plain line mode with `/agent NAME`,
+`/resume ID`, `/sessions`, `/native`), no terminal (prints `--help`).
+`XFRAME_NO_ANIMATION=1` turns the animation off.
+
+Limits: no history for native turns; replay shows at most the last 40 turns;
+one reply is shown up to 200,000 characters (the log keeps up to 1,000,000);
+one queued message at a time.
 
 ## Benchmark
 
-The benchmark measures whether a reader can predict how an existing
-worker behaves after a settings change and cite an observation that proves
-its final answer. Two bundled Python applications expose the same interface.
-The controller records a prediction, executes the saved source in a fresh
-temporary directory, and scores the answer against a fixed answer key.
-
-Requires Python 3.10 or later and Textual (requirements.txt) in the project's virtual environment.
-
-## Command line
-
-Run `xframe --help` for the command list, `xframe start` for a trial with defaults, or
-`xframe start --help` for options. Use `xframe --json list` for machine-readable
-output. Global options such as `--db` and `--json` precede the command.
-
-The executable is linked from `~/.local/bin/xframe`. To install from a new
-checkout, run the following in the project directory with ~/.local/bin on PATH.
-
-    python3 -m venv .venv
-    uv pip install --python .venv/bin/python -r requirements.txt
-    mkdir -p ~/.local/bin
-    ln -s "$PWD/xframe" ~/.local/bin/xframe
-
-## Run a trial
-
-Create a trial from any directory and give the source packet to a fresh agent
-session. Use a session that sees only the packet. Case names, the database,
-the answer key and prior trials belong to the experiment operator. The
-controller does not enforce isolation for external agent sessions.
+The benchmark measures whether a reader can predict how an existing worker
+behaves after a settings change and cite an observation that proves the final
+answer. `/benchmark` runs a trial in the workspace (pick a prediction, see the
+recorded output, pick the answer and the citation line, see the scores). The
+same trials work from the command line, with the same data and rules:
 
     xframe start --case a --agent manual --config source-only
-
-Copy the returned run ID. Once the agent predicts a color, record its prediction
-and give the resulting output to the same session. Replace the example color
-with the actual prediction.
-
     xframe observe RUN_ID --prediction blue
-
-Enter the agent's final color and exact cited output line. Supply an empty
-string for a missing citation. The values below illustrate the input format.
-
     xframe submit RUN_ID --answer blue --quote 'worker.after=blue'
-
-Use case b for the other application. Start each trial in a fresh session.
-Agent and configuration labels describe the trial and do not launch software.
-
-## Evidence and recovery
-
     xframe list
     xframe show RUN_ID
 
-SQLite stores the source packet, timestamps, prediction, command, exit code,
-stdout, stderr, fixture runtime, final answer, quotation and scores in
-database/state.db. Use --db PATH before the subcommand for a separate dataset.
-A saved observation can be retrieved after restart without rerunning the fixture.
-Each run accepts one final submission. An invalid fixture result prevents
-scoring and retains the subprocess output for inspection.
+Global options (`--db PATH`, `--json`) go before the command. Prediction,
+answer and citation are scored separately; citation support needs the exact
+`worker.after=` line from the recorded output. The fixture runner is for the
+bundled trusted examples.
 
-Prediction correctness, final answer correctness and citation support are
-separate booleans. Citation support requires an exact worker-after line from
-the recorded output that agrees with the submitted color. A settings-after
-line is insufficient even when the colors match. These scores do not measure
-the quality of a free-form explanation. Fixture runtime excludes agent time;
-start and finish timestamps include any operator delay.
+## Install
 
-Benchmark trials use manual handoff. The fixture runner is for the bundled trusted
-examples.
+Python 3.10 or later.
+
+    python3 -m venv .venv
+    uv pip install --python .venv/bin/python -r requirements.txt
+    ln -s "$PWD/xframe" ~/.local/bin/xframe
 
 ## Tests
 
     cd tests && ../.venv/bin/python -m unittest
 
-The tests never touch database/state.db or ~/.local/state/xframe. They put
-fake `claude` and `codex` executables (tests/fakes) first on PATH. The fakes
-check their arguments the way XFRAME calls the real CLIs and replay streams
-recorded from the real CLIs (tests/fixtures). A switch picks the behaviour:
-normal, long markdown, tool failure, permission denied, non-zero exit, garbage
-lines, crash mid-stream, hang (with a child process), hang ignoring SIGTERM,
-rate limit, escape/markup injection, and a full-screen interactive form for
-the native handoff. Put `[fake:MODE]` in a message to pick one per turn.
-tests/test_tmux.py runs the installed `xframe` in a private tmux server.
+Tests never touch database/state.db or ~/.local/state/xframe. Fake `claude`
+and `codex` executables (tests/fakes) check their arguments the way XFRAME
+calls the real CLIs and replay streams recorded from the real CLIs
+(tests/fixtures). `[fake:MODE]` in a message picks the behaviour. test_tmux.py
+drives the installed `xframe` in a private tmux server.
 
 Screenshots: `XTERM_DIR=... .venv/bin/python tools/shots.py docs/screens`
-drives the app headless and renders PNGs through xterm.js (see
-tools/render_png.py).
+(headless app rendered through xterm.js; see tools/render_png.py).

@@ -28,7 +28,7 @@ def screen_text(app):
 
 def plain_screen(app):
     import re
-    return re.sub(r"\x1b\[[0-9;]*m", "", screen_text(app))
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", screen_text(app))
 
 
 async def until(pilot, check, timeout=10.0):
@@ -224,7 +224,7 @@ class PaletteTest(unittest.TestCase):
                     await pilot.press("/")
                     self.assertTrue(app.chooser.is_open)
                     await pilot.press("s", "e")
-                    self.assertEqual([c.value for c in app.chooser.matches], ["/sessions"])
+                    self.assertEqual(app.chooser.matches[0].value, "/sessions")
                     await pilot.press("enter")
                     await pilot.pause(0.1)
                     self.assertEqual(app.chooser.picker.kind, "sessions")
