@@ -19,7 +19,7 @@ from textual.widgets._markdown import MarkdownFence
 from agents import name as agent_name
 from textsafe import clean, one_line
 from terminal_ui import SUBTITLE, WORDMARK
-from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, PLAIN, WARN,
+from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, LINE, PLAIN, QUIET_STRING, WARN,
                       WARN_BOLD, WARN_DIM)
 from ui.intro import EDGE
 from version import VERSION
@@ -41,9 +41,13 @@ def usage_text(rows, g, ages=True, limit=2):
             out.append("  ")
         tone = {"limit": ERROR, "warn": WARN, "ok": DIM}[_usage.level(row)]
         out.append(f"{row['window']}\u00a0", style=DIMMER)     # "7d" and "1%" never split by a wrap
+        if row.get("reset"):
+            out.append("reset, no reading since", style=DIMMER)  # the old percent says nothing now
+            continue
         out.append(f"{row['percent']:.0f}%", style=tone)
-    if out and ages:
-        newest = max(row["observed"] for row in list(rows)[:limit])
+    current = [row for row in list(rows)[:limit] if not row.get("reset")]
+    if out and ages and current:
+        newest = max(row["observed"] for row in current)
         if _time.time() - newest > 3600:
             out.append(f" {g.dot} {relative_time(newest)}", style=DIMMER)
     return out
@@ -118,14 +122,25 @@ class Item(Horizontal):
 
 
 class UserMessage(Item):
+    """What you sent. A very long message (a large paste) is shown as its start and its
+    size: it was sent in full, the screen only keeps it short."""
+    SHOWN_LINES = 6
+
     def __init__(self, text, glyphs):
         super().__init__()
         self.text = text
         self.glyphs = glyphs
 
     def compose(self):
+        from ui.composer import is_large, size_words
         yield Gutter(Text(self.glyphs.prompt, style=ACCENT_BOLD))
-        yield Static(plain(self.text), classes="body")
+        if is_large(self.text):
+            head = "\n".join(self.text[:4000].splitlines()[:self.SHOWN_LINES])
+            body = plain(head)
+            body.append(f"\n{self.glyphs.ellipsis} {size_words(self.text)} in all, sent in full", style=DIMMER)
+            yield Static(body, classes="body")
+        else:
+            yield Static(plain(self.text), classes="body")
 
 
 class MonoCode(HighlightTheme):
@@ -135,9 +150,9 @@ class MonoCode(HighlightTheme):
         Token.Keyword.Constant: "bold",
         Token.Keyword.Namespace: "bold",
         Token.Keyword.Type: "bold",
-        Token.Comment: "dim italic",
-        Token.Literal.String: "dim",
-        Token.Literal.String.Doc: "dim italic",
+        Token.Comment: f"{QUIET_STRING} italic",
+        Token.Literal.String: QUIET_STRING,
+        Token.Literal.String.Doc: f"{QUIET_STRING} italic",
         Token.Generic.Strong: "bold",
         Token.Generic.Emph: "italic",
     }
@@ -164,18 +179,18 @@ class QuietMarkdown(Markdown):
     QuietMarkdown MonoFence, QuietMarkdown MonoFence:ansi {
         padding: 0 0 0 2; background: ansi_default; color: ansi_default; }
     QuietMarkdown MonoFence > Label, QuietMarkdown MonoFence:ansi > Label { padding: 0; }
-    QuietMarkdown MarkdownBlockQuote { border-left: outer ansi_bright_black !important; padding: 0 0 0 1;
+    QuietMarkdown MarkdownBlockQuote { border-left: outer $xf-muted !important; padding: 0 0 0 1;
                                        background: ansi_default; }
-    QuietMarkdown MarkdownBullet { color: ansi_bright_black !important; }
-    QuietMarkdown MarkdownHorizontalRule { border-bottom: solid ansi_bright_black; }
+    QuietMarkdown MarkdownBullet { color: $xf-muted !important; }
+    QuietMarkdown MarkdownHorizontalRule { border-bottom: solid $xf-muted; }
     QuietMarkdown MarkdownBlock:dark > .code_inline,
     QuietMarkdown MarkdownBlock:light > .code_inline,
     QuietMarkdown MarkdownBlock > .code_inline { text-style: bold; color: ansi_default; background: ansi_default; }
     QuietMarkdown MarkdownTableContent > .header { color: ansi_default; }
     QuietMarkdown MarkdownTable, QuietMarkdown MarkdownTable:light { background: ansi_default; }
-    QuietMarkdown MarkdownTableContent { keyline: thin ansi_bright_black; }
-    QuietMarkdown.ascii MarkdownBlockQuote { border-left: ascii ansi_bright_black !important; }
-    QuietMarkdown.ascii MarkdownHorizontalRule { border-bottom: ascii ansi_bright_black; }
+    QuietMarkdown MarkdownTableContent { keyline: thin $xf-muted; }
+    QuietMarkdown.ascii MarkdownBlockQuote { border-left: ascii $xf-muted !important; }
+    QuietMarkdown.ascii MarkdownHorizontalRule { border-bottom: ascii $xf-muted; }
     QuietMarkdown.ascii MarkdownTableContent { keyline: none; }
     """
     ASCII_BULLETS = ["- ", "* ", "+ ", "- ", "* "]
@@ -256,8 +271,8 @@ class ToolRow(Item):
     DEFAULT_CSS = """
     ToolRow > Vertical { width: 1fr; height: auto; }
     ToolRow .head { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    ToolRow .output { width: 1fr; height: auto; border-left: solid ansi_bright_black; padding: 0 0 0 1; }
-    ToolRow.ascii .output { border-left: ascii ansi_bright_black; }
+    ToolRow .output { width: 1fr; height: auto; border-left: solid $xf-muted; padding: 0 0 0 1; }
+    ToolRow.ascii .output { border-left: ascii $xf-muted; }
     """
 
     def __init__(self, event, glyphs):
@@ -551,11 +566,15 @@ class Welcome(Static):
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append(words, style=DIMMER if quiet else (ERROR if agent.state == "limit reached"
                                                                     else WARN))
+                broken = agent.state in ("cannot start", "did not answer", "not installed")
                 if agent.installed and agent.model:
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append(agent.model + (f" {agent.effort}" if agent.effort else ""), style=DIM)
                     if agent.model_source not in ("", "your choice"):
                         piece.append(f" ({agent.model_source})", style=DIMMER)
+                elif agent.installed and not broken and agent.state != "checking" and agent.unknown_model:
+                    piece.append(f" {g.dot} ", style=DIMMER)
+                    piece.append(agent.unknown_model, style=DIMMER)
                 if agent.installed and agent.folder_login:
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append(agent.folder_login, style=WARN)
@@ -563,6 +582,10 @@ class Welcome(Static):
                 if agent.installed and shown and agent.state != "limit reached":
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append_text(shown)
+                elif agent.installed and not shown and not broken and agent.state != "checking" and \
+                        agent.usage_note:
+                    piece.append(f" {g.dot} ", style=DIMMER)
+                    piece.append(agent.usage_note, style=DIMMER)
                 if piece.cell_len > avail:
                     # Too long for one line: wrap it under itself, never back to column 0.
                     from rich.console import Console
@@ -634,8 +657,7 @@ class QuietScrollBar(ScrollBarRender):
             start = max(0, min(size - thumb, start))
             up = Segment(blank, Style(meta={"@mouse.down": "scroll_up"}))
             down = Segment(blank, Style(meta={"@mouse.down": "scroll_down"}))
-            bar = Segment(cls.GLYPH * thickness, Style(color=bar_color, dim=True,
-                                                       meta={"@mouse.down": "grab"}))
+            bar = Segment(cls.GLYPH * thickness, LINE + Style(meta={"@mouse.down": "grab"}))
             segments = [up] * start + [bar] * thumb + [down] * (size - start - thumb)
         else:
             segments = [Segment(blank)] * int(size)

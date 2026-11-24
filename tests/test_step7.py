@@ -175,7 +175,7 @@ class BoundToWhatRuns(unittest.TestCase):
                 self.assertEqual(ws.trust_state(), "unbindable")
                 report = ws.trust_report()
                 text = "\n".join(t for _, t in trust.report_lines(ws.path, report, unbindable=True))
-                self.assertIn("too large to check for changes", text)
+                self.assertIn("too large for XFRAME to check for changes", text)
                 ws.trust(box.workspace, ws.screen_fingerprint(report), report)
                 asyncio.run(drain(ws, "one turn"))                 # the yes covers one turn
                 with self.assertRaises(NeedsTrust):

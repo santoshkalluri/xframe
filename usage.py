@@ -65,6 +65,11 @@ def latest(db, agent):
     # Text read back is shown: an old database may still hold escape sequences.
     rows = [{key: one_line(row[key]) if isinstance(row[key], str) else row[key] for key in row.keys()}
             for row in rows]
+    now = time.time()
+    for row in rows:
+        # A reading from before its window reset says nothing about now: it is kept only as
+        # history ("reset" rows are never shown as the current percent, never as a limit).
+        row["reset"] = bool(row["resets_at"] and row["resets_at"] <= now)
 
     def span(row):
         name = row["window"]
@@ -78,6 +83,8 @@ def latest(db, agent):
 
 def level(row):
     """'limit' (red), 'warn' (amber) or 'ok' — from the reported numbers only."""
+    if row.get("reset"):
+        return "ok"
     if row["status"] in LIMITED or row["percent"] >= 95:
         return "limit"
     if row["percent"] >= 80:
@@ -88,6 +95,8 @@ def level(row):
 def limit_message(db, agent, name):
     """A plain sentence when a stored window says the limit is reached, else None."""
     for row in latest(db, agent):
+        if row["reset"]:
+            continue
         if row["status"] in LIMITED or row["percent"] >= 100:
             when = when_text(row["resets_at"])
             return f"{name}'s {row['window']} usage limit is reached" + (f"; it resets {when}." if when else ".")

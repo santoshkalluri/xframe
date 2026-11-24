@@ -138,6 +138,7 @@ class Exit:
     seconds: float
     interrupted: bool = False
     tools: int = 0
+    delivered: bool | None = None   # interrupted: did the agent get (and keep) the message?
 
 
 class ProtocolMismatch(RuntimeError):
@@ -218,6 +219,8 @@ class Status:
     model_source: str = ""    # "your choice", "config", "last seen", or the approved folder's file
     turns_via: str = ""       # how interactive turns run (e.g. "app-server", "exec --json")
     folder_login: str = ""    # how turns in the approved folder log in instead of yours, with its file
+    unknown_model: str = ""   # said instead of a model when the next turn's is not known
+    usage_note: str = ""      # why no usage is shown, when none is
 
     @property
     def usable(self):
@@ -390,6 +393,12 @@ class AgentAdapter:
         The user's own login: asked from the neutral folder (never in or below `workspace`)."""
         return None
 
+    unknown_model = ""               # what to say when the next turn's model is not known
+    usage_note = ""                  # why there is no usage yet (shown instead of nothing)
+    # True when a resumed conversation keeps its own model (what it last reported is what
+    # its next turn uses, unless you choose another); False when the agent's defaults apply.
+    conversation_keeps_model = False
+
     def current_model(self, db):
         """(model, effort, source) a turn would use, when really known; ("", "", "") otherwise."""
         chosen = sessions.setting(db, f"model:{self.id}") or ""
@@ -420,7 +429,7 @@ class AgentAdapter:
         view = view or {}
         if view.get("login"):
             rows = []          # another login: your plan's usage windows say nothing about it
-        if view.get("model") and source != "your choice":
+        if view.get("model") and source not in ("your choice", "environment"):    # Claude's own precedence
             model, source = view["model"]
         if view.get("effort") and not sessions.setting(db, f"effort:{self.id}"):
             effort = view["effort"][0]
@@ -428,7 +437,12 @@ class AgentAdapter:
                         one_line(caps.version, 60) if caps else "", running, rows,
                         account=self.__dict__.get("_account"), model=one_line(model, 80),
                         effort=one_line(effort, 40), model_source=source, turns_via=self.turns_via,
-                        folder_login=one_line(view.get("login") or "", 160))
+                        folder_login=one_line(view.get("login") or "", 160),
+                        unknown_model=self.unknown_model)
+        if not rows:
+            billed = (self.__dict__.get("_account") or {}).get("billed") is True or view.get("login")
+            status.usage_note = ("no usage windows: this login pays per token" if billed else
+                                 self.usage_note)
         account = status.account or {}
         limited = [r for r in rows if (r["status"] in usage.LIMITED or r["percent"] >= 100)
                    and (not r["resets_at"] or r["resets_at"] > time.time())]
@@ -480,6 +494,33 @@ class AgentAdapter:
     keeps_partial_reply = None          # after an interrupt, does the agent keep the text it had
                                         # streamed? True/False when measured, None when unknown
 
+    def record_size(self, native_id):
+        """How many bytes the agent's own session record has now (0 when there is none)."""
+        record = self.session_record(native_id)
+        try:
+            return record.stat().st_size if record else 0
+        except OSError:
+            return 0
+
+    def kept_message(self, native_id, prompt, offset):
+        """Whether the agent wrote `prompt` into its own session record after `offset` bytes:
+        it has the message and its next turn knows it. Looked for as the agents store text
+        (JSON strings, with or without non-ASCII escaped), by its first line."""
+        record = self.session_record(native_id)
+        if record is None:
+            return False
+        try:
+            with open(record, "rb") as handle:
+                handle.seek(offset)
+                data = handle.read(64 << 20)
+        except OSError:
+            return False
+        first = (prompt.strip().splitlines() or [""])[0][:120]
+        if not first:
+            return False
+        needles = {json.dumps(first)[1:-1], json.dumps(first, ensure_ascii=False)[1:-1]}
+        return any(needle.encode("utf-8", "surrogateescape") in data for needle in needles)
+
     def session_progress(self, native_id):
         """How far the agent's own record has got (None: no record). A native visit "sent
         something" when this grew; adapters count what only a message adds."""
@@ -512,10 +553,11 @@ class AgentAdapter:
         """[trust.Item] the agent config this folder carries: what the agent would load
         because of where it runs, with the details a careful person checks. The default is
         conservative for an agent that does not say: every config container and instruction
-        file from the folder up to its git root, all counted as able to run commands."""
+        file in the folder and every level above it (trust.levels), all counted as able to
+        run commands."""
         import trust
         items = []
-        for level in trust.project_chain(path):
+        for level in trust.levels(path):
             for name in (*trust.CONTAINERS, ".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md",
                          "AGENTS.override.md"):
                 candidate = level / name
@@ -634,6 +676,7 @@ class Turn:
         self.lock_fds = tuple(lock_fds)
         self.process = None
         self.interrupted = False
+        self.sent = False            # the message was handed to the agent (stdin written, or turn/start)
         self._stop = asyncio.Event()
 
     def interrupt(self):
@@ -710,6 +753,8 @@ class Turn:
             yield Error(f"Could not start {name}: {exc}")
             yield Exit(None, time.monotonic() - started)
             return
+        if not on_stdin:
+            self.sent = True             # the prompt is in its arguments
         if on_stdin:
             # The prompt goes on stdin: no size limit from the argument list, and not
             # visible to other users in `ps`.
@@ -819,7 +864,10 @@ class Turn:
 
     async def _feed_stdin(self, text):
         try:
+            if self.interrupted:         # Esc came first: the message is never handed over
+                return
             self.process.stdin.write(text.encode("utf-8", "surrogateescape"))
+            self.sent = True
             await self.process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             pass

@@ -9,10 +9,19 @@ the rest of the paste was lost.
 This wrapper sees the raw input before Textual's parser does. Between the paste
 start and end markers it replaces ESC with a private placeholder, so the whole paste
 stays one Paste event; the input then turns the placeholder back into ESC and strips
-the escape sequences (textsafe.clean). Nothing else is changed.
+the escape sequences (textsafe.clean).
+
+It also swallows the terminal's own replies (TerminalReplies): the answer to the
+background-colour query (OSC 11) and any other OSC, DCS or APC string the terminal sends,
+whenever it arrives and however it is split across reads. Measured by the fourth tester:
+over a slow link the OSC 11 answer came after the start-up probe had stopped waiting and
+was typed into the input as "]11;rgb:3030/0a0a/2424", one Enter away from the agent.
 """
 
+import time
+
 from textual import _xterm_parser
+from textual import constants
 from textual.drivers import linux_driver
 
 START = "\x1b[200~"
@@ -20,20 +29,133 @@ END = "\x1b[201~"
 PLACEHOLDER = ""        # a private-use character: stands for an ESC inside a paste
 
 
+ESC = "\x1b"
+INTRODUCERS = {"]": "]", "P": "P", "_": "_", "\x9d": "]", "\x90": "P", "\x9f": "_"}
+HOLD_PARTIAL = 1.0          # seconds an unfinished reply is held before it counts as typed
+
+
+class TerminalReplies:
+    """Removes terminal reply strings from input: OSC (ESC ] digits ...), DCS (ESC P ...) and
+    APC (ESC _ G ...), ended by BEL or ST, also in their 8-bit forms, and the device
+    attributes answer (ESC [ ? ... c). A reply split across
+    reads is held until its end arrives. Something that only looks like the start of one
+    (Alt+] then text, a control character inside, no end within HOLD_PARTIAL s or 4 KB) is
+    given back unchanged: typed keys are never lost. A lone ESC at the end of a read is held
+    for Textual's own escape delay, then given back as the Esc key."""
+
+    def __init__(self):
+        self.pending = ""
+        self.since = 0.0
+
+    @staticmethod
+    def _starts(intro, first):
+        if first is None:
+            return True                       # nothing after the introducer yet
+        if intro == "]":
+            return first.isdigit()
+        if intro == "P":
+            return first.isdigit() or first in "$>=+!|"
+        return first == "G"                   # APC: kitty graphics replies
+
+    def strip(self, text):
+        buf, self.pending = self.pending + text, ""
+        out = []
+        index = 0
+        while index < len(buf):
+            char = buf[index]
+            intro = start = None
+            if char == ESC:
+                if index + 1 == len(buf):
+                    self._hold(buf[index:])
+                    break
+                if buf[index + 1] in "]P_":
+                    intro, start = INTRODUCERS[buf[index + 1]], index + 2
+                elif buf[index + 1] == "[" and (index + 2 == len(buf) or buf[index + 2] == "?"):
+                    # The device-attributes answer (ESC [ ? 6 2 ; ... c): the start-up probe
+                    # asks for it last; a late one must not become keys either.
+                    scan = index + 3
+                    while scan < len(buf) and (buf[scan].isdigit() or buf[scan] == ";"):
+                        scan += 1
+                    if scan >= len(buf):
+                        self._hold(buf[index:])
+                        break
+                    if buf[scan] == "c" and index + 2 < len(buf):
+                        index = scan + 1
+                        continue
+            elif char in "\x9d\x90\x9f":
+                intro, start = INTRODUCERS[char], index + 1
+            if intro is None:
+                out.append(char)
+                index += 1
+                continue
+            end, valid, scan = None, True, start
+            while scan < len(buf):
+                ch = buf[scan]
+                if ch in "\x07\x9c":
+                    end = scan + 1
+                    break
+                if ch == ESC:
+                    if scan + 1 < len(buf):
+                        if buf[scan + 1] == "\\":
+                            end = scan + 2
+                        else:
+                            valid = False
+                    break
+                if ord(ch) < 0x20 or scan - start > 4096:
+                    valid = False
+                    break
+                scan += 1
+            if not valid or not self._starts(intro, buf[start] if start < len(buf) else None):
+                out.append(char)              # not a reply: parsed as typed input
+                index += 1
+                continue
+            if end is None:
+                self._hold(buf[index:])       # the rest of the reply is still on its way
+                break
+            index = end                       # a whole reply: dropped
+        return "".join(out)
+
+    def _hold(self, text):
+        if not self.pending:
+            self.since = time.monotonic()
+        self.pending = text
+
+    def expired(self):
+        """Held text whose time is up (given back as typed), else ""."""
+        if not self.pending:
+            return ""
+        limit = constants.ESCAPE_DELAY if len(self.pending) <= 2 else HOLD_PARTIAL
+        if time.monotonic() - self.since < limit:
+            return ""
+        text, self.pending = self.pending, ""
+        return text
+
+
 class SafePasteParser(_xterm_parser.XTermParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._inside = False
         self._carry = ""
+        self._replies = TerminalReplies()
 
     def feed(self, data):
         if not data:
-            if self._carry:
-                yield from super().feed(self._carry)
+            rest = self._replies.pending
+            self._replies.pending = ""
+            if self._carry or rest:
+                yield from super().feed(rest + self._carry)
                 self._carry = ""
             yield from super().feed(data)
             return
-        yield from super().feed(self._guard(self._carry + data))
+        guarded = self._guard(self._carry + data)
+        if guarded:                           # "" would tell Textual's parser the input ended
+            yield from super().feed(guarded)
+
+    def tick(self):
+        late = self._replies.expired()
+        if late:
+            yield from super().feed(late)
+        yield from super().tick()
 
     def _guard(self, data):
         out = []
@@ -42,11 +164,11 @@ class SafePasteParser(_xterm_parser.XTermParser):
         while index < len(data):
             if not self._inside:
                 found = data.find(START, index)
-                if found < 0:
-                    # Never hold input back here: a lone ESC is the Esc key and must arrive now.
-                    out.append(data[index:])
+                if found < 0 or self._replies.pending:
+                    # Terminal replies go; a lone ESC is held only for the escape delay.
+                    out.append(self._replies.strip(data[index:]))
                     break
-                out.append(data[index:found + len(START)])
+                out.append(self._replies.strip(data[index:found]) + START)
                 index = found + len(START)
                 self._inside = True
             else:

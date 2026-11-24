@@ -99,6 +99,93 @@ def project_chain(folder):
     return chain(folder, git_root(folder) or folder)
 
 
+def _gitdir(root):
+    """The git directory of a working tree root: its .git folder, or where a .git file points."""
+    dot = Path(root) / ".git"
+    if dot.is_dir():
+        return dot
+    try:
+        line = read_text(dot, 4096).strip()
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    target = Path(line[len("gitdir:"):].strip())
+    return Path(real(target if target.is_absolute() else Path(root) / target))
+
+
+def linked_trees(folder):
+    """Other working trees whose config an agent started in `folder` can reach through git:
+    for a linked worktree its main checkout (.git file -> gitdir -> commondir); for a
+    submodule its superproject (gitdir inside <super>/.git/modules/). Measured with Claude
+    2.1.331 (tools/reality_check.py --levels): started in a worktree it loads the main
+    checkout's .claude/commands, agents and skills."""
+    out, todo, seen = [], [git_root(folder)], set()
+    while todo:
+        root = todo.pop()
+        if not root or root in seen:
+            continue
+        seen.add(root)
+        gitdir = _gitdir(root)
+        if gitdir is None or (Path(root) / ".git").is_dir():
+            continue
+        common = gitdir
+        try:
+            pointer = read_text(gitdir / "commondir", 4096).strip()
+            common = Path(real(Path(pointer) if Path(pointer).is_absolute() else gitdir / pointer))
+        except OSError:
+            pass
+        tree = None
+        if common.name == ".git" and common != gitdir:
+            tree = str(common.parent)                       # a worktree's main checkout
+        else:
+            parts = gitdir.parts
+            if "modules" in parts:                          # <super>/.git/modules/<name>
+                index = len(parts) - 1 - parts[::-1].index("modules")
+                if index > 0 and parts[index - 1] == ".git":
+                    tree = str(Path(*parts[:index - 1]))
+        if tree and tree not in out and real(tree) != real(root):
+            out.append(tree)
+            todo.append(git_root(tree))
+    return out
+
+
+def levels(folder):
+    """Every folder whose agent config can reach a turn started in `folder`: the folder and
+    EVERY parent up to / (not only up to a git root: Claude loads .claude/commands, agents
+    and skills from parents of a folder that is in no repository), plus the main checkout
+    of a worktree or the superproject of a submodule and their parents. Over-listing is
+    harmless (a question too many); under-listing is a hole. The user's own level is not
+    included."""
+    out = []
+    for start in (folder, *linked_trees(folder)):
+        for level in chain(start):
+            if level not in out:
+                out.append(level)
+    return out
+
+
+def codex_trust_key(folder):
+    """The folder Codex writes as trusted when a conversation starts in `folder`. Measured with
+    codex 0.167.0 (tools/reality_check.py --codex-trust): the checkout root holding the
+    repository's .git folder, from any subfolder; for a linked worktree the MAIN checkout;
+    inside a submodule the start folder itself; nothing outside a repository. That is,
+    the parent of git's common directory when it is a .git folder, else the start folder."""
+    root = git_root(folder)
+    if root is None:
+        return None
+    gitdir = _gitdir(root)
+    if gitdir is None:
+        return real(folder)
+    common = gitdir
+    try:
+        pointer = read_text(gitdir / "commondir", 4096).strip()
+        common = Path(real(Path(pointer) if Path(pointer).is_absolute() else gitdir / pointer))
+    except OSError:
+        pass
+    return str(common.parent) if common.name == ".git" else real(folder)
+
+
 def covered_exactly(carriers, recorded):
     """An agent's own record approves carried config only when it names exactly every
     folder that carries it. Never a parent, never a git root standing in for a subfolder."""
@@ -293,11 +380,17 @@ def _content_hash(path, info):
     return value
 
 
-def fingerprint(items):
+def fingerprint(items, why=None):
     """A hash of everything in group "runs" (folders: every file inside, through symlinks),
     complete. None when it is too large to hash in reasonable time: such config cannot
     be bound, so it asks every time. Blocking (stat of every file, reads of changed ones):
-    run it in a thread, never on the screen's loop. Unchanged files are not read again."""
+    run it in a thread, never on the screen's loop. Unchanged files are not read again.
+    `why`, a list, gets the plain reason when it gives up."""
+    def give_up(reason):
+        if why is not None:
+            why.append(reason)
+        return None
+
     digest = hashlib.sha256()
     started = time.monotonic()
     files = total = 0
@@ -307,7 +400,8 @@ def fingerprint(items):
         if os.path.isdir(target):
             entries = walk(target, MAX_FILES - files)
             if entries is None:
-                return None
+                return give_up(f"more than {MAX_FILES:,} files and folders (in {item.path} and the items "
+                               f"before it)")
         else:
             try:
                 mode = os.stat(target).st_mode
@@ -316,8 +410,11 @@ def fingerprint(items):
                 entries = [(target, "missing")]
         for path, kind in entries:
             files += 1
-            if files > MAX_FILES or time.monotonic() - started > MAX_SECONDS:
-                return None
+            if files > MAX_FILES:
+                return give_up(f"more than {MAX_FILES:,} files and folders (in {item.path} and the items "
+                               f"before it)")
+            if time.monotonic() - started > MAX_SECONDS:
+                return give_up(f"more than {MAX_SECONDS:.0f} s to read")
             digest.update(path.encode(errors="surrogateescape") + b"\0" + kind.encode() + b"\0")
             if kind != "file":
                 continue
@@ -325,7 +422,7 @@ def fingerprint(items):
                 info = os.stat(path)
                 total += info.st_size
                 if total > MAX_BYTES:
-                    return None
+                    return give_up(f"more than {MAX_BYTES // (1 << 20)} MB")
                 digest.update(_content_hash(path, info).encode())
             except OSError as exc:
                 digest.update(f"unreadable:{exc.errno}".encode())
@@ -353,6 +450,39 @@ def imports(path, depth=0, seen=None):
         out.append(str(candidate))
         out.extend(imports(resolved, depth + 1, seen))
     return out
+
+
+def value_text(value):
+    """A setting's value as shown on the trust screen: JSON, secrets redacted, never cut."""
+    import json
+    import redact
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return redact.text(text)
+
+
+def flat(value, prefix=""):
+    """[(dotted key, value)] for a nested table: every leaf a file sets (lists stay whole)."""
+    if isinstance(value, dict) and value:
+        out = []
+        for key in sorted(value, key=str):
+            out.extend(flat(value[key], f"{prefix}.{key}" if prefix else str(key)))
+        return out
+    return [(prefix, value)]
+
+
+def unknown_lines(data, known, safe, agent):
+    """Every key of a settings file that the caller did not handle itself, with its value:
+    `safe` ones as plain information, anything else as able to run commands (XFRAME does
+    not know what it does, so it is never counted as harmless)."""
+    lines = []
+    for key in sorted(set(data) - set(known), key=str):
+        for name, value in flat(data[key], str(key)):
+            if key in safe:
+                lines.append(("info", f"sets {name} = {value_text(value)}"))
+            else:
+                lines.append(("runs", f"sets {name} = {value_text(value)} (not known to XFRAME: treated as "
+                                      f"able to run commands or change what {agent} may do)"))
+    return lines
 
 
 def short(text, limit=90):
@@ -387,11 +517,15 @@ def report_lines(folder, report, state=None, unbindable=False):
     elif state == "replaced":
         lines.append(("effect", "This is not the folder you trusted (it was replaced or moved)."))
     if unbindable:
-        lines.append(("effect", "The config here is too large to check for changes, so a yes counts for one "
-                                "turn and it asks again every time."))
+        reason = f" ({unbindable})" if isinstance(unbindable, str) else ""
+        lines.append(("effect", f"The config here is too large for XFRAME to check for changes{reason}, so a yes "
+                                "counts for one turn and the question comes back before every message (short, "
+                                "after this once). To stop it: move what is not agent config out of the "
+                                "folders listed below, or accept it in the agent's own terminal (ctrl+t) if "
+                                "that records every folder listed below."))
     if root and root != folder:
         lines.append(("note", one_line(f"inside the git repository {shown(root)}")))
-    order = {"runs": 0, "perm": 1, "file": 2, "info": 3}
+    order = {"runs": 0, "perm": 1, "file": 2, "info": 3, "name": 4}
     for name, items, effect in report:
         lines.append(("agent", one_line(name)))
         if not items:
@@ -403,13 +537,13 @@ def report_lines(folder, report, state=None, unbindable=False):
             tag = "" if item.group == RUNS else ", text only: listed, not bound"
             lines.append(("item", f"{where}  ({one_line(item.label)}{tag})"))
             details = sorted(item.details, key=lambda d: order.get(d[0], 3))
-            info = [d for d in details if d[0] == "info"]
+            names = [d for d in details if d[0] == "name"]
             files = [d for d in details if d[0] == "file"]
-            shown_info = shown_files = 0
+            shown_names = shown_files = 0
             for kind, text in details:
-                if kind == "info":
-                    shown_info += 1
-                    if shown_info > 6:
+                if kind == "name":                # only file names in a folder are ever counted
+                    shown_names += 1
+                    if shown_names > 6:
                         continue
                 if kind == "file":
                     shown_files += 1
@@ -419,8 +553,9 @@ def report_lines(folder, report, state=None, unbindable=False):
             if len(files) > MAX_FILE_LINES:
                 lines.append(("danger", f"+{len(files) - MAX_FILE_LINES} more files that may be run (names only: "
                                         f"the yes covers the content of every one)"))
-            if len(info) > 6:
-                lines.append(("more", f"+{len(info) - 6} more names (nothing that runs commands is hidden)"))
+            if len(names) > 6:
+                lines.append(("more", f"+{len(names) - 6} more file names (Markdown text; every setting and "
+                                      f"every command is listed above)"))
         if effect:
             lines.append(("effect", one_line(effect)))
     lines.append(("note", "A turn loads all of this without asking. Trust only folders whose contents you know. "

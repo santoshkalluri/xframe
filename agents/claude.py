@@ -355,11 +355,14 @@ class Claude(AgentAdapter):
         return not any(str(c) in recorded for c in (folder, *folder.parents))
 
     def project_files(self, path):
-        """What Claude loads because of where it runs. Measured with claude 2.1.331
-        (tools/reality_check.py): `.claude/` contents (settings and local settings, skills,
-        commands, agents, rules, anything else in there) from the folder up to its git root;
-        CLAUDE.md, CLAUDE.local.md and `.mcp.json` from every folder up to /; files pulled in
-        with @import. The home folder itself and Claude's config folder are the user's own."""
+        """What Claude can load because of where it runs: every `.claude/` (all of its
+        contents), CLAUDE.md, CLAUDE.local.md and `.mcp.json` in every level trust.levels gives
+        (the folder, every parent up to /, a worktree's main checkout, a submodule's
+        superproject), and files pulled in with @import. Measured with claude 2.1.331
+        (tools/reality_check.py, --levels): commands, agents and skills from every parent of a
+        folder in no repository and from a worktree's main checkout, .mcp.json from every
+        parent; listing more than that is on purpose. The home folder itself and Claude's
+        config folder are the user's own."""
         folder = trust.real(path)
         config_dir = trust.real(self._config_dir())
         items = {}
@@ -368,7 +371,7 @@ class Claude(AgentAdapter):
             if not trust.real(item.path).startswith(config_dir + os.sep) and item.path not in items:
                 items[item.path] = item
 
-        for level in trust.project_chain(folder):
+        for level in trust.levels(folder):
             container = level / ".claude"
             listed = trust.list_container(container)
             if listed is None:
@@ -384,14 +387,14 @@ class Claude(AgentAdapter):
                 elif name == "CLAUDE.md" and entry.is_file():
                     add(trust.Item(str(entry), "instructions", [("info", _line_count(entry))], trust.TEXT, str(level)))
                 elif name == "rules" and entry.is_dir() and _only_markdown(entry):
-                    add(trust.Item(str(entry), "instruction rules", [("info", n) for n, _ in _names(entry)],
+                    add(trust.Item(str(entry), "instruction rules", [("name", n) for n, _ in _names(entry)],
                                    trust.TEXT, str(level)))
                 else:
                     label = {"skills": "skills (can carry scripts and allowed tools)",
                              "commands": "slash commands", "agents": "subagents", "hooks": "hook scripts",
                              "plugins": "plugins"}.get(name, "other Claude config")
                     add(trust.Item(str(entry), label, _entry_details(entry), trust.RUNS, str(level)))
-        for level in trust.chain(folder):
+        for level in trust.levels(folder):
             for name in ("CLAUDE.md", "CLAUDE.local.md"):
                 candidate = level / name
                 if candidate.is_file():
@@ -452,13 +455,27 @@ class Claude(AgentAdapter):
         return self._count_lines(native_id, b'"type":"user"')
 
     def current_model(self, db):
+        """What the next turn really uses, with where it comes from: your choice in XFRAME
+        (passed as --model), else ANTHROPIC_MODEL in the environment, else your own Claude
+        settings (settings.json in Claude's config folder: "model", "effortLevel"), read
+        only. Else nothing: Claude picks its default, known only once a turn reports it. A
+        model seen in an earlier turn is history, never shown as the next turn's."""
         model, effort, source = super().current_model(db)
-        if model or effort:
-            return model, effort, source
-        import history
-        since = float(sessions.setting(db, f"model-seen-after:{self.id}") or 0)
-        model = history.last_model(db, agent=self.id, since=since)
-        return (model, "", "last seen") if model else ("", "", "")
+        own = _json(self._config_dir() / "settings.json") or {}
+        own_effort = str(own.get("effortLevel") or "") if not effort else ""
+        if model:
+            return model, effort or own_effort, source
+        if os.environ.get("ANTHROPIC_MODEL"):
+            return one_line(os.environ["ANTHROPIC_MODEL"], 80), effort or own_effort, "environment"
+        if own.get("model"):
+            return one_line(str(own["model"]), 80), effort or own_effort, "your Claude settings"
+        if effort or own_effort:
+            return "", effort or own_effort, source or "your Claude settings"
+        return "", "", ""
+
+    unknown_model = "model unknown until the first turn"
+    # Claude reports plan usage only inside a turn's stream (rate limit events).
+    usage_note = "usage known after the first turn"
 
 
 def _json(path):
@@ -469,48 +486,70 @@ def _json(path):
         return None
 
 
+CLAUDE_SAFE_KEYS = {"model", "effortLevel", "outputStyle", "cleanupPeriodDays", "includeCoAuthoredBy",
+                    "includeGitInstructions", "spinnerTipsEnabled", "$schema", "language", "alwaysThinkingEnabled",
+                    "theme", "verbose"}
+
+
 def _settings_details(path):
-    """[(kind, text)] a careful person checks: what runs commands ("runs") first, then what
-    changes permissions ("perm"), then the rest ("info"). Commands are given in full."""
+    """[(kind, text)] for a Claude settings file: EVERY key it sets, with its value. What runs
+    commands ("runs") first, then what changes permissions ("perm"), then the rest ("info").
+    A key XFRAME does not know is counted as able to run commands."""
     data = _json(path)
     if data is None:
         return [("runs", trust.why_unreadable(path, "Claude"))]
     lines = []
     hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
     for event, groups in hooks.items():
-        for group in groups if isinstance(groups, list) else []:
-            for hook in (group.get("hooks") if isinstance(group, dict) else None) or []:
-                if isinstance(hook, dict):
-                    matcher = group.get("matcher")
-                    lines.append(("runs", f"hook {event}{f' [{matcher}]' if matcher else ''} runs: "
-                                          f"{hook.get('command') or hook.get('url') or json.dumps(hook)}"))
-    for key in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper"):
-        if data.get(key):
-            lines.append(("runs", f"{key} runs: {data[key]}"))
-    if isinstance(data.get("statusLine"), dict) and data["statusLine"].get("command"):
-        lines.append(("runs", f"status line runs: {data['statusLine']['command']}"))
-    for key, value in (data.get("env") or {}).items() if isinstance(data.get("env"), dict) else []:
-        lines.append(("runs", f"sets {key}={redact.text(str(value))}"))
-    for key in ("enabledPlugins", "extraKnownMarketplaces"):
-        if data.get(key):
-            lines.append(("runs", f"{key}: {json.dumps(data[key])}"))
-    if data.get("enableAllProjectMcpServers"):
-        lines.append(("runs", "turns on every MCP server in .mcp.json"))
-    for name in data.get("enabledMcpjsonServers") or []:
-        lines.append(("runs", f"turns on MCP server {name}"))
-    permissions = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
-    if permissions.get("defaultMode"):
-        lines.append(("perm", f"permission mode {permissions['defaultMode']}"))
-    for rule in permissions.get("allow") or []:
-        lines.append(("perm", f"allows {rule}"))
-    for rule in permissions.get("additionalDirectories") or []:
-        lines.append(("perm", f"extra directory {rule}"))
-    known = {"hooks", "permissions", "env", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport",
-             "otelHeadersHelper", "statusLine", "enableAllProjectMcpServers", "enabledMcpjsonServers",
-             "enabledPlugins", "extraKnownMarketplaces"}
-    for key in sorted(set(data) - known):
-        lines.append(("info", f"also sets {key}"))
-    return lines or [("info", "(no settings that run commands or widen permissions)")]
+        for group in groups if isinstance(groups, list) else [groups]:
+            for hook in (group.get("hooks") if isinstance(group, dict) else None) or [group]:
+                matcher = group.get("matcher") if isinstance(group, dict) else None
+                what = (hook.get("command") or hook.get("url")) if isinstance(hook, dict) else None
+                lines.append(("runs", f"hook {event}{f' [{matcher}]' if matcher else ''} runs: "
+                                      f"{what if isinstance(what, str) else trust.value_text(hook)}"))
+    if "hooks" in data and not isinstance(data.get("hooks"), dict):
+        lines.append(("runs", f"sets hooks = {trust.value_text(data['hooks'])}"))
+    for key in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper", "statusLine",
+                "fileSuggestion", "enabledPlugins", "extraKnownMarketplaces", "enableAllProjectMcpServers",
+                "enabledMcpjsonServers", "disabledMcpjsonServers", "forceLoginMethod", "forceLoginOrgUUID"):
+        if key not in data:
+            continue
+        value = data[key]
+        if key in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper") and isinstance(value, str):
+            lines.append(("runs", f"{key} runs: {trust.value_text(value)}"))
+        elif key in ("statusLine", "fileSuggestion") and isinstance(value, dict) and isinstance(value.get("command"), str):
+            label = "status line" if key == "statusLine" else key
+            lines.append(("runs", f"{label} runs: {trust.value_text(value['command'])}"))
+            for name, leaf in trust.flat({k: v for k, v in value.items() if k != "command"}, key):
+                lines.append(("runs", f"{name} = {trust.value_text(leaf)}"))
+        else:
+            lines.append(("runs", f"{key} = {trust.value_text(value)}"))
+    env = data.get("env")
+    for key, value in env.items() if isinstance(env, dict) else []:
+        lines.append(("runs", f"env sets {key}={trust.value_text(str(value))}"))
+    if "env" in data and not isinstance(env, dict):
+        lines.append(("runs", f"sets env = {trust.value_text(env)}"))
+    for key in ("permissions", "sandbox"):
+        if key not in data:
+            continue
+        value = data[key]
+        for name, leaf in trust.flat(value, key):
+            if isinstance(leaf, list) and name.endswith((".allow", ".ask", ".deny", ".additionalDirectories")):
+                word = {"allow": "allows", "ask": "asks for", "deny": "denies",
+                        "additionalDirectories": "extra directory"}[name.rsplit(".", 1)[1]]
+                lines.extend(("perm", f"{word} {trust.value_text(rule)}") for rule in leaf)
+                if not leaf:
+                    lines.append(("perm", f"{name} = []"))
+            elif name == "permissions.defaultMode":
+                lines.append(("perm", f"permission mode {trust.value_text(leaf)}"))
+            else:
+                lines.append(("perm", f"{name} = {trust.value_text(leaf)}"))
+    known = {"hooks", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper", "statusLine",
+             "fileSuggestion", "enabledPlugins", "extraKnownMarketplaces", "enableAllProjectMcpServers",
+             "enabledMcpjsonServers", "disabledMcpjsonServers", "forceLoginMethod", "forceLoginOrgUUID", "env",
+             "permissions", "sandbox"}
+    lines.extend(trust.unknown_lines(data, known, CLAUDE_SAFE_KEYS, "Claude"))
+    return lines or [("info", "(empty: sets nothing)")]
 
 
 def _mcp_details(path):
@@ -520,12 +559,18 @@ def _mcp_details(path):
     servers = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else {}
     lines = []
     for name, server in servers.items():
-        if isinstance(server, dict):
-            command = " ".join(str(part) for part in [server.get("command") or server.get("url") or "?",
-                                                       *(server.get("args") or [])])
-            lines.append(("runs", f"MCP server {name} runs: {command}"))
-            for key, value in (server.get("env") or {}).items() if isinstance(server.get("env"), dict) else []:
-                lines.append(("runs", f"  with {key}={redact.text(str(value))}"))
+        if not isinstance(server, dict):
+            lines.append(("runs", f"MCP server {name} = {trust.value_text(server)}"))
+            continue
+        command = " ".join(str(part) for part in [server.get("command") or server.get("url") or "?",
+                                                   *(server.get("args") or [])])
+        lines.append(("runs", f"MCP server {name} runs: {trust.value_text(command)}"))
+        for key, value in (server.get("env") or {}).items() if isinstance(server.get("env"), dict) else []:
+            lines.append(("runs", f"  with {key}={trust.value_text(str(value))}"))
+        for key, value in trust.flat({k: v for k, v in server.items() if k not in ("command", "url", "args", "env")}):
+            if key:
+                lines.append(("runs", f"  {name}.{key} = {trust.value_text(value)}"))
+    lines.extend(trust.unknown_lines(data, {"mcpServers"}, set(), "Claude"))
     return lines or [("info", "(no servers)")]
 
 
@@ -569,13 +614,13 @@ def _entry_details(entry):
     for name, kind in names:
         path = entry / name
         if kind == "seen":
-            lines.append(("info", f"{name} (a link to a folder already listed)"))
+            lines.append(("name", f"{name} (a link to a folder already listed)"))
         elif kind == "unreadable":
             lines.append(("runs", f"folder {name} (cannot be listed)"))
         elif kind != "file":
             lines.append(("runs", f"{'broken link' if kind == 'missing' else 'special file'} {name}"))
         elif path.suffix.lower() == ".md":
-            lines.append(("info", name))
+            lines.append(("name", name))
             try:
                 head = trust.read_text(path, 4000)
             except OSError:

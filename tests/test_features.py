@@ -114,7 +114,7 @@ class TaskTest(unittest.TestCase):
                 draft = app.composer.text
                 status = plain_screen(app).splitlines()[-1]
                 await pilot.press("enter")                                # send the prefilled prompt
-                await until(pilot, lambda: app.turns_finished > 0)
+                await until(pilot, lambda: app.turns_finished > 0, timeout=60)
                 return draft, status, app.ws.session
             draft, status, session = run_app(box, (120, 40), scenario)
             self.assertEqual(draft, "Fix the parser\n\nrepro in tests")
@@ -233,7 +233,9 @@ class ModelTest(unittest.TestCase):
                 return labels, default_status, codex_effort, codex_status
             labels, default_status, codex_effort, codex_status = run_app(box, (130, 40), scenario)
             self.assertEqual(labels, ["CLI default", "fable", "opus", "sonnet", "other…"])
-            self.assertIn("claude-haiku-5-5", default_status)                # reported by the stream
+            # What an earlier turn reported is history, not the next turn's model (step 9, D2).
+            self.assertNotIn("claude-haiku-5-5", default_status)
+            self.assertNotIn("last seen", default_status)
             calls = box.turn_calls()
             self.assertNotIn("--model", calls[0]["argv"])
             self.assertEqual(calls[1]["argv"][5:9], ["--model", "sonnet", "--effort", "high"])

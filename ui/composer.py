@@ -4,10 +4,32 @@ Enter sends. Ctrl+J or Alt+Enter inserts a newline (so does a trailing
 backslash before Enter). Up on the first line and Down on the last line walk
 the input history. Keys the app needs first (palette and picker navigation)
 are offered to the app before the text area sees them.
+
+A large paste (more than LARGE_CHARS characters or LARGE_LINES lines) is held as one
+piece: the input shows "[pasted text #1: 30,000 lines, 1.5 MB]", `text` gives the whole
+of it (what is sent), and Backspace or Delete next to the piece removes all of it.
 """
+
+import re
 
 from textual.message import Message
 from textual.widgets import TextArea
+
+LARGE_CHARS = 2000
+LARGE_LINES = 30
+TOKEN = re.compile(r"\[pasted text #\d+: [^\]]*\]")
+
+
+def size_words(text):
+    lines = text.count("\n") + 1
+    size = len(text.encode("utf-8", "surrogateescape"))
+    amount = (f"{size / (1 << 20):.1f} MB" if size >= 1 << 20 else f"{size / 1024:.0f} KB" if size >= 1024
+              else f"{size} bytes")
+    return f"{lines:,} line{'s' if lines != 1 else ''}, {amount}"
+
+
+def is_large(text):
+    return len(text) > LARGE_CHARS or text.count("\n") >= LARGE_LINES
 
 NEWLINE_KEYS = ("ctrl+j", "newline", "alt+enter", "shift+enter", "ctrl+enter")
 
@@ -22,7 +44,7 @@ class Composer(TextArea):
     }
     Composer:focus { border: none; }
     Composer .text-area--cursor-line { background: ansi_default; }
-    Composer .text-area--placeholder { color: ansi_default; text-style: dim; }
+    Composer .text-area--placeholder { color: $xf-quiet-color; text-style: $xf-quiet-style; }
     Composer .text-area--selection { text-style: reverse; background: ansi_default; }
     """
 
@@ -37,6 +59,24 @@ class Composer(TextArea):
         self.entries = []
         self.position = None      # index into entries while browsing history
         self.draft = ""
+        self.pastes = {}          # token shown in the input -> the text it stands for
+
+    @property
+    def text(self):
+        """The whole message: every held paste in full."""
+        shown = self.document.text
+        if not self.pastes:
+            return shown
+        return TOKEN.sub(lambda m: self.pastes.get(m.group(0), m.group(0)), shown)
+
+    @text.setter
+    def text(self, value):
+        self.set_value(value)
+
+    def _hold(self, text):
+        token = f"[pasted text #{len(self.pastes) + 1}: {size_words(text)}]"
+        self.pastes[token] = text
+        return token
 
     def set_history(self, entries):
         self.entries = list(entries)
@@ -48,6 +88,11 @@ class Composer(TextArea):
         self.position = None
 
     def set_value(self, text):
+        """Replace the input. A large text (a message given back, one from history) is held
+        as one piece again rather than filling the screen."""
+        self.pastes = {}
+        if is_large(text):
+            text = self._hold(text)
         self.load_text(text)
         last = self.document.line_count - 1
         self.move_cursor((last, len(self.document.get_line(last))))
@@ -64,8 +109,12 @@ class Composer(TextArea):
         event.prevent_default()
         event.stop()
         text = clean(event.text.replace(PLACEHOLDER, "\x1b"), tab=4)
+        if is_large(text):
+            text = self._hold(text)              # one piece in the input; sent in full
         if result := self._replace_via_keyboard(text, *self.selection):
             self.move_cursor(result.end_location)
+        self.app.refresh_status()                # the key hints follow the new input now
+        self.app.update_placeholder()
 
     async def _on_key(self, event):
         key = event.key
@@ -83,6 +132,17 @@ class Composer(TextArea):
                 return
             self.post_message(self.Submitted(self.text))
             return
+        if key in ("backspace", "delete") and self.pastes and self.selection.is_empty:
+            row, column = self.cursor_location
+            line = self.document.get_line(row)
+            for match in TOKEN.finditer(line):
+                if (key == "backspace" and match.start() < column <= match.end()) or \
+                        (key == "delete" and match.start() <= column < match.end()):
+                    event.stop()
+                    event.prevent_default()
+                    self.replace("", (row, match.start()), (row, match.end()))
+                    self.pastes.pop(match.group(0), None)
+                    return
         if key in NEWLINE_KEYS:
             event.stop()
             event.prevent_default()

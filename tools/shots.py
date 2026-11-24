@@ -23,9 +23,15 @@ sys.path.insert(0, str(ROOT))
 
 from rich.console import Console  # noqa: E402
 
-if "--light" in sys.argv:
-    os.environ["XFRAME_BACKGROUND"] = "light"
-os.environ.setdefault("XFRAME_BACKGROUND", "dark")
+sys.path.insert(0, str(ROOT / "tools"))
+from palettes import reported  # noqa: E402
+
+# Each run is one terminal theme, as a terminal that reports its colours shows it (the theme
+# is fixed when ui.theme is imported, so each theme runs in its own process).
+THEME = "light" if "--light" in sys.argv else (sys.argv[sys.argv.index("--theme") + 1] if "--theme" in sys.argv
+                                                 else "aubergine")
+os.environ.pop("XFRAME_BACKGROUND", None)
+os.environ["XFRAME_COLORS"] = json.dumps(reported(THEME))
 os.environ["XFRAME_NO_ANIMATION"] = "1"
 import sessions  # noqa: E402
 import tasks  # noqa: E402
@@ -160,7 +166,7 @@ class Shooter:
 async def dark(shooter):
     s = shooter
     await s.scene("welcome-80x24", (80, 24))
-    await s.scene("welcome-120x34", (120, 34), themes=("aubergine", "black"))
+    await s.scene("welcome-120x34", (120, 34))
     await s.scene("welcome-160x45", (160, 45))
     await s.scene("welcome-50x14", (50, 14))
     await s.scene("welcome-first-run-80x24", (80, 24), db=s.database(seed=False))
@@ -198,7 +204,7 @@ async def dark(shooter):
 
     async def chat(pilot, app):
         await s.send(pilot, app, "Why does the parser drop the last line of a stream? [fake:showcase]")
-    await s.scene("chat-120x40", (120, 40), chat, themes=("aubergine", "black"))
+    await s.scene("chat-120x40", (120, 40), chat)
 
     async def running(pilot, app):
         await s.send(pilot, app, "Run the whole test suite [fake:working]", wait=False)
@@ -320,13 +326,29 @@ async def light(shooter):
         job["out"] = job["out"].replace("-light-light", "-light")
 
 
+async def other(shooter, theme):
+    """The welcome block and a turn on another real theme (tools/palettes.py)."""
+    async def chat(pilot, app):
+        await shooter.send(pilot, app, "Why does the parser drop the last line of a stream? [fake:showcase]")
+    await shooter.scene(f"welcome-120x34-{theme}", (120, 34), themes=(theme,))
+    await shooter.scene(f"chat-120x40-{theme}", (120, 40), chat, themes=(theme,))
+    for job in shooter.jobs:
+        job["out"] = job["out"].replace(f"-{theme}-{theme}", f"-{theme}")
+
+
 async def main(out, is_light):
     shooter = Shooter(out)
-    await (light(shooter) if is_light else dark(shooter))
+    if is_light:
+        await light(shooter)
+    elif THEME != "aubergine":
+        await other(shooter, THEME)
+    else:
+        await dark(shooter)
     shooter.render()
-    if not is_light:
-        subprocess.run([sys.executable, __file__, str(out), "--light"], check=True,
-                       env={**os.environ, "XFRAME_BACKGROUND": "light"})
+    if not is_light and THEME == "aubergine":
+        subprocess.run([sys.executable, __file__, str(out), "--light"], check=True)
+        for theme in ("solarized-dark", "solarized-light", "dracula"):
+            subprocess.run([sys.executable, __file__, str(out), "--theme", theme], check=True)
 
 
 if __name__ == "__main__":

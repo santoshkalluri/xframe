@@ -65,7 +65,8 @@ class ShowTest(unittest.TestCase):
             async def later(pilot, app):
                 return plain_screen(app)
             restarted = run_app(box, (130, 34), later)
-            self.assertIn("Claude Code 2.1.331 · claude-haiku-5-5 (last seen) · 7d 1% · 3h ago", restarted)
+            # Step 9 (D2): the model an earlier turn reported is history, not the next turn's.
+            self.assertIn("Claude Code 2.1.331 · model unknown until the first turn · 7d 1% · 3h ago", restarted)
 
     def test_codex_is_read_at_start_without_a_turn(self):
         with Sandbox(FAKE_CODEX_RATE="fivehour") as box:

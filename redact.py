@@ -10,12 +10,15 @@ are replaced, so ordinary text is left alone:
     sk_live_/sk_test_/rk_live_ (Stripe), npm_, hf_, pypi-, SG. (SendGrid), Slack
     webhook URLs, JSON web tokens (eyJ...)
   - a password inside a URL (scheme://user:password@host)
-  - Authorization: Bearer <token>
+  - Authorization: Bearer <token>, Authorization: Basic <credentials>
+  - Cookie: and Set-Cookie: header values
+  - curl's -u / --user user:password (the password)
   - assignments of password/passwd/secret/api_key/apikey/token/access_key/auth_token
     to a value of at least 6 characters (e.g. API_KEY=..., "password": "...")
 
 Not redacted: secrets with no recognisable shape (a bare random string, a password in a
-sentence), cookies, credentials in a URL query string, and anything in a format not listed.
+sentence), cookies passed other ways than a Cookie header (curl -b), credentials in a URL
+query string, and anything in a format not listed.
 """
 
 import re
@@ -48,6 +51,14 @@ PATTERNS = [
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), lambda m: MARK.format("google api key")),
     (re.compile(r"(?i)(authorization\s*[:=]\s*[\"']?bearer\s+)[A-Za-z0-9._~+/=\-]{8,}"),
      lambda m: m.group(1) + MARK.format("token")),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*[\"']?basic\s+)[A-Za-z0-9+/=]{4,}"),
+     lambda m: m.group(1) + MARK.format("credentials")),
+    # Cookie and Set-Cookie headers: the whole value (every cookie in it).
+    (re.compile(r"(?i)\b((?:set-)?cookie\s*:\s*)([^\r\n\"']{1,4000})"),
+     lambda m: m.group(1) + MARK.format("cookie")),
+    # curl -u user:password, -uuser:password, --user user:password, --user=user:password
+    (re.compile(r"(?<![^\s\"'])(-u\s*|--user[=\s]\s*)([\"']?)([^\s:\"']{1,200}):([^\s\"']{1,200})"),
+     lambda m: m.group(1) + m.group(2) + m.group(3) + ":" + MARK.format("password")),
     (re.compile(r"(?i)((?:password|passwd|secret|api[_-]?key|auth[_-]?token|access[_-]?key|token)"
                 r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;]{6,})"),
      lambda m: m.group(1) + (m.group(2) if m.group(2).startswith("[redacted") else MARK.format("secret"))),

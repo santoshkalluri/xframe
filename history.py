@@ -21,6 +21,8 @@ import textsafe
 
 
 def initialize(db):
+    import time as _time
+    existed = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns'").fetchone()
     db.executescript("""
         CREATE TABLE IF NOT EXISTS turns (
             id INTEGER PRIMARY KEY, native_id TEXT NOT NULL, agent TEXT NOT NULL,
@@ -32,6 +34,16 @@ def initialize(db):
             seq INTEGER NOT NULL, stamp REAL NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS turn_events_turn ON turn_events(turn_id, seq);
     """)
+    # When this database started keeping turns: a conversation last used before that comes
+    # from an XFRAME that kept no history (0.2.0), which is said instead of a wrong reason.
+    try:
+        if db.execute("SELECT 1 FROM settings WHERE key='history-since'").fetchone() is None:
+            first = db.execute("SELECT MIN(started) FROM turns").fetchone()[0] if existed else None
+            with db:
+                db.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('history-since', ?)",
+                           (str(first or _time.time()),))
+    except Exception:          # no settings table (sessions not initialized): nothing to note
+        pass
 
 
 def outcome(code, interrupted, done):

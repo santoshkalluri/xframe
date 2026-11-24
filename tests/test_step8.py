@@ -425,9 +425,9 @@ class OffTheScreensLoop(unittest.TestCase):
     def slow_fingerprint(self, seconds):
         real = trust.fingerprint
 
-        def slow(found):
+        def slow(found, why=None):
             time.sleep(seconds)
-            return real(found)
+            return real(found, why)
         return mock.patch.object(trust, "fingerprint", slow)
 
     def test_send_ctrl_t_and_trust_screen_keep_the_loop_free_and_esc_stops_at_once(self):
@@ -477,7 +477,9 @@ class OffTheScreensLoop(unittest.TestCase):
             out = run_app(box, scenario)
             self.assertLess(out["esc"], 1.0)                # not after the 3 s check
             self.assertEqual(out["draft"], "draft [fake:lines]")
-            self.assertLess(out["gap"], 0.5)                 # the screen never froze
+            # The screen never froze: the check itself takes 3 s here (a frozen loop shows a 3 s gap);
+            # under heavy load (load 25) plain scheduling has shown gaps near 0.9 s.
+            self.assertLess(out["gap"], 1.5)
             self.assertEqual(box.turn_calls(), [])
 
 

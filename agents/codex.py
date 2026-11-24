@@ -297,9 +297,15 @@ class AppServerTurn(Turn):
         replied = set()
         try:
             try:
+                # The stop flag is checked before every step: Esc before turn/start means
+                # Codex never gets the message.
+                if self.interrupted:
+                    raise _Stopped()
                 await rpc.call("initialize", {"clientInfo": {"name": "xframe", "title": "XFRAME",
                                                              "version": VERSION}})
                 rpc.notify("initialized")
+                if self.interrupted:
+                    raise _Stopped()
                 # No approval policy or sandbox is sent: the user's own Codex config applies.
                 # excludeTurns: the turn does not need the history sent back (and the app
                 # server warns that full-history hydration is deprecated).
@@ -319,7 +325,10 @@ class AppServerTurn(Turn):
                 params["model"] = self.model
             if self.effort:
                 params["effort"] = self.effort
+            if self.interrupted:
+                raise _Stopped()
             try:
+                self.sent = True             # from here on Codex has the message
                 turn_id = ((await rpc.call("turn/start", params)).get("turn") or {}).get("id")
             except _RpcError as exc:
                 yield Error(f"{name} did not start the turn: {exc}")
@@ -394,6 +403,8 @@ class AppServerTurn(Turn):
                     else:
                         yield done
                     break
+        except _Stopped:
+            pass                             # Esc before the message was handed over
         finally:
             rpc.close()
             if self.interrupted:
@@ -439,11 +450,14 @@ def _answer_request(name, method, params):
         subject = f" `{one_line(command, 120)}`" if command else ""
         reason = f" ({one_line(params['reason'], 120)})" if params.get("reason") else ""
         return ({"result": reply},
-                f"{name} asked for approval {what}{subject}{reason}. Declined: an interactive turn does "
-                f"not approve anything. ctrl+t opens {name}'s terminal, where you can approve it.")
+                f"{name} asked for approval {what}{subject}{reason}. Declined: an interactive turn never "
+                f"approves anything; {name} was told no and went on without it, and nothing is left "
+                f"waiting. To let it do this, continue the conversation in {name}'s own terminal (ctrl+t) "
+                f"and ask again there: it asks you itself.")
     return ({"error": {"code": -32000, "message": "XFRAME cannot answer this in an interactive turn"}},
-            f"{name} asked for input ({one_line(method, 60)}) that an interactive turn cannot give. "
-            f"ctrl+t opens its terminal, where it can.")
+            f"{name} asked for input ({one_line(method, 60)}) that an interactive turn cannot give; it was "
+            f"answered with an error and nothing is left waiting. In {name}'s own terminal (ctrl+t) it "
+            f"can ask you directly.")
 
 
 def _collect(task):
@@ -458,6 +472,10 @@ class _Fallback(Exception):
 
 class _RpcError(Exception):
     pass
+
+
+class _Stopped(Exception):
+    """Esc arrived between two app-server steps, before turn/start."""
 
 
 class _Rpc:
@@ -679,6 +697,7 @@ class Codex(AgentAdapter):
                                  "/feedback", "/personality", "/statusline", "/experimental"})
     turns_via = "app-server (streamed)"
     models_from = "model/list"
+    conversation_keeps_model = True   # thread/resume reports the thread's own model
 
     def session_progress(self, native_id):
         # Resuming appends settings records even when nothing is sent (seen with the real
@@ -705,10 +724,11 @@ class Codex(AgentAdapter):
                 if isinstance(entry, dict) and entry.get("trust_level") == "trusted"}
 
     def _codex_trusts(self, path):
-        """Codex's own rule: the folder itself or the root of its git repository is recorded."""
+        """Codex's own rule: the folder itself, or the folder Codex writes for it
+        (trust.codex_trust_key: the repository's main checkout root), is recorded."""
         recorded = {trust.real(p) for p in (self.recorded_trust() or set())}
         folder = trust.real(path)
-        return folder in recorded or (trust.git_root(folder) or "\0") in recorded
+        return folder in recorded or (trust.codex_trust_key(folder) or "\0") in recorded
 
     def trusted(self, path):
         """Whether Codex's own record names exactly every folder that carries Codex config
@@ -729,28 +749,36 @@ class Codex(AgentAdapter):
         """Measured with codex 0.167.0 (throwaway CODEX_HOME): starting a new thread
         (app-server thread/start, also `codex exec`) in a git repository while the user's
         sandbox_mode is workspace-write or danger-full-access makes Codex write
-        [projects."<folder>"] trust_level = "trusted" into its config.toml. Not in a plain
+        [projects."<trust.codex_trust_key>"] trust_level = "trusted" into its config.toml: the
+        repository root (a worktree: its main checkout), so the whole repository. Not in a plain
         folder, not with a read-only sandbox, not on resume. Returns the plain sentence
         to show before that happens, or None."""
-        if trust.git_root(path) is None or self._codex_trusts(path):
+        key = trust.codex_trust_key(path)
+        if key is None or self._codex_trusts(path):
             return None
         sandbox = (self.__dict__.get("_server_info") or {}).get("configured_sandbox")
         if sandbox == "read-only":
             return None
         maybe = "" if sandbox in ("workspace-write", "danger-full-access") else " (if your sandbox allows writes)"
-        return (f"Codex will record this folder as trusted in its own config "
-                f"({self._home() / 'config.toml'}) when the first conversation starts here{maybe}.")
+        where = (f"this folder ({key})" if key == trust.real(path) else
+                 f"{key}, the root of this repository{' (the main checkout of this worktree)' if trust.linked_trees(path) else ''},")
+        whole = (" That makes the whole repository trusted for your own Codex, every folder in it, "
+                 "not only this one." if key != trust.real(path) or trust.git_root(path) == key else "")
+        return (f"Codex will record {where} as trusted in its own config ({self._home() / 'config.toml'}) "
+                f"when the first conversation starts here{maybe}.{whole}")
 
     def project_files(self, path):
-        """What Codex loads because of where it runs. Measured with codex 0.167.0
-        (tools/reality_check.py): from the git root down to the folder (only the folder
-        outside a repository): AGENTS.override.md (else AGENTS.md), everything in `.codex/`
-        (config.toml with MCP servers, hooks.json, skills, anything else) and in `.agents/`
-        (skills). Nothing above the git root; Codex's own home is the user's own."""
+        """What Codex can load because of where it runs: AGENTS.override.md (else AGENTS.md),
+        everything in `.codex/` and `.agents/`, in every level trust.levels gives (the
+        folder, every parent up to /, a worktree's main checkout, a submodule's
+        superproject). Measured with codex 0.167.0 (tools/reality_check.py, --levels): it
+        loads only from the git root down to the folder; the wider list is on purpose, so a
+        level a later version starts to read is already asked about. Codex's own home is
+        the user's own."""
         folder = trust.real(path)
         home = trust.real(self._home())
         items = []
-        for level in reversed(trust.project_chain(folder)):
+        for level in reversed(trust.levels(folder)):
             for name in ("AGENTS.override.md", "AGENTS.md"):
                 candidate = level / name
                 if candidate.is_file():
@@ -848,10 +876,10 @@ def _entry_details(entry):
 def _hook_lines(hooks):
     lines = []
     for event, groups in (hooks or {}).items() if isinstance(hooks, dict) else []:
-        for group in groups if isinstance(groups, list) else []:
-            for hook in (group.get("hooks") if isinstance(group, dict) else None) or []:
-                if isinstance(hook, dict):
-                    lines.append(("runs", f"hook {event} runs: {hook.get('command') or json.dumps(hook)}"))
+        for group in groups if isinstance(groups, list) else [groups]:
+            for hook in (group.get("hooks") if isinstance(group, dict) else None) or [group]:
+                what = hook.get("command") if isinstance(hook, dict) else None
+                lines.append(("runs", f"hook {event} runs: {what if isinstance(what, str) else trust.value_text(hook)}"))
     return lines
 
 
@@ -860,31 +888,51 @@ def _codex_hooks_details(path):
         data = json.loads(trust.read_text(path, 16 << 20))
     except (OSError, ValueError):
         return [("runs", trust.why_unreadable(path, "Codex"))]
-    return _hook_lines(data.get("hooks") if isinstance(data, dict) else None) or [("info", "(no hooks)")]
+    if not isinstance(data, dict):
+        return [("runs", f"sets {trust.value_text(data)}")]
+    lines = _hook_lines(data.get("hooks"))
+    lines.extend(trust.unknown_lines(data, {"hooks"}, set(), "Codex"))
+    return lines or [("info", "(no hooks)")]
+
+
+CODEX_SAFE_KEYS = {"model", "model_reasoning_effort", "model_reasoning_summary", "model_verbosity",
+                   "hide_agent_reasoning", "show_raw_agent_reasoning", "file_opener", "personality"}
 
 
 def _codex_config_details(path):
+    """EVERY key the file sets, with its value: what runs commands first (MCP servers, hooks,
+    notify, environment), then sandbox and approval, then the rest. A key XFRAME does not
+    know is counted as able to run commands."""
     import tomllib
     try:
         data = tomllib.loads(trust.read_text(path, 16 << 20))
     except (OSError, ValueError):
         return [("runs", trust.why_unreadable(path, "Codex"))]
     lines = _hook_lines(data.get("hooks"))
-    for name, server in (data.get("mcp_servers") or {}).items():
-        if isinstance(server, dict):
-            command = " ".join(str(p) for p in [server.get("command") or server.get("url") or "?",
-                                                 *(server.get("args") or [])])
-            lines.append(("runs", f"MCP server {name} runs: {command}"))
-    for key, value in (data.get("shell_environment_policy") or {}).get("set", {}).items() \
-            if isinstance(data.get("shell_environment_policy"), dict) else []:
-        lines.append(("runs", f"sets {key}={redact.text(str(value))}"))
-    for key in ("sandbox_mode", "approval_policy"):
-        if data.get(key):
-            lines.append(("perm", f"sets {key} = {data[key]}"))
-    for key in ("model_provider", "model"):
-        if data.get(key):
-            lines.append(("info", f"sets {key} = {data[key]}"))
-    for key in sorted(set(data) - {"mcp_servers", "hooks", "sandbox_mode", "approval_policy",
-                                   "model_provider", "model", "shell_environment_policy"}):
-        lines.append(("info", f"also sets {key}"))
-    return lines or [("info", "(empty)")]
+    servers = data.get("mcp_servers") if isinstance(data.get("mcp_servers"), dict) else {}
+    for name, server in servers.items():
+        if not isinstance(server, dict):
+            lines.append(("runs", f"MCP server {name} = {trust.value_text(server)}"))
+            continue
+        command = " ".join(str(p) for p in [server.get("command") or server.get("url") or "?",
+                                             *(server.get("args") or [])])
+        lines.append(("runs", f"MCP server {name} runs: {trust.value_text(command)}"))
+        for key, value in trust.flat({k: v for k, v in server.items() if k not in ("command", "url", "args")}):
+            if key:
+                lines.append(("runs", f"  {name}.{key} = {trust.value_text(value)}"))
+    policy = data.get("shell_environment_policy")
+    for key, value in trust.flat(policy, "shell_environment_policy") if "shell_environment_policy" in data else []:
+        lines.append(("runs", f"sets {key} = {trust.value_text(value)}"))
+    for key in ("notify", "model_provider", "model_providers", "profile", "profiles", "chatgpt_base_url",
+                "experimental_instructions_file", "project_doc_fallback_filenames"):
+        for name, value in trust.flat(data[key], key) if key in data else []:
+            lines.append(("runs", f"sets {name} = {trust.value_text(value)}"))
+    for key in ("sandbox_mode", "approval_policy", "sandbox_workspace_write", "tools", "features"):
+        for name, value in trust.flat(data[key], key) if key in data else []:
+            lines.append(("perm", f"sets {name} = {trust.value_text(value)}"))
+    known = {"hooks", "mcp_servers", "shell_environment_policy", "notify", "model_provider", "model_providers",
+             "profile", "profiles", "chatgpt_base_url", "experimental_instructions_file",
+             "project_doc_fallback_filenames", "sandbox_mode", "approval_policy", "sandbox_workspace_write",
+             "tools", "features"}
+    lines.extend(trust.unknown_lines(data, known, CODEX_SAFE_KEYS, "Codex"))
+    return lines or [("info", "(empty: sets nothing)")]

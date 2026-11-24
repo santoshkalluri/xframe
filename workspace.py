@@ -5,6 +5,7 @@ Shared by the full-screen app and the plain line mode. No printing here.
 
 import asyncio
 import sqlite3
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 import time
@@ -48,6 +49,7 @@ class Workspace:
         self._once = None            # (folder, identity): a one-turn yes for unbindable config
         self.stop_requested = False  # Esc before the agent's process existed
         self.phase = ""              # slow work before a turn ("checking this folder's agent config")
+        self.too_large = ""          # why the last /trust screen's config could not be bound
         self._views = {}             # agent -> (folder, what turns there use instead of your setup)
         self.agent = self._initial_agent()
 
@@ -158,7 +160,10 @@ class Workspace:
         return row
 
     def recent(self, limit=3):
-        return sessions.list_sessions(self.db, self.path, limit)
+        """This folder's latest conversations with an agent this XFRAME has (an old database
+        may hold others: /sessions lists them, not offered)."""
+        rows = sessions.list_sessions(self.db, self.path)
+        return [row for row in rows if agents.known(row["agent"])][:limit]
 
     def all_sessions(self):
         return sessions.list_sessions(self.db)
@@ -295,8 +300,8 @@ class Workspace:
                    agents.get(key).trust_side_effect(folder)) for key in agents.ids()]
         return report
 
-    def screen_fingerprint(self, report):
-        return trust.fingerprint([item for _, items, _ in report for item in items])
+    def screen_fingerprint(self, report, why=None):
+        return trust.fingerprint([item for _, items, _ in report for item in items], why)
 
     async def trust_screen(self, path=None):
         """(folder, report, fingerprint, identity, state) for the /trust screen, built off the
@@ -304,13 +309,16 @@ class Workspace:
         folder = trust.real(path or self.run_folder())
         record = sessions.folder_record(self.db, folder)
 
+        why = []
+
         def build():
             report = self.trust_report(folder)
-            fingerprint = self.screen_fingerprint(report)
+            fingerprint = self.screen_fingerprint(report, why)
             gathered = self._gather(folder, self.agent, record, report, fingerprint)
             return report, fingerprint, trust.identity(folder), gathered
 
         report, fingerprint, identity, gathered = await self._off_loop(build)
+        self.too_large = why[0] if why else ""
         return folder, report, fingerprint, identity, self._decide(folder, gathered, record)
 
     def as_shown(self, folder, fingerprint, identity):
@@ -351,7 +359,7 @@ class Workspace:
                              f"moved).", folder)
         if state == "unbindable":
             raise NeedsTrust(f"Not {action}: the agent config in this folder{where} is too large to check "
-                             f"for changes, so it asks every time.", folder)
+                             f"for changes, so it asks every time.", folder, state)
         if self.adapter.will_ask(folder):
             native = f"ctrl+t opens {name}'s terminal, which asks"
         else:
@@ -436,15 +444,39 @@ class Workspace:
         errors = 0
         error_texts = []
         limited_now = False
+        not_sent = False
         try:
             adapter = self.adapter
             self.turn_agent = self.agent
             # The lock handles are not passed down: the agent dies with XFRAME (parent-death
             # signal), and anything it leaves running in the background must not hold the lock.
+            # How far the agent's own record had got: after an Esc, it tells whether the
+            # agent kept the message (the protocol alone cannot: the bytes may be in its pipe).
+            before = (await asyncio.to_thread(adapter.record_size, native_id)
+                      if adapter.session_record_supported else None)
+            answered = False
             self.turn = adapter.send_message(native_id, self.fresh, prompt, self._session_workspace(), (),
                                              self.model() if caps.model else None,
                                              self.effort() if caps.effort else None)
             async for event in adapter.stream_events(self.turn):
+                if isinstance(event, (events.TextDelta, events.Text, events.Tool)):
+                    answered = True
+                if isinstance(event, events.Exit) and event.interrupted:
+                    delivered = await self._delivered(adapter, native_id, before)
+                    event = dataclasses.replace(event, delivered=delivered)
+                    if not delivered:
+                        not_sent = True
+                        notice = events.Notice(f"Stopped before {self.name} had your message: nothing was sent. "
+                                               f"Your message is back in the input.", "info")
+                    elif not answered:
+                        notice = events.Notice(f"It reached {self.name} before the stop: {self.name} has your "
+                                               f"message (it is in the conversation), so it is not put back in "
+                                               f"the input.", "info")
+                    else:
+                        notice = None
+                    if notice:
+                        recorder.add(notice)
+                        yield notice
                 if isinstance(event, events.Usage):
                     usage.store(self.db, self.agent, event.observations, "stream")
                     limited_now = limited_now or any(o["status"] in usage.LIMITED for o in event.observations)
@@ -482,7 +514,7 @@ class Workspace:
                 self.adapter.note_turn_result(error_texts, bool(done and done.ok and not error_texts))
             # From here on the id may exist. If it does not, an adapter that can tell
             # (adapter.retry) switches its session flag once on the next turn.
-            self.fresh = False
+            self.fresh = self.fresh and not_sent     # a session that never got a message stays new
             self.turn = None
             self.turn_agent = None
             lock.release()
@@ -490,6 +522,17 @@ class Workspace:
                 sessions.finish_session(self.db, native_id, code)
             except sqlite3.Error:
                 pass
+
+    async def _delivered(self, adapter, native_id, before):
+        """After an Esc: True when the agent has the message. Not handed over at all (Esc
+        came before stdin or turn/start): False. Handed over: the agent's own record must
+        hold it (measured with codex 0.167.0: after an Esc right after turn/start the record
+        has the message but no new turn_context, so the message itself is looked for)."""
+        if not self.turn.sent:
+            return False
+        if not adapter.session_record_supported:
+            return True
+        return await asyncio.to_thread(adapter.kept_message, native_id, self.turn.prompt, before or 0)
 
     async def refresh_usage(self, agent=None):
         """Read usage now for an agent that can report it without a turn. Returns True if read."""
@@ -589,9 +632,10 @@ class NeedsTrust(ProtocolError):
     """The folder carries agent config not approved yet (shown as a warning, not an error).
     .folder is the folder the agent would run in: /trust must act on that one."""
 
-    def __init__(self, text, folder=None):
+    def __init__(self, text, folder=None, state=None):
         super().__init__(text)
         self.folder = folder
+        self.state = state
 
 
 OK_STATES = ("clean", "xframe", "agent", "once")

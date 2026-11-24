@@ -64,10 +64,11 @@ def trust(ws, folder=None):
     folder = trust_mod.real(folder or ws.run_folder())
     while True:
         report = ws.trust_report(folder)
-        fingerprint = ws.screen_fingerprint(report)     # the yes is bound to what is shown now
+        why = []
+        fingerprint = ws.screen_fingerprint(report, why)  # the yes is bound to what is shown now
         identity = trust_mod.identity(folder)
         for kind, line in trust_mod.report_lines(folder, report, state=ws.trust_state(folder),
-                                                 unbindable=fingerprint is None):
+                                                 unbindable=(why[0] if why else True) if fingerprint is None else False):
             out({"detail": "      ", "danger": "      ", "more": "      ", "agent": "  ",
                  "title": "  "}.get(kind, "    ") + line)
         answer = input("  trust it? type yes to record it, anything else keeps asking: ").strip().lower()

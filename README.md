@@ -25,12 +25,16 @@ installed. **Native** mode (ctrl+t, `/native`, `/open`) hands the terminal to th
 real CLI on the same session; exit it (`/exit` there) to come back.
 
 The status line shows agent · model and effort · session id · task · state,
-and on the right only the keys that matter now. The model is your choice when
-you set one; otherwise Codex's from its config (`config/read`, marked
-"(config)") and Claude's from the last stream that reported one (marked
-"(last seen)"). In a folder whose config you approved, a model that folder's
-config sets is shown with its file, e.g. "(this folder's .codex/config.toml)". While a turn runs, the status line, footer and history all
-belong to that turn's agent. On a narrow terminal whole items drop out; words
+and on the right only the keys that matter now. The model is the one the
+next turn really uses, with where it comes from: your choice when you set one
+(an effort alone keeps the model shown); for Codex, a resumed conversation's own
+model, else its config (`config/read`, "(config)"); for Claude, `ANTHROPIC_MODEL`
+("(environment)"), else your own Claude settings ("model", "effortLevel": "(your
+Claude settings)", read only), else "model unknown until the first turn". In a
+folder whose config you approved, a model that folder's config sets is shown with
+its file, e.g. "(this folder's .codex/config.toml)". A model only seen in earlier
+turns is history (turn footers), never shown as the next turn's. While a turn
+runs, the status line, footer and history all belong to that turn's agent. On a narrow terminal whole items drop out; words
 are never cut.
 
 Where the checks run, and what they mean: everything XFRAME starts on its own
@@ -122,9 +126,15 @@ reached; an old number shows its age ("7d 18% · 3h ago"). Numbers come only
 from what the CLIs report, never estimated:
 
 - Claude Code: the `rate_limit_event` lines of its stream (`utilization` is a
-  0–1 fraction per the CLI's own schema). Known only after a turn.
+  0–1 fraction per the CLI's own schema). Known only after a turn; until then
+  the welcome line says so ("usage known after the first turn").
 - Codex: `account/rateLimits/read` of `codex app-server` (its documented
   protocol), read at start and after each Codex turn, without spending a turn.
+
+A reading from before its window reset says nothing about now: it is shown as
+"7d reset, no reading since" (in `/usage` with the old number marked as before
+the reset), never as the current percent, never as a limit, and a reset time in
+the past is never shown as one to come.
 
 No credential files, private web endpoints or interactive screens are read.
 When a turn fails because a limit is reached, the error line names the window
@@ -165,27 +175,36 @@ What a folder carries is found by the name of its container, not from a list of
 known files: any `.claude/`, `.codex/` or `.agents/` folder (unknown files in
 them count), `.mcp.json`, instruction files (`CLAUDE.md`, `CLAUDE.local.md`,
 `AGENTS.md`, `AGENTS.override.md`) and the files they import with `@path`.
-Which folders count was measured against the real agents
-(`tools/reality_check.py`, claude 2.1.331 and codex 0.167.0):
+They are looked for in the folder and in EVERY folder above it up to `/`, and,
+reached through git, in the main checkout of a worktree (`.git` file, gitdir,
+commondir) and the superproject of a submodule, with the folders above those,
+for both agents. Listing more than an agent loads only costs a question;
+listing less is a hole. What the real agents load was measured
+(`tools/reality_check.py`; `--levels` spends no tokens: Claude logged out still
+reports what it loaded, Codex answers `hooks/list`, `skills/list`,
+`config/read`; claude 2.1.331, codex 0.167.0):
 
-| carried config | Claude loads it | Codex loads it |
+| carried config, where it sits | Claude loads it | Codex loads it |
 | --- | --- | --- |
-| `.claude/settings.json`, `settings.local.json` | from the start folder; the root's local settings also from a subfolder | no |
-| `.claude/skills`, `commands`, `agents` | from the start folder up to the git root | no |
-| `.mcp.json` | from every folder up to `/` | no |
-| `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `@imports` | from every folder up to `/` | no |
+| `.claude/settings.json` hooks | the start folder only | no |
+| `.claude/commands`, `agents`, `skills` | the start folder and its parents up to the git root; in no repository: every parent (seen 3 levels up); in a worktree: also the main checkout; in a submodule: not the superproject | no |
+| `.mcp.json` | every folder up to `/`, also above a submodule | no |
+| `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `@imports` | every folder up to `/` | no |
 | `AGENTS.md` / `AGENTS.override.md` | no | from the git root down to the start folder |
-| `.codex/config.toml` (MCP servers), `.codex/hooks.json`, `.codex/skills`, `.agents/skills` | no | from the git root down to the start folder |
+| `.codex/config.toml` (MCP), `.codex/hooks.json`, `.codex/skills`, `.agents/skills` | no | from the git root down to the start folder; not from parents of a folder in no repository, not from a worktree's main checkout, not from a superproject |
 
-XFRAME lists all of these (and every Claude container from the folder up to its
-git root). The home folder itself and the agents' own config folders are your
-own setup, not carried by a project.
+The home folder itself and the agents' own config folders are your own setup,
+not carried by a project.
 
 - No carried config: no question (an empty folder never asks). One exception:
   Codex writes its own trust record when a new conversation starts in a git
   repository and your `sandbox_mode` allows writes (measured: app-server
   `thread/start` and `codex exec`; not on resume, not in a plain folder), so that
-  still needs your yes first, and `/trust` says so.
+  still needs your yes first, and `/trust` says so. What it writes
+  (`tools/reality_check.py --codex-trust`) is the repository's root from any
+  subfolder, the MAIN checkout from a worktree, and the start folder itself in a
+  submodule: the sentence names that folder and says when it makes the whole
+  repository trusted for your own Codex.
 - Carried config: a turn needs approval, either your yes in `/trust`, or the
   agent's own record (Claude's `hasTrustDialogAccepted`, Codex's
   `trust_level = "trusted"`, read only, never written by XFRAME) for exactly
@@ -198,7 +217,11 @@ permissions (settings, hooks, MCP config, plugin config, skills, commands,
 agents, anything unknown in a container), complete, through symlinks; the
 screen shows where a symlink points. A change there asks again and shows what
 it is now. Config too large to check (over 20,000 files, 256 MB or 5 s to hash)
-cannot be bound: the screen says so and a yes counts for one turn. Instruction
+cannot be bound: the screen says why (for example "more than 20,000 files and
+folders") and what you can do (move what is not agent config out, or accept it
+in the agent's own terminal if that records every folder listed), and a yes
+counts for one turn. After that full screen once, the question before each
+message is one short line. Instruction
 text is listed but not bound: once a project is trusted any file in it can carry
 text to the agent, so asking again when you edit a CLAUDE.md protects nothing.
 The yes stores what the screen showed (taken when the screen was built), and it
@@ -221,9 +244,12 @@ is still bound by the yes. Commands are never folded.
 
 A refused message stays in the input and the question opens right away (no is
 the default); after yes, Enter sends the message. ctrl+c clears the whole input.
-The screen lists, per agent, what runs commands first (hooks, helpers, MCP
-commands, environment overrides, each command in full), then permission rules,
-then the rest; nothing that runs or changes permissions is folded away. ctrl+t
+The screen lists, per agent, every key each settings or config file sets, with
+its value: what runs commands first (hooks, helpers, MCP commands, environment
+overrides, each command in full), then permission and sandbox settings, then the
+rest. A key XFRAME does not know is shown as able to run commands. Only lists of
+file names inside skill, command and agent folders are counted instead of listed
+(their content is still bound). ctrl+t
 (the agent's own terminal) is allowed without your yes only where the agent will
 really ask itself by its own rules; where it would not (Claude lets a trusted
 parent such as `/tmp` or your home cover every folder below it) it needs the
@@ -231,14 +257,22 @@ same yes. Line mode asks the same question. Nothing is trusted automatically.
 
 Esc stops a turn: the agent's whole process group gets SIGTERM, then SIGKILL
 after 1.5 s; the session lock is released; the next message continues the
-same session. Esc right after Enter, while the conversation is still being
-created, stops the turn before the agent starts: nothing is sent and the
-message goes back into the input. Claude and Codex both keep none of a reply
+same session. Esc right after Enter says truthfully what happened: before the
+message was handed over (Codex: between each app-server step, before
+`turn/start`; Claude: before its stdin is written), or when the agent never
+wrote it into its own session record, it says "Stopped before … had your
+message: nothing was sent" and puts the message back in the input; once the
+agent has it, it says "It reached … before the stop: … has your message" and
+does not put it back. Esc while a new conversation is being created stops it
+before any message is sent. Claude and Codex both keep none of a reply
 that was streaming when it was stopped (measured: their session records keep
 the question, not the partial answer), so the footer says the partial reply
 above was not kept. If XFRAME gets SIGTERM or SIGHUP, or you leave during a
 turn, the turn's process group gets SIGTERM and, before XFRAME exits, SIGKILL
-for whatever is left after 1.5 s; the terminal is restored. If XFRAME is killed with SIGKILL, the agent gets SIGKILL too
+for whatever is left after 1.5 s; the terminal is restored. When the terminal
+itself goes away (closed window, killed tmux session: SIGHUP, then every read
+fails), XFRAME has 4 s to leave by itself; then it sends SIGKILL to the agent's
+process group and ends. If XFRAME is killed with SIGKILL, the agent gets SIGKILL too
 (Linux parent-death signal), but processes the agent started itself may keep
 running, and the terminal is left as it was (run `reset`).
 
@@ -246,8 +280,9 @@ XFRAME adds no permission or sandbox setting of its own: no approval policy
 or sandbox is sent to Codex (your Codex config applies), and Claude gets no
 permission flag. Interactive turns cannot ask you for permission: a Claude tool
 that needs it is marked denied; when Codex asks for an approval, XFRAME declines
-it, the turn goes on without it, and one line says what was asked and that
-ctrl+t opens Codex's terminal where you can approve it. `codex exec` refuses
+it, the turn goes on without it, and one line says what was asked, that nothing
+is left waiting, and that in Codex's own terminal (ctrl+t) you can ask again and
+Codex asks you itself. `codex exec` refuses
 folders that are neither trusted nor a git repository; XFRAME says so and does
 not pass `--skip-git-repo-check` for you.
 
@@ -311,20 +346,34 @@ the session without the id on its command line (such as `claude --continue`).
 Redaction: before anything is stored (the turn event log, input history,
 session titles), XFRAME replaces private key blocks, keys with known prefixes
 (`sk-ant-`, `sk-`/`sk-proj-`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
-`github_pat_`, `glpat-`, `xox?-`, `AKIA…`, `AIza…`), `Authorization: Bearer …`,
-and `password`/`passwd`/`secret`/`token`/`api_key`/`auth_token`/`access_key`
-assignments of six or more characters with markers like `[redacted: api
-key]`. The live screen shows what the agent printed; replay and the exit
-transcript show the redacted text. Not redacted: secrets without one of these
-shapes (a bare random string, a password in a sentence), credentials inside
-URLs, cookies, and task objectives and notes. The agents' own session files
+`github_pat_`, `glpat-`, `xox?-`, `AKIA…`/`ASIA…`, `AIza…`, Stripe, npm, Hugging
+Face, PyPI, SendGrid keys, Slack webhooks, JSON web tokens), a password inside a
+URL (`scheme://user:password@host`), `Authorization: Bearer …` and
+`Authorization: Basic …`, `Cookie:` and `Set-Cookie:` header values, curl's
+`-u`/`--user user:password`, and `password`/`passwd`/`secret`/`token`/`api_key`/
+`auth_token`/`access_key` assignments of six or more characters, with markers
+like `[redacted: api key]`. The live screen shows what the agent printed; replay
+and the exit transcript show the redacted text. Not redacted: secrets without
+one of these shapes (a bare random string, a password in a sentence), cookies
+passed another way (`curl -b`), credentials in a URL query string, and task
+objectives and notes. The agents' own session files
 are theirs and are not touched.
 
 ## Terminals
 
-XFRAME uses the terminal's own background and palette: one accent (green),
-red for errors, yellow for warnings, greys for secondary text; the grey levels
-swap on a light background (asked from the terminal at start).
+XFRAME uses the terminal's own background and colours: one accent (green), red
+for errors, yellow for warnings, two quieter levels for secondary text. It asks
+the terminal for its foreground, background, red, green and yellow at start. The
+quiet levels never use a palette slot a theme may redefine (Solarized makes
+bright black its background): they are mixed from your foreground toward your
+background only as far as 4.5:1 and 3:1 contrast allow; green, red and yellow
+are your theme's own, moved toward the foreground only if one falls under 3:1.
+If the terminal answers nothing, secondary text uses the normal text colour.
+`tools/contrast_check.py` measures every character on the main screens against
+the background on Solarized Dark and Light, Dracula, Gruvbox dark, Tilix's
+default, xterm's default, a light GNOME profile and Ubuntu's (in the suite).
+The terminal's answers are never typed into the input, however late they come
+or however they are split (a slow link): replies are recognised and dropped.
 
 The opening animation (the wordmark wipes in, then the subtitle and the
 overview settle) plays once per launch, about a second; any key skips it and
@@ -344,7 +393,10 @@ mark), `TERM=dumb` or no Textual (a plain line mode with `/agent NAME`,
 
 Pastes stay pastes: a bracketed paste that contains escape sequences (a
 coloured log line) arrives whole, in order, with the sequences removed, and is
-never sent by itself, also when it arrives during the opening animation.
+never sent by itself, also when it arrives during the opening animation. A large
+paste (over 2,000 characters or 30 lines) is one piece in the input ("[pasted
+text #1: 30,000 lines, 1.5 MB]"; Backspace removes all of it) and in the
+transcript (its first lines and its size); it is sent in full.
 
 After a normal exit, every conversation that got a turn in this run (new or resumed) is printed once to the
 terminal in a compact plain form (from the redacted log; at most 400 lines,

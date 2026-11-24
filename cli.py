@@ -138,6 +138,51 @@ def _quiet_closed_loop_notes():
     logging.getLogger("asyncio").addFilter(Drop())
 
 
+def watch_terminal(app, fd, grace=4.0, every=0.25):
+    """Leave in bounded time once the terminal is gone. Measured (tmux kill-session): XFRAME
+    gets SIGHUP and then SIGCONT, and from then on every read and tcgetattr on the terminal
+    fails with EIO. Textual's input threads then spin, and its shutdown can block writing to
+    the dead terminal (seen: 150% CPU forever with an agent that ignores SIGTERM). This
+    thread notices (tcgetattr fails, or the app got SIGHUP), gives XFRAME `grace` seconds to
+    leave by itself, then sends SIGKILL to every agent process group it knows of, as the
+    last step, and ends the process."""
+    import signal
+    import termios
+    import threading
+    import time
+
+    def gone():
+        if getattr(app, "hung_up", False):
+            return True
+        try:
+            termios.tcgetattr(fd)
+            return False
+        except (termios.error, OSError):
+            return True
+
+    def run():
+        while not gone():
+            time.sleep(every)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+        groups = set(getattr(app, "groups_to_stop", ()))
+        turn = getattr(getattr(app, "ws", None), "turn", None)
+        process = getattr(turn, "process", None)
+        if process is not None and process.returncode is None:
+            groups.add(process.pid)
+        for group in groups:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        os._exit(128 + signal.SIGHUP)
+
+    thread = threading.Thread(target=run, name="xframe-terminal-watch", daemon=True)
+    thread.start()
+    return thread
+
+
 def interactive(db):
     """The full-screen workspace, or plain line mode where it cannot run. Returns an exit code."""
     plain = os.environ.get("TERM", "dumb") == "dumb" or os.environ.get("XFRAME_PLAIN")
@@ -161,6 +206,8 @@ def interactive(db):
         return 0
     app = XframeApp(db, typeahead=typeahead)
     _quiet_closed_loop_notes()
+    if sys.stdin.isatty():
+        watch_terminal(app, sys.stdin.fileno())
     app.run()
     stop_groups(app.groups_to_stop)
     code = app.return_code or 0

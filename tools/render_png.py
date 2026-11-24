@@ -19,20 +19,17 @@ import sys
 
 from playwright.sync_api import sync_playwright
 
-TANGO = ["#2E3436", "#CC0000", "#4E9A06", "#C4A000", "#3465A4", "#75507B", "#06989A", "#D3D7CF",
-         "#555753", "#EF2929", "#8AE234", "#FCE94F", "#729FCF", "#AD7FA8", "#34E2E2", "#EEEEEC"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from palettes import PALETTES  # noqa: E402
+
 NAMES = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
-THEMES = {
-    # Ubuntu's terminal profile: aubergine background, Tango palette.
-    "aubergine": {"background": "#300A24", "foreground": "#FFFFFF"},
-    "black": {"background": "#000000", "foreground": "#D3D7CF"},
-    "light": {"background": "#FFFFFF", "foreground": "#171421"},
-}
 
 
 def theme(name):
-    colors = dict(THEMES[name])
-    for index, color in enumerate(TANGO):
+    """xterm.js colours for a palette in tools/palettes.py."""
+    palette = PALETTES[name]
+    colors = {"background": palette["bg"], "foreground": palette["fg"]}
+    for index, color in enumerate(palette["ansi"]):
         key = NAMES[index % 8]
         colors[("bright" + key.capitalize()) if index >= 8 else key] = color
     colors["cursor"] = colors["foreground"]

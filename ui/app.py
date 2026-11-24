@@ -243,7 +243,7 @@ class StatusLine(Static):
         rows = status.usage            # empty when the agent is broken or the key pays per token
         used = usage_text(rows, g) if rows else None
         resets = None
-        if rows and rows[-1]["resets_at"]:
+        if rows and rows[-1]["resets_at"] and not rows[-1].get("reset"):     # never a past time as future
             resets = Text(f"resets {usage_mod.when_text(rows[-1]['resets_at'])}", style=DIMMER)
         items = [  # in display order; (priority: lower is kept longer, text)
             (2, Text(agents.name(agent))),
@@ -306,8 +306,8 @@ class XframeApp(Actions, App):
     #transcript {
         height: 1fr; width: 1fr; padding: 0 1 1 0;
         scrollbar-size-vertical: 1; scrollbar-gutter: stable;
-        scrollbar-color: ansi_bright_black; scrollbar-color-hover: ansi_default;
-        scrollbar-color-active: ansi_green; scrollbar-background: ansi_default;
+        scrollbar-color: $xf-muted; scrollbar-color-hover: ansi_default;
+        scrollbar-color-active: $xf-accent; scrollbar-background: ansi_default;
         scrollbar-background-hover: ansi_default; scrollbar-background-active: ansi_default;
         background: ansi_default;
     }
@@ -339,6 +339,8 @@ class XframeApp(Actions, App):
         self.frame = 0
         self.exit_armed = 0.0
         self._phase_shown = False
+        self.hung_up = False
+        self.unbindable_shown = set()
         self.tool_rows = {}
         self.last_item = None
         self.turns_finished = 0
@@ -480,7 +482,10 @@ class XframeApp(Actions, App):
         self.ws.interrupt()
 
     def terminate(self, number):
-        """SIGTERM/SIGHUP: stop the agent's process group now, then leave cleanly."""
+        """SIGTERM/SIGHUP: stop the agent's process group now, then leave cleanly. After a
+        SIGHUP the terminal is gone: cli.watch_terminal ends the process if leaving hangs."""
+        if number == signal.SIGHUP:
+            self.hung_up = True
         asyncio.ensure_future(self.leave_now(128 + number))
 
     async def leave_now(self, code=0):
@@ -592,24 +597,37 @@ class XframeApp(Actions, App):
 
     def shown_model(self, agent=None, status=None):
         """What the next turn will really use: your choice when you made one (it is passed to
-        the agent), else what this conversation's stream last reported, else the agent's own
-        default (its config, or the last one seen)."""
+        the agent), else, for an agent whose conversation keeps its model (Codex), what this
+        conversation last reported, else the agent's own default with where it comes from
+        (environment, its settings, its config, an approved folder's file), else what the
+        agent says when it is unknown. A model only seen in earlier turns is never shown as
+        the next one's (it is history: the turn footers keep it)."""
         agent = agent or self.ws.agent
+        adapter = agents.get(agent)
         caps = self.ws.agent_info(agent)
         chosen = self.ws.model(agent) if caps.model else None          # only what is really passed
         chosen_effort = self.ws.effort(agent) if caps.effort else None
-        if self.ws.session and self.ws.session not in self.reported_model:
-            self.reported_model[self.ws.session] = history.last_model(self.ws.db, self.ws.session)
-        reported = self.reported_model.get(self.ws.session)
-        if chosen or chosen_effort:
-            if reported and chosen and chosen in reported and (not chosen_effort or chosen_effort in reported):
+        reported = None
+        if self.busy_since is not None and self.ws.session:
+            reported = self.reported_model.get(self.ws.session)     # the running turn's own report
+        elif adapter.conversation_keeps_model and self.ws.session:
+            if self.ws.session not in self.reported_model:
+                self.reported_model[self.ws.session] = history.last_model(self.ws.db, self.ws.session)
+            reported = self.reported_model.get(self.ws.session)
+        status = status or self.ws.status(agent)
+        if chosen:
+            if reported and chosen in reported and (not chosen_effort or chosen_effort in reported):
                 return reported                   # the stream's fuller name for the same choice
             return " ".join(x for x in (chosen, chosen_effort) if x)
+        base = (reported.split(" · ")[0] if reported else "") or status.model
+        if chosen_effort:                         # an effort alone keeps the model in view
+            return " ".join(x for x in (base, chosen_effort) if x)
         if reported:
             return reported
-        status = status or self.ws.status(agent)
         if not status.model:
-            return f"effort {status.effort}" if status.effort else ""
+            if status.effort:
+                return f"effort {status.effort}" + (f" ({status.model_source})" if status.model_source else "")
+            return ""            # unknown: the welcome line says so; the status line stays short
         text = status.model + (f" {status.effort}" if status.effort else "")
         return text + (f" ({status.model_source})" if status.model_source not in ("", "your choice") else "")
 
@@ -859,13 +877,18 @@ class XframeApp(Actions, App):
             folder = textsafe.path_from_key(row["workspace"])
             where = "" if folder == self.ws.path else left_cut(tilde(folder), 40, self.glyphs.ellipsis)
             task = f"task #{row['task_id']}" if row["task_id"] else ""
+            known = agents.known(row["agent"])
+            if not known:
+                # From another XFRAME with an agent this one does not have: listed, not offered.
+                task = f"{one_line(row['agent'], 30)} is not an agent of this XFRAME"
             choices.append(Choice(row["native_id"], [
                 (agents.name(row["agent"]), DIM),
                 (one_line(row["title"], 200), PLAIN),
                 (row["native_id"][:8], DIMMER),
                 (relative_time(row["updated"]), DIMMER),
                 (task, DIMMER),
-                (where, DIMMER)], search=row["native_id"] + " " + row["workspace"], name_column=1))
+                (where, DIMMER)], search=row["native_id"] + " " + row["workspace"], name_column=1,
+                enabled=known))
         return Picker("sessions", "saved conversations", choices,
                       empty="no saved conversations yet · send a message to start one")
 
@@ -935,8 +958,13 @@ class XframeApp(Actions, App):
         if hidden:
             await self.note(f"{hidden} earlier turn{'s' if hidden != 1 else ''} not shown")
         if not turns:
-            await self.note("No history recorded by XFRAME for this conversation "
-                            "(turns typed in the agent's own terminal are not captured).")
+            row = sessions.get_session(self.ws.db, native_id)
+            since = float(sessions.setting(self.ws.db, "history-since") or 0)
+            if row is not None and row["updated"] < since:
+                await self.note("This conversation is from an older XFRAME that kept no history, so "
+                                "there is nothing to show here. It continues normally.")
+            else:
+                await self.note("No turns recorded by XFRAME for this conversation yet.")
             return
         widgets = []
         billed = {}
@@ -1051,7 +1079,7 @@ class XframeApp(Actions, App):
         await self.ws.refresh_views()       # approved: what its config changes may now be shown
         self.refresh_facts()
 
-    async def show_trust(self, folder=None):
+    async def show_trust(self, folder=None, compact=False):
         """What a turn would load in the folder the agent will run in, then an explicit
         choice. The yes is bound to what this screen shows (its fingerprint is taken now).
         The folder is read in a thread; the window says so if that takes a moment."""
@@ -1065,7 +1093,14 @@ class XframeApp(Actions, App):
                   "more": DIMMER, "effect": WARN, "none": DIMMER, "note": DIMMER}
         indent = {"title": 0, "path": 2, "agent": 0, "item": 2, "detail": 6, "danger": 6, "more": 6,
                   "effect": 2, "none": 2, "note": 0}
-        lines = trust.report_lines(folder, report, state=state, unbindable=fingerprint is None)
+        unbindable = (self.ws.too_large or True) if fingerprint is None else False
+        if unbindable and compact:
+            # Asked before every message: after the full screen once, only the question.
+            lines = [("title", "trust this folder for one more turn?"), ("path", one_line(folder)),
+                     ("note", f"Still too large to check for changes ({self.ws.too_large or 'too large'}); "
+                              f"/trust shows everything it would load.")]
+        else:
+            lines = trust.report_lines(folder, report, state=state, unbindable=unbindable)
         text = Text("\n".join(" " * indent[kind] + line for kind, line in lines))
         # Long lines (full commands) wrap under their own indent, never back to the left edge.
         body = Group(*(Padding(Text(line, style=styles[kind]), (0, 0, 0, indent[kind])) for kind, line in lines))
@@ -1093,6 +1128,14 @@ class XframeApp(Actions, App):
                 value = Text()
                 tone = {"limit": ERROR, "warn": WARN, "ok": PLAIN}[usage_mod.level(row)]
                 value.append(f"{row['window']:<4}", style=DIM)
+                if row.get("reset"):
+                    # Read before the window reset: history, not the current use.
+                    value.append(f"reset {usage_mod.when_text(row['resets_at'])}, no reading since "
+                                 f"(it was {row['percent']:.0f}% before)", style=DIMMER)
+                    value.append(f"  seen {relative_time(row['observed'])}", style=DIMMER)
+                    value.append(f"  via {row['source']}", style=DIMMER)
+                    rows.append((caps.name if index == 0 else "", value))
+                    continue
                 value.append(f"{row['percent']:>5.0f}%", style=tone)
                 if row["status"] in usage_mod.LIMITED:
                     value.append("  limit reached", style=ERROR)
@@ -1285,6 +1328,8 @@ class XframeApp(Actions, App):
                     await self.turn_footer(event, done, partial=reply is not None and done is None)
                     clean_end = (event.code == 0 and not event.interrupted
                                  and done is not None and done.ok)
+                    if event.delivered is False:
+                        self.give_back(prompt)          # the agent never had it: it is yours again
                 self.refresh_status()
         except ProtocolError as exc:
             # Nothing ran: say why, and give the message back so it is not lost.
@@ -1297,7 +1342,11 @@ class XframeApp(Actions, App):
             self.give_back(prompt)
             # Following the suggestion must not cost the draft: the question opens right here.
             if isinstance(exc, NeedsTrust):
-                await self.show_trust(exc.folder)
+                # Config too large to bind asks before every message: the full screen once, then short.
+                again = exc.state == "unbindable" and exc.folder in self.unbindable_shown
+                if exc.state == "unbindable":
+                    self.unbindable_shown.add(exc.folder)
+                await self.show_trust(exc.folder, compact=again)
             elif isinstance(exc, StaleSession):
                 self.ask_new_conversation()
         except Exception as exc:  # keep the app alive; show what broke
@@ -1326,7 +1375,7 @@ class XframeApp(Actions, App):
             if self.turn_over:
                 # It ran and failed: the login or the agent may have changed under it. Ask again.
                 self.check_agents([turn_agent], again=True)
-        self.welcome.facts["usage"] = {k: self.ws.usage(k) for k in agents.ids()}
+        self.refresh_facts()              # the welcome block too: a turn may have reported usage
         self.refresh_usage([self.ws.agent])
         await self.after_turn(clean_end)
 

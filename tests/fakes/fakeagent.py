@@ -159,9 +159,13 @@ def codex_record(native_id):
     return root / f"rollout-2026-11-23T00-00-00-{native_id}.jsonl"
 
 
-def codex_turn_record(record):
+def codex_turn_record(record, text=""):
+    """As codex 0.167.0 writes its rollout: the user's message, and a turn_context per turn."""
     record.parent.mkdir(parents=True, exist_ok=True)
-    with open(record, "a") as handle:                         # every Codex turn adds a turn_context
+    with open(record, "a") as handle:
+        handle.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user",
+                                 "content": [{"type": "input_text", "text": text}]}}, separators=(",", ":"),
+                                ensure_ascii=False) + "\n")
         handle.write('{"type":"turn_context","payload":{}}\n')
 
 
@@ -236,6 +240,7 @@ def stdin_prompt(argv, where):
     visible in ps and limited in size)."""
     if "--" in argv:
         fail(f"prompt on the command line: {argv!r}")
+    time.sleep(float(os.environ.get("FAKE_STDIN_DELAY", "0")))    # a slow start: not read yet
     return argv[:where] + ["--", sys.stdin.read()]
 
 
@@ -300,7 +305,7 @@ def claude(argv):
             sys.exit(1)
         record.parent.mkdir(parents=True, exist_ok=True)
         with open(record, "a") as handle:                     # Claude appends a "user" line per message
-            handle.write(json.dumps({"type": "user", "message": {"content": prompt}}) + "\n")
+            handle.write(json.dumps({"type": "user", "message": {"content": prompt}}, separators=(",", ":")) + "\n")
         claude_turn(native_id, mode_for(prompt))
         return
     # interactive form: [--model M] [--effort E] (--session-id|--resume) ID
@@ -602,7 +607,7 @@ def codex(argv):
         if not (threads / rest[0]).exists():
             fail(f"Error: thread/resume: no rollout found for thread id {rest[0]}", 1)
         record = codex_record(rest[0])
-        codex_turn_record(record)
+        codex_turn_record(record, rest[2])
         if mode_for(rest[2]) == "untrusted":
             fail("Not inside a trusted directory and --skip-git-repo-check was not specified.", 1)
         codex_turn(rest[0], mode_for(rest[2]))
@@ -694,6 +699,7 @@ def app_server(threads):
                                  **({"approval_policy": os.environ["FAKE_CODEX_APPROVAL"]}
                                     if os.environ.get("FAKE_CODEX_APPROVAL") else {})}, "origins": {}}
         elif method == "thread/resume":
+            time.sleep(float(os.environ.get("FAKE_RESUME_DELAY", "0")))
             thread = params.get("threadId", "")
             if os.environ.get("FAKE_CODEX_APPSERVER") == "off":
                 out({"id": number, "error": {"message": "thread/resume is not available"}})
@@ -713,7 +719,9 @@ def app_server(threads):
                           params.get("effort") or "",
                           "policy:" + json.dumps({k: params[k] for k in POLICY_KEYS if k in params}), "--", text])
             out({"id": number, "result": {"turn": {"id": turn, "status": "inProgress"}}})
-            codex_turn_record(codex_record(params.get("threadId", "")))
+            codex_turn_record(codex_record(params.get("threadId", "")), text)
+            if mode_for(text) == "stubborn":       # only the main thread may change signal handling
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
             worker = threading.Thread(target=appserver_turn, args=(out, stop, params.get("threadId"), turn,
                                                                     mode_for(text)), daemon=True)
             running[turn] = worker
@@ -761,14 +769,22 @@ HOSTILE = ("\x1b]52;c;UFdORUQ=\x07\x1b]2;PWNED-TITLE\x1b\\\x1b]8;;http://evil.ex
 
 
 def codex_records_trust(folder):
-    """What the real codex 0.167.0 does (measured with a throwaway CODEX_HOME): a new
-    thread in a git repository, when the user's sandbox_mode allows writes, makes it write
-    [projects."<folder>"] trust_level = "trusted" into its config.toml."""
+    """What the real codex 0.167.0 does (measured: tools/reality_check.py --codex-trust): a
+    new thread in a git repository, when the user's sandbox_mode allows writes, makes it
+    write [projects."<key>"] trust_level = "trusted" into its config.toml, where <key> is
+    the parent of git's common directory when that is a .git folder (the repository root,
+    from any subfolder; a worktree's MAIN checkout), else the start folder (a submodule).
+    Worked out with git itself here, not with XFRAME's code."""
     if os.environ.get("FAKE_CODEX_SANDBOX") not in ("workspace-write", "danger-full-access"):
         return
     path = Path(os.path.realpath(folder))
-    if not any((p / ".git").exists() for p in (path, *path.parents)):
-        return
+    try:
+        common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=path,
+                                capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return                                   # not a repository: nothing is written
+    common = Path(os.path.realpath(common))
+    path = common.parent if common.name == ".git" else path
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     config = home / "config.toml"
     text = config.read_text() if config.exists() else ""
@@ -896,8 +912,6 @@ def appserver_turn(out, stop, thread, turn, mode):
         return interrupted()
     if mode in ("hang", "stubborn"):
         import subprocess
-        if mode == "stubborn":
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         child = subprocess.Popen(["sleep", "600"])
         target = os.environ.get("FAKE_LOG")
         if target:

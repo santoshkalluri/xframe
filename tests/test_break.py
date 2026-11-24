@@ -318,7 +318,7 @@ class ProcessAttacks(unittest.TestCase):
 
             async def interactive_then_others():
                 task = asyncio.create_task(self._drain(first, "hold [fake:hang]"))
-                while not first.busy or first.turn.process is None:
+                while first.turn is None or first.turn.process is None:   # busy starts before the turn exists
                     await asyncio.sleep(0.05)
                 with self.assertRaisesRegex(sessions.ProtocolError, "open in another XFRAME window"):
                     await self._drain(second, "me too")
@@ -447,7 +447,8 @@ class StorageAttacks(unittest.TestCase):
             welcome, resumed = run_app(box, (120, 34), scenario)
             self.assertIn("an old conversation", welcome)
             self.assertIn("1 open", welcome)
-            self.assertIn("No history recorded", resumed)
+            # Step 9 (D6): the true reason, not "turns typed in the agent's terminal".
+            self.assertIn("from an older XFRAME that kept no history", resumed)
             tables = {r[0] for r in box.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"turns", "turn_events", "settings", "input_history"} <= tables)
             self.assertEqual(box.db.execute("SELECT count(*) FROM runs").fetchone()[0], 1)
