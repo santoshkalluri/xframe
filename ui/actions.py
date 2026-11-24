@@ -91,7 +91,8 @@ class Actions:
     async def extra_picked(self, kind, value, picker):
         if kind == "tasks":
             if value == "new":
-                self.start_ask("task", f"What is the job? One line; enter creates the task, esc cancels")
+                self.start_ask("task", "What is the job? One line (a leading / is plain text here); "
+                                       "enter creates the task, esc cancels")
             else:
                 await self.show_task(value)
         elif kind == "task-actions":
@@ -183,7 +184,8 @@ class Actions:
         if action == "note":
             self.start_ask("note", f"Note for task #{task_id}; enter saves, esc cancels", task_id)
         elif action == "finish":
-            self.start_ask("review", f"Review line for task #{task_id}; enter closes it, esc cancels", task_id)
+            self.start_ask("review", f"Review line for task #{task_id} (a leading / is plain text here); "
+                                     "enter closes it, esc cancels", task_id)
         elif action == "reopen":
             tasks.reopen(self.ws.db, task_id)
             await self.show_task(task_id)

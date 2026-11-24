@@ -183,6 +183,67 @@ class SlashAlwaysWorks(unittest.TestCase):
             self.assertIn("No saved chats yet. Send a message to start one.", said)
 
 
+import test_tmux  # noqa: E402
+
+
+class FastCommandsWithAListOpen(unittest.TestCase):
+    """A whole command arriving in one write ("/help" Enter in one send, as over SSH) while any
+    list is open runs that command, never a row of the old list. In the two one-line prompts
+    ("+ new task", the review line) a leading "/" is plain text, and their hint says so."""
+    R = test_tmux.RealTerminalTest
+    setUp, tmux, screen, wait_for, keys, started = R.setUp, R.tmux, R.screen, R.wait_for, R.keys, R.started
+
+    def fast(self, *keys):
+        self.keys(*keys)                 # one tmux call: the keys reach XFRAME together
+
+    def ran_help(self):
+        self.wait_for("ctrl+t", 10)
+        screen = self.wait_for("environment", 10)
+        self.assertNotIn("no match for", screen)
+        return screen
+
+    def test_every_kind_of_list(self):
+        import json as _json
+        with Sandbox(trusted=False) as box, self.started(box, size=(130, 45)):
+            self.wait_for(re.compile(r"new chat .*ready"))
+            self.fast("hello", "Enter")                               # a saved chat for /sessions
+            self.wait_for("tokens in")
+            for opener, marker in (("/sessions", "saved chats"), ("/model", "Default"), ("/effort", "Default"),
+                                   ("/tasks", "+ new task")):
+                self.fast(opener, "Enter")
+                self.wait_for(marker)
+                self.fast("/help", "Enter")
+                self.ran_help()
+                self.fast("/new", "Enter")
+                self.wait_for("New chat with")
+            # a task card, then "/tasks" fast: the task list, not "no match"
+            self.fast("/task write the README", "Enter")
+            self.wait_for("open in Claude Code")
+            self.fast("/tasks", "Enter")
+            screen = self.wait_for("+ new task")
+            self.assertNotIn("no match for", screen)
+            self.fast("Escape")
+            # the trust question with an empty draft: "/help" fast runs /help
+            (box.workspace / ".claude").mkdir()
+            (box.workspace / ".claude" / "settings.json").write_text(_json.dumps({"model": "x"}))
+            self.fast("/trust", "Enter")
+            self.wait_for("trust this folder for chats?")
+            self.fast("/help", "Enter")
+            self.ran_help()
+            # the two one-line prompts: a leading "/" is the text itself
+            self.fast("/tasks", "Enter")
+            self.wait_for("+ new task")
+            self.fast("Enter")                                        # "+ new task"
+            self.wait_for("a leading / is plain text here")
+            self.fast("/help", "Enter")
+            self.wait_for(re.compile(r"task #2\s+open"))
+            screen = self.wait_for("finish")
+            self.fast("Down", "Down", "Enter")                        # finish: the review-line prompt
+            self.wait_for("a leading / is plain text here")
+            self.fast("/done", "Enter")
+            self.wait_for("Review: /done")
+
+
 class AgentCommands(unittest.TestCase):
     """B: one command per registered agent, its state in the palette; /agents is gone."""
 

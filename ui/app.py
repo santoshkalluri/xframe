@@ -369,6 +369,7 @@ class XframeApp(Actions, App):
         self.frame = 0
         self.exit_armed = 0.0
         self._phase_shown = False
+        self.opened_with = ""
         self.hung_up = False
         self.unbindable_shown = set()
         self.tool_rows = {}
@@ -750,9 +751,19 @@ class XframeApp(Actions, App):
                 self.composer.set_value(choice.value)
             return True
         if key == "enter":
-            choice = chooser.current()
+            # Act on what the input says NOW, not on what the list last filtered by: keys that
+            # arrive in one read ("/help" + Enter over SSH) are all in the input before the
+            # list has caught up with them.
+            self.follow_input()
+            chooser = self.chooser
+            if not chooser.is_open:
+                return False
             picker = chooser.picker
             typed = self.composer.text.strip()
+            if picker.kind == "palette" and " " in typed:
+                self.close_chooser()          # a command with words after it: Enter submits it
+                return False
+            choice = chooser.current()
             if picker.kind == "palette" and self.looks_like_path(typed.partition(" ")[0]):
                 self.close_chooser()          # a path, not a command: Enter sends it as text
                 return False
@@ -780,31 +791,44 @@ class XframeApp(Actions, App):
             self.composer.set_value("")
         self.run_worker(self.picked(message.picker.kind, message.choice.value, message.picker))
 
-    def on_text_area_changed(self, event):
+    def is_command_text(self, text):
+        return (self.ask is None and text.startswith("/") and not text.startswith("//")
+                and "\n" not in text)
+
+    def follow_input(self):
+        """Make the open list match the input's text, whatever arrived since: called on every
+        change and again on Enter. With any list open, input that starts with "/" is the
+        command list with that text, at once (a question about a draft only when its draft
+        was empty: a kept draft that starts with "/" stays a draft)."""
         text = self.composer.text
         chooser = self.chooser
-        if chooser.is_open and chooser.picker.keeps_input and text != "/":
-            pass                                     # a question about the draft: the draft stays
-        elif chooser.is_open and chooser.picker.kind != "palette" and text == "/" and self.ask is None:
-            # "/" on an empty filter: this list closes and the commands open, so a command
-            # always works, whatever list is showing (found by the owner on /tasks).
+        picker = chooser.picker if chooser.is_open else None
+        slash = self.is_command_text(text)
+        if picker is not None and picker.kind != "palette" and slash and (
+                not picker.keeps_input or not self.opened_with.strip()):
             self.close_chooser()
-            self.open_chooser(self.palette())
-            self.chooser.filter("")
-        elif chooser.is_open and chooser.picker.kind != "palette":
-            chooser.filter(text)
-        elif (self.ask is None and text.startswith("/") and not text.startswith("//")
-              and "\n" not in text and " " not in text):
-            if not chooser.is_open:
+            picker = None
+        if picker is not None and picker.keeps_input:
+            return                                   # a question about the draft: the draft stays
+        if picker is not None and picker.kind != "palette":
+            if chooser.query != text:                # unchanged: keep the row the arrows chose
+                chooser.filter(text)
+        elif slash and " " not in text:
+            if picker is None:
                 self.open_chooser(self.palette())
-            chooser.filter(text[1:])
-        elif chooser.is_open:
+            if self.chooser.query != text[1:]:
+                self.chooser.filter(text[1:])
+        elif picker is not None:
             self.close_chooser()
+
+    def on_text_area_changed(self, event):
+        self.follow_input()
         if self.exit_armed:
             self.exit_armed = 0.0
         self.refresh_status()
 
     def open_chooser(self, picker):
+        self.opened_with = self.composer.text       # what the input held when this list opened
         if not picker.choices:
             # Nothing to pick: no list at all, one line saying what to do; the input stays free.
             self.run_worker(self.note(picker.empty))
