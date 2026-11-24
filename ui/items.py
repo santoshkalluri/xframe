@@ -612,7 +612,7 @@ class Welcome(Static):
         logo; with no set at all the one-line "[X] FRAME")."""
         from ui import opening
         width, height = self.app.size.width, self.app.size.height
-        cap = 9 if height >= 30 else 6 if height >= 20 else 4 if height >= 14 else 0
+        cap = 6 if height >= 20 else 4 if height >= 14 else 0    # logo rows: about a third of the screen
         room = height - 7                      # the transcript area (input, rules, footer, padding)
         sets = [e for e in (opening.sets() if opening.mode(self.glyphs) == "logo" else [])
                 if e[0] + 4 <= width and e[1] <= cap]

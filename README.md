@@ -413,7 +413,7 @@ The opening plays the "[X]FRAME" logo: pre-rendered rainbow frames
 (`ui/data/opening.bin`, made at build time by `tools/opening/` with PIL and numpy;
 the app itself only reads the file) at 24 frames a second, laid over your
 terminal's background. Its last frame stays as the banner. The size is chosen by
-width AND height: 84 x 9 cells, 60 x 6 or 40 x 4, the largest whose columns fit
+width AND height: 60 x 6 cells or 40 x 4, the larger whose columns fit
 and whose rows are at most about a third of the screen, with the whole welcome
 fitting above the input (the tip goes first, then the lists get shorter, before a
 smaller logo). Where no size fits, one line: "[X] FRAME" in the same rainbow. In
