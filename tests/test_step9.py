@@ -621,7 +621,7 @@ class UsageAfterAReset(unittest.TestCase):
                 await pilot.pause(0.5)
                 return flat(app), app.ws.status("claude")
             screen, status = run_app(box, scenario)
-            self.assertNotIn("97%", screen.split("usage as the CLIs")[0])           # not as the current use
+            self.assertNotIn("97%", screen.split("usage as each agent reports it")[0])           # not as the current use
             self.assertRegex(screen, r"Claude Code\s+week\s+\S+\s+reset, no reading since")
             self.assertNotIn(f"resets {usage.when_text(past)}", screen)
             self.assertIn(f"reset, no reading since (reset {usage.when_text(past)}; it was 97% before)", screen)

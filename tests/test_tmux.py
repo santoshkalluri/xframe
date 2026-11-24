@@ -289,7 +289,7 @@ class RealTerminalTest(unittest.TestCase):
             screen = self.wait_for("XFRAME-EXITED-0")
             self.assertIn("> remember PLUM-204 [fake:lines]", screen)
             self.assertIn("FIRST: LANTERN", screen)
-            self.assertIn("Back to these conversations: run xframe, then /sessions.", screen)
+            self.assertIn("Back to these chats: run xframe, then /sessions.", screen)
 
     def test_lang_c_and_sixteen_colour_terminal(self):
         with Sandbox() as box, self.started(box, "LANG=C", "LC_ALL=C", "TERM=xterm"):

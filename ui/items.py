@@ -35,7 +35,20 @@ WINDOW_WORDS = {"7d": "week", "5h": "5 hours"}
 
 
 def window_word(window):
-    return WINDOW_WORDS.get(window, window)
+    """ "week", "5 hours"; any other window an agent reports gets a plain label with its raw
+    name, never a guess at what it means (Claude's "seven_day_overage_included": XFRAME cannot
+    tell from the event what it counts)."""
+    if window in WINDOW_WORDS:
+        return WINDOW_WORDS[window]
+    return f"other limit ({str(window).replace(' ', '_')})"
+
+
+def footer_rows(rows):
+    """The windows the footer shows: the week and 5 hours, plus any other window that is at
+    its limit or nearly (95% or more, or reached): a limit is never left out."""
+    import usage as _usage
+    return [r for r in rows if r["window"] in WINDOW_WORDS or (not r.get("reset") and (
+        r["status"] in _usage.LIMITED or r["percent"] >= 95))]
 
 
 def bar_cells(percent, cells, limited=False):
@@ -99,7 +112,10 @@ def footer_pieces(status, g, level):
     import time as _time
     import usage as _usage
     out = Text(status.name, style=PLAIN)
-    rows = sorted([r for r in status.usage or []], key=lambda r: (r["window"] != "7d", r["window"]))
+    rows = sorted(footer_rows(status.usage or []), key=lambda r: (r["window"] != "7d", r["window"]))
+    if not rows and status.usage:
+        out.append("  other limits in /usage", style=DIMMER)      # only windows the footer leaves out
+        return out
     if not rows:
         words = "usage not shown" if (status.usage_note or "").startswith("not shown") else "no reading yet"
         out.append("  ")

@@ -170,7 +170,7 @@ class HostileBytesNeverReachTheTerminal(unittest.TestCase):
             finally:
                 term.close()
             # The exit printout came after the screen was gone: it must be clean too.
-            self.assertIn(b"Back to these conversations", term.data)
+            self.assertIn(b"Back to these chats", term.data)
             self.check(term.data, ["SRC-CWD", "SRC-FILE", "SRC-VERSION", "SRC-TITLE", "SRC-TASK", "SRC-NOTE",
                                    "SRC-MODEL", "SRC-EFFORT", "SRC-WINDOW", "SRC-PLAN", "SRC-STDERR",
                                    "SRC-TOOLNAME", "SRC-TOOLIN", "SRC-TOOLOUT", "SRC-REPLY", "SRC-REPLAY",

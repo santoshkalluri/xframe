@@ -87,7 +87,7 @@ class ShowTest(unittest.TestCase):
             self.assertRegex(screen, r"Codex\s+week\s+\S+\s+18% used")
             self.assertRegex(screen, r"5 hours\s+\S+\s+42% used")
             self.assertIn("plan pro", screen)
-            self.assertIn("via app-server", screen)
+            self.assertIn("from Codex itself", screen)
             self.assertIn("not known yet, Claude reports it after its first turn", screen)   # nothing seen yet
             self.assertEqual(box.turn_calls(), [])                 # no turn was spent to learn it
 

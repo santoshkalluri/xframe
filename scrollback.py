@@ -49,5 +49,5 @@ def render(db, native_ids, since, colour=True):
         hidden = len(out) - LIMIT
         out = [f"({hidden} earlier lines not printed; they are in XFRAME's history)"] + out[-LIMIT:]
     if out:
-        out.append("Back to these conversations: run xframe, then /sessions.")
+        out.append("Back to these chats: run xframe, then /sessions.")
     return "\n".join(out)

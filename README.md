@@ -24,15 +24,15 @@ The first message goes to the agent you used last, or the first one
 installed. **Native** mode (ctrl+t, `/native`, `/open`) hands the terminal to the
 real CLI on the same session; exit it (`/exit` there) to come back.
 
-The status line shows agent · model and effort · session id · task · state,
-and on the right only the keys that matter now. The model is the one the
-next turn really uses, with where it comes from: your choice when you set one
-(an effort alone keeps the model shown); for Codex, a resumed conversation's own
-model, else its config (`config/read`, "(config)"); for Claude, `ANTHROPIC_MODEL`
-("(environment)"), else your own Claude settings ("model", "effortLevel": "(your
-Claude settings)", read only), else "model unknown until the first turn". In a
-folder whose config you approved, a model that folder's config sets is shown with
-its file, e.g. "(this folder's .codex/config.toml)". A model only seen in earlier
+The footer has two lines. The first: agent · model · effort · the chat's title (or
+"new chat") · task · state, and on the right only the keys that matter now. The
+second: plan usage of every agent, each with its name (see Plan usage). The model
+is the one the next turn really uses, in plain words ("fable · high effort"): your
+choice when you set one; for Codex, a resumed chat's own model, else its config;
+for Claude, `ANTHROPIC_MODEL`, else your own Claude settings ("model",
+"effortLevel", read only); in a folder whose config you approved, the model that
+folder's config sets. Where it comes from is shown in `/help`, not on the main
+screens. When it is not known, nothing is shown. A model only seen in earlier
 turns is history (turn footers), never shown as the next turn's. While a turn
 runs, the status line, footer and history all belong to that turn's agent. On a narrow terminal whole items drop out; words
 are never cut.
@@ -100,46 +100,56 @@ task are refused with one line until the turn ends.
 
 ### Commands
 
-    /new                start a new conversation
-    /sessions           resume a saved conversation (also /resume); its history is shown again
+    /new                start a new chat: the chat area is cleared and headed "New chat with …";
+                        the previous chat is in /sessions
+    /sessions           open a saved chat (also /resume): a clean area headed "Chat: <title> ·
+                        agent · last used …", then its history. A list with nothing in it does
+                        not open; one line says what to do
     /claude, /codex     switch to that agent: one command per registered agent, built from the
                         adapter registry; the palette shows each with its state ("switch to Codex ·
                         ready"); an agent that is not installed, not logged in or cannot start is
                         not switched to, and the reason is said. An adapter whose id would clash
                         with a command (an agent called "help" or "new") gets "-agent" added
                         (/help-agent). /agents and /agent are gone; typed, they name these.
-    /model              model for interactive turns (also /models); Codex lists model/list
-    /effort             effort level; Codex offers what model/list says the chosen model supports
-    /task [objective]   create a tracked task for the current agent
-    /tasks              browse tasks; a task opens its timeline and actions
+    /model              which model the agent uses (also /models): "Default · fable", then the
+                        models the agent offers; "current" marks the one in use
+    /effort             how much effort the agent puts in; "Default" first
+    /tasks              job cards: a named job, the chat for it, notes, done or not. The list
+                        starts with "+ new task" (one line); a task opens its card: open in the
+                        agent (a new chat that sends the task text as the first message, or back
+                        to its chat), add a note, finish with a review line, assign. "/task some
+                        text" still creates one directly but is not listed
     /benchmark          start or reopen a benchmark trial
     /native             open the agent's own terminal (also /open)
-    /usage              plan usage per agent: the same bars, reset time, when it was seen, plan, source
-    /trust              show what this folder would load, then trust it for interactive turns or not
+    /usage              plan usage per agent: the same bars, reset time, when it was seen, plan,
+                        and whether it came from the agent's replies or from the agent itself
+    /trust              show what this folder would load, then trust it for chats or not
     /help               keys, commands, each agent's state and how its turns run
     /exit               leave
 
 Lists open directly above the input. The input is the filter; arrows or the
-mouse wheel move, Enter or a click picks, Esc closes.
+mouse wheel move, Enter or a click picks, Esc closes. With any list open, typing
+a command ("/" first) turns it into the command list with that text, and Enter
+runs what the input says, also when the keys arrive all at once (over SSH). In
+the two one-line prompts ("+ new task", a task's review line) a leading "/" is
+plain text, and their hint says so.
 
 ## Plan usage
 
-XFRAME shows each agent's weekly (and, when reported, 5-hour) plan usage as a
-bar in its own block on the welcome screen, one row per agent and window:
+The second footer line always shows every agent's weekly (and, when reported,
+5-hour) plan usage, each with its name:
 
-    usage      Claude Code  week     ███████░░░░░░░░░░░░░  34% used · resets Mon 20:00 · seen 3h ago
-               Codex        week     ████░░░░░░░░░░░░░░░░  19% used · resets Wed 05:35
+    Claude Code  week ▰▰▰▱▱▱▱▱▱▱ 34% used · resets Mon 20:00     Codex  week ▰▰▱▱▱▱▱▱▱▱ 19% used · resets Wed 05:35
 
-The status line says the current agent's ("Codex week ▰▰▱▱▱▱▱▱ 19% used ·
-resets Wed 05:35"; when space is short the reset time goes first, then the bar,
-and "week 19% used" stays). `/usage` shows the same bars with the plan, when it
-was seen and where from. Amber from 80%, red from 95% or when the CLI says the
+When space is short the reset times go first, then the bars, leaving "Claude
+Code week 34% · Codex week 19%". `/usage` shows the same bars with the plan,
+when it was seen and where it came from. Amber from 80%, red from 95% or when the CLI says the
 limit is reached. The bar is honest at the edges: 0% fills nothing, any use
 above 0 fills at least one cell, and it is full only at 100% or a reached limit.
-No reading yet: an empty bar and the reason ("not known yet, Claude reports it
-after its first turn"); a limit: a full bar, "limit reached" and the reset time.
-Without fancy glyphs or with `NO_COLOR` a bar is "[####----------------]", and
-the words carry the meaning. Numbers come only from what the CLIs report, never
+No reading yet: an empty bar and "no reading yet" (`/usage` says why: Claude
+reports it only after its first turn); a limit: a full bar, "limit reached" and
+the reset time. Without fancy glyphs or with `NO_COLOR` a bar is "[##--------]",
+and the words carry the meaning. Numbers come only from what the CLIs report, never
 estimated:
 
 - Claude Code: the `rate_limit_event` lines of its stream (`utilization` is a

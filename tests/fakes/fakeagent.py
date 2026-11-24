@@ -328,7 +328,14 @@ def claude_turn(native_id, mode):
                                                    '"utilization":0.01': '"utilization":'
                                                    + os.environ.get("FAKE_CLAUDE_UTIL", "0.01"),
                                                    "claude-haiku-5-5": os.environ.get("FAKE_REPORTED_MODEL",
-                                                                                      "claude-haiku-5-5")})
+                                                                                      "claude-haiku-5-5"),
+                                                   # As the owner's real Claude sends it: a second window.
+                                                   '"status":"allowed"}}},"uuid"':
+                                                   '"status":"allowed"},"seven_day_overage_included":{"utilization":'
+                                                   + os.environ.get("FAKE_CLAUDE_OVERAGE_UTIL", "0.05")
+                                                   + ',"resetsAt":1796097600,"status":"'
+                                                   + os.environ.get("FAKE_CLAUDE_OVERAGE_STATUS", "allowed")
+                                                   + '"}}},"uuid"'})
     init = recorded[0]
 
     def result(text, *, is_error=False, denials=(), cost=0.0042):

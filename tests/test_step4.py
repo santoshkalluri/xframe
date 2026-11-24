@@ -601,7 +601,7 @@ class Polish(unittest.TestCase):
             self.assertNotIn("\x1b", plain)
             self.assertIn("> my token=[redacted: secret] [fake:lines]", plain)
             self.assertIn("FIRST: LANTERN", plain)
-            self.assertTrue(plain.endswith("Back to these conversations: run xframe, then /sessions."))
+            self.assertTrue(plain.endswith("Back to these chats: run xframe, then /sessions."))
             self.assertIn("\x1b[1m", scrollback.render(box.db, [ws.session], since, colour=True))
             self.assertEqual(scrollback.render(box.db, [ws.session], time.time() + 5), "")   # earlier runs: not printed
             for n in range(60):

@@ -1210,6 +1210,9 @@ class XframeApp(Actions, App):
         """(plain text, laid-out body), as help_text."""
         g = self.glyphs
         rows = []
+        # One label column for every agent, wide enough for the longest label.
+        width = max([len(entry[0]) for key in agents.ids()
+                     for entry in usage_entries(self.ws.status(key), g)] + [7]) + 2
         for caps in self.ws.agents():
             key = caps.id
             observed = self.ws.usage(key)
@@ -1221,7 +1224,7 @@ class XframeApp(Actions, App):
             entries = usage_entries(status, g)
             for index, (word, percent, level, words) in enumerate(entries):
                 row = shown[index] if index < len(shown) else None
-                value = Text(f"{word:<8}", style=DIM)
+                value = Text(f"{word:<{width}}", style=DIM)
                 value.append_text(usage_bar(g, percent, level, 20))
                 tone = {"limit": ERROR, "warn": WARN}.get(level, PLAIN if percent is not None else DIMMER)
                 value.append(f"  {words}", style=tone)
@@ -1233,10 +1236,12 @@ class XframeApp(Actions, App):
                         value.append(f"  seen {relative_time(row['observed'])}", style=DIMMER)
                     if row["plan"]:
                         value.append(f"  plan {row['plan']}", style=DIMMER)
-                    value.append(f"  via {row['source']}", style=DIMMER)
+                    origin = {"stream": "from its replies", "app-server": f"from {caps.name} itself"}.get(
+                        row["source"], f"from {row['source']}")
+                    value.append(f"  {origin}", style=DIMMER)
                 rows.append((caps.name if index == 0 else "", value))
         heading = Text("usage", style=BOLD)
-        heading.append("  as the CLIs report it; never estimated", style=DIMMER)
+        heading.append("  as each agent reports it", style=DIMMER)
         sections = [(heading, rows)]
         return _flat(sections), columns(sections, label_width=13)
 

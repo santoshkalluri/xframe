@@ -41,6 +41,37 @@ def store(box, agent, *rows, age=0):
         box.db.commit()
 
 
+class OtherWindows(unittest.TestCase):
+    """The owner's real Claude also reports "seven_day_overage_included" (the fake replays it):
+    the footer keeps to week and 5 hours unless another window is at its limit; /usage lists
+    every window with a plain label in one wide column."""
+
+    def run_turn(self, **env):
+        with Sandbox(FAKE_CLAUDE_UTIL="0.12", **env) as box:
+            async def scenario(pilot, app):
+                await send(pilot, app, "hi")
+                bottom = footer(plain_screen(app))
+                app.composer.set_value("/usage")
+                await pilot.press("enter")
+                await pilot.pause(0.4)
+                return bottom, plain_screen(app)
+            return run_app(box, scenario, size=(200, 40))
+
+    def test_footer_and_usage(self):
+        bottom, report = self.run_turn()
+        self.assertRegex(bottom, r"Claude Code  week ▰▱{9} 12% used · resets")
+        self.assertNotIn("overage", bottom)
+        self.assertNotIn("seven day", report)                     # never the raw key turned into words
+        week = next(l for l in report.splitlines() if "12% used" in l)
+        other = next(l for l in report.splitlines() if "other limit (seven_day_overage_included)" in l)
+        self.assertEqual(week.index("█"), other.index("█"))       # one column, wide enough
+        self.assertIn("5% used", other)
+
+    def test_a_limit_is_never_left_out(self):
+        bottom, _ = self.run_turn(FAKE_CLAUDE_OVERAGE_UTIL="0.97")
+        self.assertRegex(bottom, r"other limit \(seven_day_overage_included\) ▰{9}▱ 97% used")
+
+
 class Bars(unittest.TestCase):
     """A7: honest at the edges."""
 
@@ -85,7 +116,7 @@ class FooterUsage(unittest.TestCase):
             agents_line = next(l for l in welcome.splitlines() if "Codex 0.167.0" in l)
             self.assertNotIn("%", agents_line)                           # numbers left the agents lines
             self.assertNotIn("7d", welcome)
-            self.assertRegex(report, r"week\s+█{7}░{13}\s+34% used .*plan max\s+via stream")
+            self.assertRegex(report, r"week\s+█{7}░{13}\s+34% used .*plan max\s+from its replies")
 
     def test_no_reading_reset_and_limit(self):
         now = time.time()

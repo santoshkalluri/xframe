@@ -610,7 +610,7 @@ class NarrowScreens(unittest.TestCase):
                     if name in ("help", "usage"):
                         # The first heading still on screen (a long /help scrolls at 50 columns).
                         heads = ("commands", "keys", "agents", "environment") if name == "help" \
-                            else ("usage  as the CLIs",)
+                            else ("usage  as each agent",)
                         start = next(i for i, l in enumerate(lines) if l.strip() in heads
                                      or any(l.strip().startswith(h) and h.startswith("usage") for h in heads))
                         for line in lines[start + 1:]:
