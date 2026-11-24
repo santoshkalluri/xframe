@@ -8,8 +8,6 @@ Colour rules:
 """
 
 import os
-import re
-import select
 
 from rich.style import Style
 from textual.theme import Theme
@@ -139,40 +137,3 @@ class Glyphs:
     def spin(self, frame):
         """One spinner frame; the app ticks every 80 ms, a frame lasts two ticks."""
         return self.spinner[(frame // 2) % len(self.spinner)]
-
-
-def detect_background(timeout=0.2):
-    """Return "light" or "dark": XFRAME_BACKGROUND, else COLORFGBG, else ask the terminal (OSC 11)."""
-    override = os.environ.get("XFRAME_BACKGROUND")
-    if override in ("light", "dark"):
-        return override
-    colorfgbg = os.environ.get("COLORFGBG", "")
-    if re.fullmatch(r"\d+;(?:\d+;)?\d+", colorfgbg):
-        return "light" if int(colorfgbg.split(";")[-1]) in (7, 15) else "dark"
-    try:
-        import termios
-        import tty
-        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
-    except (OSError, ImportError):
-        return "dark"
-    try:
-        saved = termios.tcgetattr(fd)
-        tty.setraw(fd)
-        try:
-            os.write(fd, b"\x1b]11;?\x07")
-            reply = b""
-            while select.select([fd], [], [], timeout)[0]:
-                reply += os.read(fd, 64)
-                if reply.endswith((b"\x07", b"\x1b\\")):
-                    break
-        finally:
-            termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
-    except (OSError, termios.error):
-        return "dark"
-    finally:
-        os.close(fd)
-    match = re.search(rb"rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)", reply)
-    if not match:
-        return "dark"
-    red, green, blue = (int(part, 16) / (16 ** len(part) - 1) for part in match.groups())
-    return "light" if 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.5 else "dark"

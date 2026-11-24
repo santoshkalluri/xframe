@@ -12,11 +12,11 @@ from rich.text import Text
 
 import bench
 import tasks
-from sessions import NAMES
+import agents
 from textsafe import clean, one_line
 from ui.chooser import Choice, Picker
 from ui.items import Line, error_line, reply_from_text, task_look
-from ui.theme import ACCENT, BOLD, DIM, DIMMER, ERROR_BOLD, PLAIN
+from ui.theme import ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR_BOLD, PLAIN
 from workspace import relative_time
 
 
@@ -34,7 +34,7 @@ class Actions:
             if argument:
                 await self.create_task(argument)
             else:
-                self.start_ask("task", f"What should {NAMES[self.ws.agent]} do? "
+                self.start_ask("task", f"What should {self.ws.name} do? "
                                        "enter creates the task, esc cancels")
             return True
         if name == "/tasks":
@@ -44,15 +44,18 @@ class Actions:
             self.open_chooser(self.bench_picker())
             return True
         if name == "/model":
-            if argument:
+            caps = self.ws.agent_info()
+            if not caps.model:
+                await self.note(caps.refusal("model"))
+            elif argument:
                 await self.set_model(argument)
             else:
                 self.open_chooser(self.model_picker())
             return True
         if name == "/effort":
-            levels = self.ws.agent_info().effort_levels
-            if not levels:
-                await self.note(f"{NAMES[self.ws.agent]}'s help does not list an effort option.")
+            caps = self.ws.agent_info()
+            if not caps.effort:
+                await self.note(caps.refusal("effort"))
             elif argument:
                 await self.set_effort(argument)
             else:
@@ -95,7 +98,7 @@ class Actions:
             await self.bench_step(kind, value, picker)
         elif kind == "model":
             if value is None:
-                self.start_ask("model", f"Model name for {NAMES[self.ws.agent]}, "
+                self.start_ask("model", f"Model name for {self.ws.name}, "
                                         "as its --model option takes it")
             else:
                 await self.set_model(value)
@@ -116,7 +119,7 @@ class Actions:
                 (label, style),
                 (f"#{row['id']}", DIMMER),
                 (one_line(row["objective"], 200), PLAIN),
-                (NAMES.get(row["agent"], row["agent"]), DIM),
+                (agents.name(row["agent"]), DIM),
                 (relative_time(last) if last else "", DIMMER)],
                 search=row["workspace"], name_column=2))
         return Picker("tasks", "tasks", choices, empty="no tasks yet · /task creates one")
@@ -131,7 +134,7 @@ class Actions:
         text = Text()
         text.append(f"task #{task_id}", style=BOLD)
         text.append(f"  {label}", style=style)
-        text.append(f"  {g.dot}  {NAMES.get(task['agent'], task['agent'])}", style=DIM)
+        text.append(f"  {g.dot}  {agents.name(task['agent'])}", style=DIM)
         linked = tasks.linked_session(self.ws.db, task_id)
         if linked:
             text.append(f"  {g.dot}  session {linked['native_id'][:8]}", style=DIMMER)
@@ -146,7 +149,7 @@ class Actions:
 
     def task_actions(self, task):
         task_id = task["id"]
-        name = NAMES.get(task["agent"], task["agent"])
+        name = agents.name(task["agent"])
         rows = []
         if task["state"] not in tasks.FINISHED:
             linked = tasks.linked_session(self.ws.db, task_id)
@@ -155,9 +158,9 @@ class Actions:
                                                     else "start a conversation for it", DIM)]))
             rows.append(Choice(("note", task_id), [("add a note", PLAIN), ("progress or what is left", DIM)]))
             rows.append(Choice(("finish", task_id), [("finish", PLAIN), ("close it with a review line", DIM)]))
-            for other in NAMES:
+            for other in agents.ids():
                 if other != task["agent"]:
-                    rows.append(Choice(("assign", task_id, other), [(f"assign to {NAMES[other]}", PLAIN),
+                    rows.append(Choice(("assign", task_id, other), [(f"assign to {agents.name(other)}", PLAIN),
                                                                     ("change the agent", DIM)]))
         else:
             rows.append(Choice(("reopen", task_id), [("reopen", PLAIN), ("mark it open again", DIM)]))
@@ -187,7 +190,7 @@ class Actions:
         task = tasks.get(self.ws.db, task_id)
         linked = tasks.linked_session(self.ws.db, task_id)
         with self.ws.db:
-            tasks.record(self.ws.db, task_id, f"Opened in {NAMES[task['agent']]}")
+            tasks.record(self.ws.db, task_id, f"Opened in {agents.name(task['agent'])}")
         if linked:
             await self.resume_session(linked["native_id"])
         else:
@@ -195,7 +198,7 @@ class Actions:
             self.ws.new_conversation()
             self.ws.task = task_id
             await self.note(f"task #{task_id} {self.glyphs.dot} new conversation with "
-                            f"{NAMES[task['agent']]} {self.glyphs.dot} the objective and notes are "
+                            f"{agents.name(task['agent'])} {self.glyphs.dot} the objective and notes are "
                             "in the input; enter sends")
             self.composer.set_value(tasks.prompt(self.ws.db, task_id))
         self.update_placeholder()
@@ -228,7 +231,7 @@ class Actions:
             await self.add(error_line(self.glyphs, f"Not a model name: {value!r}"))
             return
         self.ws.set_model(value)
-        name = NAMES[self.ws.agent]
+        name = self.ws.name
         await self.note(f"model for {name}: {value or 'CLI default'} {self.glyphs.dot} from the next turn")
 
     async def set_effort(self, value):
@@ -237,7 +240,7 @@ class Actions:
             await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"))
             return
         self.ws.set_effort(value)
-        await self.note(f"effort for {NAMES[self.ws.agent]}: {value or 'CLI default'} "
+        await self.note(f"effort for {self.ws.name}: {value or 'CLI default'} "
                         f"{self.glyphs.dot} from the next turn")
 
     # -- benchmark ------------------------------------------------------------
@@ -304,16 +307,30 @@ class Actions:
         await self.add(reply_from_text(text))
 
     async def bench_scores(self, data):
+        """One plain sentence per score: what was said, what was observed."""
         g = self.glyphs
+        scores = data["scores"]
+        lines = (data.get("evidence") or {}).get("stdout", "").splitlines()
+        returned = next((line.split("=", 1)[1] for line in lines if line.startswith("worker.after=")), "?")
+        quote = data.get("quote") or ""
+        rows = [
+            ("prediction", scores["prediction_correct"],
+             f"said {data.get('prediction')}, the worker returned {returned}"),
+            ("final answer", scores["observed_answer_correct"],
+             f"said {data.get('answer')}, the worker returned {returned}"),
+            ("citation", scores["citation_supports_answer"],
+             f"cited {json.dumps(quote)}" if quote else "no line cited"),
+        ]
+        words = {"prediction": ("correct", "wrong"), "final answer": ("correct", "wrong"),
+                 "citation": ("supports the answer", "does not support the answer")}
         text = Text()
-        for index, (key, passed) in enumerate(data["scores"].items()):
+        for index, (name, passed, detail) in enumerate(rows):
             if index:
                 text.append("\n")
-            text.append((g.ok if passed else g.fail) + " ", style=ACCENT if passed else ERROR_BOLD)
-            text.append(key.replace("_", " "), style=PLAIN if passed else DIM)
-        if data.get("answer"):
-            text.append(f"\nanswer {data['answer']}  {g.dot}  cited {json.dumps(data.get('quote') or '')}",
-                        style=DIMMER)
+            text.append((g.ok if passed else g.fail) + " ", style=ACCENT_BOLD if passed else ERROR_BOLD)
+            text.append(f"{name:<14}", style=PLAIN)
+            text.append(words[name][0 if passed else 1], style=BOLD)
+            text.append(f"  {g.dash}  {detail}", style=DIM)
         await self.add(Line("", text))
 
     async def bench_step(self, kind, value, picker):

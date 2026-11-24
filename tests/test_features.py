@@ -187,7 +187,9 @@ class BenchmarkTest(unittest.TestCase):
             self.assertEqual(json.loads(run["scores"]), {"prediction_correct": True,
                                                          "observed_answer_correct": True,
                                                          "citation_supports_answer": True})
-            self.assertIn("citation supports answer", scored)
+            self.assertIn("prediction    correct  —  said blue, the worker returned blue", scored)
+            self.assertIn("final answer  correct", scored)
+            self.assertIn('citation      supports the answer  —  cited "worker.after=blue"', scored)
             # the CLI reads the same row the same way
             out = subprocess.run([str(ROOT / "xframe"), "--json", "--db", str(box.db_path), "show", run["id"]],
                                  capture_output=True, text=True, timeout=30)
@@ -234,7 +236,7 @@ class ModelTest(unittest.TestCase):
             self.assertNotIn("--model", calls[0]["argv"])
             self.assertEqual(calls[1]["argv"][5:9], ["--model", "sonnet", "--effort", "high"])
             self.assertEqual(calls[2]["argv"][3:5], ["--model", "gpt-6.2-astra"])
-            self.assertIn("does not list an effort option", codex_effort)
+            self.assertIn("Effort choice is not supported by Codex: `codex exec resume --help` lists no effort option", codex_effort)
             self.assertIn("gpt-6.2-astra", codex_status)                      # set by the user
 
 

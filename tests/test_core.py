@@ -8,7 +8,8 @@ import unittest
 
 from helpers import ROOT, Sandbox, alive
 
-import embedded
+from agents import base as ev
+from agents import claude, codex
 import sessions
 from textsafe import clean
 from workspace import SessionStarted, Workspace
@@ -30,20 +31,20 @@ class ParserTest(unittest.TestCase):
     def test_real_claude_stream(self):
         lines = FIXTURES.joinpath("claude_turn.jsonl").read_text().splitlines()
         session = json.loads(lines[0])["session_id"]
-        parser = embedded.ClaudeParser(session, "/tmp/tmp.aapID4vNJk")
+        parser = claude.Parser(session, "/tmp/tmp.aapID4vNJk")
         events = [e for line in lines for e in parser.feed(json.loads(line))]
         tools = {}
-        for event in kinds(events, embedded.Tool):
+        for event in kinds(events, ev.Tool):
             tools.setdefault(event.id, []).append(event)
         self.assertEqual(len(tools), 2)
         final = [calls[-1].state for calls in tools.values()]
         self.assertEqual(sorted(final), ["error", "ok"])
-        summaries = {e.summary for e in kinds(events, embedded.Tool) if e.summary}
+        summaries = {e.summary for e in kinds(events, ev.Tool) if e.summary}
         self.assertEqual(summaries, {"note.txt", "missing.txt"})
-        streamed = "".join(e.text for e in kinds(events, embedded.TextDelta))
-        complete = kinds(events, embedded.Text)[-1].text
+        streamed = "".join(e.text for e in kinds(events, ev.TextDelta))
+        complete = kinds(events, ev.Text)[-1].text
         self.assertEqual(streamed, complete)   # nothing lost, the last line included
-        done = kinds(events, embedded.Done)[0]
+        done = kinds(events, ev.Done)[0]
         self.assertTrue(done.ok)
         self.assertAlmostEqual(done.cost, 0.00526133)
         self.assertEqual(done.tokens_out, 314)
@@ -51,26 +52,26 @@ class ParserTest(unittest.TestCase):
     def test_real_codex_stream(self):
         lines = FIXTURES.joinpath("codex_turn.jsonl").read_text().splitlines()
         thread = json.loads(lines[0])["thread_id"]
-        parser = embedded.CodexParser(thread, "/tmp")
+        parser = codex.Parser(thread, "/tmp")
         events = [e for line in lines for e in parser.feed(json.loads(line))]
-        finished = {e.id: e for e in kinds(events, embedded.Tool)}
+        finished = {e.id: e for e in kinds(events, ev.Tool)}
         self.assertEqual(finished["item_4"].summary, "frostkeep run -- cat note.txt")
         self.assertEqual(finished["item_4"].state, "ok")
         self.assertEqual(finished["item_5"].state, "error")
         self.assertIn("No such file", finished["item_5"].output)
-        self.assertEqual(len(kinds(events, embedded.Text)), 2)
-        self.assertTrue(kinds(events, embedded.Done)[0].ok)
+        self.assertEqual(len(kinds(events, ev.Text)), 2)
+        self.assertTrue(kinds(events, ev.Done)[0].ok)
 
     def test_streamed_deltas_are_cleaned_before_they_reach_the_ui(self):
-        parser = embedded.ClaudeParser("s", "/tmp")
+        parser = claude.Parser("s", "/tmp")
         events = parser.feed({"type": "stream_event", "event": {
             "type": "content_block_delta", "delta": {"type": "text_delta",
                                                      "text": "a\x1b[2Jb\x1b]0;t\x07c\x9b1m"}}})
         self.assertEqual(events[0].text, "abc")
 
     def test_wrong_session_id_is_refused(self):
-        parser = embedded.ClaudeParser("11111111-1111-1111-1111-111111111111", "/tmp")
-        with self.assertRaises(embedded.ProtocolMismatch):
+        parser = claude.Parser("11111111-1111-1111-1111-111111111111", "/tmp")
+        with self.assertRaises(ev.ProtocolMismatch):
             parser.feed({"type": "system", "session_id": "22222222-2222-2222-2222-222222222222"})
 
 
@@ -106,13 +107,13 @@ class TurnTest(unittest.TestCase):
             native = sessions.create_session(box.db, "claude", str(box.workspace), "x")
             ws.resume(native)          # not fresh, but the fake has never seen this id
             events = asyncio.run(collect(ws, "hi"))
-            self.assertFalse(kinds(events, embedded.Error), events)
+            self.assertFalse(kinds(events, ev.Error), events)
             flags = [c["argv"][5] for c in box.turn_calls()]
             self.assertEqual(flags, ["--resume", "--session-id"])
             # Now the opposite: told it is fresh, but the id already exists.
             ws.fresh = True
             events = asyncio.run(collect(ws, "hi again"))
-            self.assertFalse(kinds(events, embedded.Error), events)
+            self.assertFalse(kinds(events, ev.Error), events)
             flags = [c["argv"][5] for c in box.turn_calls()]
             self.assertEqual(flags[2:], ["--session-id", "--resume"])
 
@@ -127,12 +128,12 @@ class TurnTest(unittest.TestCase):
                 ws = Workspace(box.db, box.workspace)
                 ws.set_agent("claude")
                 events = asyncio.run(collect(ws, f"go [fake:{mode}]"))
-                errors = kinds(events, embedded.Error)
+                errors = kinds(events, ev.Error)
                 self.assertEqual(len(errors), 1, events)
                 self.assertIn(text, errors[0].text)
                 if mode == "limit":
                     self.assertIn("weekly limit", errors[0].detail)     # the CLI's own words stay
-                self.assertIsInstance(events[-1], embedded.Exit)
+                self.assertIsInstance(events[-1], ev.Exit)
                 self.assertFalse(ws.busy)
 
     def test_garbage_lines_are_skipped_not_fatal(self):
@@ -141,25 +142,25 @@ class TurnTest(unittest.TestCase):
                 ws = Workspace(box.db, box.workspace)
                 ws.set_agent(agent)
                 events = asyncio.run(collect(ws, "go [fake:garbage]"))
-                self.assertFalse(kinds(events, embedded.Error))
-                self.assertTrue(any("unreadable" in n.text for n in kinds(events, embedded.Notice)))
-                self.assertTrue(kinds(events, embedded.Done))
+                self.assertFalse(kinds(events, ev.Error))
+                self.assertTrue(any("unreadable" in n.text for n in kinds(events, ev.Notice)))
+                self.assertTrue(kinds(events, ev.Done))
 
     def test_permission_denial_marks_the_tool(self):
         with Sandbox() as box:
             ws = Workspace(box.db, box.workspace)
             ws.set_agent("claude")
             events = asyncio.run(collect(ws, "go [fake:denied]"))
-            states = [e.state for e in kinds(events, embedded.Tool) if e.id == "toolu_fake_denied"]
+            states = [e.state for e in kinds(events, ev.Tool) if e.id == "toolu_fake_denied"]
             self.assertEqual(states[-1], "denied")
-            self.assertTrue(any("permission" in n.text for n in kinds(events, embedded.Notice)))
+            self.assertTrue(any("permission" in n.text for n in kinds(events, ev.Notice)))
 
     def test_agent_text_is_cleaned(self):
         with Sandbox() as box:
             ws = Workspace(box.db, box.workspace)
             ws.set_agent("codex")
             events = asyncio.run(collect(ws, "go [fake:inject]"))
-            text = kinds(events, embedded.Text)[0].text
+            text = kinds(events, ev.Text)[0].text
             for bad in ("\x1b", "\x07", "\x08", "\x9b"):
                 self.assertNotIn(bad, text)
             self.assertIn("[red]not red[/]", text)   # markup stays literal text
@@ -199,7 +200,7 @@ class InterruptTest(unittest.TestCase):
             lock.acquire()
             lock.release()
             after = asyncio.run(collect(ws, "next"))
-            self.assertTrue(kinds(after, embedded.Done))
+            self.assertTrue(kinds(after, ev.Done))
             return seconds
 
     def test_interrupt_kills_group_and_frees_session(self):
@@ -250,7 +251,7 @@ class LockTest(unittest.TestCase):
                     asyncio.run(collect(ws, "blocked"))
             finally:
                 holder.release()
-            self.assertTrue(kinds(asyncio.run(collect(ws, "free")), embedded.Done))
+            self.assertTrue(kinds(asyncio.run(collect(ws, "free")), ev.Done))
 
     def test_lock_dir_follows_state_override(self):
         with Sandbox() as box:

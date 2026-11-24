@@ -1,27 +1,18 @@
-"""Sessions owned by the installed Claude Code and Codex clients.
+"""Native sessions as XFRAME records them, locks, settings and input history.
 
+Agent-neutral: everything specific to one agent CLI lives in its adapter (agents/).
 This module does no printing. Callers decide how to show results.
 """
 import fcntl
-import functools
-import json
 import os
 from pathlib import Path
-import re
-import selectors
-import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import termios
 import time
 import uuid
-
-from version import VERSION
-
-NAMES = {"claude": "Claude Code", "codex": "Codex"}
 
 
 class ProtocolError(RuntimeError):
@@ -72,153 +63,6 @@ def remember_input(db, workspace, text):
         pass     # input history is a convenience; never block a message on it
 
 
-PROBE_VERSION = 2
-
-
-def option_help(help_text, flag):
-    """The description block of one option in a CLI's --help text, or None."""
-    lines = help_text.splitlines()
-    for index, line in enumerate(lines):
-        if re.match(rf"^\s*(?:-\w, )?{re.escape(flag)}\b", line):
-            block = [line]
-            for follow in lines[index + 1:]:
-                if re.match(r"^\s*-", follow) or not follow.strip():
-                    break
-                block.append(follow)
-            return " ".join(" ".join(block).split())
-    return None
-
-
-def model_options(turn_help):
-    """What the help text of the embedded-turn command really advertises for model and effort."""
-    model = option_help(turn_help, "--model")
-    effort = option_help(turn_help, "--effort")
-    aliases = re.findall(r"'([A-Za-z0-9][\w.\-]*)'", model or "")
-    levels = []
-    if effort:
-        match = re.search(r"\(([a-z, ]+)\)", effort)
-        if match:
-            levels = [level.strip() for level in match.group(1).split(",") if level.strip()]
-    return {"model_flag": model is not None, "model_aliases": aliases,
-            "effort_flag": effort is not None, "effort_levels": levels}
-
-
-@functools.lru_cache(maxsize=8)
-def _probe(agent, executable, modified):
-    def output(*args):
-        return subprocess.check_output([executable, *args], stderr=subprocess.STDOUT,
-                                       stdin=subprocess.DEVNULL, text=True, timeout=8)
-    version = output("--version").strip().splitlines()[-1]
-    help_text = output("--help")
-    turn_help = help_text
-    if agent == "claude":
-        supported = "--session-id" in help_text and "--resume" in help_text
-        stream = all(flag in help_text for flag in ("stream-json", "--include-partial-messages", "--print"))
-    else:
-        supported = "resume" in help_text and "app-server" in help_text
-        try:
-            turn_help = output("exec", "resume", "--help")
-            stream = supported and "--json" in turn_help
-        except subprocess.SubprocessError:
-            stream = False
-            turn_help = ""
-    return {"version": version, "sessions": supported, "embedded": stream, "installed": True,
-            "probe": PROBE_VERSION, **model_options(turn_help)}
-
-
-def short_version(info):
-    version = info.get("version", "")
-    return version.removesuffix(" (Claude Code)").removeprefix("codex-cli ").strip()
-
-
-def capabilities(agent, db=None):
-    """Probe the installed CLI. With a database, reuse the answer until the binary changes."""
-    executable = shutil.which(agent)
-    if not executable:
-        return {"version": "", "sessions": False, "embedded": False, "installed": False}
-    try:
-        modified = os.stat(executable).st_mtime_ns
-    except OSError as exc:
-        return {"version": "", "sessions": False, "embedded": False, "installed": False, "error": str(exc)}
-    key = f"probe:{agent}:{executable}:{modified}"
-    if db is not None:
-        try:
-            cached = setting(db, key)
-        except sqlite3.Error:
-            cached = None
-        if cached and json.loads(cached).get("probe") == PROBE_VERSION:
-            return json.loads(cached)
-    try:
-        info = _probe(agent, executable, modified)
-    except (OSError, subprocess.SubprocessError, IndexError) as exc:
-        return {"version": "", "sessions": False, "embedded": False, "installed": True,
-                "error": f"capability check failed: {exc}"}
-    if db is not None:
-        set_setting(db, key, json.dumps(info))
-    return info
-
-
-def store_probe(db, agent, info):
-    """Cache a probe made elsewhere (a worker thread cannot use the connection)."""
-    executable = shutil.which(agent)
-    if executable and os.path.exists(executable):
-        set_setting(db, f"probe:{agent}:{executable}:{os.stat(executable).st_mtime_ns}", json.dumps(info))
-
-
-def codex_thread(workspace, title):
-    """Reserve a durable native ID before starting the foreground terminal."""
-    with tempfile.TemporaryFile() as errors, subprocess.Popen(
-        ["codex", "app-server"], cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=errors, bufsize=0,
-    ) as process, selectors.DefaultSelector() as ready:
-        ready.register(process.stdout, selectors.EVENT_READ)
-        pending = bytearray()
-
-        def send(message):
-            process.stdin.write(json.dumps(message).encode() + b"\n")
-
-        def request(number, method, params):
-            send({"id": number, "method": method, "params": params})
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                while b"\n" not in pending:
-                    if not ready.select(max(0, deadline - time.monotonic())):
-                        raise ProtocolError(f"Codex timed out during {method}")
-                    chunk = os.read(process.stdout.fileno(), 65536)
-                    if not chunk:
-                        errors.seek(0)
-                        detail = errors.read()[-800:].decode(errors="replace").strip()
-                        raise ProtocolError(f"Codex closed during {method}. {detail}")
-                    pending.extend(chunk)
-                line, _, rest = pending.partition(b"\n")
-                pending[:] = rest
-                message = json.loads(line)
-                if message.get("id") == number:
-                    if "error" in message:
-                        raise ProtocolError(message["error"].get("message", "Codex request failed"))
-                    return message["result"]
-            raise ProtocolError(f"Codex timed out during {method}")
-
-        try:
-            request(1, "initialize", {"clientInfo": {"name": "xframe", "title": "XFRAME",
-                                                      "version": VERSION}})
-            send({"method": "initialized"})
-            thread = request(2, "thread/start", {"cwd": workspace})["thread"]["id"]
-            native_id = str(uuid.UUID(thread))
-            request(3, "thread/name/set", {"threadId": native_id, "name": title})
-            return native_id
-        finally:
-            process.stdin.close()
-            try:
-                process.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-
-
 def state_dir():
     """Per-user state (session locks). XFRAME_STATE_DIR overrides it, for tests."""
     override = os.environ.get("XFRAME_STATE_DIR")
@@ -259,18 +103,15 @@ class SessionLock:
         self.handles = []
 
 
-def title_for(prompt, agent):
-    return " ".join(prompt.split())[:72] or f"{NAMES[agent]} session"
-
-
-def reserve_id(agent, workspace, title):
-    """A new native ID. Codex needs a round trip to its app server (safe in a thread)."""
-    return str(uuid.uuid4()) if agent == "claude" else codex_thread(workspace, title)
+def title_for(prompt, name):
+    return " ".join(prompt.split())[:72] or f"{name} session"
 
 
 def create_session(db, agent, workspace, title, task_id=None, native_id=None):
-    """Reserve (unless given) and save a native ID."""
-    native_id = native_id or reserve_id(agent, workspace, title)
+    """Save a native ID the agent's adapter reserved (agents.get(agent).start_session)."""
+    if native_id is None:
+        import agents
+        native_id = agents.get(agent).start_session(workspace, title)
     with db:
         db.execute("INSERT INTO agent_sessions VALUES (?, ?, ?, ?, ?, ?, NULL)",
                    (native_id, agent, workspace, title, task_id, time.time()))
@@ -299,16 +140,6 @@ def finish_session(db, native_id, code):
     with db:
         db.execute("UPDATE agent_sessions SET updated=?, last_exit=? WHERE native_id=?",
                    (time.time(), code, native_id))
-
-
-def native_argv(agent, native_id, fresh, prompt=""):
-    if agent == "claude":
-        argv = ["claude", "--session-id" if fresh else "--resume", native_id]
-    else:
-        argv = ["codex", "resume", native_id]
-    if prompt:
-        argv.extend(["--", prompt])
-    return argv
 
 
 def run_native(argv, workspace, lock_fds):

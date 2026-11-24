@@ -16,12 +16,13 @@ from textual.css.query import NoMatches
 from textual.containers import Horizontal
 from textual.widgets import Static
 
-import embedded
+import agents
+from agents import base as events
 import history
 import sessions
 import tasks
 import usage as usage_mod
-from sessions import NAMES, ProtocolError
+from sessions import ProtocolError
 from textsafe import one_line
 from ui import intro
 from ui.chooser import Choice, Chooser, Picker
@@ -31,7 +32,7 @@ from ui.items import (usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, 
                       UserMessage, Welcome, WORDMARK_WIDTH, config_line, cut, error_line, footer_line, reply_from_text,
                       info_line, warn_line)
 from ui.theme import ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, PLAIN, THEME, WARN, Glyphs, unicode_ok
-from workspace import SessionStarted, Workspace, agent_from, relative_time, tilde
+from workspace import SessionStarted, Workspace, relative_time, tilde
 
 COMMANDS = [
     ("/new", "Start a new conversation", "clear fresh reset"),
@@ -107,19 +108,19 @@ class Ask:
     context: object = None
 
 
-def render_turn(g, row, events, locked_now=False):
+def render_turn(g, row, logged, locked_now=False):
     """Transcript items for one logged turn (history replay)."""
-    name = NAMES.get(row["agent"], row["agent"])
+    name = agents.name(row["agent"])
     if row["outcome"] == "native":
         return [info_line(g, f"continued in {name}'s terminal {g.dash} not shown here")]
     items, tools, done, end = [], {}, None, None
-    for kind, data in events:
+    for kind, data in logged:
         if kind == "user":
             items.append(UserMessage(data.get("text", ""), g))
         elif kind == "text":
             items.append(reply_from_text(data.get("text", "")))
         elif kind in ("tool_start", "tool_end"):
-            tool = embedded.Tool(data.get("id", ""), data.get("name", ""), data.get("summary", ""),
+            tool = events.Tool(data.get("id", ""), data.get("name", ""), data.get("summary", ""),
                                  data.get("state", "running"), data.get("output", ""))
             if tool.id not in tools:
                 tools[tool.id] = ToolRow(tool, g)
@@ -137,7 +138,7 @@ def render_turn(g, row, events, locked_now=False):
         elif kind == "error":
             items.append(error_line(g, data.get("text", ""), data.get("detail", "")))
         elif kind == "result":
-            done = embedded.Done(bool(data.get("ok")), data.get("seconds"), data.get("cost"),
+            done = events.Done(bool(data.get("ok")), data.get("seconds"), data.get("cost"),
                                  data.get("tokens_in"), data.get("tokens_out"))
         elif kind == "exit":
             end = data
@@ -171,7 +172,7 @@ class StatusLine(Static):
             state.append(app.activity, style=ACCENT)
             state.append(" " + duration(time.monotonic() - app.busy_since), style=DIM)
         elif app.welcome.agents is not None and not any(
-                a.key == ws.agent and a.installed for a in app.welcome.agents):
+                a and a.id == ws.agent and a.installed for a in app.welcome.agents):
             state.append("not installed", style=WARN)
         else:
             state.append(app.idle_state, style=DIMMER)
@@ -182,7 +183,7 @@ class StatusLine(Static):
         if rows and rows[-1]["resets_at"]:
             resets = Text(f"resets {usage_mod.when_text(rows[-1]['resets_at'])}", style=DIMMER)
         items = [  # in display order; (priority: lower is kept longer, text)
-            (2, Text(NAMES[ws.agent])),
+            (2, Text(ws.name)),
             (5, Text(model, style=DIM) if model else None),
             (3, Text(ws.session[:8], style=DIM) if ws.session else Text("new session", style=DIMMER)),
             (4, Text(f"task #{ws.task}", style=DIM) if ws.task else None),
@@ -261,8 +262,9 @@ class XframeApp(Actions, App):
         Binding("ctrl+end", "to_bottom", show=False, priority=True),
     ]
 
-    def __init__(self, db, path=None):
+    def __init__(self, db, path=None, typeahead=""):
         super().__init__(ansi_color=True)
+        self.typeahead = typeahead          # keys typed before the app could read them
         self.register_theme(THEME)
         self.theme = "xframe"
         self.ws = Workspace(db, path)
@@ -320,8 +322,11 @@ class XframeApp(Actions, App):
         self.composer.cursor_blink = False
         self.update_placeholder()
         self.composer.focus()
+        if self.typeahead:
+            self.composer.insert(self.typeahead)
         self.set_interval(0.08, self.tick)
-        self.start_intro()
+        if not self.typeahead:
+            self.start_intro()           # someone already typing does not get an animation
         self.refresh_usage()
         if self.welcome.agents is None:
             self.probe_agents()
@@ -351,72 +356,65 @@ class XframeApp(Actions, App):
         self.intro_timer.stop()
         self.welcome.refresh()
 
+    def on_key(self, event):
+        """A printable key no widget took (e.g. typed while focus is still settling at start)
+        belongs in the input, never on the floor."""
+        if event.is_printable and event.character:
+            try:
+                composer = self.composer
+            except NoMatches:
+                self.typeahead += event.character
+                return
+            event.stop()
+            self.finish_intro()
+            composer.focus()
+            composer.insert(event.character)
+
     def terminate(self, number):
         """SIGTERM/SIGHUP: stop the agent's process group now, then leave cleanly."""
         turn = self.ws.turn
         if turn is not None and turn.process is not None and turn.process.returncode is None:
-            embedded.kill_group(turn.process.pid, signal.SIGTERM)
-            timer = threading.Timer(1.5, embedded.kill_group, (turn.process.pid, signal.SIGKILL))
+            events.kill_group(turn.process.pid, signal.SIGTERM)
+            timer = threading.Timer(1.5, events.kill_group, (turn.process.pid, signal.SIGKILL))
             timer.daemon = True
             timer.start()
         self.exit(return_code=128 + number)
 
     def facts(self, probe=True):
         """What the welcome block shows. Without probing, agents come from the cache or None."""
-        agents = []
-        for key in NAMES:
-            info = sessions.capabilities(key, self.ws.db) if probe else self._cached_probe(key)
-            if info is None:
-                agents = None
-                break
-            agents.append(agent_from(key, info))
+        reports = self.ws.agents(probe)
         recent_tasks = tasks.listing(self.ws.db, self.ws.path)[:3]
-        return {"agents": agents, "recent": self.ws.recent(), "usage": {k: self.ws.usage(k) for k in NAMES},
+        return {"agents": None if None in reports else reports, "recent": self.ws.recent(),
+                "usage": {key: self.ws.usage(key) for key in agents.ids()},
                 "tasks": tasks.summary(self.ws.db, self.ws.path), "recent_tasks": recent_tasks}
-
-    def _cached_probe(self, key):
-        import json
-        import os
-        import shutil
-        executable = shutil.which(key)
-        if not executable:
-            return {"installed": False}
-        try:
-            stamp = os.stat(executable).st_mtime_ns
-        except OSError:
-            return {"installed": False}
-        raw = sessions.setting(self.ws.db, f"probe:{key}:{executable}:{stamp}")
-        info = json.loads(raw) if raw else None
-        return info if info and info.get("probe") == sessions.PROBE_VERSION else None
 
     @work(group="probe")
     async def probe_agents(self):
-        infos = await asyncio.gather(*(asyncio.to_thread(sessions.capabilities, key) for key in NAMES))
-        for key, info in zip(NAMES, infos):
-            if info.get("installed") and not info.get("error"):
-                sessions.store_probe(self.ws.db, key, info)
-        facts = self.facts(probe=False)
-        if facts["agents"] is None:      # probe failed to cache (error): show what we learned
-            facts["agents"] = [agent_from(key, info) for key, info in zip(NAMES, infos)]
+        # Probe in threads (no database there), then cache through the database here.
+        await asyncio.gather(*(asyncio.to_thread(agents.get(key).capabilities) for key in agents.ids()))
+        facts = self.facts(probe=True)
         self.welcome.set_facts(facts)
         if not any(a.installed for a in facts["agents"]):
             await self.no_agents_hint()
         self.update_placeholder()
 
     @work(group="usage", exclusive=True)
-    async def refresh_usage(self, agents=None):
+    async def refresh_usage(self, keys=None):
         """Read usage for agents that can report it without a turn (in the background)."""
         changed = False
-        for key in agents or list(NAMES):
+        for key in keys or agents.ids():
             changed = await self.ws.refresh_usage(key) or changed
         if changed:
-            self.welcome.facts["usage"] = {k: self.ws.usage(k) for k in NAMES}
+            self.welcome.facts["usage"] = {k: self.ws.usage(k) for k in agents.ids()}
             self.welcome.refresh(layout=True)
             self.refresh_status()
 
     async def no_agents_hint(self):
-        await self.add(warn_line(self.glyphs, "No agent CLI found on PATH (claude, codex). Install Claude "
-                                              "Code or Codex, then start XFRAME again."))
+        adapters = [agents.get(key) for key in agents.ids()]
+        found = ", ".join(a.executable for a in adapters)
+        names = " or ".join(a.name for a in adapters)
+        await self.add(warn_line(self.glyphs, f"No agent CLI found on PATH ({found}). Install {names}, "
+                                              "then start XFRAME again."))
 
     # -- ticking --------------------------------------------------------------
     def tick(self):
@@ -460,7 +458,8 @@ class XframeApp(Actions, App):
             return ["esc interrupt"]
         if self.composer.text.strip():
             return [f"{g.enter} send", "ctrl+j newline"]
-        return ["/ commands", "ctrl+t native"]
+        caps = self.ws.agent_info() if self.welcome.agents is not None else None
+        return ["/ commands", "ctrl+t native"] if caps is None or caps.native else ["/ commands"]
 
     def update_placeholder(self):
         if self.chooser.is_open and self.chooser.picker.kind != "palette":
@@ -472,7 +471,7 @@ class XframeApp(Actions, App):
         elif self.welcome.agents is not None and not any(a.installed for a in self.welcome.agents):
             text = "no agent installed"
         else:
-            text = f"Message {NAMES[self.ws.agent]}"
+            text = f"Message {self.ws.name}"
         self.composer.placeholder = text
 
     def show_queue(self):
@@ -637,28 +636,27 @@ class XframeApp(Actions, App):
 
     # -- commands and pickers -------------------------------------------------
     def palette(self):
-        info = self.ws.agent_info()
+        caps = self.ws.agent_info()
+        needs = {"/effort": "effort", "/model": "model", "/native": "native", "/usage": "usage"}
         rows = []
         for name, text, extra in COMMANDS:
-            if name == "/effort" and not info.effort_levels:
-                continue
+            if name in needs and not getattr(caps, needs[name]):
+                continue          # only offer what this agent supports
             rows.append(Choice(name, [(name, PLAIN), (text, DIM)], search=extra))
         return Picker("palette", "commands", rows)
 
     def agents_picker(self):
         choices = []
-        for agent in self.ws.agents():
-            if not agent.installed:
+        for caps in self.ws.agents():
+            if not caps.installed:
                 detail, enabled = "not installed", False
-            elif agent.error:
-                detail, enabled = agent.error, False
-            elif not agent.sessions:
-                detail, enabled = "no session support", False
+            elif not caps.sessions:
+                detail, enabled = caps.sessions.reason, False
             else:
-                detail = agent.version + ("" if agent.embedded else "   native only")
+                detail = caps.version + ("" if caps.interactive else "   native only")
                 enabled = True
-            current = "current" if agent.key == self.ws.agent else ""
-            choices.append(Choice(agent.key, [(agent.name, PLAIN), (detail, DIM), (current, DIMMER)],
+            current = "current" if caps.id == self.ws.agent else ""
+            choices.append(Choice(caps.id, [(caps.name, PLAIN), (detail, DIM), (current, DIMMER)],
                                   enabled=enabled))
         return Picker("agents", "agents", choices)
 
@@ -668,7 +666,7 @@ class XframeApp(Actions, App):
             where = "" if row["workspace"] == self.ws.path else tilde(row["workspace"])
             task = f"task #{row['task_id']}" if row["task_id"] else ""
             choices.append(Choice(row["native_id"], [
-                (NAMES.get(row["agent"], row["agent"]), DIM),
+                (agents.name(row["agent"]), DIM),
                 (one_line(row["title"], 200), PLAIN),
                 (row["native_id"][:8], DIMMER),
                 (relative_time(row["updated"]), DIMMER),
@@ -684,7 +682,7 @@ class XframeApp(Actions, App):
         elif kind == "agents":
             if value != self.ws.agent:
                 self.ws.set_agent(value)
-                await self.note(f"{NAMES[value]} {self.glyphs.dot} new conversation")
+                await self.note(f"{agents.name(value)} {self.glyphs.dot} new conversation")
             self.update_placeholder()
         elif kind == "sessions":
             await self.resume_session(value)
@@ -703,7 +701,7 @@ class XframeApp(Actions, App):
             return
         await self.clear_transcript()
         if announce:
-            parts = [f"resumed {NAMES.get(row['agent'], row['agent'])}", one_line(row["title"], 80),
+            parts = [f"resumed {agents.name(row['agent'])}", one_line(row["title"], 80),
                      row["native_id"][:8]]
             if row["workspace"] != self.ws.path:
                 parts.append(tilde(row["workspace"]))
@@ -721,8 +719,8 @@ class XframeApp(Actions, App):
                             "(turns typed in the agent's own terminal are not captured).")
             return
         widgets = []
-        for row, events in turns:
-            widgets.extend(render_turn(g, row, events, sessions.is_locked(native_id)))
+        for row, logged in turns:
+            widgets.extend(render_turn(g, row, logged, sessions.is_locked(native_id)))
         for previous, widget in zip(widgets, widgets[1:]):
             if isinstance(widget, ToolRow) and isinstance(previous, ToolRow):
                 widget.add_class("tight")
@@ -739,11 +737,11 @@ class XframeApp(Actions, App):
                 await self.note("A turn is running. Press esc to interrupt it first.")
                 return
             self.ws.new_conversation()
-            await self.note(f"new conversation {self.glyphs.dot} {NAMES[self.ws.agent]}")
+            await self.note(f"new conversation {self.glyphs.dot} {self.ws.name}")
         elif name == "/sessions":
             self.open_chooser(self.sessions_picker())
         elif name == "/agents":
-            if argument in NAMES:
+            if agents.known(argument):
                 await self.picked("agents", argument)
             else:
                 self.open_chooser(self.agents_picker())
@@ -766,13 +764,15 @@ class XframeApp(Actions, App):
         text = Text()
         text.append("usage", style=BOLD)
         text.append("  as the CLIs report it; never estimated\n", style=DIMMER)
-        for key, name in NAMES.items():
+        for caps in self.ws.agents():
+            key = caps.id
             rows = self.ws.usage(key)
-            text.append(f"  {name:<13}")
+            text.append(f"  {caps.name:<13}")
+            if not caps.usage:
+                text.append(caps.refusal("usage") + "\n", style=DIMMER)
+                continue
             if not rows:
-                source = ("read from the app server at start and after each turn"
-                          if key in usage_mod.READERS else "shown after the first turn")
-                text.append(f"7d {g.dash}  no data yet {g.dash} {source}\n", style=DIMMER)
+                text.append(f"7d {g.dash}  no data yet {g.dash} shown once {caps.name} reports it\n", style=DIMMER)
                 continue
             for index, row in enumerate(rows):
                 if index:
@@ -883,14 +883,14 @@ class XframeApp(Actions, App):
             async for event in self.ws.send(prompt):
                 if isinstance(event, SessionStarted):
                     self.activity = "thinking"
-                elif isinstance(event, embedded.Model):
+                elif isinstance(event, events.Model):
                     self.reported_model[self.ws.session] = event.name
-                elif isinstance(event, embedded.TextDelta):
+                elif isinstance(event, events.TextDelta):
                     if reply is None or not reply.streaming:
                         reply = await self.add(Reply(streaming=True))
                     self.activity = "writing"
                     await reply.write(event.text)
-                elif isinstance(event, embedded.Text):
+                elif isinstance(event, events.Text):
                     if reply is not None and reply.streaming and event.text.startswith(reply.source[:40]):
                         await reply.finish(event.text)
                     else:
@@ -899,7 +899,7 @@ class XframeApp(Actions, App):
                         reply = await self.add(Reply(streaming=False))
                         await reply.finish(event.text)
                     self.activity = "thinking"
-                elif isinstance(event, embedded.Tool):
+                elif isinstance(event, events.Tool):
                     if reply is not None and reply.streaming:
                         await reply.finish()
                     row = self.tool_rows.get(event.id)
@@ -912,7 +912,7 @@ class XframeApp(Actions, App):
                     row.apply(event)
                     running = [r.tool_name for r in self.tool_rows.values() if r.state == "running"]
                     self.activity = running[-1] if running else "thinking"
-                elif isinstance(event, embedded.Notice):
+                elif isinstance(event, events.Notice):
                     # Config warnings repeat every turn; show each once per run.
                     if event.level in ("warn", "config") and event.text in self.seen_notices:
                         continue
@@ -923,11 +923,11 @@ class XframeApp(Actions, App):
                         await self.add(warn_line(self.glyphs, event.text))
                     else:
                         await self.note(event.text)
-                elif isinstance(event, embedded.Error):
+                elif isinstance(event, events.Error):
                     await self.add(error_line(self.glyphs, event.text, event.detail))
-                elif isinstance(event, embedded.Done):
+                elif isinstance(event, events.Done):
                     done = event
-                elif isinstance(event, embedded.Exit):
+                elif isinstance(event, events.Exit):
                     if reply is not None and reply.streaming:
                         await reply.finish()
                     for row in self.tool_rows.values():
@@ -954,7 +954,7 @@ class XframeApp(Actions, App):
                 self.refresh_status()
             except NoMatches:
                 return
-        self.welcome.facts["usage"] = {k: self.ws.usage(k) for k in NAMES}
+        self.welcome.facts["usage"] = {k: self.ws.usage(k) for k in agents.ids()}
         self.refresh_usage([self.ws.agent])
         await self.after_turn(clean_end)
 
@@ -972,7 +972,7 @@ class XframeApp(Actions, App):
         await self.note("The turn did not finish cleanly; your queued message is back in the input.")
 
     async def turn_footer(self, exit_event, done):
-        line = turn_end(self.glyphs, NAMES[self.ws.agent], exit_event.seconds, exit_event.tools,
+        line = turn_end(self.glyphs, self.ws.name, exit_event.seconds, exit_event.tools,
                         exit_event.interrupted, done)
         if line is not None:
             await self.add(line)
@@ -989,7 +989,7 @@ class XframeApp(Actions, App):
 
     @work(group="native", exclusive=True)
     async def native_handoff(self):
-        name = NAMES[self.ws.agent]
+        name = self.ws.name
         try:
             argv, cwd, lock = await self.ws.prepare_native()
         except (ProtocolError, OSError) as exc:

@@ -1,27 +1,13 @@
-"""Plan usage per agent and window, exactly as the CLIs report it. Never estimated.
+"""Plan usage per agent and window, exactly as the agent CLIs report it. Never estimated.
 
-Sources (documented or observable CLI output only):
-  Claude Code: the `rate_limit_event` lines of its stream-json output. Each
-    `rate_limit_info.unifiedWindows[name]` has `utilization` (the CLI's own
-    schema: "the fraction of the window used, usually 0-1"), `resetsAt`, `status`
-    (allowed, allowed_warning, rejected). So it is seen after a turn, not before.
-  Codex: the app server's `account/rateLimits/read` (in the protocol schema that
-    `codex app-server generate-json-schema` prints): `usedPercent`,
-    `windowDurationMins`, `resetsAt`, `planType`, `rateLimitReachedType`.
-    It can be read at startup without spending a turn.
-
-The latest value per agent and window is kept in SQLite with when it was seen.
+Where the numbers come from is each adapter's business (agents/*.py: from a turn's
+stream, or read without a turn). This module stores the latest value per agent and
+window in SQLite with when it was seen, and judges the level from those numbers only.
 """
 
-import json
-import os
-import selectors
 import sqlite3
-import subprocess
-import tempfile
 import time
 
-from version import VERSION
 
 NAMES = {"seven_day": "7d", "five_hour": "5h"}
 LIMITED = ("rejected", "limited")
@@ -47,110 +33,6 @@ def window_name(key=None, minutes=None):
 
 def number(value):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
-
-
-def from_claude(info):
-    """Observations from one rate_limit_info object. Missing or odd fields are skipped."""
-    out = []
-    if not isinstance(info, dict):
-        return out
-    windows = info.get("unifiedWindows")
-    if isinstance(windows, dict):
-        for key, data in windows.items():
-            if not isinstance(data, dict):
-                continue
-            fraction = number(data.get("utilization"))
-            if fraction is None:
-                continue
-            out.append({"window": window_name(key), "percent": round(fraction * 100, 1),
-                        "resets_at": number(data.get("resetsAt")),
-                        "status": str(data.get("status") or "") or None, "plan": None})
-    if not out and number(info.get("utilization")) is not None and info.get("rateLimitType"):
-        out.append({"window": window_name(info["rateLimitType"]),
-                    "percent": round(number(info["utilization"]) * 100, 1),
-                    "resets_at": number(info.get("resetsAt")), "status": str(info.get("status") or "") or None,
-                    "plan": None})
-    # A rejection names its window even when no utilization is attached.
-    if info.get("status") in LIMITED and info.get("rateLimitType"):
-        name = window_name(info["rateLimitType"])
-        if not any(o["window"] == name for o in out):
-            out.append({"window": name, "percent": 100.0, "resets_at": number(info.get("resetsAt")),
-                        "status": "rejected", "plan": None})
-        for item in out:
-            if item["window"] == name:
-                item["status"] = "rejected"
-    return out
-
-
-def from_codex(snapshot):
-    """Observations from an app-server RateLimitSnapshot (primary and secondary windows)."""
-    out = []
-    if not isinstance(snapshot, dict):
-        return out
-    reached = snapshot.get("rateLimitReachedType")
-    for slot in ("primary", "secondary"):
-        data = snapshot.get(slot)
-        if not isinstance(data, dict):
-            continue
-        percent = number(data.get("usedPercent"))
-        if percent is None:
-            continue
-        out.append({"window": window_name(minutes=data.get("windowDurationMins")) if data.get(
-                    "windowDurationMins") else slot, "percent": percent,
-                    "resets_at": number(data.get("resetsAt")),
-                    "status": "limited" if reached or percent >= 100 else "allowed",
-                    "plan": snapshot.get("planType") if isinstance(snapshot.get("planType"), str) else None})
-    return out
-
-
-def codex_read(workspace=None, timeout=15):
-    """Ask `codex app-server` for the account's rate limits. Returns observations, or [] on any failure."""
-    try:
-        with tempfile.TemporaryFile() as errors, subprocess.Popen(
-            ["codex", "app-server"], cwd=workspace or None, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=errors, bufsize=0,
-        ) as process, selectors.DefaultSelector() as ready:
-            ready.register(process.stdout, selectors.EVENT_READ)
-            pending = bytearray()
-
-            def request(number_, method, params):
-                process.stdin.write(json.dumps({"id": number_, "method": method, "params": params}).encode() + b"\n")
-                deadline = time.monotonic() + timeout
-                while time.monotonic() < deadline:
-                    while b"\n" not in pending:
-                        if not ready.select(max(0, deadline - time.monotonic())):
-                            return None
-                        chunk = os.read(process.stdout.fileno(), 65536)
-                        if not chunk:
-                            return None
-                        pending.extend(chunk)
-                    line, _, rest = pending.partition(b"\n")
-                    pending[:] = rest
-                    try:
-                        message = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(message, dict) and message.get("id") == number_:
-                        return message.get("result")
-                return None
-            try:
-                if request(1, "initialize", {"clientInfo": {"name": "xframe", "title": "XFRAME",
-                                                             "version": VERSION}}) is None:
-                    return []
-                process.stdin.write(b'{"method": "initialized"}\n')
-                result = request(2, "account/rateLimits/read", None)
-            finally:
-                process.stdin.close()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-        return from_codex(result.get("rateLimits")) if isinstance(result, dict) else []
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return []
-
-
-READERS = {"codex": codex_read}     # agents whose usage can be read without a turn
 
 
 def store(db, agent, observations, source):

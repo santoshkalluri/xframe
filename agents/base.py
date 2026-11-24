@@ -1,0 +1,556 @@
+"""The agent adapter interface, the common turn events, and the turn runner.
+
+The owner's architecture (docs/ARCHITECTURE.md, section 5) asks for one interface
+around every agent CLI:
+
+    detect()          is the executable on PATH (returns its path or None)
+    capabilities()    an explicit report: what is supported, with a reason when not
+    start_session()   reserve a new native session id
+    resume_session()  continue an existing native session id
+    send_message()    start one interactive turn (returns the running Turn)
+    stream_events()   the turn's common events, as they happen (Turn.events())
+    interrupt()       stop the turn: the agent's whole process group
+    open_native()     the command that hands the terminal to the agent's own UI
+    get_status()      installed, version, sessions running here now, last usage seen
+
+Everything agent-specific lives in that agent's module (agents/claude.py,
+agents/codex.py): the executable, probing its --help, argv building, session-id
+rules, stream parsing, usage reading, and how it phrases refusals. The rest of
+XFRAME talks to agents only through this interface and the registry
+(agents/__init__.py). Unsupported capabilities are reported, never simulated.
+"""
+
+import asyncio
+from dataclasses import dataclass, field, fields
+import functools
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+
+import sessions
+from sessions import ProtocolError
+from textsafe import clean, one_line
+import usage
+
+LINE_LIMIT = 64 * 1024 * 1024
+STDERR_KEEP = 16 * 1024
+PROBE_VERSION = 3
+
+
+# -- events every adapter's parser produces ----------------------------------
+
+@dataclass
+class TextDelta:
+    """A piece of the reply being streamed."""
+    text: str
+
+
+@dataclass
+class Text:
+    """A complete reply segment. When final, it replaces what was streamed for it."""
+    text: str
+
+
+@dataclass
+class Tool:
+    """A tool call. Sent again with the same id when it changes state."""
+    id: str
+    name: str = ""
+    summary: str = ""
+    state: str = "running"   # running, ok, error, denied
+    output: str = ""
+
+
+@dataclass
+class Notice:
+    text: str
+    level: str = "warn"      # warn, info, config (an agent's own configuration warning)
+
+
+@dataclass
+class Usage:
+    """Plan usage the stream reported: [{window, percent, resets_at, status, plan}]."""
+    observations: list
+
+
+@dataclass
+class Model:
+    """The model the agent's stream reported for this turn."""
+    name: str
+
+
+@dataclass
+class Error:
+    text: str
+    detail: str = ""
+
+
+@dataclass
+class Done:
+    """The agent reported the end of the turn."""
+    ok: bool
+    seconds: float | None = None
+    cost: float | None = None
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+
+
+@dataclass
+class Exit:
+    """The process is gone. Always the last event of a turn."""
+    code: int | None
+    seconds: float
+    interrupted: bool = False
+    tools: int = 0
+
+
+class ProtocolMismatch(RuntimeError):
+    """The agent answered for a different session. The turn must stop."""
+
+
+# -- the capability report ----------------------------------------------------
+
+@dataclass
+class Capability:
+    supported: bool
+    reason: str = ""         # why not, when unsupported
+
+    def __bool__(self):
+        return self.supported
+
+
+def yes():
+    return Capability(True)
+
+
+def no(reason):
+    return Capability(False, reason)
+
+
+@dataclass
+class Capabilities:
+    """What one agent can do here. Each field says yes, or no and why."""
+    id: str
+    name: str
+    installed: Capability
+    version: str = ""
+    sessions: Capability = field(default_factory=lambda: no("not checked"))
+    interactive: Capability = field(default_factory=lambda: no("not checked"))
+    native: Capability = field(default_factory=lambda: no("not checked"))
+    model: Capability = field(default_factory=lambda: no("not checked"))
+    effort: Capability = field(default_factory=lambda: no("not checked"))
+    usage: Capability = field(default_factory=lambda: no("not checked"))
+    interrupt: Capability = field(default_factory=lambda: no("not checked"))
+    model_aliases: tuple = ()
+    effort_levels: tuple = ()
+
+    WORDS = {"sessions": "saved sessions", "interactive": "interactive turns",
+             "native": "a native terminal", "model": "model choice", "effort": "effort choice",
+             "usage": "usage reporting", "interrupt": "interrupting a turn", "installed": "this machine"}
+
+    def refusal(self, what):
+        """A plain sentence: '<what> is not supported by <name>: <reason>.'"""
+        capability = getattr(self, what)
+        if what == "installed":
+            return f"{self.name} is not installed ({capability.reason})."
+        return f"{self.WORDS[what].capitalize()} is not supported by {self.name}: {capability.reason}."
+
+    def report(self):
+        """{capability: (supported, reason)} for every capability."""
+        return {f.name: (bool(getattr(self, f.name)), getattr(self, f.name).reason)
+                for f in fields(self) if isinstance(getattr(self, f.name), Capability)}
+
+
+@dataclass
+class Status:
+    id: str
+    name: str
+    installed: bool
+    version: str
+    running: list        # native ids of this workspace's sessions that are locked right now
+    usage: list          # latest usage rows (usage.latest), may be empty
+
+
+# -- helpers for reading --help text ------------------------------------------
+
+def option_help(help_text, flag):
+    """The description block of one option in a CLI's --help text, or None."""
+    lines = help_text.splitlines()
+    for index, line in enumerate(lines):
+        if re.match(rf"^\s*(?:-\w, )?{re.escape(flag)}\b", line):
+            block = [line]
+            for follow in lines[index + 1:]:
+                if re.match(r"^\s*-", follow) or not follow.strip():
+                    break
+                block.append(follow)
+            return " ".join(" ".join(block).split())
+    return None
+
+
+def model_options(turn_help):
+    """What a help text really advertises for --model (quoted aliases) and --effort (listed levels)."""
+    model = option_help(turn_help, "--model")
+    effort = option_help(turn_help, "--effort")
+    aliases = re.findall(r"'([A-Za-z0-9][\w.\-]*)'", model or "")
+    levels = []
+    if effort:
+        match = re.search(r"\(([a-z, ]+)\)", effort)
+        if match:
+            levels = [level.strip() for level in match.group(1).split(",") if level.strip()]
+    return {"model_flag": model is not None, "model_aliases": aliases,
+            "effort_flag": effort is not None, "effort_levels": levels}
+
+
+def short_path(value, workspace):
+    try:
+        path = Path(value)
+        if path.is_absolute() and workspace and path.is_relative_to(workspace):
+            return str(path.relative_to(workspace)) or "."
+    except (TypeError, ValueError):
+        pass
+    return str(value)
+
+
+# -- the adapter base ----------------------------------------------------------
+
+class AgentAdapter:
+    """Base for one agent CLI. Subclasses fill in the agent-specific parts."""
+    id = ""              # stored in the database (agent_sessions.agent): never change it
+    name = ""            # shown to the user
+    executable = ""
+
+    # -- detect / capabilities / status ------------------------------------
+    def detect(self):
+        """The executable's path when it is on PATH, else None."""
+        return shutil.which(self.executable)
+
+    def probe(self, path):
+        """Ask the installed CLI what it supports (its --version and --help). Returns plain facts."""
+        raise NotImplementedError
+
+    def report(self, facts):
+        """Turn probe facts into Capabilities."""
+        raise NotImplementedError
+
+    def capabilities(self, db=None, probe=True):
+        """The capability report. Probing is cached per executable and its mtime.
+
+        With probe=False and nothing cached yet, returns None (the caller shows 'detecting').
+        """
+        path = self.detect()
+        if not path:
+            return Capabilities(self.id, self.name, no("not found on PATH"))
+        try:
+            stamp = os.stat(path).st_mtime_ns
+        except OSError as exc:
+            return Capabilities(self.id, self.name, no(str(exc)))
+        key = f"probe:{self.id}:{path}:{stamp}"
+        facts = None
+        if db is not None:
+            try:
+                cached = sessions.setting(db, key)
+                facts = json.loads(cached) if cached else None
+            except Exception:
+                facts = None
+            if facts and facts.get("probe") != PROBE_VERSION:
+                facts = None
+        if facts is None:
+            if not probe:
+                return None
+            facts = self._probe_cached(path, stamp)
+            if db is not None and not facts.get("error"):
+                sessions.set_setting(db, key, json.dumps(facts))
+        if facts.get("error"):
+            return Capabilities(self.id, self.name, no(f"capability check failed: {facts['error']}"))
+        return self.report(facts)
+
+    @functools.lru_cache(maxsize=16)
+    def _probe_cached(self, path, stamp):
+        try:
+            return {**self.probe(path), "probe": PROBE_VERSION}
+        except (OSError, subprocess.SubprocessError, IndexError, ValueError) as exc:
+            return {"error": str(exc), "probe": PROBE_VERSION}
+
+    def get_status(self, db, workspace):
+        """Installed and version (probing if nothing is cached), this workspace's sessions
+        locked right now, and the last usage observation."""
+        caps = self.capabilities(db)
+        running = [row["native_id"] for row in sessions.list_sessions(db, workspace)
+                   if row["agent"] == self.id and sessions.is_locked(row["native_id"])]
+        return Status(self.id, self.name, bool(caps and caps.installed), caps.version if caps else "",
+                      running, usage.latest(db, self.id))
+
+    # -- sessions ------------------------------------------------------------
+    def start_session(self, workspace, title):
+        """Reserve a new native session id. May block (run it in a thread)."""
+        raise NotImplementedError
+
+    def resume_session(self, native_id):
+        """Continue an existing native session. Returns the id the CLI resumes by."""
+        return native_id
+
+    # -- interactive turns ---------------------------------------------------
+    def send_message(self, native_id, fresh, prompt, workspace, lock_fds=(), model=None, effort=None):
+        """Start one interactive turn. Iterate stream_events(turn) to run it."""
+        return Turn(self, native_id, fresh, prompt, workspace, lock_fds, model, effort)
+
+    def stream_events(self, turn):
+        """The turn's events as they happen; Exit is always last."""
+        return turn.events()
+
+    def interrupt(self, turn):
+        """Stop the turn: SIGTERM to the agent's process group, then SIGKILL."""
+        turn.interrupt()
+
+    def turn_argv(self, native_id, fresh, prompt, model=None, effort=None):
+        raise NotImplementedError
+
+    def parser(self, native_id, workspace):
+        """An object with feed(event: dict) -> [events] for this agent's JSON lines."""
+        raise NotImplementedError
+
+    def retry(self, parser, code, stderr, fresh):
+        """After a failed attempt: the 'fresh' flag to retry once with, or None for no retry."""
+        return None
+
+    def refusal(self, code, stderr):
+        """A plain message when the CLI refused to run here (not a crash), else None."""
+        return None
+
+    def read_usage(self, workspace=None):
+        """Usage observations read without a turn, or None when this agent cannot do that."""
+        return None
+
+    # -- native terminal -----------------------------------------------------
+    def open_native(self, native_id, fresh):
+        """The command that runs the agent's own interactive terminal on this session."""
+        raise ProtocolError(f"{self.name} has no native terminal.")
+
+
+# -- running one turn (the same for every agent) --------------------------------
+
+@dataclass
+class _Retry:
+    fresh: bool = False
+
+
+class Turn:
+    """One interactive turn: start the agent, parse its stream, stop it on request."""
+
+    def __init__(self, adapter, session_id, fresh, prompt, workspace, lock_fds=(), model=None, effort=None):
+        self.adapter = adapter
+        self.model = model
+        self.effort = effort
+        self.session_id = session_id
+        self.fresh = fresh
+        self.prompt = prompt
+        self.workspace = workspace
+        self.lock_fds = tuple(lock_fds)
+        self.process = None
+        self.interrupted = False
+        self._stop = asyncio.Event()
+
+    def interrupt(self):
+        """Stop the whole process group. Safe to call more than once."""
+        self.interrupted = True
+        self._stop.set()
+        self._signal(signal.SIGTERM)
+
+    def _signal(self, number):
+        if self.process is not None and self.process.returncode is None:
+            kill_group(self.process.pid, number)
+
+    async def events(self):
+        started = time.monotonic()
+        tools = set()
+        attempts = 0
+        try:
+            while True:
+                attempts += 1
+                retry = None
+                attempt = self._attempt(started, tools)
+                try:
+                    async for event in attempt:
+                        if isinstance(event, _Retry):
+                            retry = event
+                            break
+                        yield event
+                finally:
+                    await attempt.aclose()
+                if retry is None or attempts > 1 or self.interrupted:
+                    return
+                self.fresh = retry.fresh
+        finally:
+            # The consumer went away (app closed, task cancelled): never leave the agent running.
+            if self.process is not None and self.process.returncode is None:
+                group = self.process.pid
+                self._signal(signal.SIGTERM)
+                timer = threading.Timer(2, kill_group, (group, signal.SIGKILL))
+                timer.daemon = True
+                timer.start()
+
+    async def _attempt(self, started, tools):
+        name = self.adapter.name
+        parser = self.adapter.parser(self.session_id, self.workspace)
+        try:
+            self.process = await asyncio.create_subprocess_exec(
+                *self.adapter.turn_argv(self.session_id, self.fresh, self.prompt, self.model, self.effort),
+                cwd=self.workspace, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                start_new_session=True, pass_fds=self.lock_fds, limit=LINE_LIMIT,
+                preexec_fn=die_with_parent)
+        except OSError as exc:
+            yield Error(f"Could not start {name}: {exc}")
+            yield Exit(None, time.monotonic() - started)
+            return
+        stderr = bytearray()
+        stderr_task = asyncio.create_task(self._drain(self.process.stderr, stderr))
+        stop_task = asyncio.create_task(self._stop.wait())
+        done = None
+        garbage = []
+        notices = set()
+        fatal = None
+        buffered = []      # held back only while a session-id retry is still possible
+        try:
+            while True:
+                line_task = asyncio.create_task(self.process.stdout.readline())
+                finished, _ = await asyncio.wait({line_task, stop_task},
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                if line_task not in finished:
+                    line_task.cancel()
+                    break
+                try:
+                    line = line_task.result()
+                except (ValueError, asyncio.LimitOverrunError):
+                    garbage.append("(an event line over the size limit)")
+                    continue
+                if not line:
+                    break
+                text = line.decode("utf-8", "replace").strip()
+                if not text:
+                    continue
+                try:
+                    event = json.loads(text)
+                    if not isinstance(event, dict):
+                        raise ValueError("not an object")
+                except ValueError:
+                    garbage.append(text[:300])
+                    continue
+                try:
+                    parsed = parser.feed(event)
+                except ProtocolMismatch as exc:
+                    fatal = str(exc)
+                    self._signal(signal.SIGTERM)
+                    break
+                except (KeyError, TypeError, AttributeError) as exc:
+                    garbage.append(f"{text[:200]} ({exc.__class__.__name__})")
+                    continue
+                for item in parsed:
+                    if isinstance(item, Notice):
+                        if item.text in notices:
+                            continue
+                        notices.add(item.text)
+                    if isinstance(item, Tool):
+                        tools.add(item.id)
+                    if isinstance(item, Done):
+                        done = item
+                    if getattr(parser, "hold", False):
+                        buffered.append(item)
+                    else:
+                        yield item
+        finally:
+            stop_task.cancel()
+        code = await self._wait()
+        stderr_task.cancel()
+        try:
+            await stderr_task
+        except asyncio.CancelledError:
+            pass
+        tail = clean(stderr.decode("utf-8", "replace")).strip()
+
+        if not self.interrupted:
+            fresh = self.adapter.retry(parser, code, tail, self.fresh)
+            if fresh is not None:
+                yield _Retry(fresh=fresh)
+                return
+        for item in buffered:
+            yield item
+
+        seconds = time.monotonic() - started
+        if self.interrupted:
+            yield Exit(code, seconds, interrupted=True, tools=len(tools))
+            return
+        unreadable = "\n".join(one_line(g, 300) for g in garbage[-3:])
+        refused = self.adapter.refusal(code, tail) if code else None
+        if fatal:
+            yield Error(fatal)
+        elif refused:
+            yield Notice(refused)
+        elif code and (done is None or done.ok):
+            yield Error(f"{name} {exit_words(code)}", detail=last_lines(tail, 6) or unreadable)
+        elif done is None:
+            yield Error(f"{name} stopped before finishing the turn",
+                        detail=last_lines(tail, 6) or unreadable)
+        elif garbage:
+            yield Notice(f"Ignored {len(garbage)} unreadable line{'s' if len(garbage) > 1 else ''} "
+                         f"from {name}", level="info")
+        yield Exit(code, seconds, tools=len(tools))
+
+    async def _wait(self):
+        try:
+            return await asyncio.wait_for(self.process.wait(), 1.5)
+        except asyncio.TimeoutError:
+            self._signal(signal.SIGKILL)
+            try:
+                return await asyncio.wait_for(self.process.wait(), 3)
+            except asyncio.TimeoutError:
+                return None
+
+    async def _drain(self, stream, buffer):
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                return
+            buffer.extend(chunk)
+            del buffer[:-STDERR_KEEP]
+
+
+def die_with_parent():
+    """Linux: the agent gets SIGKILL if XFRAME itself is killed (even by SIGKILL).
+
+    It runs in its own session so Esc can stop its whole group; without this an
+    XFRAME killed with SIGKILL would leave it running. Its own children are not
+    covered by this (they are only stopped by the group kill on interrupt/exit).
+    """
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
+def kill_group(group, number):
+    try:
+        os.killpg(group, number)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def exit_words(code):
+    if code < 0:
+        try:
+            return f"was stopped by {signal.Signals(-code).name}"
+        except ValueError:
+            return f"was stopped by signal {-code}"
+    return f"exited with status {code}"
+
+
+def last_lines(text, count):
+    lines = [line for line in text.splitlines() if line.strip()]
+    return "\n".join(one_line(line, 300) for line in lines[-count:])

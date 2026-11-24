@@ -93,8 +93,9 @@ def interactive(db):
     plain = os.environ.get("TERM", "dumb") == "dumb" or os.environ.get("XFRAME_PLAIN")
     if not plain:
         try:
-            from ui.theme import detect_background
-            os.environ["XFRAME_BACKGROUND"] = detect_background()
+            import termprobe
+            background, typeahead = termprobe.probe_background()
+            os.environ["XFRAME_BACKGROUND"] = background      # before ui.theme is imported
             from ui.app import XframeApp
         except ModuleNotFoundError as exc:
             if not (exc.name or "").startswith(("textual", "rich")):
@@ -106,7 +107,7 @@ def interactive(db):
         import linemode
         linemode.run(db)
         return 0
-    app = XframeApp(db)
+    app = XframeApp(db, typeahead=typeahead)
     app.run()
     return app.return_code or 0
 

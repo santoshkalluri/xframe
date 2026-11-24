@@ -168,6 +168,31 @@ answer and citation are scored separately; citation support needs the exact
 `worker.after=` line from the recorded output. The fixture runner is for the
 bundled trusted examples.
 
+## Adding another agent
+
+Every agent sits behind one interface (`agents/base.py`, from section 5 of
+docs/ARCHITECTURE.md): `detect`, `capabilities`, `start_session`,
+`resume_session`, `send_message`, `stream_events`, `interrupt`, `open_native`,
+`get_status`. Everything agent-specific lives in its own module:
+`agents/claude.py` and `agents/codex.py` are the two real ones.
+
+To add one, subclass `AgentAdapter` and register an instance in
+`agents/__init__.py`:
+
+- `id` (stored in the database; never change it), `name`, `executable`;
+- `probe(path)` reads the CLI's `--version`/`--help`, and `report(facts)` turns
+  that into `Capabilities`. Each capability is `yes()` or `no("reason")`;
+- `start_session`, `turn_argv`, and `parser()` (an object whose
+  `feed(json_line)` returns the common events: TextDelta, Text, Tool, Notice,
+  Error, Done, Usage, Model);
+- optionally `open_native`, `read_usage`, `retry` (session-id rules) and
+  `refusal` (how the CLI says it will not run here).
+
+What an agent does not support is not offered (palette, hints), and asking for
+it anyway is refused with the agent's own reason. tests/echo_adapter.py is a
+complete third agent in about 50 lines; tests/test_adapter.py shows it working
+across XFRAME with no other change.
+
 ## Install
 
 Python 3.10 or later.

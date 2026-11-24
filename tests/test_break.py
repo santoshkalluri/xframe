@@ -14,7 +14,7 @@ import unittest
 from helpers import ROOT, Sandbox
 from test_app import items, plain_screen, ready, send, until
 
-import embedded  # noqa: E402
+from agents import base as ev  # noqa: E402
 import sessions  # noqa: E402
 from textual import events  # noqa: E402
 from ui.app import XframeApp  # noqa: E402
@@ -293,8 +293,8 @@ class ProcessAttacks(unittest.TestCase):
                 started = time.monotonic()
                 got = asyncio.run(collect())
                 self.assertLess(time.monotonic() - started, 60)
-                texts = " ".join(e.text for e in got if isinstance(e, embedded.Text))
-                errors = " ".join(e.text + " " + e.detail for e in got if isinstance(e, embedded.Error))
+                texts = " ".join(e.text for e in got if isinstance(e, ev.Text))
+                errors = " ".join(e.text + " " + e.detail for e in got if isinstance(e, ev.Error))
                 if reply:
                     self.assertIn(reply, texts)
                 if error:
@@ -399,8 +399,8 @@ class StorageAttacks(unittest.TestCase):
             pages = box.db.execute("PRAGMA page_count").fetchone()[0]
             box.db.execute(f"PRAGMA max_page_count={pages}")
             got = asyncio.run(self._drain(ws, "a long reply that needs space " + "x" * 20000))
-            self.assertTrue(any(isinstance(e, embedded.Done) for e in got))
-            self.assertTrue(any(isinstance(e, embedded.Notice) and "not being saved" in e.text for e in got))
+            self.assertTrue(any(isinstance(e, ev.Done) for e in got))
+            self.assertTrue(any(isinstance(e, ev.Notice) and "not being saved" in e.text for e in got))
             box.db.execute("PRAGMA max_page_count=1073741823")
             # locked by another process for the whole turn
             locker = sqlite3.connect(box.db_path)
@@ -409,7 +409,7 @@ class StorageAttacks(unittest.TestCase):
                 got = asyncio.run(self._drain(ws, "while locked"))
             finally:
                 locker.rollback()
-            self.assertTrue(any(isinstance(e, embedded.Done) for e in got))
+            self.assertTrue(any(isinstance(e, ev.Done) for e in got))
 
     async def _drain(self, ws, prompt):
         return [e async for e in ws.send(prompt)]

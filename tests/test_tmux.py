@@ -178,6 +178,25 @@ class RealTerminalTest(unittest.TestCase):
             self.keys("C-c")
             self.wait_for("XFRAME-EXITED-0")
 
+    def test_keys_typed_right_after_launch_are_kept(self):
+        """A fast typist starts typing the moment the command runs: no key may be lost."""
+        for animation in ("", "1"):
+            with self.subTest(animation=animation), Sandbox() as box, \
+                    self.started(box, f"XFRAME_NO_ANIMATION={animation}"):
+                started = time.monotonic()
+                for delay, key in ((0.0, "a"), (0.05, "b"), (0.15, "c"), (0.3, "d"), (0.6, "e"), (1.2, "f")):
+                    time.sleep(max(0, started + delay - time.monotonic()))
+                    self.keys("-l", key)
+                self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                time.sleep(1.5)
+                prompt = [line for line in self.screen().splitlines() if line.startswith("\u276f ")]
+                self.assertEqual(prompt[-1].strip(), "\u276f abcdef", self.screen())
+                self.keys("C-c")
+                self.keys("C-c")
+                self.keys("C-c")
+                self.keys("C-c")
+                self.wait_for("XFRAME-EXITED-0")
+
     def test_lang_c_and_sixteen_colour_terminal(self):
         with Sandbox() as box, self.started(box, "LANG=C", "LC_ALL=C", "TERM=xterm"):
             self.wait_for("AGENT ORCHESTRATION FRAMEWORK".lower())
@@ -231,7 +250,7 @@ class RealTerminalTest(unittest.TestCase):
         self.assertEqual(native_calls[-1]["argv"], ["--resume", session])
         self.keep("tmux-after-native-120x34")
 
-        # The next embedded message resumes the same session.
+        # The next interactive message resumes the same session.
         self.keys("-l", "one more [fake:normal]")
         self.keys("Enter")
         self.wait_for(re.compile(r"\$0\.0053"))

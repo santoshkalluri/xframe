@@ -8,7 +8,7 @@ import unittest
 from helpers import ROOT, Sandbox
 from test_app import plain_screen, ready, screen_text, send, until
 
-import usage  # noqa: E402
+from agents import claude, codex  # noqa: E402
 from ui.app import XframeApp  # noqa: E402
 
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -34,19 +34,19 @@ class ParseTest(unittest.TestCase):
     def test_real_shapes(self):
         line = next(l for l in (FIXTURES / "claude_turn.jsonl").read_text().splitlines()
                     if "rate_limit_event" in l)
-        claude = usage.from_claude(json.loads(line)["rate_limit_info"])
-        self.assertEqual([(o["window"], o["percent"], o["status"]) for o in claude], [("7d", 1.0, "allowed")])
-        codex = usage.from_codex(json.loads((FIXTURES / "codex_rate_limits_read.json").read_text())
+        from_claude = claude.usage_from(json.loads(line)["rate_limit_info"])
+        self.assertEqual([(o["window"], o["percent"], o["status"]) for o in from_claude], [("7d", 1.0, "allowed")])
+        from_codex = codex.usage_from(json.loads((FIXTURES / "codex_rate_limits_read.json").read_text())
                                  ["result"]["rateLimits"])
-        self.assertEqual([(o["window"], o["percent"], o["plan"]) for o in codex], [("7d", 18.0, "pro")])
+        self.assertEqual([(o["window"], o["percent"], o["plan"]) for o in from_codex], [("7d", 18.0, "pro")])
 
     def test_malformed_input_is_skipped(self):
         for bad in (None, "x", [], {"unifiedWindows": "x"}, {"unifiedWindows": {"seven_day": {"utilization": "a"}}},
                     {"unifiedWindows": {"seven_day": None}}, {"status": "allowed"}):
-            self.assertEqual(usage.from_claude(bad), [])
+            self.assertEqual(claude.usage_from(bad), [])
         for bad in (None, 5, {"primary": "x"}, {"primary": {"usedPercent": None}}, {"secondary": [1]}):
-            self.assertEqual(usage.from_codex(bad), [])
-        self.assertEqual(usage.from_codex({"primary": {"usedPercent": 3}})[0]["window"], "primary")
+            self.assertEqual(codex.usage_from(bad), [])
+        self.assertEqual(codex.usage_from({"primary": {"usedPercent": 3}})[0]["window"], "primary")
 
 
 class ShowTest(unittest.TestCase):

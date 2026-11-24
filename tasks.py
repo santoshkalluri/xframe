@@ -86,7 +86,8 @@ def reopen(db, task_id):
 def assign(db, task_id, agent):
     with db:
         db.execute("UPDATE tasks SET agent=? WHERE id=?", (agent, task_id))
-        record(db, task_id, f"Assigned to {sessions.NAMES[agent]}")
+        import agents
+        record(db, task_id, f"Assigned to {agents.name(agent)}")
 
 
 def linked_session(db, task_id):

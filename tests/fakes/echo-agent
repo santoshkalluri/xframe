@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""A tiny third agent CLI for the adapter-seam test: streams the prompt back as JSON lines.
+
+  echo-agent --version
+  echo-agent --session ID -- PROMPT    -> {"say": "..."} lines, then {"done": true}
+It has no native terminal, no model choice and no usage reporting.
+"""
+import json
+import sys
+import time
+import uuid
+
+argv = sys.argv[1:]
+if argv == ["--version"]:
+    print("echo-agent 1.0")
+    sys.exit(0)
+if len(argv) != 4 or argv[0] != "--session" or argv[2] != "--":
+    sys.stderr.write(f"echo-agent: bad arguments {argv!r}\n")
+    sys.exit(64)
+uuid.UUID(argv[1])
+for word in f"echo: {argv[3]}".split(" "):
+    print(json.dumps({"say": word + " "}), flush=True)
+    time.sleep(0.01)
+print(json.dumps({"done": True}), flush=True)

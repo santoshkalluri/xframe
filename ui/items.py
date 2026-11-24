@@ -16,6 +16,7 @@ from textual.widget import Widget
 from textual.widgets import Markdown, Static
 from textual.widgets._markdown import MarkdownFence
 
+from agents import name as agent_name
 from textsafe import clean, one_line
 from terminal_ui import SUBTITLE, WORDMARK
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, PLAIN, WARN,
@@ -284,7 +285,7 @@ class ToolRow(Item):
     def refresh_view(self):
         g = self.glyphs
         glyph = {"running": Text(g.spin(self.frame), style=ACCENT),
-                 "ok": Text(g.ok, style=DIMMER),
+                 "ok": Text(g.ok, style=DIM),           # one level above the grey text, below red
                  "error": Text(g.fail, style=ERROR_BOLD),
                  "denied": Text(g.denied, style=WARN_BOLD),
                  "stopped": Text(g.stop, style=DIMMER)}[self.state]
@@ -503,15 +504,15 @@ class Welcome(Static):
         else:
             used = 0
             for agent in agents:
-                ready = agent.installed and agent.sessions
+                ready = bool(agent.installed and agent.sessions)
                 detail = agent.version if ready else ("not installed" if not agent.installed
-                                                      else (agent.error or "no session support"))
+                                                      else agent.sessions.reason)
                 piece = Text()
                 piece.append(g.dot_on if ready else g.dot_off, style=ACCENT if ready else DIMMER)
                 piece.append(" " + agent.name, style=PLAIN if ready else DIMMER)
                 piece.append(" " + detail, style=DIM if ready else DIMMER)
-                shown = usage_text((self.facts.get("usage") or {}).get(agent.key, ()), g)
-                if ready and shown:
+                shown = usage_text((self.facts.get("usage") or {}).get(agent.id, ()), g)
+                if ready and agent.usage and shown:
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append_text(shown)
                 if used and used + 3 + piece.cell_len > avail:
@@ -533,22 +534,20 @@ class Welcome(Static):
             if running:
                 parts.append(f"{running} running")
             out.append(f" {g.dot} ".join(parts) + "\n", style=DIM)
-            names = {"claude": "Claude Code", "codex": "Codex"}
             rows = []
             for task in recent_tasks:
                 state_label, state_style = task_look(task["state"])
                 row = [(state_label, state_style), (one_line(task["objective"], 200), PLAIN)]
                 if avail >= 60:
-                    row.append((names.get(task["agent"], task["agent"]), DIMMER))
+                    row.append((agent_name(task["agent"]), DIMMER))
                 rows.append(row)
             table("", rows)
 
         recent = self.facts.get("recent") or []
         if recent:
-            names = {"claude": "Claude Code", "codex": "Codex"}
             rows = []
             for item in recent:
-                row = [(names.get(item["agent"], item["agent"]), DIM), (one_line(item["title"], 200), PLAIN)]
+                row = [(agent_name(item["agent"]), DIM), (one_line(item["title"], 200), PLAIN)]
                 if avail >= 60:
                     row += [(item["native_id"][:8], DIMMER), (relative_time(item["updated"]), DIMMER)]
                 rows.append(row)
