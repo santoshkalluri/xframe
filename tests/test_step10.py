@@ -276,6 +276,57 @@ class FastCommandsWithAListOpen(unittest.TestCase):
             self.wait_for("Review: /done")
 
 
+class TabSwitchesAgent(unittest.TestCase):
+    """Tab (no list open) flips to the other agent and back to the chat it had open here."""
+
+    def test_flip_and_back_keeps_the_chat_and_the_draft(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await send(pilot, app, "hello from claude")
+                first = app.ws.session
+                app.composer.set_value("my draft")
+                await pilot.press("tab")
+                await until(pilot, lambda: app.ws.agent == "codex", timeout=10)
+                await pilot.pause(0.2)
+                on_codex = (plain_screen(app), app.composer.text)
+                app.composer.set_value("")
+                await send(pilot, app, "hello from codex")
+                codex_chat = app.ws.session
+                app.composer.set_value("second draft")
+                await pilot.press("tab")
+                await until(pilot, lambda: app.ws.agent == "claude", timeout=10)
+                await pilot.pause(0.3)
+                back = (app.ws.session, plain_screen(app), app.composer.text)
+                await pilot.press("tab")
+                await until(pilot, lambda: app.ws.agent == "codex", timeout=10)
+                await pilot.pause(0.3)
+                return first, on_codex, back, codex_chat, app.ws.session
+            first, on_codex, back, codex_chat, again = run_app(box, scenario)
+            self.assertIn("New chat with Codex", on_codex[0])
+            self.assertEqual(on_codex[1], "my draft")                     # the draft survives
+            self.assertEqual(back[0], first)                              # the same Claude chat
+            self.assertIn("hello from claude", back[1])                   # with its history on screen
+            self.assertEqual(back[2], "second draft")
+            self.assertEqual(again, codex_chat)                           # and back to Codex's chat
+            self.assertIn("tab switch agent", "".join(on_codex[0].splitlines()[-2:]) + back[1])
+
+    def test_refused_while_a_reply_runs(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                app.composer.set_value("wait [fake:hang]")
+                await pilot.press("enter")
+                await until(pilot, lambda: app.ws.turn is not None, timeout=10)
+                await pilot.press("tab")
+                await pilot.pause(0.3)
+                said, agent = notes(app), app.ws.agent
+                app.ws.interrupt()
+                await until(pilot, lambda: not app.ws.busy, timeout=10)
+                return said, agent
+            said, agent = run_app(box, scenario)
+            self.assertIn("A reply is running: switching agents waits until it ends", said)
+            self.assertEqual(agent, "claude")
+
+
 class AgentCommands(unittest.TestCase):
     """B: one command per registered agent, its state in the palette; /agents is gone."""
 

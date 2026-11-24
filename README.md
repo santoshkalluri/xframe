@@ -105,6 +105,9 @@ task are refused with one line until the turn ends.
     /sessions           open a saved chat (also /resume): a clean area headed "Chat: <title> ·
                         agent · last used …", then its history. A list with nothing in it does
                         not open; one line says what to do
+    tab (no list open)  switch to the next agent that can be used (with two: flip); you come back
+                        to the chat you had open with it in this window, or a new one; the draft
+                        in the input stays. In the command list Tab still completes.
     /claude, /codex     switch to that agent: one command per registered agent, built from the
                         adapter registry; the palette shows each with its state ("switch to Codex ·
                         ready"); an agent that is not installed, not logged in or cannot start is
@@ -406,18 +409,18 @@ DCS, APC) and reports with a private marker ending in c or u (device attributes,
 the kitty keyboard flags, which an agent opened with ctrl+t may ask for) are
 recognised and dropped. Keys are never dropped: a kitty-encoded key has no marker.
 
-The opening: while the real start-up checks run, one line appears as each one
-really ends ("[+] state ready", "[+] Claude Code 2.1.331 · ready", "[!] Codex not
-logged in", "[-]" for a check that failed); nothing is delayed for show. When they
-are done (or after 1.5 s) the banner decodes into place in about a second, then
-the screen is exactly the normal welcome. The banner is one of six designs (solid,
-slant, shadow, led, scan, framed), a different one each launch and never the
-same twice in a row (`XFRAME_BANNER=<name>` pins one); each has a 120-column and
-an 80-column form. Under it: the version, the agents, "here" (the folder, its
-chats and tasks), the open tasks and recent chats, and one tip, different each
-launch. Any key skips the opening and still reaches the input. It is off with
-`NO_COLOR`, ASCII glyphs, small terminals (one-line mark) and
-`XFRAME_NO_ANIMATION=1`.
+The opening plays the "[X]FRAME" logo: pre-rendered frames (`ui/data/opening.bin`,
+made at build time by `tools/opening/` with PIL and numpy; the app itself only
+reads the file) at 24 frames a second, two pixels per cell, laid over your
+terminal's background. Its last frame stays as the banner. The 120-column logo
+from 120 columns, the 80-column one from 80; below that the small fallbacks. The
+frames are built in the background after the first paint, so opening XFRAME does
+not wait for them. Any key skips the opening and still reaches the input; the end
+is exactly the static welcome. Without truecolor (`COLORTERM` truecolor or
+24bit), with `NO_COLOR`, ASCII glyphs, a light background or
+`XFRAME_NO_ANIMATION=1`, the solid block banner is shown, static. Under the art:
+the version, the agents, "here" (the folder, its chats and tasks), the open tasks
+and recent chats, and one tip, different each launch.
 
 Fallbacks: `NO_COLOR` (no colour, no animation; secondary text is dim, never
 brighter than the main text), a non-UTF-8 locale as you set it (`LC_ALL`,

@@ -53,7 +53,7 @@ class Sandbox:
             "FAKE_DELAY": "0.002",
             "XFRAME_STATE_DIR": str(self.dir / "state"),
             "XFRAME_NO_ANIMATION": "1",
-            "XFRAME_BANNER": "solid",          # one known banner (tests of the others pin theirs)
+            "COLORTERM": "",                   # the solid banner unless a test asks for truecolor
             "CLAUDE_CONFIG_DIR": str(self.claude_home),
             "CODEX_HOME": str(self.codex_home),
             **self.extra,

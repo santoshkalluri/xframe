@@ -33,7 +33,7 @@ THEME = "light" if "--light" in sys.argv else (sys.argv[sys.argv.index("--theme"
 os.environ.pop("XFRAME_BACKGROUND", None)
 os.environ["XFRAME_COLORS"] = json.dumps(reported(THEME))
 os.environ["XFRAME_NO_ANIMATION"] = "1"
-os.environ.setdefault("XFRAME_BANNER", "solid")      # stable docs screens (all designs: XFRAME_BANNER=<name>)
+os.environ["COLORTERM"] = "truecolor"         # the screens show the logo as a truecolor terminal does
 import sessions  # noqa: E402
 import tasks  # noqa: E402
 from ui.app import XframeApp  # noqa: E402

@@ -564,14 +564,14 @@ class Welcome(Static):
     """
     DEFAULT_CSS = "Welcome { width: 1fr; height: auto; padding: 1 0 0 0; }"
 
-    def __init__(self, glyphs, workspace_path, facts, banner="solid", tip=""):
+    def __init__(self, glyphs, workspace_path, facts, tip=""):
         super().__init__()
         self.glyphs = glyphs
         self.workspace_path = workspace_path
         self.facts = facts
-        self.banner = banner
         self.tip = tip
         self.intro = None                 # ui.intro.Intro while the opening plays
+        self._frames = {}                 # logo set width -> ui.opening.Frames
 
     @property
     def agents(self):
@@ -581,74 +581,53 @@ class Welcome(Static):
         self.facts = facts
         self.refresh(layout=True)
 
-    def art(self, width):
-        """This launch's banner for this width, or None (the one-line mark)."""
-        from ui import banners
-        if not self.glyphs.fancy or self.app.size.height < 22:
+    def logo(self, width):
+        """The logo frames for this width (ui.opening), or None: then the solid banner."""
+        from ui import opening
+        if self.app.size.height < 22 or not opening.usable(self.glyphs):
             return None
-        return banners.fit(self.banner, width)
+        entry = opening.choose(self.app.size.width)   # sets are chosen by the screen's columns
+        if entry is None:
+            return None
+        if entry[0] not in self._frames:
+            self._frames[entry[0]] = opening.Frames(entry)
+        return self._frames[entry[0]]
 
     def big(self, width):
-        return self.art(width) is not None
+        return self.logo(width) is not None or (
+            self.glyphs.fancy and width >= WORDMARK_WIDTH + 2 and self.app.size.height >= 22)
 
     def render(self):
         text = self.full()
         if self.intro is None:
             return text
         width = max(10, self.size.width or self.app.size.width)
-        art = self.art(width)
-        if art is None:
-            self.intro.finish()
+        if self.logo(width) is not self.intro.frames:
+            self.intro.finish()               # resized to another set or none: the still, now
             return text
-        return self.animated(text, art)
-
-    def animated(self, text, art):
-        """The opening: same height as the final screen (nothing below moves). The art area
-        is empty while the checks run, then decodes; under the subtitle the boot lines show
-        what really finished so far."""
-        from ui import intro as intro_mod
-        phase, progress = self.intro.frame()
-        if phase == "done":
+        index = self.intro.frame()
+        if index == -1:
             return text
         lines = text.split("\n")
-        header = len(art) + 2
-        out = []
-        art_width = max(len(line) for line in art)
-        decoded = intro_mod.decoded(art, progress, self.intro.frame_number(), art_width) \
-            if phase == "decode" else None
-        styles = {"final": ACCENT_BOLD, "edge": BOLD, "noise": DIMMER, "space": PLAIN}
-        boot = [self.boot_line(item) for item in self.intro.boot]
-        for index, line in enumerate(lines):
-            if index < len(art):
-                row = Text("  ")
-                if decoded is not None:
-                    for chunk, kind in decoded[index]:
-                        row.append(chunk, style=styles[kind])
-                out.append(row)
-            elif index < header:
-                out.append(line if phase == "decode" else Text(""))
-            else:
-                row = index - header
-                out.append(boot[row] if row < len(boot) else Text(""))
+        rows = self.intro.frames.rows
+        shown = self.intro.frames.texts[index] if index is not None else [Text("")] * rows
+        out = [Text("  ").append_text(line) if index is not None else line for line in shown] + lines[rows:]
         return Text("\n", no_wrap=True, overflow="ellipsis").join(out)
-
-    def boot_line(self, item):
-        mark, name, words, kind = item
-        style = {"ok": ACCENT, "warn": WARN, "fail": ERROR}[kind]
-        line = Text("  ")
-        line.append(mark, style=style)
-        line.append(f" {name:<12} ", style=PLAIN)
-        line.append(words, style=DIM if kind == "ok" else style)
-        return line
 
     def full(self):
         width = max(10, self.size.width or self.app.size.width)
         g = self.glyphs
         out = Text(no_wrap=True, overflow="ellipsis")
         gutter = "  "
-        art = self.art(width)
-        if art is not None:
-            for line in art:
+        logo = self.logo(width)
+        if logo is not None:
+            for line in logo.still():
+                out.append(gutter)
+                out.append_text(line)
+                out.append("\n")
+            out.append(gutter + SUBTITLE + "\n", style=ACCENT)
+        elif self.big(width):
+            for line in WORDMARK:
                 out.append(gutter + line + "\n", style=ACCENT_BOLD)
             out.append(gutter + SUBTITLE + "\n", style=ACCENT)
         else:

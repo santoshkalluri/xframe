@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import functools
 import signal
 import sqlite3
+import threading
 import time
 
 from rich.text import Text
@@ -369,6 +370,7 @@ class XframeApp(Actions, App):
         self.frame = 0
         self.exit_armed = 0.0
         self._phase_shown = False
+        self.agent_chats = {}             # agent -> the chat it had open in this window
         self.opened_with = ""
         self.hung_up = False
         self.unbindable_shown = set()
@@ -390,9 +392,7 @@ class XframeApp(Actions, App):
     # -- layout ---------------------------------------------------------------
     def compose(self):
         from ui import banners
-        # This launch's banner (never the same as the last one) and tip.
-        self.welcome = Welcome(self.glyphs, self.ws.path, self.facts(probe=False),
-                               banner=banners.pick(sessions.state_dir()), tip=banners.tip())
+        self.welcome = Welcome(self.glyphs, self.ws.path, self.facts(probe=False), tip=banners.tip())
         with Transcript(id="transcript"):
             yield self.welcome
         yield Chooser(self.glyphs, id="chooser")
@@ -438,26 +438,14 @@ class XframeApp(Actions, App):
 
     # -- opening animation (once per launch) ----------------------------------
     def start_intro(self):
-        if not intro.wanted(self.glyphs) or not self.welcome.big(self.size.width):
+        frames = self.welcome.logo(self.size.width)
+        if not intro.wanted(self.glyphs) or frames is None:
             return
-        self.welcome.intro = intro.Intro()
-        self.welcome.intro.add("ok", "state", "ready")          # the database opened: already true
-        self.intro_timer = self.set_interval(1 / 30, self.intro_tick)
-
-    def intro_boot(self, key):
-        """One boot line, at the moment this agent's real check ended."""
-        current = self.welcome.intro
-        if current is None:
-            return
-        status = self.ws.status(key)
-        if status.state == "ready":
-            kind, words = "ok", " · ".join(x for x in (status.version, "ready") if x)
-        elif status.state in ("cannot start", "did not answer"):
-            kind, words = "fail", status.reason or status.state
-        else:
-            kind, words = "warn", status.state + (f": {status.reason}" if status.reason and
-                                                  status.state not in ("not logged in",) else "")
-        current.add(kind, status.name, words)
+        self.welcome.intro = intro.Intro(frames)
+        if frames.texts is None:
+            # Built after the first paint, in a thread: opening XFRAME does not wait for it.
+            threading.Thread(target=frames.build, name="xframe-opening", daemon=True).start()
+        self.intro_timer = self.set_interval(1 / frames.fps, self.intro_tick)
 
     def intro_tick(self):
         current = self.welcome.intro
@@ -584,11 +572,8 @@ class XframeApp(Actions, App):
             # In XFRAME's neutral folder, never the one in use; then what an approved folder changes.
             await self.ws.ensure_checked(key, again)
             agents.get(key).capabilities(self.ws.db)      # already probed: just stored for next start
-            self.intro_boot(key)
             self.refresh_facts()
         await asyncio.gather(*(one(key) for key in keys))
-        if self.welcome.intro is not None:
-            self.welcome.intro.checks_done()
         if not any(s.installed for s in self.welcome.facts["agents"]):
             await self.no_agents_hint()
         self.update_placeholder()
@@ -696,10 +681,11 @@ class XframeApp(Actions, App):
             if self.composer.text.strip():
                 return [f"{g.enter} queues", "esc interrupt"]
             return ["esc interrupt"]
+        switch = ["tab switch agent"] if len(agents.ids()) > 1 else []
         if self.composer.text.strip():
-            return [f"{g.enter} send", "ctrl+j newline"]
+            return [f"{g.enter} send", *switch, "ctrl+j newline"]
         caps = agents.get(self.ws.agent).capabilities(self.ws.db, probe=False)
-        return ["/ commands", "ctrl+t native"] if caps is None or caps.native else ["/ commands"]
+        return ["/ commands", *switch, "ctrl+t native"] if caps is None or caps.native else ["/ commands", *switch]
 
     def update_placeholder(self):
         if self.chooser.is_open and self.chooser.picker.kind != "palette":
@@ -759,6 +745,9 @@ class XframeApp(Actions, App):
         self.finish_intro()       # any key ends the opening animation; the key still counts
         chooser = self.chooser
         if not chooser.is_open:
+            if key == "tab" and self.ask is None:
+                self.run_worker(self.tab_switch())   # Tab: the other agent; the draft stays
+                return True
             return False
         if key in ("up", "ctrl+p"):
             chooser.move(-1)
@@ -957,6 +946,17 @@ class XframeApp(Actions, App):
                                           DIM)], search=f"agent switch {agents.name(key)}"))
         return rows
 
+    async def tab_switch(self):
+        """Tab: the next registered agent that can be used (wraps around)."""
+        ids = agents.ids()
+        start = ids.index(self.ws.agent) if self.ws.agent in ids else -1
+        for step in range(1, len(ids)):
+            key = ids[(start + step) % len(ids)]
+            if self.ws.status(key).state not in ("not installed", "not logged in", "cannot start"):
+                await self.switch_agent(key)
+                return
+        await self.note("No other agent can be used now: /help shows why.")
+
     async def switch_agent(self, key):
         """/claude, /codex: switch now, or say plainly why not."""
         status = self.ws.status(key)
@@ -1016,8 +1016,15 @@ class XframeApp(Actions, App):
             if self.ws.busy:
                 await self.note("A reply is running: switching agents waits until it ends. Press esc to stop it first.")
             elif value != self.ws.agent:
-                self.ws.set_agent(value)
-                await self.chat_header(f"New chat with {agents.name(value)}", "the previous chat is in /sessions")
+                # Back to the chat this agent had open in this window, if any; else a new one.
+                self.agent_chats[self.ws.agent] = self.ws.session
+                earlier = self.agent_chats.get(value)
+                if earlier and sessions.get_session(self.ws.db, earlier) is not None:
+                    await self.resume_session(earlier)
+                else:
+                    self.ws.set_agent(value)
+                    await self.chat_header(f"New chat with {agents.name(value)}",
+                                           "the previous chat is in /sessions")
                 self.update_view()
             self.update_placeholder()
         elif kind == "sessions":
@@ -1294,6 +1301,7 @@ class XframeApp(Actions, App):
             ("ctrl+j", "new line (also alt+enter, or \\ then enter)"),
             (g.up_down, "previous and next input"),
             ("esc", "close a list; drop the queued message; interrupt the turn"),
+            ("tab", "switch to the other agent (back to the chat you had with it here)"),
             ("ctrl+t", "open this conversation in the agent's own terminal (native)"),
             ("pgup pgdn", "scroll the transcript"),
             ("ctrl+c", "interrupt, clear the input, twice to exit"),

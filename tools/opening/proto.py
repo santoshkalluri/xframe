@@ -53,12 +53,14 @@ def build(W, H):
     u = SS                                # one logical pixel
     L = {}
     # ---- emblem: an X inside four corner brackets ----------------------------
-    size = H - 6                          # emblem box in logical px
-    ex, ey = 3, 3
+    small = H < 20                        # the 8-row logo: less margin, thinner 3D edge, no haze
+    L["small"] = small
+    size = H - (3 if small else 6)        # emblem box in logical px
+    ex, ey = (1, 1) if small else (3, 3)
     box = Image.new("L", (w, h), 0)
     d = ImageDraw.Draw(box)
     x0, y0, x1, y1 = ex * u, ey * u, (ex + size) * u, (ey + size) * u
-    t = int(1.6 * u)                      # bracket thickness
+    t = int((1.2 if small else 1.6) * u)  # bracket thickness
     arm = int(size * 0.30 * u)            # bracket arm length
     for cx, cy, sx, sy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
         d.rectangle(sorted_box(cx, cy, cx + sx * arm, cy + sy * t), fill=255)
@@ -76,7 +78,7 @@ def build(W, H):
     tx = (ex + size + 6) * u
     avail = (W - 5) * u - tx
     gap = int(1.0 * u)
-    px = int((H - 9) * u * 1.40)
+    px = int((H - (4 if small else 9)) * u * 1.40)
     im = Image.new("L", (w, h), 0)
     d = ImageDraw.Draw(im)
     while True:                           # largest size whose word fits the width
@@ -86,7 +88,7 @@ def build(W, H):
             break
         px -= 2
     bbox = d.textbbox((0, 0), "FRAME", font=font)
-    ty = (h - (bbox[3] - bbox[1])) // 2 - bbox[1] - int(0.8 * u)
+    ty = (h - (bbox[3] - bbox[1])) // 2 - bbox[1] - int((0.4 if small else 0.8) * u)
     L["word_top"], L["word_bot"] = (ty + bbox[1]) / u, (ty + bbox[3]) / u
     x = tx
     for ch in "FRAME":
@@ -135,7 +137,7 @@ def shade(L, W, H, bg, t=None):
 
     # --- glow behind everything ----------------------------------------------
     face_all = np.clip(word + xmask + brackets * 0.6, 0, 1)
-    glow = (blur(face_all, 2.4 * u) * 0.55 + blur(face_all, 1.0 * u) * 0.25) * GLOW / 0.55
+    glow = (blur(face_all, 2.4 * u) * 0.55 + blur(face_all, 1.0 * u) * 0.25) * GLOW / 0.55 * (0.45 if L["small"] else 1)
     canvas += glow[..., None] * hexrgb("#19c463") * (0.9 + 0.25 * ease(1.0, 1.2) * (1 - ease(1.2, 1.5)))
 
     # --- extrusion (down-right) ----------------------------------------------
@@ -144,7 +146,7 @@ def shade(L, W, H, bg, t=None):
         for i in range(1, int(depth * u) + 1):
             out = np.maximum(out, shift(mask, i, i))
         return out
-    for mask, depth in ((word, 2.2), (xmask, 1.8)):
+    for mask, depth in ((word, 1.0 if L["small"] else 2.2), (xmask, 0.8 if L["small"] else 1.8)):
         ext = np.clip(extrude(mask, depth) - mask, 0, 1)
         col = ramp([(0, "#0b5a33"), (1, "#04261a")], (yy / h))
         canvas = canvas * (1 - ext[..., None]) + col * ext[..., None]
@@ -165,7 +167,7 @@ def shade(L, W, H, bg, t=None):
     # --- scanlines: every other logical row a touch darker on the art ----------
     art = np.clip(word + xmask, 0, 1)
     rows = ((yy // u) % 2 == 1)
-    canvas *= 1 - 0.10 * (art * rows)[..., None]
+    canvas *= 1 - (0.0 if L["small"] else 0.10) * (art * rows)[..., None]
 
     if t is not None:
         # hot edge of the sweep + just-revealed letters still glowing

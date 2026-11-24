@@ -28,7 +28,7 @@ class IntroTest(unittest.TestCase):
             os.environ["XFRAME_NO_ANIMATION"] = self.saved
 
     def sandbox(self, **env):
-        return Sandbox(**env)
+        return Sandbox(**{"COLORTERM": "truecolor", **env})       # the logo plays only in truecolor
 
     def enter(self, box):
         context = box.__enter__()
@@ -55,11 +55,10 @@ class IntroTest(unittest.TestCase):
             early, final, took, after = run(box, (120, 34), scenario)
         finally:
             box.__exit__(None, None, None)
-        self.assertIn("[+] state", early)                             # boot lines, then the banner settles
-        self.assertNotEqual(early, final)
+        self.assertNotEqual(early, final)                             # a frame of the logo, then the still
         self.assertIn("AGENT ORCHESTRATION FRAMEWORK", final)
         self.assertEqual(early.count("\n"), final.count("\n"))         # same height: nothing jumps
-        self.assertLess(took, 2.0 + 1.6)                               # checks (fakes) + at most 2 s
+        self.assertLess(took, 2.6)                                      # 39 frames at 24 a second, and a hold
         self.assertIsNone(after)                                        # /new and resize do not replay it
 
     def test_any_key_skips_and_the_key_reaches_the_input(self):
@@ -103,7 +102,7 @@ class IntroTest(unittest.TestCase):
         try:
             async def scenario(pilot, app):
                 await pilot.pause(0.1)
-                await pilot.resize_terminal(100, 30)          # still big: keeps playing
+                await pilot.resize_terminal(100, 30)          # another logo size: its still, at once
                 await pilot.pause(0.05)
                 still = app.welcome.intro is not None
                 wide = plain_screen(app)
@@ -117,7 +116,7 @@ class IntroTest(unittest.TestCase):
             still, wide, small, stopped, back = run(box, (120, 34), scenario)
         finally:
             box.__exit__(None, None, None)
-        self.assertTrue(still)
+        self.assertFalse(still)
         self.assertTrue(stopped)
         self.assertIn("XFRAME", small)
         self.assertIn("AGENT ORCHESTRATION FRAMEWORK", back)

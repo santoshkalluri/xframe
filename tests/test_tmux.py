@@ -152,7 +152,7 @@ class RealTerminalTest(unittest.TestCase):
 
     def test_opening_animation_in_a_real_terminal(self):
         """Frames grabbed from the pane while it plays; with XFRAME_CAPTURE_DIR they are kept."""
-        with Sandbox() as box, self.started(box, "XFRAME_NO_ANIMATION="):
+        with Sandbox() as box, self.started(box, "XFRAME_NO_ANIMATION=", "COLORTERM=truecolor"):
             frames = []
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
@@ -166,8 +166,8 @@ class RealTerminalTest(unittest.TestCase):
                         break
                 time.sleep(0.03)
             plain = [re.sub(r"\x1b\[[0-9;]*m", "", f) for f in frames]
-            booting = [f for f in plain if "[+] state" in f and "AGENT ORCHESTRATION" not in f]
-            self.assertTrue(booting, "no frame caught the boot lines before the banner")
+            moving = len({f for f in plain if "▀" in f or "▄" in f})
+            self.assertGreater(moving, 3, "no frames of the logo were caught")
             self.assertIn("AGENT ORCHESTRATION FRAMEWORK", plain[-1])
             if self.capture_dir:
                 chosen = [f for f in frames if "██" in re.sub(r"\x1b\[[0-9;]*m", "", f)]
