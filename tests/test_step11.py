@@ -87,7 +87,7 @@ class Opening(unittest.TestCase):
 class Sizes(unittest.TestCase):
     """Step 13: the set is chosen by width and height, the whole welcome fits, the first logo
     row is on screen, and the old block banner never shows."""
-    CASES = {(124, 34): (60, 6), (100, 30): (60, 6), (80, 24): (60, 6), (64, 20): (60, 6), (50, 16): (40, 4),
+    CASES = {(124, 34): (46, 5), (100, 30): (46, 5), (80, 24): (46, 5), (64, 20): (46, 5), (50, 16): (40, 4),
              (40, 12): None}
 
     def look(self, size, long_lists=False, env=None):
@@ -129,7 +129,7 @@ class Sizes(unittest.TestCase):
 
     def test_long_lists_at_80x24(self):
         chosen, screen, still = self.look((80, 24), long_lists=True)
-        self.assertEqual(chosen, (60, 6))
+        self.assertEqual(chosen, (46, 5))
         self.assertIn(next(line for line in still if line.strip()).rstrip(), screen)
         self.assertNotIn("██╗", screen)
 

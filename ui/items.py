@@ -607,12 +607,12 @@ class Welcome(Static):
 
     def layout(self):
         """(logo frames or None, tip shown, recent rows, task rows): the largest logo set that fits
-        the screen's width and about a third of its height, with the whole welcome fitting
+        the screen's width and height (5 rows from 20 screen rows, 4 from 14), with the whole welcome fitting
         above the input (the tip goes first, then the lists get shorter, before a smaller
         logo; with no set at all the one-line "[X] FRAME")."""
         from ui import opening
         width, height = self.app.size.width, self.app.size.height
-        cap = 6 if height >= 20 else 4 if height >= 14 else 0    # logo rows: about a third of the screen
+        cap = 5 if height >= 20 else 4 if height >= 14 else 0    # logo rows: at most about a quarter of the screen
         room = height - 7                      # the transcript area (input, rules, footer, padding)
         sets = [e for e in (opening.sets() if opening.mode(self.glyphs) == "logo" else [])
                 if e[0] + 4 <= width and e[1] <= cap]
