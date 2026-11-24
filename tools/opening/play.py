@@ -41,8 +41,13 @@ def background():
 
 
 def over(raw, o, bg):
-    """One stored colour laid over the terminal background; None = leave the background."""
+    """One stored colour laid over the terminal background; None = leave the background.
+    When the terminal did not say its background (bg None) the soft glow is not drawn."""
     r, g, b, a = raw[o], raw[o + 1], raw[o + 2], raw[o + 3]
+    if bg is None:
+        if a < 128:
+            return None
+        return (min(255, r * 255 // a), min(255, g * 255 // a), min(255, b * 255 // a))
     if a < 6 and r + g + b < 10:
         return None
     k = 255 - a
@@ -80,7 +85,7 @@ def main():
     width = shutil.get_terminal_size().columns
     sets = load()
     cols, rows, n, fps, raw = next((s for s in sets if s[0] + 4 <= width), sets[-1])
-    bg = background() or (12, 12, 12)
+    bg = background()
     texts = [frame_text(raw, cols, rows, i, bg) for i in range(n)]
     if "--still" in sys.argv:
         print("\n".join(texts[-1]))
