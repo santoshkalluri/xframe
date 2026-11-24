@@ -33,6 +33,21 @@ def ramp(stops, t):
     return out
 
 
+def hsv(h, s, v):
+    """Arrays of hue (turns), saturation, value -> rgb array."""
+    h = (h % 1.0) * 6
+    i = np.floor(h)
+    f = h - i
+    s = np.broadcast_to(s, h.shape)
+    v = np.broadcast_to(v, h.shape)
+    p, q, t = v * (1 - s), v * (1 - s * f), v * (1 - s * (1 - f))
+    i = i.astype(int) % 6
+    r = np.choose(i, [v, q, p, p, t, v])
+    g = np.choose(i, [t, v, v, q, p, p])
+    b = np.choose(i, [p, p, t, v, v, q])
+    return np.dstack([r, g, b])
+
+
 def blur(a, r):
     im = Image.fromarray((np.clip(a, 0, 1) * 255).astype("uint8"))
     return np.asarray(im.filter(ImageFilter.GaussianBlur(r)), float) / 255
@@ -138,7 +153,11 @@ def shade(L, W, H, bg, t=None):
     # --- glow behind everything ----------------------------------------------
     face_all = np.clip(word + xmask + brackets * 0.6, 0, 1)
     glow = (blur(face_all, 2.4 * u) * 0.55 + blur(face_all, 1.0 * u) * 0.25) * GLOW / 0.55 * (0.45 if L["small"] else 1)
-    canvas += glow[..., None] * hexrgb("#19c463") * (0.9 + 0.25 * ease(1.0, 1.2) * (1 - ease(1.2, 1.5)))
+    # the rainbow: hue runs left to right over the whole logo, red at the X to violet at the E.
+    # While it plays the colours slide along and settle.
+    span = (L["word_x1"] * u - ex * u)
+    hue = (xx - ex * u) / span * 0.80 + (yy / h) * 0.04 - 0.30 * (1 - ease(0.2, 1.5))
+    canvas += glow[..., None] * hsv(hue, 0.85, 1.0) * (0.9 + 0.25 * ease(1.0, 1.2) * (1 - ease(1.2, 1.5)))
 
     # --- extrusion (down-right) ----------------------------------------------
     def extrude(mask, depth):
@@ -148,20 +167,21 @@ def shade(L, W, H, bg, t=None):
         return out
     for mask, depth in ((word, 1.0 if L["small"] else 2.2), (xmask, 0.8 if L["small"] else 1.8)):
         ext = np.clip(extrude(mask, depth) - mask, 0, 1)
-        col = ramp([(0, "#0b5a33"), (1, "#04261a")], (yy / h))
+        col = hsv(hue, 0.90, 0.34 - 0.14 * (yy / h))
         canvas = canvas * (1 - ext[..., None]) + col * ext[..., None]
 
     # --- faces ----------------------------------------------------------------
     gy = (yy - L["word_top"] * u) / ((L["word_bot"] - L["word_top"]) * u)
-    word_col = ramp([(0, "#f2ffd0"), (0.18, "#b6ff6e"), (0.55, "#35e06f"), (1, "#0c8f4d")], gy)
+    gyc = np.clip(gy, 0, 1)
+    word_col = hsv(hue, np.clip(0.30 + 0.75 * gyc, 0, 0.95), 1.0 - 0.22 * gyc)
     top = np.clip(word - shift(word, 0, int(0.9 * u)), 0, 1)             # top edge light
     word_col = word_col * (1 - 0.55 * top[..., None]) + 0.55 * top[..., None]
     canvas = canvas * (1 - word[..., None]) + word_col * word[..., None]
 
     gd = np.clip(((xx - cx) + (yy - cy)) / (size * u) + 0.5, 0, 1)
-    x_col = ramp([(0, "#ffffff"), (0.35, "#d6ff8a"), (1, "#22d3a0")], gd)
+    x_col = hsv(hue, np.clip(0.05 + 1.1 * gd, 0, 0.92), 1.0 - 0.15 * gd)
     canvas = canvas * (1 - xmask[..., None]) + x_col * xmask[..., None]
-    b_col = ramp([(0, "#7df2c0"), (1, "#16a36b")], yy / h)
+    b_col = hsv(hue + 0.04, 0.55 + 0.25 * (yy / h), 1.0 - 0.18 * (yy / h))
     canvas = canvas * (1 - brackets[..., None]) + b_col * brackets[..., None]
 
     # --- scanlines: every other logical row a touch darker on the art ----------
@@ -174,10 +194,10 @@ def shade(L, W, H, bg, t=None):
         if 0 < ps < 1:
             dist = slant - xx
             heat = np.exp(-np.clip(dist, 0, None) / (7 * u)) * (dist >= 0) * L["word"]
-            canvas += heat[..., None] * np.array([0.85, 0.95, 0.75]) * 0.9
+            canvas += heat[..., None] * 0.85
             bar = np.exp(-(dist / (1.1 * u)) ** 2) * (np.abs(yy - h / 2) < h * 0.44)
-            canvas += bar[..., None] * np.array([0.75, 1.0, 0.85]) * 0.95
-            canvas += (blur(bar, 2.5 * u) * 0.5)[..., None] * hexrgb("#3dffa0")
+            canvas += bar[..., None] * 0.95
+            canvas += (blur(bar, 2.5 * u) * 0.5)[..., None] * hsv(hue, 0.6, 1.0)
         # flash when each X stroke lands
         for a in (0.38, 0.50):
             f = np.exp(-((T - a) / 0.06) ** 2) if T >= a - 0.1 else 0
