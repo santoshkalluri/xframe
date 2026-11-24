@@ -1,6 +1,7 @@
 """The event-yielding core: sessions, locks, turns, against the fake agents."""
 
 import asyncio
+import os
 import json
 from pathlib import Path
 import time
@@ -92,7 +93,7 @@ class TurnTest(unittest.TestCase):
                     self.assertEqual(calls[0]["argv"][5:7], ["--session-id", native])
                     self.assertEqual(calls[1]["argv"][5:7], ["--resume", native])
                 else:
-                    self.assertEqual(calls[0]["argv"], ["exec", "resume", "--json", native, "--", "hello"])
+                    self.assertEqual(calls[0]["argv"], ["app-server:turn/start", native, "", "", "--", "hello"])
                     # the thread was reserved through the app server first
                     self.assertIn(["app-server"], [c["argv"] for c in box.calls()])
                 self.assertEqual({c["cwd"] for c in calls}, {str(box.workspace)})
@@ -100,22 +101,35 @@ class TurnTest(unittest.TestCase):
                 self.assertEqual(row["last_exit"], 0)
                 self.assertEqual(row["title"], "hello")
 
-    def test_claude_retries_when_saved_id_is_missing_or_taken(self):
+    def test_claude_session_flag_follows_its_own_record(self):
+        """Claude writes a session file only once a message is sent: that file decides."""
         with Sandbox() as box:
             ws = Workspace(box.db, box.workspace)
             ws.set_agent("claude")
-            native = sessions.create_session(box.db, "claude", str(box.workspace), "x")
-            ws.resume(native)          # not fresh, but the fake has never seen this id
+            native = sessions.create_session(box.db, "claude", str(box.workspace), "x",
+                                             native_id=str(__import__("uuid").uuid4()))
+            ws.resume(native)                 # saved, but Claude has never seen it
             events = asyncio.run(collect(ws, "hi"))
             self.assertFalse(kinds(events, ev.Error), events)
-            flags = [c["argv"][5] for c in box.turn_calls()]
-            self.assertEqual(flags, ["--resume", "--session-id"])
-            # Now the opposite: told it is fresh, but the id already exists.
-            ws.fresh = True
+            ws.fresh = True                   # told it is new, but Claude now has it
             events = asyncio.run(collect(ws, "hi again"))
             self.assertFalse(kinds(events, ev.Error), events)
-            flags = [c["argv"][5] for c in box.turn_calls()]
-            self.assertEqual(flags[2:], ["--session-id", "--resume"])
+            self.assertEqual([c["argv"][5] for c in box.turn_calls()], ["--session-id", "--resume"])
+
+    def test_claude_retry_still_covers_an_unreadable_record(self):
+        """With no record folder to read, the old flag stands and the retry fixes it once."""
+        with Sandbox() as box:
+            config = box.dir / "claude-config-not-created-yet"
+            os.environ["CLAUDE_CONFIG_DIR"] = str(config)
+            ws = Workspace(box.db, box.workspace)
+            ws.set_agent("claude")
+            sessions.trust_folder(box.db, str(box.workspace.resolve()), [])
+            native = sessions.create_session(box.db, "claude", str(box.workspace), "x",
+                                             native_id=str(__import__("uuid").uuid4()))
+            ws.resume(native)
+            events = asyncio.run(collect(ws, "hi"))
+            self.assertFalse(kinds(events, ev.Error), events)
+            self.assertEqual([c["argv"][5] for c in box.turn_calls()], ["--resume", "--session-id"])
 
     def test_failures_become_error_events(self):
         cases = {

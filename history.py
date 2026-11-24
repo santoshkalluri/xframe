@@ -16,6 +16,8 @@ import json
 import sqlite3
 import time
 
+import redact
+
 
 def initialize(db):
     db.executescript("""
@@ -72,11 +74,13 @@ class TurnLog:
         self.seq += 1
         seq = self.seq
 
+        stored = redact.deep(payload)       # secrets never reach the database
+
         def write():
             with self.db:
                 self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
                                 "VALUES (?, ?, ?, ?, ?)",
-                                (self.turn_id, seq, time.time(), kind, json.dumps(payload)))
+                                (self.turn_id, seq, time.time(), kind, json.dumps(stored)))
         self._try(write)
 
     def model(self, name):
@@ -113,3 +117,12 @@ def last_model(db, native_id):
     except sqlite3.Error:
         return None
     return row[0] if row else None
+
+
+def has_turns(db, native_id):
+    """Whether any interactive turn was ever logged for this session."""
+    try:
+        return db.execute("SELECT 1 FROM turns WHERE native_id=? AND outcome!='native' LIMIT 1",
+                          (native_id,)).fetchone() is not None
+    except sqlite3.Error:
+        return True

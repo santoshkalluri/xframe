@@ -10,6 +10,9 @@ Usage: the stream's rate_limit_event lines (`utilization` is a 0-1 fraction per 
 CLI's own schema); known only after a turn.
 """
 
+import json
+import os
+from pathlib import Path
 import subprocess
 import uuid
 
@@ -250,5 +253,122 @@ class Claude(AgentAdapter):
             return False
         return None
 
-    def open_native(self, native_id, fresh):
-        return [self.executable, "--session-id" if fresh else "--resume", native_id]
+    def open_native(self, native_id, fresh, model=None, effort=None):
+        argv = [self.executable]
+        if model:
+            argv += ["--model", model]
+        if effort:
+            argv += ["--effort", effort]
+        return [*argv, "--session-id" if fresh else "--resume", native_id]
+
+    def fresh(self, native_id, default):
+        """Whether to start the conversation (--session-id) or resume it (--resume).
+
+        Claude creates its session file only once a message is sent, so a native visit
+        that sent nothing leaves no conversation behind. Its file decides; if it cannot
+        be found the caller's own knowledge stands (and the turn retry still covers it).
+        """
+        record = self.session_record(native_id)
+        if record is not None:
+            return False
+        return True if self._config_dir().is_dir() else default
+
+    # -- the CLI's own records, read-only ------------------------------------
+    native_commands = frozenset({
+        "/login", "/logout", "/config", "/mcp", "/permissions", "/status", "/cost", "/memory",
+        "/compact", "/doctor", "/hooks", "/ide", "/init", "/review", "/terminal-setup", "/vim",
+        "/bug", "/add-dir", "/privacy-settings", "/release-notes", "/upgrade", "/output-style",
+        "/statusline", "/context", "/export", "/rewind", "/plugin", "/bashes", "/todos", "/usage"})
+    turns_via = "claude -p stream-json"
+
+    def _config_dir(self):
+        return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+    def _state_file(self):
+        directory = os.environ.get("CLAUDE_CONFIG_DIR")
+        return Path(directory) / ".claude.json" if directory else Path.home() / ".claude.json"
+
+    def account(self, workspace=None):
+        """`claude auth status` (JSON): loggedIn, authMethod, subscriptionType. No turn is spent."""
+        try:
+            result = subprocess.run([self.executable, "auth", "status"], capture_output=True, text=True,
+                                    timeout=15, stdin=subprocess.DEVNULL)
+            data = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        if not isinstance(data, dict) or "loggedIn" not in data:
+            return None
+        method = str(data.get("authMethod") or "")
+        plan = str(data.get("subscriptionType") or "")
+        if method == "claude.ai" and plan:
+            billed = False                      # a subscription: tokens, not dollars
+        elif "api" in method.lower() or "console" in method.lower():
+            billed = True
+        else:
+            billed = None
+        return {"logged_in": bool(data.get("loggedIn")), "method": method, "plan": plan, "billed": billed}
+
+    def trusted(self, path):
+        """Claude Code records an accepted trust dialog as projects[<folder>].hasTrustDialogAccepted
+        in its .claude.json; a trusted folder covers the folders below it."""
+        try:
+            projects = json.loads(self._state_file().read_text()).get("projects") or {}
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, AttributeError):
+            return None
+        folder = Path(path).resolve()
+        for candidate in (folder, *folder.parents):
+            entry = projects.get(str(candidate))
+            if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
+                return True
+        return False
+
+    def project_files(self, path):
+        root = Path(path)
+        found = []
+        for relative, what in ((".claude/settings.json", "project settings"),
+                               (".claude/settings.local.json", "local project settings"),
+                               (".mcp.json", "MCP servers"), ("CLAUDE.md", "instructions"),
+                               ("CLAUDE.local.md", "local instructions"), (".claude/agents", "subagents"),
+                               (".claude/commands", "slash commands"), (".claude/skills", "skills")):
+            if (root / relative).exists():
+                detail = what
+                if relative.endswith("settings.json") or relative.endswith("settings.local.json"):
+                    hooks = _hook_names(root / relative)
+                    if hooks:
+                        detail += " with hooks: " + ", ".join(hooks)
+                found.append((relative, detail))
+        return found
+
+    session_record_supported = True
+
+    def session_record(self, native_id):
+        projects = self._config_dir() / "projects"
+        try:
+            return next(projects.glob(f"*/{uuid.UUID(native_id)}.jsonl"), None)
+        except (OSError, ValueError):
+            return None
+
+    def session_progress(self, native_id):
+        # A message adds a "user" line; opening and leaving adds none.
+        return self._count_lines(native_id, b'"type":"user"')
+
+    def current_model(self, db):
+        model, effort, source = super().current_model(db)
+        if model or effort:
+            return model, effort, source
+        try:
+            row = db.execute("SELECT model FROM turns WHERE agent=? AND model IS NOT NULL "
+                             "ORDER BY id DESC LIMIT 1", (self.id,)).fetchone()
+        except Exception:
+            row = None
+        return (row[0], "", "last seen") if row else ("", "", "")
+
+
+def _hook_names(path):
+    try:
+        hooks = json.loads(Path(path).read_text()).get("hooks") or {}
+        return sorted(hooks) if isinstance(hooks, dict) else []
+    except (OSError, ValueError, AttributeError):
+        return ["(unreadable)"]

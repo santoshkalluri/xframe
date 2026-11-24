@@ -1,11 +1,16 @@
 """Codex behind the adapter interface. Everything Codex-specific is here.
 
-Interactive turn: codex exec resume --json [--model M] ID -- PROMPT
-Native terminal:  codex resume ID
-Sessions: a new conversation is a thread reserved (and named) through
-`codex app-server` over stdio, so the id exists before the first turn.
-Usage: the app server's documented `account/rateLimits/read`, read without a turn.
-Its help lists no effort option, so effort choice is reported as unsupported.
+Everything goes through `codex app-server` (its documented JSON-RPC protocol over stdio;
+`codex app-server generate-json-schema` prints it):
+  sessions  thread/start + thread/name/set reserve a thread before the first turn;
+  turns     thread/resume + turn/start, streamed as item/agentMessage/delta, item/started,
+            item/completed, thread/tokenUsage/updated, account/rateLimits/updated and
+            turn/completed; Esc sends turn/interrupt;
+  facts     account/read (login), model/list (models and their efforts), config/read
+            (configured model and effort), account/rateLimits/read (usage).
+Fallback when the app server cannot run a turn: codex exec resume --json [-m M]
+[-c model_reasoning_effort=E] ID -- PROMPT (no streamed text: one message at the end).
+Native terminal: codex resume [-m M] [-c model_reasoning_effort=E] ID.
 """
 
 import json
@@ -13,16 +18,23 @@ import os
 import re
 import selectors
 import shlex
+import signal
 import subprocess
 import tempfile
 import time
 import uuid
 
-from agents.base import (AgentAdapter, Capabilities, Done, Error, Notice, ProtocolError, ProtocolMismatch,
-                         Text, Tool, model_options, no, short_path, yes)
+import asyncio
+from pathlib import Path
+
+from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Done, Error, Exit, Model, Notice,
+                         ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, die_with_parent,
+                         first_error_line, model_options, no, short_path, yes)
 from textsafe import clean, one_line
 import usage
 from version import VERSION
+
+_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 
 UNTRUSTED = ("Codex will not run here: this folder is not trusted and is not a git repository. "
              "ctrl+t opens Codex's own terminal, where you can trust it.")
@@ -198,6 +210,293 @@ class Parser:
         return [Tool(item.get("id", ""), self.TOOL_TYPES[kind], summary, state, clean(output))]
 
 
+def tool_from_item(item, workspace, completed):
+    """A Tool event from an app-server ThreadItem (camelCase fields), or None for other items."""
+    kind = item.get("type")
+    status = item.get("status")
+    if kind == "commandExecution":
+        name, summary = "Shell", one_line(unwrap_command(item.get("command")), 400)
+        failed = status in ("failed", "declined") or item.get("exitCode") not in (None, 0)
+        output = item.get("aggregatedOutput") or ""
+    elif kind == "fileChange":
+        changes = item.get("changes") or []
+        name = "Edit"
+        summary = one_line(", ".join(short_path(c.get("path", ""), workspace)
+                                     for c in changes if isinstance(c, dict)), 400)
+        failed, output = status in ("failed", "declined"), ""
+    elif kind == "mcpToolCall":
+        name = "MCP"
+        summary = one_line(f"{item.get('server', '')}.{item.get('tool', '')}".strip("."), 200)
+        error = item.get("error")
+        failed = status == "failed" or bool(error)
+        output = (error.get("message", "") if isinstance(error, dict) else str(error or ""))
+    elif kind == "webSearch":
+        name, summary, failed, output = "Search", one_line(item.get("query", ""), 400), False, ""
+    else:
+        return None
+    if not completed and status in (None, "inProgress"):
+        state = "running"
+    else:
+        state = "error" if failed else "ok"
+    return Tool(item.get("id", ""), name, summary, state, clean(output))
+
+
+class AppServerTurn(Turn):
+    """A Codex turn over `codex app-server`: streamed text and tool events, real interrupt.
+
+    Falls back to `codex exec resume --json` (one message at the end) when the app
+    server cannot start the turn."""
+    via = "app-server"
+
+    def interrupt(self):
+        """Ask the app server first (turn/interrupt); the process group is killed after."""
+        if self.via != "app-server":
+            return super().interrupt()
+        self.interrupted = True
+        self._stop.set()
+
+    async def _attempt(self, started, tools):
+        try:
+            async for event in self._app_server(started, tools):
+                yield event
+            self.adapter.turns_via = type(self.adapter).turns_via
+        except _Fallback as reason:
+            self.via = "exec --json"
+            self.adapter.turns_via = f"codex exec --json (last turn: app-server unavailable, {reason})"
+            yield Notice(f"Streaming is unavailable ({reason}); this turn runs through codex exec.", "info")
+            async for event in super()._attempt(started, tools):
+                yield event
+
+    async def _app_server(self, started, tools):
+        name = self.adapter.name
+        try:
+            self.process = await asyncio.create_subprocess_exec(
+                self.adapter.executable, "app-server", cwd=self.workspace,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                start_new_session=True, limit=LINE_LIMIT, preexec_fn=die_with_parent)
+        except OSError as exc:
+            raise _Fallback(f"cannot start the app server: {exc.strerror or exc}")
+        stderr = bytearray()
+        stderr_task = asyncio.create_task(self._drain(self.process.stderr, stderr))
+        rpc = _Rpc(self.process)
+        turn_id = None
+        done = None
+        tokens_in = tokens_out = 0
+        unreadable = 0
+        replied = set()
+        try:
+            try:
+                await rpc.call("initialize", {"clientInfo": {"name": "xframe", "title": "XFRAME",
+                                                             "version": VERSION}})
+                rpc.notify("initialized")
+                resumed = await rpc.call("thread/resume", {
+                    "threadId": self.session_id, "cwd": self.workspace, "approvalPolicy": "never",
+                    **({"model": self.model} if self.model else {})})
+            except _RpcError as exc:
+                raise _Fallback(str(exc))
+            # What this turn really uses: your choice when made (turn/start overrides the
+            # thread's settings), else what the thread reports.
+            model = self.model or resumed.get("model")
+            effort = self.effort or resumed.get("reasoningEffort")
+            if model:
+                yield Model(one_line(model + (f" · {effort}" if effort else ""), 80))
+            params = {"threadId": self.session_id, "input": [{"type": "text", "text": self.prompt}],
+                      "approvalPolicy": "never"}
+            if self.model:
+                params["model"] = self.model
+            if self.effort:
+                params["effort"] = self.effort
+            try:
+                turn_id = ((await rpc.call("turn/start", params)).get("turn") or {}).get("id")
+            except _RpcError as exc:
+                yield Error(f"{name} did not start the turn: {exc}")
+                yield Exit(None, time.monotonic() - started, tools=len(tools))
+                return
+            interrupt_sent = False
+            while True:
+                if self.interrupted and not interrupt_sent and turn_id:
+                    interrupt_sent = True
+                    rpc.send({"id": "interrupt", "method": "turn/interrupt",
+                              "params": {"threadId": self.session_id, "turnId": turn_id}})
+                    deadline = time.monotonic() + 1.5
+                message = await rpc.next(None if interrupt_sent else self._stop,
+                                         None if not interrupt_sent else max(0.05, deadline - time.monotonic()))
+                if message is None:
+                    if interrupt_sent:
+                        break        # no turn/completed in time: the group kill below finishes it
+                    continue
+                if "_unreadable" in message:
+                    unreadable += 1
+                    continue
+                method = message.get("method")
+                params = message.get("params") or {}
+                if "id" in message and method:            # a request from the server (approval, input)
+                    rpc.send({"id": message["id"], "error": {"code": -32000, "message":
+                              "XFRAME cannot answer this in an interactive turn; open the native terminal"}})
+                    if method not in replied:
+                        replied.add(method)
+                        yield Notice(f"{name} asked for approval ({method}); interactive turns cannot "
+                                     "answer. ctrl+t opens its terminal, where it can.")
+                    continue
+                if params.get("turnId") not in (None, turn_id) or params.get("threadId") not in (
+                        None, self.session_id):
+                    continue
+                if method == "item/agentMessage/delta":
+                    yield TextDelta(clean(params.get("delta", "")))
+                elif method in ("item/started", "item/completed"):
+                    item = params.get("item") or {}
+                    if item.get("type") == "agentMessage" and method == "item/completed":
+                        yield Text(clean(item.get("text", "")))
+                    else:
+                        tool = tool_from_item(item, self.workspace, method == "item/completed")
+                        if tool:
+                            tools.add(tool.id)
+                            yield tool
+                elif method == "thread/tokenUsage/updated":
+                    last = (params.get("tokenUsage") or {}).get("last") or {}
+                    tokens_in += last.get("inputTokens") or 0
+                    tokens_out += last.get("outputTokens") or 0
+                elif method == "account/rateLimits/updated":
+                    observations = usage_from(params.get("rateLimits"))
+                    if observations:
+                        yield Usage(observations)
+                elif method == "error":
+                    error = params.get("error") or {}
+                    text = one_line(error.get("message") or "Codex reported an error", 600)
+                    yield Notice(text) if params.get("willRetry") else Error(text)
+                elif method in ("configWarning", "warning", "deprecationNotice"):
+                    text = params.get("message") or params.get("summary") or json.dumps(params)[:300]
+                    yield Notice(one_line(text, 600), "config")
+                elif method == "turn/completed":
+                    turn = params.get("turn") or {}
+                    status = turn.get("status")
+                    error = turn.get("error") or {}
+                    if status == "failed":
+                        yield Error(one_line(error.get("message") or "The turn failed.", 600))
+                    seconds = turn.get("durationMs")
+                    done = Done(ok=status == "completed",
+                                seconds=seconds / 1000 if isinstance(seconds, (int, float)) else None,
+                                tokens_in=tokens_in or None, tokens_out=tokens_out or None)
+                    if status == "interrupted":
+                        self.interrupted = True
+                    else:
+                        yield done
+                    break
+        finally:
+            rpc.close()
+            if self.interrupted:
+                self._signal(signal.SIGTERM)      # whatever the turn had started goes too
+        code = await self._wait()
+        stderr_task.cancel()
+        try:
+            await stderr_task
+        except asyncio.CancelledError:
+            pass
+        seconds = time.monotonic() - started
+        if self.interrupted:
+            yield Exit(code, seconds, interrupted=True, tools=len(tools))
+            return
+        if done is None:
+            tail = clean(stderr.decode("utf-8", "replace")).strip()
+            yield Error(f"{name} stopped before finishing the turn",
+                        detail=first_error_line(tail.splitlines()[-1] if tail else "", code))
+        elif unreadable:
+            yield Notice(f"Ignored {unreadable} unreadable line{'s' if unreadable > 1 else ''} from {name}",
+                         level="info")
+        yield Exit(0 if done is not None else code, seconds, tools=len(tools))
+
+
+def _collect(task):
+    """Read a background task's outcome so a late error is never reported as unretrieved."""
+    if not task.cancelled():
+        task.exception()
+
+
+class _Fallback(Exception):
+    pass
+
+
+class _RpcError(Exception):
+    pass
+
+
+class _Rpc:
+    """JSON-RPC lines over an asyncio subprocess's stdin/stdout."""
+
+    def __init__(self, process):
+        self.process = process
+        self.number = 0
+        self.pending = []      # notifications read while waiting for a response
+
+    def send(self, message):
+        try:
+            self.process.stdin.write(json.dumps(message).encode() + b"\n")
+        except (BrokenPipeError, ConnectionResetError, RuntimeError):
+            pass
+
+    def notify(self, method, params=None):
+        self.send({"method": method, **({"params": params} if params is not None else {})})
+
+    async def _line(self, timeout=None):
+        try:
+            line = await asyncio.wait_for(self.process.stdout.readline(), timeout)
+        except asyncio.TimeoutError:
+            return None
+        if not line:
+            raise _RpcError("the app server closed")
+        try:
+            message = json.loads(line)
+        except ValueError:
+            return {"_unreadable": line[:300].decode("utf-8", "replace")}
+        return message if isinstance(message, dict) else {"_unreadable": str(message)[:300]}
+
+    async def call(self, method, params, timeout=30):
+        self.number += 1
+        number = self.number
+        self.send({"id": number, "method": method, "params": params})
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            message = await self._line(max(0.05, deadline - time.monotonic()))
+            if message is None:
+                break
+            if message.get("id") == number and "method" not in message:
+                if "error" in message:
+                    raise _RpcError((message["error"] or {}).get("message", f"{method} failed"))
+                return message.get("result") or {}
+            if message and "_unreadable" not in message:
+                self.pending.append(message)
+        raise _RpcError(f"no answer to {method}")
+
+    async def next(self, stop, timeout=None):
+        """The next server message, or None when stop is set or the timeout passes."""
+        if self.pending:
+            return self.pending.pop(0)
+        reader = asyncio.ensure_future(self._line(timeout))
+        reader.add_done_callback(_collect)
+        waiting = {reader}
+        stopper = None
+        if stop is not None:
+            stopper = asyncio.ensure_future(stop.wait())
+            waiting.add(stopper)
+        done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        if stopper is not None:
+            stopper.cancel()
+        if reader in done:
+            try:
+                return reader.result()
+            except _RpcError:
+                return {"method": "turn/completed", "params": {"turn": {"status": "failed",
+                        "error": {"message": "the app server closed before the turn finished"}}}}
+        reader.cancel()
+        return None
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+        except (RuntimeError, OSError):
+            pass
+
+
 class Codex(AgentAdapter):
     id = "codex"
     name = "Codex"
@@ -217,17 +516,144 @@ class Codex(AgentAdapter):
         return {"version": version.removeprefix("codex-cli ").strip(), "sessions": sessions,
                 "stream": sessions and "--json" in turn_help, **model_options(turn_help)}
 
+    def effort_levels_for(self, model, caps):
+        """model/list says which efforts each model supports; an unknown name gets them all."""
+        info = self.__dict__.get("_server_info") or {}
+        wanted = model or info.get("configured_model")
+        for entry in info.get("models") or []:
+            if entry["id"] == wanted and entry["efforts"]:
+                return entry["efforts"]
+        return caps.effort_levels
+
     def report(self, facts):
+        info = self.__dict__.get("_server_info") or {}
+        models = info.get("models") or []
+        # Every effort some model supports; effort_levels_for() narrows it to the chosen model.
+        efforts = sorted({e for m in models for e in m["efforts"]},
+                         key=lambda e: _EFFORT_ORDER.index(e) if e in _EFFORT_ORDER else len(_EFFORT_ORDER))
         return Capabilities(
             self.id, self.name, yes(), facts.get("version", ""),
             sessions=yes() if facts.get("sessions") else no("its --help lists no resume/app-server"),
-            interactive=yes() if facts.get("stream") else no("`codex exec resume --help` lists no --json"),
+            interactive=yes() if facts.get("sessions") else no("its --help lists no app-server"),
             native=yes() if facts.get("sessions") else no("it cannot resume a session by id"),
-            model=yes() if facts.get("model_flag") else no("`codex exec resume --help` lists no --model"),
-            effort=no("`codex exec resume --help` lists no effort option"),
+            model=yes() if models or facts.get("model_flag") else no("it lists no models"),
+            effort=(yes() if efforts else no("its app server reported no reasoning efforts (model/list)")),
             usage=yes(),        # read from its app server, without a turn
             interrupt=yes(),
-            model_aliases=tuple(facts.get("model_aliases") or ()))
+            model_aliases=tuple(m["id"] for m in models),
+            effort_levels=tuple(efforts))
+
+    def check(self, workspace=None):
+        """Probe, then one app-server conversation: login, models with their efforts, config."""
+        facts = self.probe_now()
+        if facts.get("error"):
+            self._checked = True
+            return facts
+        info = {}
+        try:
+            with AppServer(workspace, timeout=15) as server:
+                account = server.request("account/read", {})
+                info["account"] = account
+                models = server.request("model/list", {}) or {}
+                info["models"] = [
+                    {"id": m.get("id") or m.get("model"), "default": bool(m.get("isDefault")),
+                     "efforts": [e.get("reasoningEffort") if isinstance(e, dict) else e
+                                 for e in m.get("supportedReasoningEfforts") or []]}
+                    for m in models.get("data") or [] if isinstance(m, dict) and (m.get("id") or m.get("model"))]
+                config = (server.request("config/read", {"cwd": workspace} if workspace else {}) or {})
+                config = config.get("config") or {}
+                info["configured_model"] = config.get("model") or ""
+                info["configured_effort"] = config.get("model_reasoning_effort") or ""
+        except (ProtocolError, OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError):
+            pass
+        self._server_info = info
+        self._account = self._account_from(info.get("account")) if "account" in info else None
+        self._checked = True
+        return facts
+
+    def account(self, workspace=None):
+        """account/read: no account means not logged in. No turn is spent."""
+        try:
+            with AppServer(workspace, timeout=15) as server:
+                return self._account_from(server.request("account/read", {}))
+        except (ProtocolError, OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    @staticmethod
+    def _account_from(result):
+        if not isinstance(result, dict) or "account" not in result:
+            return None
+        account = result.get("account")
+        if not account:
+            return {"logged_in": False, "method": "", "plan": "", "billed": None}
+        kind = str(account.get("type") or "")
+        return {"logged_in": True, "method": kind, "plan": str(account.get("planType") or ""),
+                "billed": True if kind.lower() == "apikey" else (False if kind == "chatgpt" else None)}
+
+    def current_model(self, db):
+        model, effort, source = super().current_model(db)
+        info = self.__dict__.get("_server_info") or {}
+        if not model and info.get("configured_model"):
+            return info["configured_model"], effort or info.get("configured_effort", ""), \
+                "your choice" if effort else "config"
+        if model and not effort and info.get("configured_effort"):
+            return model, info["configured_effort"], "your choice"
+        return model, effort, source
+
+    native_commands = frozenset({"/login", "/logout", "/status", "/approvals", "/permissions", "/mcp",
+                                 "/init", "/compact", "/diff", "/mention", "/review", "/undo", "/quit",
+                                 "/feedback", "/personality", "/statusline", "/experimental"})
+    turns_via = "app-server (streamed)"
+    models_from = "model/list"
+
+    def session_progress(self, native_id):
+        # Resuming appends settings records even when nothing is sent (seen with the real
+        # codex 0.167.0: thread_settings_applied); a turn always adds a turn_context.
+        return self._count_lines(native_id, b'"type":"turn_context"')
+
+    def _home(self):
+        return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+    def trusted(self, path):
+        """Codex records trust as [projects."<folder>"] trust_level = "trusted" in config.toml
+        (read only, never written)."""
+        import tomllib
+        try:
+            with open(self._home() / "config.toml", "rb") as handle:
+                projects = tomllib.load(handle).get("projects") or {}
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return None
+        # Codex trusts the folder itself or the root of the git repository it is in, not
+        # any parent: a plain folder under a trusted /tmp is refused by `codex exec`.
+        folder = Path(path).resolve()
+        candidates = [folder]
+        for parent in (folder, *folder.parents):
+            if (parent / ".git").exists():
+                candidates.append(parent)
+                break
+        for candidate in candidates:
+            entry = projects.get(str(candidate))
+            if isinstance(entry, dict) and entry.get("trust_level") == "trusted":
+                return True
+        return False
+
+    def project_files(self, path):
+        root = Path(path)
+        return [(relative, what) for relative, what in
+                (("AGENTS.md", "instructions"), ("AGENTS.override.md", "instructions (override)"),
+                 (".codex/config.toml", "project config"), (".codex", "project Codex folder"))
+                if (root / relative).exists()]
+
+    session_record_supported = True
+
+    def session_record(self, native_id):
+        sessions_dir = self._home() / "sessions"
+        try:
+            return next(sessions_dir.rglob(f"rollout-*{uuid.UUID(native_id)}.jsonl"), None)
+        except (OSError, ValueError):
+            return None
 
     def start_session(self, workspace, title):
         """Reserve and name a thread through the app server, so the id exists before any turn."""
@@ -237,10 +663,16 @@ class Codex(AgentAdapter):
             server.request("thread/name/set", {"threadId": native_id, "name": title})
             return native_id
 
+    def send_message(self, native_id, fresh, prompt, workspace, lock_fds=(), model=None, effort=None):
+        return AppServerTurn(self, native_id, fresh, prompt, workspace, lock_fds, model, effort)
+
     def turn_argv(self, native_id, fresh, prompt, model=None, effort=None):
+        """The exec fallback."""
         argv = [self.executable, "exec", "resume", "--json"]
         if model:
             argv += ["--model", model]
+        if effort:
+            argv += ["-c", f"model_reasoning_effort={effort}"]
         return [*argv, native_id, "--", prompt]
 
     def parser(self, native_id, workspace):
@@ -258,5 +690,10 @@ class Codex(AgentAdapter):
             return []
         return usage_from(result.get("rateLimits")) if isinstance(result, dict) else []
 
-    def open_native(self, native_id, fresh):
-        return [self.executable, "resume", native_id]
+    def open_native(self, native_id, fresh, model=None, effort=None):
+        argv = [self.executable, "resume"]
+        if model:
+            argv += ["-m", model]
+        if effort:
+            argv += ["-c", f"model_reasoning_effort={effort}"]
+        return [*argv, native_id]

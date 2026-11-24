@@ -15,15 +15,30 @@ Type and press Enter. This is **interactive** mode: the reply streams into the
 transcript as Markdown. Tool calls are single rows: name, a short summary of
 the arguments, and a mark (spinner while running, a check when done, a red
 mark and the first output lines when it failed). Each turn ends with a dim
-line: agent, duration, tools, and cost or tokens when the CLI reports them.
+line: agent, duration, tools, and tokens when the CLI reports them. A dollar
+cost is shown only when the CLI's own login status says the account pays per
+token (an API key); on a subscription it would be a made-up number, so it is
+left out.
 
 The first message goes to the agent you used last, or the first one
 installed. **Native** mode (ctrl+t, `/native`, `/open`) hands the terminal to the
 real CLI on the same session; exit it (`/exit` there) to come back.
 
-The status line shows agent · model (once the stream reports one, or you set
-one) · session id · task · state, and on the right only the keys that matter
-now. On a narrow terminal whole items drop out; words are never cut.
+The status line shows agent · model and effort · session id · task · state,
+and on the right only the keys that matter now. The model is your choice when
+you set one; otherwise Codex's from its config (`config/read`, marked
+"(config)") and Claude's from the last stream that reported one (marked
+"(last seen)"). While a turn runs, the status line, footer and history all
+belong to that turn's agent. On a narrow terminal whole items drop out; words
+are never cut.
+
+The state of each agent comes from what it says at every launch, checked in
+the background: not installed · cannot start (with the first useful line of
+its error) · not logged in (`claude auth status`, Codex `account/read`) ·
+limit reached (with the reset time) · ready. The dot on the welcome line is
+green only when the agent is ready. A message to an agent that is not logged
+in is not sent; ctrl+t opens its terminal to log in. Slash commands that live
+in an agent's own terminal (`/login`, `/mcp`, `/doctor` …) get a ctrl+t hint.
 
 ### Keys
 
@@ -36,21 +51,27 @@ now. On a narrow terminal whole items drop out; words are never cut.
     pgup / pgdn    scroll; the transcript follows new output unless you scrolled up
     ctrl+c         interrupt, else clear the input, else twice to exit
     ctrl+d         exit when the input is empty
+
+While a turn runs, `/exit`, ctrl+c and ctrl+d say once that a turn is running;
+the same key again within a few seconds stops the turn and leaves. `/new`,
+`/sessions`, `/agents`, `/model`, `/effort`, `/native`, `/trust` and opening a
+task are refused with one line until the turn ends.
     //text         send a message that starts with /
 
 ### Commands
 
     /new                start a new conversation
     /sessions           resume a saved conversation (also /resume); its history is shown again
-    /agents             switch between Claude Code and Codex
-    /model              model for interactive turns (also /models)
-    /effort             effort level (only for a CLI whose help lists one: Claude Code)
+    /agents             switch agent (the registered ones)
+    /model              model for interactive turns (also /models); Codex lists model/list
+    /effort             effort level; Codex offers what model/list says the chosen model supports
     /task [objective]   create a tracked task for the current agent
     /tasks              browse tasks; a task opens its timeline and actions
     /benchmark          start or reopen a benchmark trial
     /native             open the agent's own terminal (also /open)
     /usage              plan usage per agent: window, percent, reset time, when it was seen, plan
-    /help               keys and commands
+    /trust              show what this folder would load, then trust it for interactive turns or not
+    /help               keys, commands, each agent's state and how its turns run
     /exit               leave
 
 Lists open directly above the input. The input is the filter; arrows or the
@@ -76,14 +97,40 @@ and the reset time from the event.
 ## How turns run
 
     claude -p --verbose --output-format stream-json --include-partial-messages [--model M] [--effort E] (--session-id|--resume) ID -- PROMPT
-    codex exec resume --json [--model M] ID -- PROMPT
+    codex app-server   (JSON-RPC: thread/resume, turn/start with model and effort, streamed item/agentMessage/delta)
+    codex exec resume --json [--model M] [-c model_reasoning_effort=E] ID -- PROMPT   (only if the app server cannot run the turn)
 
-`--model` and `--effort` are passed only when you set them, and only the
-options each CLI's `--help` lists (Claude: `--model` with its listed aliases,
-`--effort`; Codex: `--model`, no effort option). The first Claude turn uses
-`--session-id`, later ones `--resume`; if Claude says the id is missing or
-already in use, XFRAME switches once and retries. Codex threads are reserved
-through `codex app-server` first.
+`--model` and effort are passed only when you set them; the native terminal
+gets the same (`claude --model M --effort E`, `codex resume -m M -c
+model_reasoning_effort=E`). Whether a Claude session is new or resumed comes
+from Claude's own session record (`<config>/projects/…/ID.jsonl`, read only),
+for interactive turns and native alike; if Claude still says the id is
+missing or in use, XFRAME switches once and retries. Codex replies stream
+through `codex app-server`; when it cannot run a turn, XFRAME says so in that
+turn and uses `codex exec`, and `/help` shows which path the last turn took.
+The state word follows real events: starting (nothing heard yet), working,
+writing (text is streaming), or the running tool's name.
+
+A native visit that sent nothing (Claude or Codex wrote nothing to their
+session record) is logged as "opened … nothing was sent", and a brand-new
+conversation that never got a message is not kept in `/sessions`. If the
+native program fails at once, its last error lines are shown after the
+screen comes back.
+
+## Trust
+
+An interactive turn runs the agent without its own prompts, so it would load
+the folder's project files (Claude: `.claude/settings.json` hooks, `.mcp.json`,
+`CLAUDE.md`, `.claude/agents|commands|skills`; Codex: `AGENTS.md`, `.codex/`)
+without asking. XFRAME sends nothing in a folder until it knows the folder is
+trusted: the agent's own record counts (Claude's `hasTrustDialogAccepted` for
+the folder or a parent in `~/.claude.json`; Codex's `trust_level = "trusted"`
+in `~/.codex/config.toml` for the folder itself or its git repository root;
+Codex, unlike Claude, does not trust a plain folder because a parent is
+trusted), read only, never written. Otherwise one amber line
+offers ctrl+t (the agent's own terminal asks) or `/trust`, which lists what
+would load and records your yes in XFRAME's database for that folder. Line
+mode has `/trust` too. Nothing is trusted automatically.
 
 Esc stops a turn: the agent's whole process group gets SIGTERM, then SIGKILL
 after 1.5 s; the session lock is released; the next message continues the
@@ -93,9 +140,9 @@ the terminal. If XFRAME is killed with SIGKILL, the agent gets SIGKILL too
 running, and the terminal is left as it was (run `reset`).
 
 Interactive turns cannot ask for permission; a denied tool is marked and
-ctrl+t continues natively where you can approve. Codex refuses folders that
-are neither trusted nor a git repository; XFRAME says so and does not pass
-`--skip-git-repo-check` for you.
+ctrl+t continues natively where you can approve. `codex exec` refuses folders
+that are neither trusted nor a git repository; XFRAME says so and does not
+pass `--skip-git-repo-check` for you.
 
 Agent output is untrusted: escape sequences, control characters and
 bidirectional overrides are removed (also from pasted text), and no text is
@@ -118,13 +165,39 @@ SQLite (`database/state.db`, or `--db PATH`):
 - `runs`: benchmark trials. `settings`: last agent, model and effort per agent,
   probe cache. `input_history`.
 
-The database uses WAL mode so another process writing never blocks reads.
-History writes never stop a turn: if the disk is full or the database is
-locked, the turn goes on and one warning says history is not being saved. A
-read-only or locked database at start gives a plain message instead of a
-crash. Sessions are guarded by a per-user lock (`~/.local/state/xframe`, or
+The database, its `-wal`/`-shm` files and the `database/` folder are created
+for your user only (0600/0700); an existing database loses group and other
+permissions when XFRAME opens it (nothing is added: a read-only file stays
+read-only). The database uses WAL mode so another process writing never
+blocks reads. History writes never stop a turn: if the disk is full or the
+database is locked, the turn goes on and one warning says history is not being
+saved. Starting a conversation while another process holds the database
+retries for a few seconds, then says so and keeps your message in the input.
+A read-only or locked database at start gives a plain message instead of a
+crash.
+
+Sessions are guarded by a per-user lock (`~/.local/state/xframe`, or
 `XFRAME_STATE_DIR`) and a lock next to the database; a second window on the
-same session is refused, interactive or native.
+same session is refused, interactive or native. Interactive turns do not
+inherit the lock, so a process the agent leaves running (a daemon started by
+a tool) does not keep the session locked; the native terminal does inherit it
+while it runs. XFRAME also refuses a session whose id is on the command line of
+a live process it did not start (e.g. `claude --resume ID` in another
+terminal), naming that process. That check is best effort: it reads `/proc`
+(Linux only), sees only your own processes, and misses a program that opened
+the session without the id on its command line (such as `claude --continue`).
+
+Redaction: before anything is stored (the turn event log, input history,
+session titles), XFRAME replaces private key blocks, keys with known prefixes
+(`sk-ant-`, `sk-`/`sk-proj-`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
+`github_pat_`, `glpat-`, `xox?-`, `AKIA…`, `AIza…`), `Authorization: Bearer …`,
+and `password`/`passwd`/`secret`/`token`/`api_key`/`auth_token`/`access_key`
+assignments of six or more characters with markers like `[redacted: api
+key]`. The live screen shows what the agent printed; replay and the exit
+transcript show the redacted text. Not redacted: secrets without one of these
+shapes (a bare random string, a password in a sentence), credentials inside
+URLs, cookies, and task objectives and notes. The agents' own session files
+are theirs and are not touched.
 
 ## Terminals
 
@@ -144,6 +217,18 @@ Fallbacks: `NO_COLOR` (no colour, no animation), a non-UTF-8 locale or
 mark), `TERM=dumb` or no Textual (a plain line mode with `/agent NAME`,
 `/resume ID`, `/sessions`, `/native`), no terminal (prints `--help`).
 `XFRAME_NO_ANIMATION=1` turns the animation off.
+
+Pastes stay pastes: a bracketed paste that contains escape sequences (a
+coloured log line) arrives whole, in order, with the sequences removed, and is
+never sent by itself, also when it arrives during the opening animation.
+
+After a normal exit, this run's conversations are printed once to the
+terminal in a compact plain form (from the redacted log; at most 400 lines,
+with a note when more were cut; no colour with `NO_COLOR` or when not a
+terminal), with one line on how to get back to them (`xframe`, then
+`/sessions`). A full-screen app cannot write into the terminal's scrollback
+while it runs, so inside XFRAME the transcript scrolls with pgup/pgdn; the
+printout is a record to scroll back to, not a way to continue.
 
 Limits: no history for native turns; replay shows at most the last 40 turns;
 one reply is shown up to 200,000 characters (the log keeps up to 1,000,000);

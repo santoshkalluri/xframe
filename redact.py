@@ -1,0 +1,57 @@
+"""Conservative redaction of high-confidence secret shapes before anything is stored.
+
+Applied to what goes into the database (the turn event log and the input history),
+never to what is shown live. Only shapes that are very unlikely to be anything else
+are replaced, so ordinary text is left alone:
+
+  - private key blocks (-----BEGIN ... PRIVATE KEY----- ... -----END ...)
+  - provider keys with known prefixes: sk-ant-, sk-proj-, sk-, ghp_/gho_/ghu_/ghs_/ghr_,
+    github_pat_, glpat-, xoxb-/xoxp-/xoxa-/xoxr-/xoxs-, AKIA..., AIza...
+  - Authorization: Bearer <token>
+  - assignments of password/passwd/secret/api_key/apikey/token/access_key/auth_token
+    to a value of at least 6 characters (e.g. API_KEY=..., "password": "...")
+
+Not redacted: secrets with no recognisable shape (a bare random string, a password in a
+sentence), URLs with credentials, cookies, and anything in a format not listed above.
+"""
+
+import re
+
+MARK = "[redacted: {}]"
+
+PATTERNS = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S),
+     lambda m: MARK.format("private key")),
+    (re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}"), lambda m: MARK.format("api key")),
+    (re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}"), lambda m: MARK.format("api key")),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}"), lambda m: MARK.format("github token")),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), lambda m: MARK.format("github token")),
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}"), lambda m: MARK.format("gitlab token")),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}"), lambda m: MARK.format("slack token")),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), lambda m: MARK.format("aws key")),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), lambda m: MARK.format("google api key")),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*[\"']?bearer\s+)[A-Za-z0-9._~+/=\-]{8,}"),
+     lambda m: m.group(1) + MARK.format("token")),
+    (re.compile(r"(?i)((?:password|passwd|secret|api[_-]?key|auth[_-]?token|access[_-]?key|token)"
+                r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;]{6,})"),
+     lambda m: m.group(1) + (m.group(2) if m.group(2).startswith("[redacted") else MARK.format("secret"))),
+]
+
+
+def text(value):
+    if not isinstance(value, str) or not value:
+        return value
+    for pattern, replace in PATTERNS:
+        value = pattern.sub(replace, value)
+    return value
+
+
+def deep(value):
+    """Redact every string inside lists and dicts."""
+    if isinstance(value, str):
+        return text(value)
+    if isinstance(value, list):
+        return [deep(item) for item in value]
+    if isinstance(value, dict):
+        return {key: deep(item) for key, item in value.items()}
+    return value

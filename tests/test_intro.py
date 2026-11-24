@@ -129,8 +129,9 @@ class IntroTest(unittest.TestCase):
         self.enter(box)
         try:
             async def scenario(pilot, app):
-                during = app.welcome.intro is not None and app.welcome.agents is None
-                await until(pilot, lambda: app.welcome.agents is not None, timeout=5)
+                checking = lambda: any(a.state == "checking" for a in app.welcome.agents)  # noqa: E731
+                during = app.welcome.intro is not None and checking()
+                await until(pilot, lambda: not checking(), timeout=5)
                 return during, app.welcome.intro is not None
             during, still_playing = run(box, (120, 34), scenario)
         finally:

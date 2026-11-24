@@ -71,6 +71,7 @@ class HistoryTest(unittest.TestCase):
             session = run_app(box, (120, 40), first)
             # a native run in between, and a turn that never finished (XFRAME died)
             log = history.TurnLog(box.db, session, "claude", kind="native")
+            log.event("native", grew=True, exit_code=0)
             log.finish(0, "native")
             history.TurnLog(box.db, session, "claude").event("user", text="lost turn")
 
@@ -223,7 +224,8 @@ class ModelTest(unittest.TestCase):
                 app.composer.set_value("/effort")
                 await pilot.press("enter")
                 await pilot.pause(0.1)
-                codex_effort = plain_screen(app)
+                codex_effort = [c.cells[0][0] for c in app.chooser.matches]
+                await pilot.press("escape")
                 app.composer.set_value("/model gpt-6.2-astra")
                 await pilot.press("enter")
                 await send(pilot, app, "codex with model")
@@ -235,8 +237,10 @@ class ModelTest(unittest.TestCase):
             calls = box.turn_calls()
             self.assertNotIn("--model", calls[0]["argv"])
             self.assertEqual(calls[1]["argv"][5:9], ["--model", "sonnet", "--effort", "high"])
-            self.assertEqual(calls[2]["argv"][3:5], ["--model", "gpt-6.2-astra"])
-            self.assertIn("Effort choice is not supported by Codex: `codex exec resume --help` lists no effort option", codex_effort)
+            # Codex: model/list offers the efforts; only the model was chosen, so only it is passed.
+            self.assertEqual(codex_effort, ["CLI default", "low", "medium", "high"])    # gpt-6.2-astra (config)
+            self.assertEqual(calls[2]["argv"][:1], ["app-server:turn/start"])
+            self.assertEqual(calls[2]["argv"][2:4], ["gpt-6.2-astra", ""])          # "" = no effort sent
             self.assertIn("gpt-6.2-astra", codex_status)                      # set by the user
 
 
@@ -285,7 +289,8 @@ class AliasTest(unittest.TestCase):
             self.assertTrue(run_app(box, (120, 34), scenario))
 
     def test_untrusted_codex_folder_says_what_to_do(self):
-        with Sandbox() as box:
+        # codex exec (the fallback path) refuses folders it does not trust by itself.
+        with Sandbox(FAKE_CODEX_APPSERVER="off") as box:
             async def scenario(pilot, app):
                 app.ws.set_agent("codex")
                 await send(pilot, app, "hi [fake:untrusted]")

@@ -161,7 +161,11 @@ class QuietMarkdown(Markdown):
     QuietMarkdown MarkdownTableContent > .header { color: ansi_default; }
     QuietMarkdown MarkdownTable, QuietMarkdown MarkdownTable:light { background: ansi_default; }
     QuietMarkdown MarkdownTableContent { keyline: thin ansi_bright_black; }
+    QuietMarkdown.ascii MarkdownBlockQuote { border-left: ascii ansi_bright_black !important; }
+    QuietMarkdown.ascii MarkdownHorizontalRule { border-bottom: ascii ansi_bright_black; }
+    QuietMarkdown.ascii MarkdownTableContent { keyline: none; }
     """
+    ASCII_BULLETS = ["- ", "* ", "+ ", "- ", "* "]
 
 
 def parser():
@@ -196,6 +200,11 @@ class Reply(Item):
         self.source = ""
         self.markdown = QuietMarkdown(open_links=False, classes="body", parser_factory=parser)
         self.stream = None
+
+    def on_mount(self):
+        if not self.app.glyphs.fancy:
+            self.markdown.BULLETS = QuietMarkdown.ASCII_BULLETS
+            self.markdown.add_class("ascii")
 
     def compose(self):
         yield Gutter("")
@@ -368,6 +377,10 @@ def reply_from_text(text):
     reply = Reply(streaming=False)
     reply.source = text
     reply.markdown = QuietMarkdown(reply.shown(text), open_links=False, classes="body", parser_factory=parser)
+    from ui.theme import unicode_ok
+    if not unicode_ok():
+        reply.markdown.BULLETS = QuietMarkdown.ASCII_BULLETS
+        reply.markdown.add_class("ascii")
     return reply
 
 
@@ -503,16 +516,31 @@ class Welcome(Static):
             out.append("detecting" + g.ellipsis + "\n", style=DIMMER)
         else:
             used = 0
-            for agent in agents:
-                ready = bool(agent.installed and agent.sessions)
-                detail = agent.version if ready else ("not installed" if not agent.installed
-                                                      else agent.sessions.reason)
+            for agent in agents:        # each a Status (agents/base.py): real state only
+                ready = agent.state == "ready"
+                quiet = agent.state in ("checking", "not installed")
                 piece = Text()
-                piece.append(g.dot_on if ready else g.dot_off, style=ACCENT if ready else DIMMER)
-                piece.append(" " + agent.name, style=PLAIN if ready else DIMMER)
-                piece.append(" " + detail, style=DIM if ready else DIMMER)
+                piece.append(g.dot_on if ready else g.dot_off,
+                             style=ACCENT if ready else (DIMMER if quiet else WARN))
+                piece.append(" " + agent.name, style=PLAIN if agent.installed else DIMMER)
+                if agent.version:
+                    piece.append(" " + agent.version, style=DIM)
+                if not ready:
+                    words = {"checking": "checking" + g.ellipsis}.get(agent.state, agent.state)
+                    if agent.state == "cannot start":
+                        words = agent.reason
+                    elif agent.state == "limit reached":
+                        words = agent.reason
+                    piece.append(f" {g.dot} ", style=DIMMER)
+                    piece.append(words, style=DIMMER if quiet else (ERROR if agent.state == "limit reached"
+                                                                    else WARN))
+                if agent.installed and agent.model:
+                    piece.append(f" {g.dot} ", style=DIMMER)
+                    piece.append(agent.model + (f" {agent.effort}" if agent.effort else ""), style=DIM)
+                    if agent.model_source in ("config", "last seen"):
+                        piece.append(f" ({agent.model_source})", style=DIMMER)
                 shown = usage_text((self.facts.get("usage") or {}).get(agent.id, ()), g)
-                if ready and agent.usage and shown:
+                if agent.installed and shown and agent.state != "limit reached":
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append_text(shown)
                 if used and used + 3 + piece.cell_len > avail:

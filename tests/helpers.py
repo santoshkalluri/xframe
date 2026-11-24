@@ -19,8 +19,9 @@ sys.path.insert(0, str(ROOT))
 class Sandbox:
     """Context manager: sets env for fakes and gives a fresh db + workspace dir."""
 
-    def __init__(self, agents=("claude", "codex"), **env):
+    def __init__(self, agents=("claude", "codex"), trusted=True, **env):
         self.agents = agents
+        self.trusted = trusted
         self.extra = env
 
     def __enter__(self):
@@ -33,6 +34,17 @@ class Sandbox:
         for agent in self.agents:
             (self.bin / agent).symlink_to(FAKES / agent)
         self.log = self.dir / "fake.log"
+        # The agents' own config homes live in the sandbox too (trust records, session files),
+        # so tests never read or write the owner's ~/.claude.json or ~/.codex.
+        self.claude_home = self.dir / "claude-config"
+        self.codex_home = self.dir / "codex-home"
+        self.claude_home.mkdir()
+        self.codex_home.mkdir()
+        if self.trusted:
+            (self.claude_home / ".claude.json").write_text(json.dumps(
+                {"projects": {str(self.workspace.resolve()): {"hasTrustDialogAccepted": True}}}))
+            (self.codex_home / "config.toml").write_text(
+                f'[projects."{self.workspace.resolve()}"]\ntrust_level = "trusted"\n')
         self.saved = dict(os.environ)
         os.environ.update({
             "PATH": f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
@@ -41,6 +53,8 @@ class Sandbox:
             "FAKE_DELAY": "0.002",
             "XFRAME_STATE_DIR": str(self.dir / "state"),
             "XFRAME_NO_ANIMATION": "1",
+            "CLAUDE_CONFIG_DIR": str(self.claude_home),
+            "CODEX_HOME": str(self.codex_home),
             **self.extra,
         })
         self.db_path = self.dir / "state.db"
@@ -60,7 +74,9 @@ class Sandbox:
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
     def turn_calls(self):
-        return [c for c in self.calls() if c["argv"][:1] == ["-p"] or c["argv"][:3] == ["exec", "resume", "--json"]]
+        """One entry per interactive turn: claude -p, codex exec (fallback), or a codex app-server turn."""
+        return [c for c in self.calls() if c["argv"][:1] in (["-p"], ["app-server:turn/start"])
+                or c["argv"][:3] == ["exec", "resume", "--json"]]
 
 
 def alive(pid):

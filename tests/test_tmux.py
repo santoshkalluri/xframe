@@ -137,11 +137,12 @@ class RealTerminalTest(unittest.TestCase):
             self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
             self.keys("C-t")
             self.wait_for("FAKE CLAUDE INTERACTIVE")
-            back = self.wait_for("returned from Claude Code · exit -9")
+            back = self.wait_for("opened Claude Code's terminal · nothing was sent · exit -9")
             self.assertIn("AGENT ORCHESTRATION FRAMEWORK", back)
+            self.assertIn("Claude Code was stopped by SIGKILL right away", back)
             self.keys("-l", "still works [fake:normal]")
             self.keys("Enter")
-            self.wait_for(re.compile(r"\$0\.0053"))
+            self.wait_for(re.compile(r"[\d.]+k? out"))
             self.keys("C-c")
             self.keys("C-c")
             self.wait_for("XFRAME-EXITED-0")
@@ -197,6 +198,99 @@ class RealTerminalTest(unittest.TestCase):
                 self.keys("C-c")
                 self.wait_for("XFRAME-EXITED-0")
 
+    def test_bracketed_paste_with_escapes_never_submits(self):
+        """Real pty bracketed-paste bytes: ESC at start, middle and end, several sizes, and a
+        paste that arrives during the intro. Nothing is sent before Enter; the text arrives
+        whole and in order, with the escape sequences stripped."""
+        from textsafe import clean
+        cases = [
+            ("small-middle", "please review this log:\nERROR \x1b[31mdisk full\x1b[0m\nand tell me what to delete", ""),
+            ("start", "\x1b[1mBOLD\x1b[0m first line\nsecond line", ""),
+            ("end", "first line\nends with colour reset\x1b[0m", ""),
+            ("2k", "\n".join(f"line {n} \x1b[3{n % 8}mcolour {n}\x1b[0m" for n in range(60)), ""),
+            ("40k", "\n".join(f"row {n:05d} \x1b[2Kcleared {'x' * 20}" for n in range(1200)), ""),
+            ("during-intro", "intro paste \x1b[31mred\x1b[0m\nline two", "XFRAME_NO_ANIMATION="),
+        ]
+        for name, text, extra in cases:
+            with self.subTest(case=name), Sandbox() as box, self.started(box, *([extra] if extra else [])):
+                if not extra:
+                    self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                    time.sleep(0.3)
+                else:
+                    time.sleep(0.25)        # the app is starting: the intro is about to play
+                buffer = Path(box.dir, "paste.txt")
+                buffer.write_bytes(text.encode())
+                self.tmux("load-buffer", "-b", "p", str(buffer))
+                self.tmux("paste-buffer", "-p", "-b", "p", "-t", "main")
+                time.sleep(1.5 if name != "40k" else 4)
+                self.assertEqual(box.turn_calls(), [], "the paste sent a message by itself")
+                self.keys("Enter")
+                deadline = time.monotonic() + 15
+                while not box.turn_calls() and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                calls = box.turn_calls()
+                self.assertEqual(len(calls), 1, self.screen())
+                sent = calls[0]["argv"][-1]
+                self.assertEqual(sent, clean(text.replace("\r", "\n")))
+                self.assertNotIn("\x1b", sent)
+
+    def test_leaving_during_a_turn_is_clean_for_both_agents(self):
+        """SIGTERM, /exit twice, ctrl+c twice and ctrl+d twice while a turn runs: one plain
+        line first where a key is involved, then a clean exit with no traceback."""
+        dirty = ("Traceback", "Exception ignored", "Event loop is closed", "never retrieved")
+        for agent in ("claude", "codex"):
+            for how in ("sigterm", "/exit", "C-c", "C-d"):
+                with self.subTest(agent=agent, how=how), Sandbox() as box, \
+                        self.started(box, after="sleep 30"):
+                    self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                    self.keys("-l", f"/agents {agent}")
+                    self.keys("Enter")
+                    time.sleep(0.3)
+                    self.keys("-l", "wait [fake:hang]")
+                    self.keys("Enter")
+                    deadline = time.monotonic() + 10
+                    while not [c for c in box.calls() if c["agent"] == "grandchild"]:
+                        self.assertLess(time.monotonic(), deadline, self.screen())
+                        time.sleep(0.1)
+                    if how == "sigterm":
+                        os.kill(self.xframe_pid(), signal.SIGTERM)
+                        code = "143"
+                    else:
+                        press = (lambda: (self.keys("-l", "/exit"), self.keys("Enter"))) if how == "/exit" \
+                            else (lambda: self.keys(how))
+                        press()
+                        first = self.wait_for(re.compile(r"turn is running|ctrl\+c again to exit"))
+                        self.assertNotIn("XFRAME-EXITED", first)
+                        press()
+                        code = "0"
+                    self.wait_for(f"XFRAME-EXITED-{code}", 15)
+                    time.sleep(0.8)
+                    screen = self.screen()
+                    for word in dirty:
+                        self.assertNotIn(word, screen)
+
+    def test_native_failing_at_once_shows_its_reason(self):
+        with Sandbox() as box, self.started(box, "FAKE_NATIVE_FAIL=1"):
+            self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+            self.keys("C-t")
+            back = self.wait_for("right away")
+            self.assertIn("Claude Code exited with status 1 right away", back)
+            self.assertIn("Error: No conversation found with session ID", back)
+            self.assertIn("nothing was sent", back)
+
+    def test_normal_exit_leaves_the_conversation_in_scrollback(self):
+        with Sandbox() as box, self.started(box, "NO_COLOR=1", after="sleep 30"):
+            self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+            self.keys("-l", "remember PLUM-204 [fake:lines]")
+            self.keys("Enter")
+            self.wait_for("SECOND: COBALT")
+            self.keys("-l", "/exit")
+            self.keys("Enter")
+            screen = self.wait_for("XFRAME-EXITED-0")
+            self.assertIn("> remember PLUM-204 [fake:lines]", screen)
+            self.assertIn("FIRST: LANTERN", screen)
+            self.assertIn("Back to these conversations: run xframe, then /sessions.", screen)
+
     def test_lang_c_and_sixteen_colour_terminal(self):
         with Sandbox() as box, self.started(box, "LANG=C", "LC_ALL=C", "TERM=xterm"):
             self.wait_for("AGENT ORCHESTRATION FRAMEWORK".lower())
@@ -204,7 +298,7 @@ class RealTerminalTest(unittest.TestCase):
             self.keys("-l", "hi [fake:toolfail]")
             self.keys("Enter")
             screen = self.wait_for("last line is lost")
-            self.wait_for(re.compile(r"\$0\.0042"))          # the turn is over before ctrl+c
+            self.wait_for(re.compile(r"[\d.]+k? out"))         # the turn is over before ctrl+c
             self.keep("tmux-lang-c-xterm-120x34")
             self.assertNotIn("█", screen)
             self.assertNotIn("❯", screen)
@@ -224,7 +318,8 @@ class RealTerminalTest(unittest.TestCase):
         # A message streams in; the banner is not printed again.
         self.keys("-l", "Why does the parser drop the last line? [fake:showcase]")
         self.keys("Enter")
-        self.wait_for(re.compile(r"\d+ tools · \$0\.0042"))
+        screen = self.wait_for(re.compile(r"\d+ tools · [\d.]+k? in"))
+        self.assertNotIn("$0.0042", screen)                 # a subscription: no dollar figure
         self.wait_for("must stay visible")
         self.keep("tmux-chat-120x34")
 
@@ -242,8 +337,8 @@ class RealTerminalTest(unittest.TestCase):
         native = self.wait_for("FAKE CLAUDE INTERACTIVE")
         session = re.search(r"session ([0-9a-f-]{36})", native).group(1)
         self.keep("tmux-native-120x34")
-        self.keys("q")
-        back = self.wait_for("returned from Claude Code · exit 0")
+        self.keys("m")                                  # "m": a message is sent in there
+        back = self.wait_for("continued in Claude Code's terminal · exit 0")
         self.assertIn(session[:8], back)
         self.assertIn("must stay visible", back)        # the transcript survived the handoff
         native_calls = [c for c in box.calls() if c["argv"][:1] == ["--resume"]]
@@ -253,7 +348,7 @@ class RealTerminalTest(unittest.TestCase):
         # The next interactive message resumes the same session.
         self.keys("-l", "one more [fake:normal]")
         self.keys("Enter")
-        self.wait_for(re.compile(r"\$0\.0053"))
+        self.wait_for(re.compile(r"one more.*\n(?:.*\n)*.*[\d.]+k? out"))
         resumed = box.turn_calls()[-1]["argv"]
         self.assertEqual(resumed[5:7], ["--resume", session])
 

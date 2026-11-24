@@ -26,6 +26,8 @@ def initialize(db):
             title TEXT NOT NULL, task_id INTEGER UNIQUE, updated REAL NOT NULL,
             last_exit INTEGER);
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS trusted_folders (
+            path TEXT PRIMARY KEY, trusted_at REAL NOT NULL, files TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS input_history (
             id INTEGER PRIMARY KEY, workspace TEXT NOT NULL, text TEXT NOT NULL,
             stamp REAL NOT NULL);
@@ -55,10 +57,11 @@ def history(db, workspace, limit=200):
 
 
 def remember_input(db, workspace, text):
+    import redact
     try:
         with db:
             db.execute("INSERT INTO input_history(workspace, text, stamp) VALUES (?, ?, ?)",
-                       (workspace, text, time.time()))
+                       (workspace, redact.text(text), time.time()))
     except sqlite3.Error:
         pass     # input history is a convenience; never block a message on it
 
@@ -104,7 +107,8 @@ class SessionLock:
 
 
 def title_for(prompt, name):
-    return " ".join(prompt.split())[:72] or f"{name} session"
+    import redact
+    return " ".join(redact.text(prompt).split())[:72] or f"{name} session"
 
 
 def create_session(db, agent, workspace, title, task_id=None, native_id=None):
@@ -116,6 +120,79 @@ def create_session(db, agent, workspace, title, task_id=None, native_id=None):
         db.execute("INSERT INTO agent_sessions VALUES (?, ?, ?, ?, ?, ?, NULL)",
                    (native_id, agent, workspace, title, task_id, time.time()))
     return native_id
+
+
+async def save_session(db, agent, workspace, title, task_id, native_id, attempts=20):
+    """create_session, but patient with a database another process holds: short busy waits
+    between pauses that let the screen keep working. Raises ProtocolError in plain words."""
+    import asyncio
+    previous = db.execute("PRAGMA busy_timeout").fetchone()[0]
+    db.execute("PRAGMA busy_timeout=150")
+    try:
+        for attempt in range(attempts):
+            try:
+                return create_session(db, agent, workspace, title, task_id, native_id)
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) and "busy" not in str(exc):
+                    raise ProtocolError(f"The conversation could not be saved: {exc}.") from exc
+                await asyncio.sleep(0.35)
+        raise ProtocolError("The database is busy: another program has held it for over 10 seconds, so "
+                            "the conversation could not be saved. Your message is kept; try again.")
+    finally:
+        db.execute(f"PRAGMA busy_timeout={int(previous)}")
+
+
+def forget_session(db, native_id):
+    """Drop a session that never got anything (an empty native visit)."""
+    try:
+        with db:
+            db.execute("DELETE FROM agent_sessions WHERE native_id=?", (native_id,))
+    except sqlite3.Error:
+        pass
+
+
+def folder_trusted(db, path):
+    try:
+        return db.execute("SELECT 1 FROM trusted_folders WHERE path=?", (path,)).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def trust_folder(db, path, files):
+    with db:
+        db.execute("INSERT INTO trusted_folders(path, trusted_at, files) VALUES (?, ?, ?) "
+                   "ON CONFLICT(path) DO UPDATE SET trusted_at=excluded.trusted_at, files=excluded.files",
+                   (path, time.time(), "\n".join(files)))
+
+
+def outside_process(native_id):
+    """Best effort: another live process (not ours) whose command line carries this session id,
+    e.g. `claude --resume ID` started in another terminal. Returns "name (pid N)" or None."""
+    mine = {os.getpid()}
+    try:
+        with os.scandir("/proc") as entries:
+            found = _outside(entries, mine, native_id)
+    except OSError:
+        return None
+    return found
+
+
+def _outside(entries, mine, native_id):
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) in mine:
+            continue
+        try:
+            with open(f"/proc/{entry.name}/cmdline", "rb") as handle:
+                argv = handle.read().split(b"\0")
+            with open(f"/proc/{entry.name}/stat", "rb") as handle:
+                parent = int(handle.read().rsplit(b")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        if parent in mine or not any(native_id.encode() == arg for arg in argv):
+            continue
+        name = os.path.basename(argv[0].decode(errors="replace")) or "a process"
+        return f"{name} (pid {entry.name})"
+    return None
 
 
 def get_session(db, native_id):
@@ -143,18 +220,47 @@ def finish_session(db, native_id, code):
 
 
 def run_native(argv, workspace, lock_fds):
-    """Run the interactive CLI in the foreground of this terminal and return its exit code."""
+    """Run the interactive CLI in the foreground of this terminal.
+
+    Returns (exit code, the last lines it wrote to stderr). Its stderr is passed through
+    to the terminal as it comes and a copy of the tail is kept, because the screen is
+    redrawn when XFRAME comes back and a fast failure would otherwise be wiped unseen.
+    The lock handles are passed down: a native terminal can outlive XFRAME (it is in the
+    foreground of the user's terminal) and keeps the session locked while it runs.
+    """
+    import threading
     tty_state = termios.tcgetattr(sys.stdin) if sys.stdin.isatty() else None
     # The foreground CLI receives terminal interrupts; this process just waits.
     # A Python handler (not SIG_IGN) so the child does not inherit "ignore".
     previous = signal.signal(signal.SIGINT, lambda *_: None)
+    tail = bytearray()
     try:
-        result = subprocess.run(argv, cwd=workspace, pass_fds=lock_fds, check=False)
+        process = subprocess.Popen(argv, cwd=workspace, pass_fds=lock_fds, stderr=subprocess.PIPE)
+
+        def tee():
+            out = sys.__stderr__.buffer if hasattr(sys.__stderr__, "buffer") else None
+            while True:
+                chunk = os.read(process.stderr.fileno(), 4096)
+                if not chunk:
+                    return
+                if out is not None:
+                    try:
+                        out.write(chunk)
+                        out.flush()
+                    except (OSError, ValueError):
+                        pass
+                tail.extend(chunk)
+                del tail[:-4096]
+        reader = threading.Thread(target=tee, daemon=True)
+        reader.start()
+        code = process.wait()
+        reader.join(timeout=2)
+        process.stderr.close()
     finally:
         signal.signal(signal.SIGINT, previous)
         if tty_state is not None:
             termios.tcsetattr(sys.stdin, termios.TCSANOW, tty_state)
-    return result.returncode
+    return code, tail.decode("utf-8", "replace")
 
 
 def is_locked(native_id):
@@ -171,3 +277,19 @@ def is_locked(native_id):
             return True
         fcntl.flock(handle, fcntl.LOCK_UN)
         return False
+
+
+def make_private(path, folder_too=False):
+    """The database and its -wal/-shm files for the owner only; its folder too when XFRAME
+    owns that folder. Existing files lose group/other permissions; nothing is added (a
+    database the user made read-only stays read-only)."""
+    path = Path(path)
+    targets = [path.parent] if folder_too else []
+    targets += [path.parent / (path.name + suffix) for suffix in ("", "-wal", "-shm", "-journal")]
+    for target in targets:
+        try:
+            mode = target.stat().st_mode & 0o7777
+            if mode & 0o077:
+                os.chmod(target, mode & 0o700)       # drop group/other bits; never add any
+        except OSError:
+            pass

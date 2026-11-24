@@ -65,7 +65,7 @@ class ShowTest(unittest.TestCase):
             async def later(pilot, app):
                 return plain_screen(app)
             restarted = run_app(box, (130, 34), later)
-            self.assertIn("Claude Code 2.1.331 · 7d 1% · 3h ago", restarted)
+            self.assertIn("Claude Code 2.1.331 · claude-haiku-5-5 (last seen) · 7d 1% · 3h ago", restarted)
 
     def test_codex_is_read_at_start_without_a_turn(self):
         with Sandbox(FAKE_CODEX_RATE="fivehour") as box:
@@ -79,7 +79,7 @@ class ShowTest(unittest.TestCase):
                 await pilot.pause(0.2)
                 return plain_screen(app)
             screen = run_app(box, (140, 40), scenario)
-            self.assertIn("Codex 0.167.0 · 5h 42%  7d 18%", screen)
+            self.assertIn("Codex 0.167.0 · gpt-6.2-astra high (config) · 5h 42%  7d 18%", screen)
             self.assertIn("plan pro", screen)
             self.assertIn("via app-server", screen)
             self.assertIn("no data yet", screen)                   # Claude: nothing seen yet

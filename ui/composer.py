@@ -59,10 +59,12 @@ class Composer(TextArea):
         default is prevented, so this handler inserts and stops it.
         """
         from textsafe import clean
+        from ui.paste import PLACEHOLDER
         self.app.finish_intro()
         event.prevent_default()
         event.stop()
-        if result := self._replace_via_keyboard(clean(event.text, tab=4), *self.selection):
+        text = clean(event.text.replace(PLACEHOLDER, "\x1b"), tab=4)
+        if result := self._replace_via_keyboard(text, *self.selection):
             self.move_cursor(result.end_location)
 
     async def _on_key(self, event):

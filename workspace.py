@@ -41,6 +41,7 @@ class Workspace:
         self.session = None          # native id of the active conversation
         self.fresh = False           # True until the first turn or native run on a new id
         self.turn = None
+        self.turn_agent = None       # the agent of the running turn (never relabelled mid-turn)
         self.agent = self._initial_agent()
 
     # -- agents ---------------------------------------------------------------
@@ -81,6 +82,8 @@ class Workspace:
         sessions.set_setting(self.db, f"effort:{key or self.agent}", value or "")
 
     def set_agent(self, key):
+        if self.busy:
+            raise ProtocolError(BUSY)
         if key != self.agent:
             self.session, self.fresh, self.task = None, False, None
         self.agent = key
@@ -88,9 +91,13 @@ class Workspace:
 
     # -- conversations --------------------------------------------------------
     def new_conversation(self):
+        if self.busy:
+            raise ProtocolError(BUSY)
         self.session, self.fresh, self.task = None, False, None
 
     def resume(self, native_id):
+        if self.busy:
+            raise ProtocolError(BUSY)
         row = sessions.get_session(self.db, native_id)
         if row is None:
             raise ProtocolError("Unknown XFRAME session.")
@@ -125,11 +132,47 @@ class Workspace:
         for what in ("installed", *needed):
             if not getattr(caps, what):
                 raise ProtocolError(caps.refusal(what))
+        if caps.problem:
+            raise ProtocolError(f"{self.name} cannot start: {caps.problem}")
         return caps
+
+    def status(self, key=None):
+        return agents.get(key or self.agent).get_status(self.db, self.path, probe=False)
 
     def _session_workspace(self):
         row = self.session_row()
         return row["workspace"] if row else self.path
+
+    # -- folder trust ----------------------------------------------------------
+    def trusted(self, path=None):
+        """xframe's own recorded decision, or the agent's own record (read-only). Never automatic."""
+        folder = str(Path(path or self._session_workspace()).resolve())
+        if sessions.folder_trusted(self.db, folder):
+            return True
+        return self.adapter.trusted(folder) is True
+
+    def trust_report(self, path=None):
+        """What each agent would load from the folder on an interactive turn."""
+        folder = str(Path(path or self.path).resolve())
+        return [(agents.name(key), agents.get(key).project_files(folder)) for key in agents.ids()]
+
+    def trust(self, path=None):
+        folder = str(Path(path or self.path).resolve())
+        files = [f"{name}: {relative}" for name, found in self.trust_report(folder) for relative, _ in found]
+        sessions.trust_folder(self.db, folder, files)
+
+    def _require_trust(self):
+        if self.trusted():
+            return
+        name = self.name
+        raise NeedsTrust(f"Not sent: this folder is not trusted for {name}, and a turn would load its project "
+                         f"files without asking. ctrl+t opens {name}'s terminal (it asks), or /trust "
+                         f"shows what would load.")
+
+    def _refuse_outside_writer(self, native_id):
+        holder = sessions.outside_process(native_id)
+        if holder:
+            raise ProtocolError(f"This session is open in another program: {holder}. Close it first.")
 
     async def _ensure_session(self, prompt):
         if self.session is not None:
@@ -138,23 +181,35 @@ class Workspace:
         title = sessions.title_for(task["objective"] if task else prompt, self.name)
         workspace = task["workspace"] if task else self.path
         native_id = await asyncio.to_thread(self.adapter.start_session, workspace, title)
-        sessions.create_session(self.db, self.agent, workspace, title, task_id=self.task,
-                                native_id=native_id)
+        await sessions.save_session(self.db, self.agent, workspace, title, self.task, native_id)
         if task:
-            with self.db:
-                tasks.record(self.db, self.task, f"Started {self.name} session {native_id[:8]}")
+            try:
+                with self.db:
+                    tasks.record(self.db, self.task, f"Started {self.name} session {native_id[:8]}")
+            except sqlite3.Error:
+                pass
         self.session, self.fresh = native_id, True
         return SessionStarted(native_id)
 
     async def send(self, prompt):
         """Run one interactive turn, log it, and yield its events. Raises ProtocolError before it starts."""
         caps = self.check("sessions", "interactive")
+        status = self.status()
+        if status.state == "not logged in":
+            raise ProtocolError(status.reason)
+        self._require_trust()
         started = await self._ensure_session(prompt)
         if started:
             yield started
         native_id = self.session
         lock = sessions.SessionLock(self.db, native_id)
-        lock_fds = lock.acquire()
+        lock.acquire()
+        try:
+            self._refuse_outside_writer(native_id)
+        except ProtocolError:
+            lock.release()
+            raise
+        self.fresh = self.adapter.fresh(native_id, self.fresh)
         log = history.TurnLog(self.db, native_id, self.agent, self.task)
         log.event("user", text=prompt)
         recorder = Recorder(log)
@@ -164,7 +219,10 @@ class Workspace:
         limited_now = False
         try:
             adapter = self.adapter
-            self.turn = adapter.send_message(native_id, self.fresh, prompt, self._session_workspace(), lock_fds,
+            self.turn_agent = self.agent
+            # The lock handles are not passed down: the agent dies with XFRAME (parent-death
+            # signal), and anything it leaves running in the background must not hold the lock.
+            self.turn = adapter.send_message(native_id, self.fresh, prompt, self._session_workspace(), (),
                                              self.model() if caps.model else None,
                                              self.effort() if caps.effort else None)
             async for event in adapter.stream_events(self.turn):
@@ -204,6 +262,7 @@ class Workspace:
             # (adapter.retry) switches its session flag once on the next turn.
             self.fresh = False
             self.turn = None
+            self.turn_agent = None
             lock.release()
             try:
                 sessions.finish_session(self.db, native_id, code)
@@ -233,15 +292,27 @@ class Workspace:
 
     # -- native handoff -------------------------------------------------------
     async def prepare_native(self):
-        """Reserve a session if needed. Returns (argv, cwd, lock)."""
-        self.check("sessions", "native")
+        """Reserve a session if needed. Returns (argv, cwd, lock); lock.before is how far
+        the agent's own session record had got before the visit (None when there is none)."""
+        if self.busy:
+            raise ProtocolError(BUSY)
+        caps = self.check("sessions", "native")
         if self.session is None:
             await self._ensure_session(f"{self.name} session")
         lock = sessions.SessionLock(self.db, self.session)
         lock.acquire()
+        try:
+            self._refuse_outside_writer(self.session)
+        except ProtocolError:
+            lock.release()
+            raise
         lock.log = history.TurnLog(self.db, self.session, self.agent, self.task, kind="native")
         try:
-            argv = self.adapter.open_native(self.session, self.fresh)
+            self.fresh = self.adapter.fresh(self.session, self.fresh)
+            lock.before = self.adapter.session_progress(self.session)
+            argv = self.adapter.open_native(self.session, self.fresh,
+                                            self.model() if caps.model else None,
+                                            self.effort() if caps.effort else None)
         except BaseException:
             lock.log.finish(None, "native")
             lock.release()
@@ -249,17 +320,36 @@ class Workspace:
         return argv, self._session_workspace(), lock
 
     def finish_native(self, lock, code, seconds):
-        """Returns a history error message, or None."""
+        """After the agent's own terminal exits. Returns (grew, history error):
+        grew is True/False when the agent's session record says whether anything was added,
+        None when it cannot tell. A brand-new session that got nothing is forgotten."""
         lock.release()
+        after = self.adapter.session_progress(self.session)
+        if after is not None:
+            grew = after > (lock.before or 0)       # no record before = nothing yet
+        elif lock.before is None and self.adapter.session_record_supported:
+            grew = False
+        else:
+            grew = None
+        lock.log.event("native", grew=grew, exit_code=code)
         lock.log.finish(code, "native")
         try:
             sessions.finish_session(self.db, self.session, code)
         except sqlite3.Error:
             pass
-        # Some CLIs create the conversation only once a message is sent; if none was,
-        # the adapter's retry rule fixes the session flag on the next turn.
         self.fresh = False
-        return lock.log.error
+        if grew is False and not after and not history.has_turns(self.db, self.session):
+            # Nothing was ever said in this conversation: do not leave a dead entry behind.
+            sessions.forget_session(self.db, self.session)
+            self.session, self.fresh = None, False
+        return grew, lock.log.error
+
+
+class NeedsTrust(ProtocolError):
+    """The folder is not trusted for interactive turns yet (shown as a warning, not an error)."""
+
+
+BUSY = "A turn is running. Press esc to stop it first."
 
 
 class Recorder:
@@ -300,7 +390,7 @@ class Recorder:
         elif isinstance(event, events.Notice):
             log.event("notice", level=event.level, text=event.text)
         elif isinstance(event, events.Error):
-            log.event("error", text=event.text, detail=event.detail)
+            log.event("error", text=event.text, detail=event.detail, **({"raw": event.raw} if event.raw else {}))
         elif isinstance(event, events.Usage):
             log.event("usage", windows=event.observations)
         elif isinstance(event, events.Model):

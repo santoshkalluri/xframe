@@ -22,7 +22,6 @@ XFRAME talks to agents only through this interface and the registry
 
 import asyncio
 from dataclasses import dataclass, field, fields
-import functools
 import json
 import os
 from pathlib import Path
@@ -89,6 +88,7 @@ class Model:
 class Error:
     text: str
     detail: str = ""
+    raw: str = ""          # kept in the event log (redacted), never shown
 
 
 @dataclass
@@ -149,6 +149,7 @@ class Capabilities:
     interrupt: Capability = field(default_factory=lambda: no("not checked"))
     model_aliases: tuple = ()
     effort_levels: tuple = ()
+    problem: str = ""         # the CLI is installed but cannot be started (first useful error line)
 
     WORDS = {"sessions": "saved sessions", "interactive": "interactive turns",
              "native": "a native terminal", "model": "model choice", "effort": "effort choice",
@@ -169,12 +170,25 @@ class Capabilities:
 
 @dataclass
 class Status:
+    """What can be said about one agent right now. Every field comes from a real check."""
     id: str
     name: str
     installed: bool
     version: str
     running: list        # native ids of this workspace's sessions that are locked right now
     usage: list          # latest usage rows (usage.latest), may be empty
+    state: str = "checking"   # checking, not installed, cannot start, not logged in, limit reached,
+                              # native only, ready
+    reason: str = ""          # why, in plain words (empty for ready)
+    account: dict | None = None   # {"logged_in", "method", "plan", "billed"} or None when unknown
+    model: str = ""           # the model a turn would use, when known
+    effort: str = ""
+    model_source: str = ""    # "your choice", "config", "last seen"
+    turns_via: str = ""       # how interactive turns run (e.g. "app-server", "exec --json")
+
+    @property
+    def usable(self):
+        return self.state == "ready"
 
 
 # -- helpers for reading --help text ------------------------------------------
@@ -239,52 +253,167 @@ class AgentAdapter:
         raise NotImplementedError
 
     def capabilities(self, db=None, probe=True):
-        """The capability report. Probing is cached per executable and its mtime.
+        """The capability report.
 
-        With probe=False and nothing cached yet, returns None (the caller shows 'detecting').
+        Every launch probes the installed CLI once (check() or the first call with
+        probe=True): a wrapper script on PATH can hide an upgrade, so nothing is
+        trusted across launches. With probe=False and no probe yet in this run, the
+        last report saved in the database is used for the first frame only, or None.
         """
         path = self.detect()
         if not path:
             return Capabilities(self.id, self.name, no("not found on PATH"))
-        try:
-            stamp = os.stat(path).st_mtime_ns
-        except OSError as exc:
-            return Capabilities(self.id, self.name, no(str(exc)))
-        key = f"probe:{self.id}:{path}:{stamp}"
-        facts = None
-        if db is not None:
+        facts = self._facts.get(path)
+        if facts is None and probe:
+            facts = self.probe_now(path)
+            if db is not None and not facts.get("error"):
+                sessions.set_setting(db, f"probe:{self.id}:{path}", json.dumps(facts))
+        if facts is None and db is not None:
             try:
-                cached = sessions.setting(db, key)
+                cached = sessions.setting(db, f"probe:{self.id}:{path}")
                 facts = json.loads(cached) if cached else None
             except Exception:
                 facts = None
             if facts and facts.get("probe") != PROBE_VERSION:
                 facts = None
         if facts is None:
-            if not probe:
-                return None
-            facts = self._probe_cached(path, stamp)
-            if db is not None and not facts.get("error"):
-                sessions.set_setting(db, key, json.dumps(facts))
+            return None
         if facts.get("error"):
-            return Capabilities(self.id, self.name, no(f"capability check failed: {facts['error']}"))
+            return Capabilities(self.id, self.name, yes(), problem=facts["error"])
         return self.report(facts)
 
-    @functools.lru_cache(maxsize=16)
-    def _probe_cached(self, path, stamp):
-        try:
-            return {**self.probe(path), "probe": PROBE_VERSION}
-        except (OSError, subprocess.SubprocessError, IndexError, ValueError) as exc:
-            return {"error": str(exc), "probe": PROBE_VERSION}
+    @property
+    def _facts(self):
+        if "_facts_by_path" not in self.__dict__:
+            self._facts_by_path = {}
+        return self._facts_by_path
 
-    def get_status(self, db, workspace):
-        """Installed and version (probing if nothing is cached), this workspace's sessions
-        locked right now, and the last usage observation."""
-        caps = self.capabilities(db)
+    def probe_now(self, path=None):
+        """Probe the CLI now (blocking; safe in a thread) and remember it for this run."""
+        path = path or self.detect()
+        if not path:
+            return {"error": "not found on PATH", "probe": PROBE_VERSION}
+        try:
+            facts = {**self.probe(path), "probe": PROBE_VERSION}
+        except subprocess.CalledProcessError as exc:
+            facts = {"error": "cannot start: " + first_error_line(exc.output, exc.returncode),
+                     "probe": PROBE_VERSION}
+        except subprocess.TimeoutExpired:
+            facts = {"error": "cannot start: it did not answer --version in time", "probe": PROBE_VERSION}
+        except OSError as exc:
+            facts = {"error": f"cannot start: {exc.strerror or exc}", "probe": PROBE_VERSION}
+        except (IndexError, ValueError) as exc:
+            facts = {"error": f"cannot start: unexpected answer ({exc.__class__.__name__})",
+                     "probe": PROBE_VERSION}
+        self._facts[path] = facts
+        return facts
+
+    def check(self, workspace=None):
+        """Everything slow, in one go (blocking; run it in a thread): probe, login state,
+        and whatever else this agent can report without a turn. Kept for this run."""
+        facts = self.probe_now()
+        if not facts.get("error"):
+            try:
+                self._account = self.account(workspace)
+            except Exception:
+                self._account = None
+        self._checked = True
+        return facts
+
+    def account(self, workspace=None):
+        """Login state as the CLI reports it without a turn, or None when it cannot tell:
+        {"logged_in": bool, "method": str, "plan": str, "billed": True | False | None}."""
+        return None
+
+    def current_model(self, db):
+        """(model, effort, source) a turn would use, when really known; ("", "", "") otherwise."""
+        chosen = sessions.setting(db, f"model:{self.id}") or ""
+        chosen_effort = sessions.setting(db, f"effort:{self.id}") or ""
+        if chosen or chosen_effort:
+            return chosen, chosen_effort, "your choice"
+        return "", "", ""
+
+    def get_status(self, db, workspace, probe=True):
+        """Installed, version, state with a plain reason, login, model/effort, sessions of
+        this workspace locked right now, and the last usage seen. With probe=False it never
+        blocks (the app's case: slow facts come from check(), run in the background at
+        start); otherwise an agent never looked at is probed (--version) first."""
+        caps = self.capabilities(db, probe=False)
+        if caps is None and probe:
+            caps = self.capabilities(db)
         running = [row["native_id"] for row in sessions.list_sessions(db, workspace)
                    if row["agent"] == self.id and sessions.is_locked(row["native_id"])]
-        return Status(self.id, self.name, bool(caps and caps.installed), caps.version if caps else "",
-                      running, usage.latest(db, self.id))
+        rows = usage.latest(db, self.id)
+        model, effort, source = self.current_model(db)
+        status = Status(self.id, self.name, bool(caps and caps.installed), caps.version if caps else "",
+                        running, rows, account=self.__dict__.get("_account"), model=model, effort=effort,
+                        model_source=source, turns_via=self.turns_via)
+        account = status.account or {}
+        limited = [r for r in rows if (r["status"] in usage.LIMITED or r["percent"] >= 100)
+                   and (not r["resets_at"] or r["resets_at"] > time.time())]
+        if caps is None or (caps.installed and not self.__dict__.get("_checked")):
+            status.state, status.reason = "checking", ""
+        elif not caps.installed:
+            status.state, status.reason = "not installed", caps.installed.reason
+        elif caps.problem:
+            status.state, status.reason = "cannot start", caps.problem
+        elif account.get("logged_in") is False:
+            status.state = "not logged in"
+            status.reason = f"{self.name} is not logged in {DASH} ctrl+t opens its terminal to log in"
+        elif limited:
+            when = usage.when_text(limited[0]["resets_at"])
+            status.state = "limit reached"
+            status.reason = f"{limited[0]['window']} limit reached" + (f", resets {when}" if when else "")
+        elif not caps.interactive:
+            status.state, status.reason = "native only", caps.interactive.reason
+        else:
+            status.state = "ready"
+        return status
+
+    def effort_levels_for(self, model, caps):
+        """Effort levels offered when `model` is chosen (None: the CLI's default model)."""
+        return caps.effort_levels
+
+    # -- what the agent's own terminal handles, and project trust -----------
+    native_commands = frozenset()      # slash commands that live in the agent's own terminal
+    models_from = "--help"              # where the offered model names come from
+
+    def session_progress(self, native_id):
+        """How far the agent's own record has got (None: no record). A native visit "sent
+        something" when this grew; adapters count what only a message adds."""
+        record = self.session_record(native_id)
+        if record is None:
+            return None
+        try:
+            return record.stat().st_size
+        except OSError:
+            return None
+
+    def _count_lines(self, native_id, needle):
+        record = self.session_record(native_id)
+        if record is None:
+            return None
+        try:
+            with open(record, "rb") as handle:
+                return sum(1 for line in handle if needle in line)
+        except OSError:
+            return None
+    turns_via = ""
+
+    def trusted(self, path):
+        """Whether the agent's own record says this folder is trusted: True, False, or None
+        when it cannot be read reliably. Read-only."""
+        return None
+
+    def project_files(self, path):
+        """[(relative path, what it is)] this agent would load from the folder on a turn."""
+        return []
+
+    session_record_supported = False
+
+    def session_record(self, native_id):
+        """The agent's own file for this session, if it exists (read-only), else None."""
+        return None
 
     # -- sessions ------------------------------------------------------------
     def start_session(self, workspace, title):
@@ -294,6 +423,11 @@ class AgentAdapter:
     def resume_session(self, native_id):
         """Continue an existing native session. Returns the id the CLI resumes by."""
         return native_id
+
+    def fresh(self, native_id, default):
+        """Whether the next run must create this session rather than resume it. Agents
+        that can tell from their own records say so; others keep the caller's answer."""
+        return default
 
     # -- interactive turns ---------------------------------------------------
     def send_message(self, native_id, fresh, prompt, workspace, lock_fds=(), model=None, effort=None):
@@ -328,7 +462,7 @@ class AgentAdapter:
         return None
 
     # -- native terminal -----------------------------------------------------
-    def open_native(self, native_id, fresh):
+    def open_native(self, native_id, fresh, model=None, effort=None):
         """The command that runs the agent's own interactive terminal on this session."""
         raise ProtocolError(f"{self.name} has no native terminal.")
 
@@ -370,6 +504,7 @@ class Turn:
         started = time.monotonic()
         tools = set()
         attempts = 0
+        notices = set()
         try:
             while True:
                 attempts += 1
@@ -380,6 +515,12 @@ class Turn:
                         if isinstance(event, _Retry):
                             retry = event
                             break
+                        if isinstance(event, Notice):
+                            # "Reconnecting... 2/5" and the like: one line per kind of message.
+                            key = re.sub(r"\d+", "#", event.text)
+                            if key in notices:
+                                continue
+                            notices.add(key)
                         yield event
                 finally:
                     await attempt.aclose()
@@ -414,14 +555,24 @@ class Turn:
         stop_task = asyncio.create_task(self._stop.wait())
         done = None
         garbage = []
-        notices = set()
         fatal = None
         buffered = []      # held back only while a session-id retry is still possible
+        # A process the agent started in the background (a daemon, `setsid ... &`) can keep
+        # the agent's stdout open after the agent itself has exited. Once the agent is gone,
+        # what is left is read for a short while, then the turn ends instead of waiting forever.
+        # (asyncio's process.wait() also waits for the pipes to close, so the exit is
+        # watched through returncode instead.)
+        exited = asyncio.create_task(self._exited())
         try:
             while True:
                 line_task = asyncio.create_task(self.process.stdout.readline())
-                finished, _ = await asyncio.wait({line_task, stop_task},
-                                                 return_when=asyncio.FIRST_COMPLETED)
+                line_task.add_done_callback(lambda task: task.cancelled() or task.exception())
+                waiting = {line_task, stop_task} | (set() if exited.done() else {exited})
+                finished, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED,
+                                                 timeout=2 if exited.done() else None)
+                if exited in finished and not finished & {line_task, stop_task}:
+                    finished, _ = await asyncio.wait({line_task, stop_task},
+                                                     return_when=asyncio.FIRST_COMPLETED, timeout=2)
                 if line_task not in finished:
                     line_task.cancel()
                     break
@@ -452,10 +603,6 @@ class Turn:
                     garbage.append(f"{text[:200]} ({exc.__class__.__name__})")
                     continue
                 for item in parsed:
-                    if isinstance(item, Notice):
-                        if item.text in notices:
-                            continue
-                        notices.add(item.text)
                     if isinstance(item, Tool):
                         tools.add(item.id)
                     if isinstance(item, Done):
@@ -466,6 +613,8 @@ class Turn:
                         yield item
         finally:
             stop_task.cancel()
+            if not exited.done():
+                exited.cancel()
         code = await self._wait()
         stderr_task.cancel()
         try:
@@ -486,31 +635,42 @@ class Turn:
         if self.interrupted:
             yield Exit(code, seconds, interrupted=True, tools=len(tools))
             return
-        unreadable = "\n".join(one_line(g, 300) for g in garbage[-3:])
+        raw = "\n".join(garbage[-3:])
+        cut = "its last output was cut off" if garbage else ""
         refused = self.adapter.refusal(code, tail) if code else None
         if fatal:
             yield Error(fatal)
         elif refused:
             yield Notice(refused)
         elif code and (done is None or done.ok):
-            yield Error(f"{name} {exit_words(code)}", detail=last_lines(tail, 6) or unreadable)
+            yield Error(f"{name} {exit_words(code)}", detail=last_lines(tail, 6) or cut, raw=raw)
         elif done is None:
             yield Error(f"{name} stopped before finishing the turn",
-                        detail=last_lines(tail, 6) or unreadable)
+                        detail=last_lines(tail, 6) or cut, raw=raw)
         elif garbage:
             yield Notice(f"Ignored {len(garbage)} unreadable line{'s' if len(garbage) > 1 else ''} "
                          f"from {name}", level="info")
         yield Exit(code, seconds, tools=len(tools))
 
-    async def _wait(self):
-        try:
-            return await asyncio.wait_for(self.process.wait(), 1.5)
-        except asyncio.TimeoutError:
-            self._signal(signal.SIGKILL)
-            try:
-                return await asyncio.wait_for(self.process.wait(), 3)
-            except asyncio.TimeoutError:
+    async def _exited(self, limit=None):
+        """The exit status once the process has exited (not waiting for its pipes, which a
+        leftover background process may hold open), or None after `limit` seconds."""
+        deadline = None if limit is None else time.monotonic() + limit
+        while self.process.returncode is None:
+            if deadline is not None and time.monotonic() >= deadline:
                 return None
+            await asyncio.sleep(0.05)
+        return self.process.returncode
+
+    async def _wait(self):
+        code = await self._exited(1.5)
+        if code is None:
+            self._signal(signal.SIGKILL)
+            code = await self._exited(3)
+        transport = getattr(self.process, "_transport", None)
+        if code is not None and transport is not None:
+            transport.close()          # let go of pipes a leftover process may still hold
+        return code
 
     async def _drain(self, stream, buffer):
         while True:
@@ -540,6 +700,20 @@ def kill_group(group, number):
         os.killpg(group, number)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+DASH = "\u2014"
+
+
+def first_error_line(output, code=None):
+    """The line of an error output that says what went wrong: the last line of a Python
+    traceback, otherwise the first non-empty line."""
+    lines = [one_line(line, 200) for line in (output or "").splitlines() if line.strip()]
+    if any(line.startswith("Traceback") for line in lines):
+        lines = lines[-1:]
+    if lines:
+        return lines[0]
+    return f"exit status {code}" if code is not None else "no output"
 
 
 def exit_words(code):

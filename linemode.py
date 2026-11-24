@@ -20,6 +20,7 @@ HELP = """  /new               start a new conversation
   /sessions          list saved conversations
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
+  /trust             show what this folder would load, then trust it or not
   /exit              leave"""
 
 
@@ -58,9 +59,38 @@ async def turn(ws, prompt):
         show(event)
 
 
+def trust(ws):
+    print(f"  trust this folder for interactive turns?  {ws.path}")
+    for name, found in ws.trust_report():
+        listed = ", ".join(f"{path} ({what})" for path, what in found) or "nothing project-specific found"
+        print(f"    {name}: {listed}")
+    answer = input("  trust it? type yes to record it, anything else keeps asking: ").strip().lower()
+    if answer == "yes":
+        ws.trust()
+        print("  trusted; recorded in XFRAME's database for this folder")
+    else:
+        print("  not trusted")
+
+
+def check_agents(ws):
+    """Login and model facts for each agent (line mode has no background: it waits once)."""
+    print("  checking agents...", end="", flush=True)
+    for key in agents.ids():
+        try:
+            agents.get(key).check(ws.path)
+        except Exception:                      # one broken agent must not stop the others
+            pass
+    print("\r" + " " * 22 + "\r", end="")
+    for key in agents.ids():
+        status = ws.status(key)
+        print(f"  {status.name} {status.version}  {status.state}"
+              + (f": {status.reason}" if status.reason and status.state != "ready" else ""))
+
+
 def run(db):
     ws = Workspace(db)
     print(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)")
+    check_agents(ws)
     while True:
         try:
             entry = input("> ").strip()
@@ -94,12 +124,17 @@ def run(db):
                 else:
                     row = ws.resume(matches[0]["native_id"])
                     print(f"  resumed {agents.name(row['agent'])}: {one_line(row['title'], 60)}")
+            elif command == "/trust":
+                trust(ws)
             elif command == "/native":
                 argv, cwd, lock = asyncio.run(ws.prepare_native())
                 started = time.monotonic()
-                code = sessions.run_native(argv, cwd, tuple(h.fileno() for h in lock.handles))
-                ws.finish_native(lock, code, time.monotonic() - started)
-                print(f"  returned from {ws.name}, exit {code}")
+                code, tail = sessions.run_native(argv, cwd, tuple(h.fileno() for h in lock.handles))
+                seconds = time.monotonic() - started
+                grew, _ = ws.finish_native(lock, code, seconds)
+                what = "continued in" if grew else "opened"
+                print(f"  {what} {agents.name(ws.agent)}'s terminal, exit {code}, {seconds:.0f}s"
+                      + (", nothing was sent" if grew is False else ""))
             elif command.startswith("/"):
                 print("  unknown command, /help lists them")
             elif entry:
@@ -109,4 +144,4 @@ def run(db):
                     ws.interrupt()
                     print("\n  interrupted")
         except ProtocolError as exc:
-            print(f"  error: {exc}")
+            print(f"  {str(exc).replace('ctrl+t', '/native')}")

@@ -16,17 +16,36 @@ import select
 REPLY = re.compile(rb"\x1b\]11;([^\x07\x1b]*)(?:\x07|\x1b\\)")
 
 
+PASTE = re.compile(rb"\x1b\[200~(.*?)(?:\x1b\[201~|$)", re.S)
+
+
 def typed_text(data):
-    """Printable text from raw typed bytes; backspace edits, escape sequences and controls are dropped."""
+    """Text from raw bytes read before the app started: a bracketed paste is kept whole (its
+    lines and all, escapes stripped); typed keys keep printable characters and line breaks
+    (backspace edits; an Enter becomes a new line in the input, never a send)."""
+    from textsafe import clean
+    out = []
+    position = 0
+    for match in PASTE.finditer(data):
+        out.append(_keys(data[position:match.start()]))
+        out.append(clean(match.group(1).decode("utf-8", "ignore")))
+        position = match.end()
+    out.append(_keys(data[position:]))
+    return "".join(out)
+
+
+def _keys(data):
     from textsafe import clean
     text = []
-    for char in data.decode("utf-8", "ignore"):
+    # Enter (CR) before the app runs, or a paste the terminal could not mark as one yet,
+    # becomes a line break in the input; nothing is ever sent from here.
+    for char in data.decode("utf-8", "ignore").replace("\r\n", "\n").replace("\r", "\n"):
         if char in "\x7f\x08":
             if text:
                 text.pop()
         else:
             text.append(char)
-    return clean("".join(text)).replace("\n", "")
+    return clean("".join(text))
 
 
 def probe_background(timeout=0.2):

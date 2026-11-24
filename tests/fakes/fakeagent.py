@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import subprocess
 import sys
 import time
 import uuid
@@ -143,12 +144,43 @@ INJECT = ("Markup test: [red]not red[/] [bold]not bold[/bold] [/] [link=http://x
           "bell\x07 backspace\x08 c1\x9b31m done.\n\n`[dim]code[/dim]`")
 
 
-def interactive(agent, native_id):
-    """A tiny full-screen program: alternate screen, raw mode, wait for a key."""
+def claude_record(native_id):
+    """Where Claude keeps a session: <config>/projects/<folder>/<id>.jsonl, created when a
+    message is sent (a native visit that sends nothing leaves none)."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    folder = re.sub(r"[^A-Za-z0-9]", "-", os.getcwd())
+    root = Path(base) / "projects" if base else state() / "claude"
+    return root / folder / f"{native_id}.jsonl"
+
+
+def codex_record(native_id):
+    base = os.environ.get("CODEX_HOME")
+    root = Path(base) / "sessions" / "2026" / "11" / "23" if base else state() / "codex-records"
+    return root / f"rollout-2026-11-23T00-00-00-{native_id}.jsonl"
+
+
+def codex_turn_record(record):
+    record.parent.mkdir(parents=True, exist_ok=True)
+    with open(record, "a") as handle:                         # every Codex turn adds a turn_context
+        handle.write('{"type":"turn_context","payload":{}}\n')
+
+
+def interactive(agent, native_id, record=None):
+    """A tiny full-screen program: alternate screen, raw mode, wait for a key.
+    The key "m" stands for "a message was sent": only then is the session record written."""
     import termios
     import tty
     if not sys.stdin.isatty():
         fail("interactive mode needs a terminal")
+    if os.environ.get("FAKE_NATIVE_FAIL"):
+        # Dies at once with its reason on stderr, as a CLI refusing its arguments does.
+        sys.stderr.write("warming up\nError: No conversation found with session ID: "
+                         f"{native_id}\n")
+        sys.exit(1)
+    if agent == "codex" and record is not None and record.exists():
+        # Like the real codex resume: settings are appended at start, message or not.
+        with open(record, "a") as handle:
+            handle.write('{"type":"event_msg","payload":{"type":"thread_settings_applied"}}\n')
     saved = termios.tcgetattr(sys.stdin)
     out = sys.stdout
     out.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l")
@@ -167,7 +199,11 @@ def interactive(agent, native_id):
         import select
         select.select([sys.stdin], [], [], float(os.environ.get("FAKE_NATIVE_SECONDS", "30")))
         if select.select([sys.stdin], [], [], 0)[0]:
-            os.read(sys.stdin.fileno(), 64)
+            if b"m" in os.read(sys.stdin.fileno(), 64) and record is not None:
+                record.parent.mkdir(parents=True, exist_ok=True)
+                with open(record, "a") as handle:          # the real CLIs append to the record
+                    handle.write('{"type":"turn_context","payload":{}}\n' if agent == "codex"
+                                 else '{"type":"user","message":{"content":"native"}}\n')
     finally:
         termios.tcsetattr(sys.stdin, termios.TCSANOW, saved)
         out.write("\x1b[?25h\x1b[?1049l")
@@ -197,13 +233,18 @@ CLAUDE_RECORDED_ID = "000c0041-0000-4000-8000-000000000001"
 def claude(argv):
     log("claude", argv)
     if argv == ["--version"]:
-        print("2.1.331 (Claude Code)")
+        print(os.environ.get("FAKE_CLAUDE_VERSION", "2.1.331") + " (Claude Code)")
         return
     if argv == ["--help"]:
         print(CLAUDE_HELP)
         return
-    sessions = state() / "claude"
-    sessions.mkdir(exist_ok=True)
+    if argv == ["auth", "status"]:
+        logged_in = os.environ.get("FAKE_CLAUDE_LOGIN") != "out"
+        api = os.environ.get("FAKE_CLAUDE_AUTH") == "api"
+        method = ("api_key" if api else "claude.ai") if logged_in else "none"
+        plan = None if (api or not logged_in) else os.environ.get("FAKE_CLAUDE_PLAN", "max")
+        print(json.dumps({"loggedIn": logged_in, "authMethod": method, "subscriptionType": plan}))
+        sys.exit(0 if logged_in else 1)
     if argv and argv[0] == "-p":
         head = ["-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages"]
         rest = argv[5:]
@@ -217,7 +258,7 @@ def claude(argv):
             fail(f"bad print-mode arguments: {argv!r}")
         flag, native_id, prompt = rest[0], rest[1], rest[3]
         os.environ["FAKE_REPORTED_MODEL"] = options.get("--model", "claude-haiku-5-5")
-        record = sessions / native_id
+        record = claude_record(native_id)
         if flag == "--session-id" and record.exists():
             fail(f"Error: Session ID {native_id} is already in use.", 1)
         if flag == "--resume" and not record.exists():
@@ -225,16 +266,23 @@ def claude(argv):
                                       {"00121e4f-0000-4000-8000-000000000004": native_id}):
                 emit(line, 0)
             sys.exit(1)
-        record.write_text(prompt)
+        record.parent.mkdir(parents=True, exist_ok=True)
+        with open(record, "a") as handle:                     # Claude appends a "user" line per message
+            handle.write(json.dumps({"type": "user", "message": {"content": prompt}}) + "\n")
         claude_turn(native_id, mode_for(prompt))
         return
-    # interactive form: [--session-id|--resume ID] [-- PROMPT]
-    if len(argv) < 2 or argv[0] not in ("--session-id", "--resume") or not valid_uuid(argv[1]):
+    # interactive form: [--model M] [--effort E] (--session-id|--resume) ID
+    rest = list(argv)
+    while rest[:1] and rest[0] in ("--model", "--effort") and len(rest) > 1:
+        rest = rest[2:]
+    if len(rest) != 2 or rest[0] not in ("--session-id", "--resume") or not valid_uuid(rest[1]):
         fail(f"bad interactive arguments: {argv!r}")
-    if argv[0] == "--resume" and not (sessions / argv[1]).exists():
-        fail(f"No conversation found with session ID: {argv[1]}", 1)
-    (sessions / argv[1]).write_text("native")
-    interactive("claude", argv[1])
+    record = claude_record(rest[1])
+    if rest[0] == "--resume" and not record.exists():
+        fail(f"No conversation found with session ID: {rest[1]}", 1)
+    if rest[0] == "--session-id" and record.exists():
+        fail(f"Error: Session ID {rest[1]} is already in use.", 1)
+    interactive("claude", rest[1], record)
 
 
 def claude_turn(native_id, mode):
@@ -406,6 +454,31 @@ def claude_turn(native_id, mode):
     elif mode == "inject":
         stream_text(INJECT, size=9)
         result(INJECT)
+    elif mode == "secrets":
+        tool("toolu_fake_env", "Bash", {"command": "env; cat ~/.ssh/id_rsa"}, SECRETS, False)
+        stream_text("Your environment has an Anthropic key and a GitHub token set.")
+        result("done")
+    elif mode == "orphanstdout":
+        # A daemon that keeps the agent's own stdout open after the agent exits.
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                 start_new_session=True, stdin=subprocess.DEVNULL)
+        with open(os.environ["FAKE_LOG"], "a") as handle:
+            handle.write(json.dumps({"agent": "background", "argv": [], "cwd": os.getcwd(),
+                                     "pid": child.pid, "pgid": child.pid}) + "\n")
+        stream_text("Started a daemon that kept my output open.")
+        result("done")
+    elif mode == "background":
+        # What `setsid sleep 120 &` in a tool does: a process outliving the turn that keeps
+        # every inherited file descriptor open.
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                                 start_new_session=True, close_fds=False,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        with open(os.environ["FAKE_LOG"], "a") as handle:
+            handle.write(json.dumps({"agent": "background", "argv": [], "cwd": os.getcwd(),
+                                     "pid": child.pid, "pgid": child.pid}) + "\n")
+        stream_text("Started a daemon in the background.")
+        result("done")
     else:
         fail(f"unknown mode {mode}")
 
@@ -449,41 +522,104 @@ def codex(argv):
         return
     if argv[:3] == ["exec", "resume", "--json"]:
         rest = argv[3:]
-        if rest[:1] == ["--model"] and len(rest) > 1:
+        while rest[:1] in (["--model"], ["-c"]) and len(rest) > 1:
             rest = rest[2:]
         if len(rest) != 3 or not valid_uuid(rest[0]) or rest[1] != "--":
             fail(f"bad exec arguments: {argv!r}")
         if not (threads / rest[0]).exists():
             fail(f"Error: thread/resume: no rollout found for thread id {rest[0]}", 1)
+        record = codex_record(rest[0])
+        codex_turn_record(record)
         if mode_for(rest[2]) == "untrusted":
             fail("Not inside a trusted directory and --skip-git-repo-check was not specified.", 1)
         codex_turn(rest[0], mode_for(rest[2]))
         return
-    if argv[:1] == ["resume"] and len(argv) in (2, 4) and valid_uuid(argv[1]):
-        if not (threads / argv[1]).exists():
-            fail(f"No saved session found with ID {argv[1]}", 1)
-        interactive("codex", argv[1])
+    if argv[:1] == ["resume"]:
+        rest = argv[1:]
+        while rest[:1] and rest[0] in ("-m", "-c") and len(rest) > 1:
+            rest = rest[2:]
+        if len(rest) == 1 and valid_uuid(rest[0]):
+            if not (threads / rest[0]).exists():
+                fail(f"No saved session found with ID {rest[0]}", 1)
+            interactive("codex", rest[0], codex_record(rest[0]))
     fail(f"bad arguments: {argv!r}")
 
 
+APPSERVER_THREAD = "01a00000-0000-7000-8000-000000000003"
+APPSERVER_WORKSPACE = "/tmp/xframe-rec.xm10d2"
+FAKE_MODELS = [{"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "isDefault": True,
+                "supportedReasoningEfforts": [{"reasoningEffort": e} for e in ("low", "medium", "high", "xhigh")]},
+               {"id": "gpt-6.2-astra", "model": "gpt-6.2-astra", "isDefault": False,
+                "supportedReasoningEfforts": [{"reasoningEffort": e} for e in ("low", "medium", "high")]}]
+
+
 def app_server(threads):
+    """The fake `codex app-server`: the same JSON-RPC lines the real one speaks (see the
+    recorded fixture codex_appserver_turn.jsonl). FAKE_CODEX_APPSERVER=off makes it refuse
+    turns, so XFRAME falls back to `codex exec`."""
+    import threading
+    lock = threading.Lock()
+    stop = threading.Event()
+
+    def out(message):
+        with lock:
+            sys.stdout.write((message if isinstance(message, str) else json.dumps(message)) + "\n")
+            sys.stdout.flush()
+
+    running = {}
     for line in sys.stdin:
         message = json.loads(line)
         method, number = message.get("method"), message.get("id")
+        params = message.get("params") or {}
         if number is None:
             continue
         if method == "initialize":
             result = {"userAgent": "fake-codex"}
         elif method == "thread/start":
             thread = str(uuid.uuid4())
-            (threads / thread).write_text(json.dumps(message.get("params")))
+            (threads / thread).write_text(json.dumps(params))
             result = {"thread": {"id": thread}}
         elif method == "thread/name/set":
+            result = {}
+        elif method == "account/read":
+            if os.environ.get("FAKE_CODEX_LOGIN") == "out":
+                result = {"account": None, "requiresOpenaiAuth": True}
+            else:
+                result = {"account": {"type": "chatgpt", "planType": "pro"}, "requiresOpenaiAuth": True}
+        elif method == "model/list":
+            result = {"data": FAKE_MODELS, "nextCursor": None}
+        elif method == "config/read":
+            result = {"config": {"model": "gpt-6.2-astra", "model_reasoning_effort": "high"}, "origins": {}}
+        elif method == "thread/resume":
+            thread = params.get("threadId", "")
+            if os.environ.get("FAKE_CODEX_APPSERVER") == "off":
+                out({"id": number, "error": {"message": "thread/resume is not available"}})
+                continue
+            if not (threads / thread).exists():
+                out({"id": number, "error": {"message": f"no rollout found for thread id {thread}"}})
+                continue
+            log("codex", ["app-server:thread/resume", thread, params.get("model") or ""])
+            result = {"model": params.get("model") or "gpt-6.2-astra", "reasoningEffort": "high",
+                      "thread": {"id": thread}, "cwd": params.get("cwd"), "approvalPolicy": "never"}
+        elif method == "turn/start":
+            text = "".join(i.get("text", "") for i in params.get("input") or [])
+            turn = str(uuid.uuid4())
+            log("codex", ["app-server:turn/start", params.get("threadId", ""), params.get("model") or "",
+                          params.get("effort") or "", "--", text])
+            out({"id": number, "result": {"turn": {"id": turn, "status": "inProgress"}}})
+            codex_turn_record(codex_record(params.get("threadId", "")))
+            worker = threading.Thread(target=appserver_turn, args=(out, stop, params.get("threadId"), turn,
+                                                                    mode_for(text)), daemon=True)
+            running[turn] = worker
+            worker.start()
+            continue
+        elif method == "turn/interrupt":
+            stop.set()
             result = {}
         elif method == "account/rateLimits/read":
             shape = os.environ.get("FAKE_CODEX_RATE", "normal")
             if shape == "error":
-                print(json.dumps({"id": number, "error": {"message": "not signed in"}}), flush=True)
+                out({"id": number, "error": {"message": "not signed in"}})
                 continue
             result = json.loads((FIXTURES / "codex_rate_limits_read.json").read_text())["result"]
             limits = result["rateLimits"]
@@ -497,9 +633,140 @@ def app_server(threads):
             elif shape == "garbage":
                 result["rateLimits"] = {"primary": {"usedPercent": "eighteen"}, "secondary": [1, 2]}
         else:
-            print(json.dumps({"id": number, "error": {"message": f"unknown method {method}"}}), flush=True)
+            out({"id": number, "error": {"message": f"unknown method {method}"}})
             continue
-        print(json.dumps({"id": number, "result": result}), flush=True)
+        out({"id": number, "result": result})
+    for worker in running.values():
+        worker.join(timeout=5)
+
+
+SECRETS = """ANTHROPIC_API_KEY=sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789
+GITHUB_TOKEN=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789
+AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
+DB_PASSWORD=hunter22
+curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.abc"
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw
+-----END RSA PRIVATE KEY-----"""
+
+
+def appserver_turn(out, stop, thread, turn, mode):
+    """Stream one turn as the real app server does, from the recorded fixture or a mode."""
+    def note(method, params, pause=None):
+        if stop.is_set():
+            return False
+        out({"method": method, "params": {"threadId": thread, "turnId": turn, **params}})
+        time.sleep(delay() if pause is None else pause)
+        return True
+
+    def completed(status="completed", error=None):
+        out({"method": "turn/completed", "params": {"threadId": thread, "turn": {
+            "id": turn, "status": status, "error": error, "durationMs": 1200}}})
+
+    def interrupted():
+        completed("interrupted", {"message": "interrupted"})
+
+    def item(kind, data, started=False):
+        return note("item/started" if started else "item/completed", {"item": {"type": kind, **data}})
+
+    def message(text, size=7):
+        item("agentMessage", {"id": "msg_fake", "text": ""}, started=True)
+        for start in range(0, len(text), size):
+            if not note("item/agentMessage/delta", {"itemId": "msg_fake", "delta": text[start:start + size]}):
+                return False
+        return item("agentMessage", {"id": "msg_fake", "text": text})
+
+    if mode in ("normal", "slow", "garbage"):
+        lines = fixture_lines("codex_appserver_turn.jsonl", {APPSERVER_THREAD: thread,
+                                                             APPSERVER_WORKSPACE: os.getcwd()})
+        recorded_turn = None
+        for line in lines:
+            data = json.loads(line)
+            if "method" not in data:
+                if data.get("id") == 3:
+                    recorded_turn = (data.get("result") or {}).get("turn", {}).get("id")
+                continue
+            if stop.is_set():
+                return interrupted()
+            text = line.replace(recorded_turn, turn) if recorded_turn else line
+            out(text)
+            if mode == "garbage" and data.get("method") == "item/started":
+                out("this is not json")
+                mode = "normal"
+            time.sleep(delay() * (8 if mode == "slow" else 1))
+        return
+    note("turn/started", {"turn": {"id": turn, "status": "inProgress"}})
+    if mode == "slowlines":
+        # Numbered lines arriving one by one, as a real streamed reply does.
+        if not message("".join(f"{n}\n" for n in range(1, 9)), size=2):
+            return interrupted()
+        return completed()
+    if mode in ("markdown", "showcase", "lines", "inject", "longline", "unicode"):
+        text = {"markdown": LONG_MARKDOWN, "showcase": LONG_MARKDOWN, "lines": "FIRST: LANTERN\nSECOND: COBALT",
+                "inject": INJECT, "longline": LONG_LINE, "unicode": UNICODE_REPLY}[mode]
+        if not message(text):
+            return interrupted()
+        note("thread/tokenUsage/updated", {"tokenUsage": {"last": {"inputTokens": 41000, "outputTokens": 180},
+                                                          "total": {"inputTokens": 41000, "outputTokens": 180}}})
+        return completed()
+    if mode == "toolfail":
+        command = {"id": "item_2", "command": "/bin/bash -lc 'pytest -q'", "aggregatedOutput": "",
+                   "exitCode": None, "status": "inProgress"}
+        item("commandExecution", command, started=True)
+        time.sleep(0.4)
+        item("commandExecution", {**command, "aggregatedOutput": "1 failed, 4 passed\n", "exitCode": 1,
+                                  "status": "failed"})
+        message("One test fails.")
+        return completed()
+    if mode == "denied":
+        item("commandExecution", {"id": "item_2", "command": "/bin/bash -lc 'touch /etc/x'",
+                                  "aggregatedOutput": "touch: cannot touch '/etc/x': Read-only file system\n",
+                                  "exitCode": 1, "status": "failed"})
+        message("The sandbox blocked that write.")
+        return completed()
+    if mode in ("working", "fence"):
+        message("Let me run the tests first." if mode == "working" else
+                "Here is the start of the file:\n\n```python\ndef unfinished():\n    return 1\n")
+        item("commandExecution", {"id": "item_9", "command": "/bin/bash -lc 'python -m unittest'",
+                                  "aggregatedOutput": "", "exitCode": None, "status": "inProgress"}, started=True)
+        stop.wait()
+        return interrupted()
+    if mode in ("hang", "stubborn"):
+        import subprocess
+        if mode == "stubborn":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        child = subprocess.Popen(["sleep", "600"])
+        target = os.environ.get("FAKE_LOG")
+        if target:
+            with open(target, "a") as handle:
+                handle.write(json.dumps({"agent": "grandchild", "argv": ["sleep"], "pid": child.pid,
+                                         "cwd": os.getcwd(), "pgid": os.getpgid(child.pid)}) + "\n")
+        if mode == "stubborn":
+            while True:
+                time.sleep(1)
+        stop.wait()
+        return interrupted()
+    if mode == "limit":
+        for attempt in (1, 2, 3):
+            note("error", {"error": {"message": f"Reconnecting... {attempt}/5 (401 Unauthorized)"},
+                           "willRetry": True}, 0.01)
+        note("account/rateLimits/updated", {"rateLimits": {"primary": {"usedPercent": 100, "windowDurationMins": 10080,
+                                                                       "resetsAt": int(time.time()) + 7200},
+                                                           "rateLimitReachedType": "rate_limit_reached"}})
+        return completed("failed", {"message": "You've hit your usage limit. Try again later."})
+    if mode == "crash":
+        message("Starting now")
+        sys.stdout.write('{"method":"item/comp')
+        sys.stdout.flush()
+        os.kill(os.getpid(), signal.SIGKILL)
+    if mode == "exit":
+        sys.stderr.write("Error: fake fatal failure in the app server\n")
+        sys.stderr.flush()
+        os._exit(2)
+    if mode == "noresult":
+        message("I will stop without a result event.")
+        os._exit(0)
+    return completed("failed", {"message": f"fake codex app server has no mode {mode}"})
 
 
 def codex_turn(thread, mode):

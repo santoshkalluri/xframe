@@ -69,9 +69,21 @@ class Shooter:
         self.tmp = Path(tempfile.mkdtemp(prefix="xframe-shots-"))
         self.jobs = []
         os.environ.update(FAKE_STATE=str(self.tmp / "fake"), XFRAME_STATE_DIR=str(self.tmp / "state"),
-                          FAKE_DELAY="0.004")
+                          FAKE_DELAY="0.004", CLAUDE_CONFIG_DIR=str(self.tmp / "claude-config"),
+                          CODEX_HOME=str(self.tmp / "codex-home"))
+        self.trust(True)        # the agents' own (temp) records trust this folder
         self.path = str(ROOT / "tests/fakes") + os.pathsep + os.environ["PATH"]
         os.environ["PATH"] = self.path
+
+    def trust(self, yes):
+        """Write (or clear) the temp Claude/Codex trust records for this folder."""
+        claude = self.tmp / "claude-config"
+        codex = self.tmp / "codex-home"
+        claude.mkdir(exist_ok=True)
+        codex.mkdir(exist_ok=True)
+        projects = {str(ROOT): {"hasTrustDialogAccepted": True}} if yes else {}
+        (claude / ".claude.json").write_text(json.dumps({"projects": projects}))
+        (codex / "config.toml").write_text(f'[projects."{ROOT}"]\ntrust_level = "trusted"\n' if yes else "")
 
     def database(self, seed=True, unicode=False):
         path = self.tmp / f"db-{len(self.jobs)}-{time.monotonic_ns()}.db"
@@ -204,8 +216,17 @@ async def dark(shooter):
     async def error(pilot, app):
         await s.send(pilot, app, "Run the migration [fake:exit]")
         app.ws.set_agent("codex")
-        await s.send(pilot, app, "Try it with Codex [fake:untrusted]")
+        await s.send(pilot, app, "Try it with Codex [fake:crash]")
     await s.scene("error-120x34", (120, 34), error)
+
+    async def untrusted(pilot, app):
+        await s.send(pilot, app, "Summarise this repository")
+        app.composer.set_value("/trust")
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+    s.trust(False)
+    await s.scene("trust-refused-120x40", (120, 40), untrusted)
+    s.trust(True)
 
     async def help_(pilot, app):
         app.composer.set_value("/help")

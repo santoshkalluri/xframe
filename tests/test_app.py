@@ -106,7 +106,9 @@ class ChatTest(unittest.TestCase):
                     self.assertTrue(first.rstrip().endswith("The final line of this reply must stay visible."))
                     self.assertFalse(any(r.streaming for r in replies))
                     text = plain_screen(app)
-                    self.assertIn("$0.0053", text)               # cost reported by the stream
+                    # A subscription account (the fake's default): tokens, never dollars.
+                    self.assertNotIn("$0.0053", text)
+                    self.assertIn("69.7k in", text)
                     self.assertIn("2 tools", text)
                     self.assertIn("File does not exist", text)   # failed tool shows its output
                     self.assertIn(app.ws.session[:8], text)      # status line shows the real id
@@ -176,7 +178,7 @@ class ChatTest(unittest.TestCase):
                     app.ws.set_agent("codex")
                     await send(pilot, app, "one")
                     await send(pilot, app, "two")
-                    warnings = [line for line in items(app, Line) if "hook-trust" in str(line.text)]
+                    warnings = [line for line in items(app, Line) if "loading hooks from both" in str(line.text)]
                     self.assertEqual(len(warnings), 1)
                     self.assertEqual(len(items(app, Reply)), 4)
             asyncio.run(scenario())

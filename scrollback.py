@@ -1,0 +1,53 @@
+"""After a normal exit, put this run's conversations into the terminal's own scrollback.
+
+A full-screen app cannot write into the scrollback while it runs, so on a normal exit the
+turns of this run are printed once, plainly, from the event log (secrets already
+redacted there), followed by how to get back to them.
+"""
+
+import history
+import agents
+from textsafe import clean
+
+LIMIT = 400          # lines printed at most; older ones are summarised
+
+
+def render(db, native_ids, since, colour=True):
+    out = []
+
+    def say(text, code=""):
+        for line in clean(text).splitlines() or [""]:
+            out.append(f"\x1b[{code}m{line}\x1b[0m" if colour and code else line)
+
+    for native_id in native_ids:
+        turns, _ = history.load(db, native_id, max_turns=10_000)
+        turns = [(row, logged) for row, logged in turns if row["started"] >= since]
+        if not turns:
+            continue
+        name = agents.name(turns[0][0]["agent"])
+        say(f"── {name} · {native_id[:8]} " + "─" * 20, "2")
+        for row, logged in turns:
+            if row["outcome"] == "native":
+                grew = next((d.get("grew") for k, d in logged if k == "native"), None)
+                say(f"  ({'continued' if grew else 'opened'} in {name}'s terminal)", "2")
+                continue
+            tools = {}
+            for kind, data in logged:
+                if kind == "user":
+                    say("> " + data.get("text", ""), "1")
+                elif kind == "text":
+                    say(data.get("text", ""))
+                elif kind == "tool_end":
+                    tools[data.get("id")] = data
+                    mark = {"ok": "+", "error": "x", "denied": "-"}.get(data.get("state"), "?")
+                    say(f"  {mark} {data.get('name', '')}  {data.get('summary', '')}", "2")
+                elif kind == "error":
+                    say("  error: " + data.get("text", ""), "31")
+            say(f"  ({name} · {row['outcome']})", "2")
+            out.append("")
+    if len(out) > LIMIT:
+        hidden = len(out) - LIMIT
+        out = [f"({hidden} earlier lines not printed; they are in XFRAME's history)"] + out[-LIMIT:]
+    if out:
+        out.append("Back to these conversations: run xframe, then /sessions.")
+    return "\n".join(out)

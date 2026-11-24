@@ -66,8 +66,11 @@ def print_result(action, result, db_path):
 
 def open_workspace_db(path):
     """The database for the interactive workspace, or a plain message why it cannot be used."""
+    previous_umask = os.umask(0o077)      # anything created from here on is private
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        own_folder = path.parent.resolve() == (ROOT / "database").resolve() or not path.parent.exists()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sessions.make_private(path, folder_too=own_folder)
         # A short busy wait: a write blocked by another process must not freeze the screen long.
         db = sqlite3.connect(path, timeout=3)
         db.row_factory = sqlite3.Row
@@ -77,7 +80,11 @@ def open_workspace_db(path):
         tasks.initialize(db)
         sessions.initialize(db)
         history.initialize(db)
+        import usage
+        usage.initialize(db)
+        db.execute("PRAGMA journal_mode=WAL")
         db.commit()
+        sessions.make_private(path)
         return db, None
     except (sqlite3.Error, OSError) as exc:
         reason = str(exc)
@@ -86,6 +93,8 @@ def open_workspace_db(path):
         elif "locked" in reason:
             reason += " (another process holds it). Try again in a moment"
         return None, f"xframe: cannot use the database {path}: {reason}."
+    finally:
+        os.umask(previous_umask)
 
 
 def interactive(db):
@@ -96,6 +105,8 @@ def interactive(db):
             import termprobe
             background, typeahead = termprobe.probe_background()
             os.environ["XFRAME_BACKGROUND"] = background      # before ui.theme is imported
+            from ui import paste
+            paste.install()                                   # pastes containing ESC stay pastes
             from ui.app import XframeApp
         except ModuleNotFoundError as exc:
             if not (exc.name or "").startswith(("textual", "rich")):
@@ -109,7 +120,15 @@ def interactive(db):
         return 0
     app = XframeApp(db, typeahead=typeahead)
     app.run()
-    return app.return_code or 0
+    code = app.return_code or 0
+    if code == 0 and app.closing_transcript:
+        # Leave this run's conversations in the terminal's own scrollback.
+        import scrollback
+        colour = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+        text = scrollback.render(db, app.closing_transcript, app.started_at, colour)
+        if text:
+            print(text)
+    return code
 
 
 def main():

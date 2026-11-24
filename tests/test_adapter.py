@@ -24,6 +24,12 @@ class EchoSeamTest(unittest.TestCase):
 
     def test_a_third_agent_needs_no_change_outside_the_tests(self):
         with Sandbox(agents=("claude", "codex", "echo-agent")) as box:
+            # Echo keeps no trust record of its own, so the folder is trusted the XFRAME way
+            # (what /trust records); an agent without any record is never trusted by itself.
+            import sessions
+            sessions.initialize(box.db)
+            sessions.trust_folder(box.db, str(box.workspace.resolve()), [])
+
             async def scenario(pilot, app):
                 welcome = plain_screen(app)
                 app.composer.set_value("/agents")

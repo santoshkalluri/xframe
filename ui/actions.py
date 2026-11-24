@@ -185,7 +185,7 @@ class Actions:
 
     async def open_task(self, task_id):
         if self.ws.busy:
-            await self.note("A turn is running. Press esc to interrupt it first.")
+            await self.note("A turn is running: /task open waits until it ends. Press esc to stop it first.")
             return
         task = tasks.get(self.ws.db, task_id)
         linked = tasks.linked_session(self.ws.db, task_id)
@@ -210,7 +210,7 @@ class Actions:
         rows = [Choice("", [("CLI default", PLAIN), ("let the CLI choose", DIM),
                             ("current" if not current else "", DIMMER)])]
         for alias in info.model_aliases:
-            rows.append(Choice(alias, [(alias, PLAIN), (f"listed by {info.name} --help", DIM),
+            rows.append(Choice(alias, [(alias, PLAIN), (f"listed by {info.name} {self.ws.adapter.models_from}", DIM),
                                        ("current" if alias == current else "", DIMMER)]))
         if current and current not in info.model_aliases:
             rows.append(Choice(current, [(current, PLAIN), ("set by you", DIM), ("current", DIMMER)]))
@@ -221,7 +221,7 @@ class Actions:
         info = self.ws.agent_info()
         current = self.ws.effort() or ""
         rows = [Choice("", [("CLI default", PLAIN), ("current" if not current else "", DIMMER)])]
-        for level in info.effort_levels:
+        for level in self.ws.adapter.effort_levels_for(self.ws.model() or None, info):
             rows.append(Choice(level, [(level, PLAIN), ("current" if level == current else "", DIMMER)]))
         return Picker("effort", f"effort for {info.name}", rows)
 
@@ -231,6 +231,7 @@ class Actions:
             await self.add(error_line(self.glyphs, f"Not a model name: {value!r}"))
             return
         self.ws.set_model(value)
+        self.reported_model[self.ws.session] = ""     # show your choice until a turn reports
         name = self.ws.name
         await self.note(f"model for {name}: {value or 'CLI default'} {self.glyphs.dot} from the next turn")
 
@@ -240,6 +241,7 @@ class Actions:
             await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"))
             return
         self.ws.set_effort(value)
+        self.reported_model[self.ws.session] = ""
         await self.note(f"effort for {self.ws.name}: {value or 'CLI default'} "
                         f"{self.glyphs.dot} from the next turn")
 
