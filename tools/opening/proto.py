@@ -125,6 +125,23 @@ def build(W, H):
         im = Image.new("L", (w, h), 0)
         ImageDraw.Draw(im).text((gx, ty), x_text, font=font, fill=255)
         glyph = np.asarray(im, float) / 255
+        if S("x_style", "glyph") == "strokes":       # the first design: a drawn X in a square box
+            size = (H - (3 if small else 6)) * u
+            x0 = y0 = (1 if small else 3) * u
+            x1, y1 = x0 + size, y0 + size
+            box = Image.new("L", (w, h), 0)
+            d = ImageDraw.Draw(box)
+            arm = int(size * (0.26 if S("full_brackets", False) else 0.30))
+            for cx, cy, sx, sy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
+                d.rectangle(sorted_box(cx, cy, cx + sx * arm, cy + sy * t), fill=255)
+                d.rectangle(sorted_box(cx, cy, cx + sx * t, cy + sy * (size // 2 if S("full_brackets", False) else arm)), fill=255)
+            L["brackets"] = np.asarray(box, float) / 255
+            inset, thick = int(size * 0.22), int(size * 0.20)
+            im = Image.new("L", (w, h), 0)
+            d = ImageDraw.Draw(im)
+            d.line((x0 + inset, y0 + inset, x1 - inset, y1 - inset), fill=255, width=thick)
+            d.line((x1 - inset, y0 + inset, x0 + inset, y1 - inset), fill=255, width=thick)
+            glyph = np.asarray(im, float) / 255
         if mode == "block":               # the X is cut out of the block
             glyph, L["brackets"] = np.clip(L["brackets"] - glyph, 0, 1), zero
         L["x1"] = L["x2"] = glyph

@@ -12,20 +12,9 @@ from export import cells, picture, HERE
 N = "/usr/share/fonts/truetype/noto/"
 D = "/usr/share/fonts/truetype/dejavu/"
 SAMPLES = [
-    ("1  corners, italic, rainbow, 3D", {}),
-    ("2  corners, upright, rainbow, 3D", {"font": N + "NotoSansDisplay-Black.ttf"}),
-    ("3  real [ ] brackets, italic, rainbow, 3D", {"brackets": "glyph"}),
-    ("4  no brackets, white X, rainbow FRAME", {"brackets": "none", "x_white": True}),
-    ("5  flat and crisp: no 3D, no glow", {"flat": True}),
-    ("6  tall narrow letters", {"font": N + "NotoSansDisplay-CondensedBlackItalic.ttf"}),
-    ("7  terminal typeface, [X]FRAME", {"font": D + "DejaVuSansMono-Bold.ttf", "brackets": "glyph", "flat": True, "gap": 0.0}),
-    ("8  rainbow top to bottom", {"hue": "y", "hue_span": 0.75}),
-    ("9  neon: dark letters, bright rim", {"neon": True, "glow": 2.2, "font": N + "NotoSansDisplay-Black.ttf"}),
-    ("10 X cut out of a block", {"brackets": "block", "font": N + "NotoSansDisplay-Black.ttf"}),
-    ("11 sunset colours (pink to yellow)", {"hue_from": 0.90, "hue_span": 0.27}),
-    ("12 ocean colours (green to violet)", {"hue_from": 0.38, "hue_span": 0.42}),
+    ("C  the pixel logo you called a good direction, gap closed (6 rows)", {"x_style": "strokes"}),
 ]
-W, H = 56, 10
+W, H = 60, 12
 
 
 def main():
