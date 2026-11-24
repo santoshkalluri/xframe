@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+root=$(dirname -- "$(readlink -f -- "$0")")
+if [ -x "$root/.venv/bin/python" ]; then
+    exec "$root/.venv/bin/python" "$root/cli.py" "$@"
+fi
+exec python3 "$root/cli.py" "$@"
