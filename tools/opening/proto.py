@@ -7,9 +7,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-OUT = Path(__file__).parent / "out"
+OUT = Path("/tmp/xframe-opening-preview")
 OUT.mkdir(exist_ok=True)
 SS = 6                                   # supersample
+CRISP = 0.85                             # 1 = hard pixel edges, 0 = smooth averaged edges
+GLOW = 0.30                              # strength of the soft light around the art
 FONT = "/usr/share/fonts/truetype/noto/NotoSansDisplay-BlackItalic.ttf"
 if not Path(FONT).exists():
     FONT = "/usr/share/fonts/truetype/noto/NotoSansDisplay-Black.ttf"
@@ -133,7 +135,7 @@ def shade(L, W, H, bg, t=None):
 
     # --- glow behind everything ----------------------------------------------
     face_all = np.clip(word + xmask + brackets * 0.6, 0, 1)
-    glow = blur(face_all, 3.2 * u) * 0.55 + blur(face_all, 1.2 * u) * 0.25
+    glow = (blur(face_all, 2.4 * u) * 0.55 + blur(face_all, 1.0 * u) * 0.25) * GLOW / 0.55
     canvas += glow[..., None] * hexrgb("#19c463") * (0.9 + 0.25 * ease(1.0, 1.2) * (1 - ease(1.2, 1.5)))
 
     # --- extrusion (down-right) ----------------------------------------------
@@ -186,12 +188,18 @@ def shade(L, W, H, bg, t=None):
             canvas += (band * np.clip(L["word"] + xmask, 0, 1) * 0.75)[..., None]
 
     canvas = np.clip(canvas, 0, 1)
-    small = canvas.reshape(H, SS, W, SS, 3).mean(axis=(1, 3))
+    # Two logical pixels per half-block column (quadrant characters): blocks are SS/2 wide, SS tall.
+    # Sample the middle of each block instead of averaging it: hard, crisp edges, no smear.
+    bx = SS // 2
+    blocks = canvas.reshape(H, SS, W * 2, bx, 3)
+    core = blocks[:, SS // 2 - 1:SS // 2 + 1, :, bx // 2:bx // 2 + 1].mean(axis=(1, 3))
+    soft = blocks.mean(axis=(1, 3))
+    small = core * CRISP + soft * (1 - CRISP)
     return (small * 255 + 0.5).astype("uint8")
 
 
-def preview(frame, scale=9):
-    return Image.fromarray(frame).resize((frame.shape[1] * scale, frame.shape[0] * scale), Image.NEAREST)
+def preview(frame, scale=8):
+    return Image.fromarray(frame).resize((frame.shape[1] * scale // 2, frame.shape[0] * scale), Image.NEAREST)
 
 
 def main():
@@ -202,10 +210,10 @@ def main():
         still = shade(L, W, H, bgc)
         preview(still).save(OUT / f"still-{name}-{W}x{H}.png")
         times = [0.10, 0.30, 0.45, 0.60, 0.80, 0.95, 1.20, 1.60]
-        sheet = Image.new("RGB", (W * 5 * 2 + 30, (H * 5 + 10) * 4), bg)
+        sheet = Image.new("RGB", (W * 6 * 2 + 30, (H * 6 + 10) * 4), bg)
         for i, tt in enumerate(times):
-            f = preview(shade(L, W, H, bgc, tt), 5)
-            sheet.paste(f, (10 + (i % 2) * (W * 5 + 10), 5 + (i // 2) * (H * 5 + 10)))
+            f = preview(shade(L, W, H, bgc, tt), 6)
+            sheet.paste(f, (10 + (i % 2) * (W * 6 + 10), 5 + (i // 2) * (H * 6 + 10)))
         sheet.save(OUT / f"sheet-{name}-{W}x{H}.png")
     print("ok", W, H)
 
