@@ -65,7 +65,7 @@ def main():
     bgh = (sys.argv[2] if len(sys.argv) > 2 else "#300a24").lstrip("#"); bg = tuple(int(bgh[i:i + 2], 16) for i in (0, 2, 4))
     W = min(cols, 118) - 4
     art, lw = logo(bg)
-    title = ["", c(FG, "A G E N T   O R C H E S T R A T I O N   F R A M E W O R K", True),
+    title = ["", "", c(FG, "AGENT ORCHESTRATION FRAMEWORK", True),
              c(DIM, "one screen for Claude Code and Codex") + c(FAINT, "  ·  ") + c(DIM, "v0.3.0"), "", ""]
     out = [""]
     for a, t in zip(art, title):
