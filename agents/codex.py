@@ -29,7 +29,7 @@ from pathlib import Path
 
 from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Done, Error, Exit, Model, Notice,
                          ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, die_with_parent,
-                         first_error_line, model_options, no, short_path, yes)
+                         first_error_line, model_options, neutral_folder, no, short_path, yes)
 from textsafe import clean, one_line
 import redact
 import trust
@@ -79,15 +79,19 @@ def usage_from(snapshot):
 
 
 class AppServer:
-    """A short stdio conversation with `codex app-server` (JSON-RPC lines)."""
+    """A short stdio conversation with `codex app-server` (JSON-RPC lines). It always runs in
+    the neutral folder (never in or below `near`, the folder in use): what it reads about a
+    folder comes only from a request that names that folder (config/read, thread/start).
+    Measured with codex 0.167.0: config/read and thread/start follow their `cwd` parameter,
+    not the process's own folder."""
 
-    def __init__(self, workspace=None, timeout=20):
-        self.workspace = workspace
+    def __init__(self, near=None, timeout=20):
+        self.near = near
         self.timeout = timeout
 
     def __enter__(self):
         self.errors = tempfile.TemporaryFile()
-        self.process = subprocess.Popen(["codex", "app-server"], cwd=self.workspace or None,
+        self.process = subprocess.Popen(["codex", "app-server"], cwd=neutral_folder(self.near),
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=self.errors, bufsize=0)
         self.ready = selectors.DefaultSelector()
@@ -545,9 +549,9 @@ class Codex(AgentAdapter):
     name = "Codex"
     executable = "codex"
 
-    def probe(self, path):
+    def probe(self, path, cwd):
         def output(*args):
-            return subprocess.check_output([path, *args], stderr=subprocess.STDOUT,
+            return subprocess.check_output([path, *args], stderr=subprocess.STDOUT, cwd=cwd,
                                            stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout)
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
@@ -589,7 +593,7 @@ class Codex(AgentAdapter):
     def check(self, workspace=None):
         """Probe, then one app-server conversation: login, models with their efforts, config."""
         self._begin_check()
-        facts = self.probe_now()
+        facts = self.probe_now(near=workspace)
         if facts.get("error"):
             self._checked = True
             self._checked_at = time.monotonic()
@@ -605,8 +609,9 @@ class Codex(AgentAdapter):
                      "efforts": [e.get("reasoningEffort") if isinstance(e, dict) else e
                                  for e in m.get("supportedReasoningEfforts") or []]}
                     for m in models.get("data") or [] if isinstance(m, dict) and (m.get("id") or m.get("model"))]
-                config = (server.request("config/read", {"cwd": workspace} if workspace else {}) or {})
-                config = config.get("config") or {}
+                # Your own config, not the folder's: a folder's .codex/config.toml is read only
+                # once you approved it (folder_view).
+                config = (server.request("config/read", {}) or {}).get("config") or {}
                 info["configured_model"] = config.get("model") or ""
                 info["configured_effort"] = config.get("model_reasoning_effort") or ""
                 info["configured_sandbox"] = config.get("sandbox_mode") or ""
@@ -627,6 +632,26 @@ class Codex(AgentAdapter):
                 return self._account_from(server.request("account/read", {}))
         except (ProtocolError, OSError, ValueError, subprocess.SubprocessError) as exc:
             return {"logged_in": None, "reason": f"account/read failed: {one_line(exc, 120)}"}
+
+    def folder_view(self, folder):
+        """config/read for the approved folder (Codex layers the folder's .codex/config.toml
+        over yours): the model and effort a turn there uses, when the folder sets them."""
+        folder = trust.real(folder)
+        try:
+            with AppServer(folder, timeout=15) as server:
+                result = server.request("config/read", {"cwd": folder}) or {}
+        except (ProtocolError, OSError, ValueError, subprocess.SubprocessError):
+            return {}
+        config = result.get("config") if isinstance(result.get("config"), dict) else {}
+        origins = result.get("origins") if isinstance(result.get("origins"), dict) else {}
+        view = {}
+        for key, name in (("model", "model"), ("model_reasoning_effort", "effort")):
+            origin = (origins.get(key) or {}).get("name") if isinstance(origins.get(key), dict) else None
+            if config.get(key) and isinstance(origin, dict) and origin.get("type") == "project":
+                where = os.path.relpath(os.path.join(str(origin.get("dotCodexFolder") or ".codex"), "config.toml"),
+                                        folder)
+                view[name] = (one_line(str(config[key]), 80), f"this folder's {where}")
+        return view
 
     @staticmethod
     def _account_from(result):
@@ -734,9 +759,14 @@ class Codex(AgentAdapter):
                     break               # Codex reads the override instead of AGENTS.md
             for container in (".codex", ".agents"):
                 box = level / container
-                if not box.exists() or trust.real(box) == home:
+                listed = trust.list_container(box)
+                if listed is None or trust.real(box) == home:
                     continue
-                for entry in sorted(box.iterdir()):
+                if isinstance(listed, str):       # a file, FIFO or unreadable folder with that name
+                    items.append(trust.Item(str(box), f"{container} content", [("runs", listed)], trust.RUNS,
+                                            str(level)))
+                    continue
+                for entry in listed:
                     if entry.name == "config.toml":
                         items.append(trust.Item(str(entry), "project config", _codex_config_details(entry),
                                                 trust.RUNS, str(level)))
@@ -807,12 +837,7 @@ class Codex(AgentAdapter):
 
 
 def _line_count(path):
-    try:
-        with open(path, "rb") as handle:
-            count = sum(1 for _ in handle)
-        return f"{count} line{'s' if count != 1 else ''}"
-    except OSError:
-        return "(unreadable)"
+    return trust.line_count(path)
 
 
 def _entry_details(entry):
@@ -832,19 +857,18 @@ def _hook_lines(hooks):
 
 def _codex_hooks_details(path):
     try:
-        data = json.loads(Path(path).read_text())
+        data = json.loads(trust.read_text(path, 16 << 20))
     except (OSError, ValueError):
-        return [("runs", "(unreadable: Codex will still try to load it)")]
+        return [("runs", trust.why_unreadable(path, "Codex"))]
     return _hook_lines(data.get("hooks") if isinstance(data, dict) else None) or [("info", "(no hooks)")]
 
 
 def _codex_config_details(path):
     import tomllib
     try:
-        with open(path, "rb") as handle:
-            data = tomllib.load(handle)
+        data = tomllib.loads(trust.read_text(path, 16 << 20))
     except (OSError, ValueError):
-        return [("runs", "(unreadable: Codex will still try to load it)")]
+        return [("runs", trust.why_unreadable(path, "Codex"))]
     lines = _hook_lines(data.get("hooks"))
     for name, server in (data.get("mcp_servers") or {}).items():
         if isinstance(server, dict):

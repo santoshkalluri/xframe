@@ -61,19 +61,24 @@ async def turn(ws, prompt):
 
 def trust(ws, folder=None):
     import trust as trust_mod
-    folder = folder or ws.run_folder()
-    report = ws.trust_report(folder)
-    fingerprint = ws.screen_fingerprint(report)         # the yes is bound to what is shown now
-    for kind, line in trust_mod.report_lines(folder, report, state=ws.trust_state(folder),
-                                             unbindable=fingerprint is None):
-        out({"detail": "      ", "danger": "      ", "more": "      ", "agent": "  ", "title": "  "}.get(kind, "    ")
-            + line)
-    answer = input("  trust it? type yes to record it, anything else keeps asking: ").strip().lower()
-    if answer == "yes":
-        ws.trust(folder, fingerprint)
-        out("  trusted; recorded in XFRAME's database for this folder")
-    else:
-        out("  not trusted")
+    folder = trust_mod.real(folder or ws.run_folder())
+    while True:
+        report = ws.trust_report(folder)
+        fingerprint = ws.screen_fingerprint(report)     # the yes is bound to what is shown now
+        identity = trust_mod.identity(folder)
+        for kind, line in trust_mod.report_lines(folder, report, state=ws.trust_state(folder),
+                                                 unbindable=fingerprint is None):
+            out({"detail": "      ", "danger": "      ", "more": "      ", "agent": "  ",
+                 "title": "  "}.get(kind, "    ") + line)
+        answer = input("  trust it? type yes to record it, anything else keeps asking: ").strip().lower()
+        if answer != "yes":
+            out("  not trusted")
+            return
+        if ws.as_shown(folder, fingerprint, identity):
+            break
+        out("  not recorded: it changed while you were reading. This is what it is now.")
+    ws.trust(folder, fingerprint, identity=identity)
+    out("  trusted; recorded in XFRAME's database for this folder")
 
 
 def check_agents(ws):

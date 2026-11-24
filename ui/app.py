@@ -227,8 +227,11 @@ class StatusLine(Static):
         status = ws.status(agent)
         if busy:
             state.append(g.spin(app.frame) + " ", style=ACCENT)
-            state.append(app.activity, style=ACCENT)
+            # Slow folder work before the agent starts says so (Esc still stops it).
+            state.append(ws.phase if ws.phase and app.activity == "starting" else app.activity, style=ACCENT)
             state.append(" " + duration(time.monotonic() - app.busy_since), style=DIM)
+        elif ws.phase:
+            state.append(g.spin(app.frame) + " " + ws.phase, style=ACCENT)
         elif ws.session and sessions.is_locked(ws.session):
             state.append("in use in another window", style=WARN)      # not ready: it is running there
         else:
@@ -335,6 +338,7 @@ class XframeApp(Actions, App):
         self.idle_state = "ready"
         self.frame = 0
         self.exit_armed = 0.0
+        self._phase_shown = False
         self.tool_rows = {}
         self.last_item = None
         self.turns_finished = 0
@@ -520,7 +524,8 @@ class XframeApp(Actions, App):
                 agents.get(key).mark_checking()              # "checking" from this moment on
                 self.refresh_facts()
             self.set_timer(0.1, self.refresh_facts)
-            await asyncio.to_thread(agents.get(key).check_once, self.ws.path, again)
+            # In XFRAME's neutral folder, never the one in use; then what an approved folder changes.
+            await self.ws.ensure_checked(key, again)
             agents.get(key).capabilities(self.ws.db)      # already probed: just stored for next start
             self.refresh_facts()
         await asyncio.gather(*(one(key) for key in keys))
@@ -538,6 +543,12 @@ class XframeApp(Actions, App):
         facts["usage"] = {key: self.ws.usage(key) for key in agents.ids()}
         self.welcome.set_facts(facts)
         self.refresh_status()
+
+    @work(group="view", exclusive=True)
+    async def update_view(self):
+        """What the run folder's approved config changes (model, login), read off the loop."""
+        await self.ws.refresh_views()
+        self.refresh_facts()
 
     @work(group="usage", exclusive=True)
     async def refresh_usage(self, keys=None):
@@ -569,6 +580,9 @@ class XframeApp(Actions, App):
         elif self.exit_armed and time.monotonic() - self.exit_armed > 2:
             self.exit_armed = 0.0
             self.refresh_status()
+        elif self.ws.phase or self._phase_shown:
+            self._phase_shown = bool(self.ws.phase)        # one more refresh once it is over
+            self.refresh_status()
 
     def refresh_status(self):
         try:
@@ -597,7 +611,7 @@ class XframeApp(Actions, App):
         if not status.model:
             return f"effort {status.effort}" if status.effort else ""
         text = status.model + (f" {status.effort}" if status.effort else "")
-        return text + (f" ({status.model_source})" if status.model_source in ("config", "last seen") else "")
+        return text + (f" ({status.model_source})" if status.model_source not in ("", "your choice") else "")
 
     def hints(self):
         g = self.glyphs
@@ -865,6 +879,7 @@ class XframeApp(Actions, App):
             elif value != self.ws.agent:
                 self.ws.set_agent(value)
                 await self.note(f"{agents.name(value)} {self.glyphs.dot} new conversation")
+                self.update_view()
             self.update_placeholder()
         elif kind == "sessions":
             await self.resume_session(value)
@@ -884,12 +899,9 @@ class XframeApp(Actions, App):
                 self.ws.new_conversation()
                 await self.note(f"new conversation {self.glyphs.dot} {self.ws.name}. Enter sends your message.")
         elif kind == "trust":
-            answer, folder, fingerprint = value
+            answer, folder, fingerprint, identity = value
             if answer == "yes":
-                self.ws.trust(folder, fingerprint)      # what the screen showed, not what is there now
-                ready = " Your message is still in the input: Enter sends it." if self.composer.text.strip() else ""
-                await self.note(f"This folder is trusted for interactive turns {self.glyphs.dot} "
-                                f"recorded {self.glyphs.dot} {tilde(folder)}.{ready}")
+                self.answer_trust(folder, fingerprint, identity)
             else:
                 await self.note("Not trusted. Interactive turns stay refused here.")
         else:
@@ -915,6 +927,7 @@ class XframeApp(Actions, App):
         await self.replay(native_id)
         self.update_placeholder()
         self.refresh_status()                     # the line must show this conversation now
+        self.update_view()                        # its folder may be another one
 
     async def replay(self, native_id):
         turns, hidden = history.load(self.ws.db, native_id, HISTORY_TURNS)
@@ -987,7 +1000,7 @@ class XframeApp(Actions, App):
         elif name == "/exit":
             self.exit()
         elif name == "/trust":
-            await self.show_trust()
+            self.open_trust()
         elif not await self.extra_command(name, argument):
             if name in self.ws.adapter.native_commands:
                 await self.note(f"{name} belongs to {self.ws.name}'s own terminal: press ctrl+t, then "
@@ -1016,29 +1029,50 @@ class XframeApp(Actions, App):
                                           Choice("yes", [("yes, new conversation", PLAIN),
                                                          ("then Enter sends the message there", DIM)])]))
 
+    @work(group="trust", exclusive=True)
+    async def open_trust(self, folder=None):
+        """/trust, in a worker: reading a hostile folder must not hold up the screen."""
+        await self.show_trust(folder)
+
+    @work(group="trust", exclusive=True)
+    async def answer_trust(self, folder, fingerprint, identity):
+        """The yes: compared with the folder right now. If it changed while the screen was
+        being read, nothing is recorded and the new screen is shown at once."""
+        same = await self.ws._off_loop(self.ws.as_shown, folder, fingerprint, identity)
+        if not same:
+            await self.add(warn_line(self.glyphs, "Not recorded: it changed while you were reading. "
+                                                  "This is what it is now."))
+            await self.show_trust(folder)
+            return
+        self.ws.trust(folder, fingerprint, identity=identity)       # what the screen showed
+        ready = " Your message is still in the input: Enter sends it." if self.composer.text.strip() else ""
+        await self.note(f"This folder is trusted for interactive turns {self.glyphs.dot} "
+                        f"recorded {self.glyphs.dot} {tilde(folder)}.{ready}")
+        await self.ws.refresh_views()       # approved: what its config changes may now be shown
+        self.refresh_facts()
+
     async def show_trust(self, folder=None):
         """What a turn would load in the folder the agent will run in, then an explicit
-        choice. The yes is bound to what this screen shows (its fingerprint is taken now)."""
+        choice. The yes is bound to what this screen shows (its fingerprint is taken now).
+        The folder is read in a thread; the window says so if that takes a moment."""
         import trust
         from rich.console import Group
         from rich.padding import Padding
         g = self.glyphs
-        folder = folder or self.ws.run_folder()
-        report = self.ws.trust_report(folder)
-        fingerprint = self.ws.screen_fingerprint(report)
+        folder, report, fingerprint, identity, state = await self.ws.trust_screen(folder)
+        self.refresh_status()
         styles = {"title": BOLD, "path": DIM, "agent": BOLD, "item": WARN, "detail": PLAIN, "danger": PLAIN,
                   "more": DIMMER, "effect": WARN, "none": DIMMER, "note": DIMMER}
         indent = {"title": 0, "path": 2, "agent": 0, "item": 2, "detail": 6, "danger": 6, "more": 6,
                   "effect": 2, "none": 2, "note": 0}
-        lines = trust.report_lines(folder, report, state=self.ws.trust_state(folder),
-                                   unbindable=fingerprint is None)
+        lines = trust.report_lines(folder, report, state=state, unbindable=fingerprint is None)
         text = Text("\n".join(" " * indent[kind] + line for kind, line in lines))
         # Long lines (full commands) wrap under their own indent, never back to the left edge.
         body = Group(*(Padding(Text(line, style=styles[kind]), (0, 0, 0, indent[kind])) for kind, line in lines))
         await self.add(Line(g.warn, text, glyph_style=WARN, body=body))
         self.open_chooser(Picker("trust", "trust this folder for interactive turns?", keeps_input=True, choices=[
-            Choice(("no", folder, fingerprint), [("no", PLAIN), ("keep asking", DIM)]),
-            Choice(("yes", folder, fingerprint),
+            Choice(("no", folder, fingerprint, identity), [("no", PLAIN), ("keep asking", DIM)]),
+            Choice(("yes", folder, fingerprint, identity),
                    [("yes, trust it", PLAIN), ("recorded in XFRAME's database for this folder", DIM)])]))
 
     def usage_report(self):
@@ -1317,7 +1351,10 @@ class XframeApp(Actions, App):
 
     async def turn_footer(self, exit_event, done, partial=False):
         agent = self.ws.turn_agent or self.ws.agent
-        account = self.ws.status(agent).account or {}
+        shown = self.ws.status(agent)
+        account = dict(shown.account or {})
+        if shown.folder_login:
+            account["billed"] = True        # an approved folder's own key: its cost is real
         dropped = partial and exit_event.interrupted and agents.get(agent).keeps_partial_reply is False
         line = turn_end(self.glyphs, agents.name(agent), exit_event.seconds, exit_event.tools,
                         exit_event.interrupted, done, show_cost=account.get("billed") is True,

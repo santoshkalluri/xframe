@@ -554,8 +554,11 @@ class Welcome(Static):
                 if agent.installed and agent.model:
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append(agent.model + (f" {agent.effort}" if agent.effort else ""), style=DIM)
-                    if agent.model_source in ("config", "last seen"):
+                    if agent.model_source not in ("", "your choice"):
                         piece.append(f" ({agent.model_source})", style=DIMMER)
+                if agent.installed and agent.folder_login:
+                    piece.append(f" {g.dot} ", style=DIMMER)
+                    piece.append(agent.folder_login, style=WARN)
                 shown = usage_text(agent.usage, g)       # empty when broken or paying per token
                 if agent.installed and shown and agent.state != "limit reached":
                     piece.append(f" {g.dot} ", style=DIMMER)

@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 import hashlib
 import os
 from pathlib import Path
+import stat
+import threading
 import time
 
 RUNS = "runs"        # can run commands or change permissions: bound by a yes
@@ -37,6 +39,7 @@ MAX_FILES = 20000                  # past these, the config cannot be bound: it 
 MAX_BYTES = 256 * 1024 * 1024
 MAX_SECONDS = 5.0
 CONTAINERS = (".claude", ".codex", ".agents")
+MAX_FILE_LINES = 100               # file names listed per item; the rest is counted (all are bound)
 
 
 @dataclass
@@ -112,37 +115,218 @@ def identity(folder):
     return f"{info.st_dev}:{info.st_ino}"
 
 
+# -- reading a folder an attacker may have shaped ---------------------------
+# A carried folder can hold a symlink loop, a huge tree, a FIFO or a device named like
+# config. Nothing here may hang: folders are walked with each real folder visited once (a
+# loop ends), only regular files are ever opened (O_NONBLOCK, checked again after the
+# open), and the walk stops at the limits above.
+
+class NotRegular(OSError):
+    """A FIFO, socket or device where a file was expected: never opened for reading."""
+
+
+def special_kind(mode):
+    return ("FIFO" if stat.S_ISFIFO(mode) else "socket" if stat.S_ISSOCK(mode) else
+            "device" if stat.S_ISCHR(mode) or stat.S_ISBLK(mode) else "special file")
+
+
+def _open_regular(path):
+    """A file descriptor for a regular file, never blocking: a FIFO or device raises NotRegular
+    without being opened for reading (and if one is swapped in after the check, the open does
+    not wait for a writer and the second check refuses it)."""
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise NotRegular(f"{special_kind(info.st_mode)}, not a file")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0))
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise NotRegular(f"{special_kind(opened.st_mode)}, not a file")
+        return fd, opened
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_bytes(path, limit=None):
+    """The bytes of a regular file (at most `limit`). Raises OSError (NotRegular for a FIFO or
+    device). Never blocks on a special file."""
+    fd, _ = _open_regular(path)
+    try:
+        chunks, total = [], 0
+        while limit is None or total < limit:
+            chunk = os.read(fd, 1 << 20 if limit is None else min(1 << 20, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def why_unreadable(path, agent):
+    """The plain reason a config file could not be read, for the /trust screen."""
+    try:
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode):
+            return f"(a {special_kind(info.st_mode)}, never opened by XFRAME: {agent} may still try to load it)"
+        read_bytes(path, 1)
+    except OSError as exc:
+        return f"(cannot be read: {exc.strerror or exc}; {agent} may still try to load it)"
+    return f"(not valid: {agent} will still try to load it)"
+
+
+def read_text(path, limit=None):
+    return read_bytes(path, limit).decode(errors="replace")
+
+
+def line_count(path):
+    """"N lines", or why it cannot be counted."""
+    try:
+        fd, _ = _open_regular(path)
+    except NotRegular as exc:
+        return f"({exc.strerror or exc})"
+    except OSError:
+        return "(unreadable)"
+    try:
+        count = 0
+        while chunk := os.read(fd, 1 << 20):
+            count += chunk.count(b"\n")
+    except OSError:
+        return "(unreadable)"
+    finally:
+        os.close(fd)
+    return f"{count} line{'s' if count != 1 else ''}"
+
+
+def walk(top, limit=None):
+    """[(path, kind)] for everything under the folder `top`, in a fixed order: kind is "file"
+    (a regular file), "special" (FIFO, socket, device), "missing" (a broken link),
+    "unreadable" (a folder that cannot be listed) or "seen" (a folder already walked through
+    another link: a symlink loop ends here). Symlinked folders are followed once each.
+    Returns None past `limit` entries (default MAX_FILES)."""
+    limit = MAX_FILES if limit is None else limit
+    out, visited, stack = [], set(), [str(top)]
+    while stack:
+        base = stack.pop()
+        try:
+            info = os.stat(base)
+            key = (info.st_dev, info.st_ino)
+            if key in visited:
+                out.append((base, "seen"))
+                continue
+            visited.add(key)
+            if len(out) + len(visited) > limit:       # folders count too: a million empty ones
+                return None
+            with os.scandir(base) as entries:
+                listed = sorted(entries, key=lambda e: e.name)
+        except OSError:
+            out.append((base, "unreadable"))
+            continue
+        folders = []
+        for entry in listed:
+            path = os.path.join(base, entry.name)
+            try:
+                if entry.is_dir():                    # follows a link to a folder
+                    folders.append(path)
+                    continue
+                mode = os.stat(path).st_mode          # follows a link to a file
+                out.append((path, "file" if stat.S_ISREG(mode) else "special"))
+            except OSError:
+                out.append((path, "missing"))
+            if len(out) > limit:
+                return None
+        stack.extend(reversed(folders))
+    return out
+
+
+def list_container(path):
+    """The entries of a config folder (sorted Paths), None when there is nothing by that name,
+    or a sentence when the name is taken by something else (a file, a FIFO, a broken link)
+    or the folder cannot be listed. Never blocks."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None if not os.path.islink(path) else "a broken link (Claude or Codex may still look there)"
+    except OSError as exc:
+        return f"cannot be checked ({exc.strerror or exc})"
+    if not stat.S_ISDIR(info.st_mode):
+        kind = "file" if stat.S_ISREG(info.st_mode) else special_kind(info.st_mode)
+        return f"a {kind} where a config folder is expected (never opened by XFRAME)"
+    try:
+        return sorted(Path(path).iterdir())
+    except OSError as exc:
+        return f"a folder that cannot be listed ({exc.strerror or exc}): its content is unknown"
+
+
+# Content hashes of files already read, reused only while a file's stat is unchanged and
+# the read happened well after its last change (a write in the same clock tick as the read
+# would leave the stat equal: such a file is read again next time).
+_hashes = {}
+_hashes_lock = threading.Lock()
+SETTLED = 2.0
+
+
+def _content_hash(path, info):
+    """sha256 of a regular file's content (from the cache while the file is unchanged)."""
+    signature = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    with _hashes_lock:
+        cached = _hashes.get(path)
+    if cached and cached[0] == signature and cached[2] - max(info.st_mtime_ns, info.st_ctime_ns) / 1e9 > SETTLED:
+        return cached[1]
+    read_at = time.time()
+    fd, opened = _open_regular(path)
+    try:
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            read_at = 0                               # swapped between stat and open: never reuse
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, 1 << 20):
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    value = digest.hexdigest()
+    with _hashes_lock:
+        if len(_hashes) > 4 * MAX_FILES:
+            _hashes.clear()
+        _hashes[path] = (signature, value, read_at)
+    return value
+
+
 def fingerprint(items):
     """A hash of everything in group "runs" (folders: every file inside, through symlinks),
     complete. None when it is too large to hash in reasonable time: such config cannot
-    be bound, so it asks every time."""
+    be bound, so it asks every time. Blocking (stat of every file, reads of changed ones):
+    run it in a thread, never on the screen's loop. Unchanged files are not read again."""
     digest = hashlib.sha256()
     started = time.monotonic()
     files = total = 0
     for item in sorted((i for i in items if i.group == RUNS), key=lambda i: i.path):
         digest.update(b"item\0" + item.path.encode(errors="surrogateescape") + b"\0")
-        target = Path(real(item.path))
-        if target.is_dir():
-            paths = []
-            for base, dirs, names in os.walk(target, followlinks=True):
-                dirs.sort()
-                paths.extend(Path(base) / name for name in sorted(names))
-                if len(paths) > MAX_FILES:
-                    return None
+        target = real(item.path)
+        if os.path.isdir(target):
+            entries = walk(target, MAX_FILES - files)
+            if entries is None:
+                return None
         else:
-            paths = [target]
-        for path in paths:
+            try:
+                mode = os.stat(target).st_mode
+                entries = [(target, "file" if stat.S_ISREG(mode) else "special")]
+            except OSError:
+                entries = [(target, "missing")]
+        for path, kind in entries:
             files += 1
             if files > MAX_FILES or time.monotonic() - started > MAX_SECONDS:
                 return None
-            digest.update(str(path).encode(errors="surrogateescape") + b"\0")
+            digest.update(path.encode(errors="surrogateescape") + b"\0" + kind.encode() + b"\0")
+            if kind != "file":
+                continue
             try:
-                with open(path, "rb") as handle:
-                    while chunk := handle.read(1 << 20):
-                        total += len(chunk)
-                        if total > MAX_BYTES:
-                            return None
-                        digest.update(chunk)
+                info = os.stat(path)
+                total += info.st_size
+                if total > MAX_BYTES:
+                    return None
+                digest.update(_content_hash(path, info).encode())
             except OSError as exc:
                 digest.update(f"unreadable:{exc.errno}".encode())
     return digest.hexdigest()
@@ -156,7 +340,7 @@ def imports(path, depth=0, seen=None):
     if depth > 4:
         return out
     try:
-        text = Path(path).read_text(errors="replace")
+        text = read_text(path, 1 << 20)
     except OSError:
         return out
     for match in re.finditer(r"(?:^|\s)@((?:~|\.{1,2})?/?[^\s`'\"]+)", text):
@@ -207,7 +391,7 @@ def report_lines(folder, report, state=None, unbindable=False):
                                 "turn and it asks again every time."))
     if root and root != folder:
         lines.append(("note", one_line(f"inside the git repository {shown(root)}")))
-    order = {"runs": 0, "perm": 1, "info": 2}
+    order = {"runs": 0, "perm": 1, "file": 2, "info": 3}
     for name, items, effect in report:
         lines.append(("agent", one_line(name)))
         if not items:
@@ -220,10 +404,21 @@ def report_lines(folder, report, state=None, unbindable=False):
             lines.append(("item", f"{where}  ({one_line(item.label)}{tag})"))
             details = sorted(item.details, key=lambda d: order.get(d[0], 3))
             info = [d for d in details if d[0] == "info"]
+            files = [d for d in details if d[0] == "file"]
+            shown_info = shown_files = 0
             for kind, text in details:
-                if kind == "info" and info.index((kind, text)) >= 6:
-                    continue
-                lines.append(("danger" if kind in ("runs", "perm") else "detail", full(text)))
+                if kind == "info":
+                    shown_info += 1
+                    if shown_info > 6:
+                        continue
+                if kind == "file":
+                    shown_files += 1
+                    if shown_files > MAX_FILE_LINES:
+                        continue
+                lines.append(("danger" if kind in ("runs", "perm", "file") else "detail", full(text)))
+            if len(files) > MAX_FILE_LINES:
+                lines.append(("danger", f"+{len(files) - MAX_FILE_LINES} more files that may be run (names only: "
+                                        f"the yes covers the content of every one)"))
             if len(info) > 6:
                 lines.append(("more", f"+{len(info) - 6} more names (nothing that runs commands is hidden)"))
         if effect:

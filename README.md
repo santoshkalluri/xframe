@@ -28,9 +28,25 @@ The status line shows agent · model and effort · session id · task · state,
 and on the right only the keys that matter now. The model is your choice when
 you set one; otherwise Codex's from its config (`config/read`, marked
 "(config)") and Claude's from the last stream that reported one (marked
-"(last seen)"). While a turn runs, the status line, footer and history all
+"(last seen)"). In a folder whose config you approved, a model that folder's
+config sets is shown with its file, e.g. "(this folder's .codex/config.toml)". While a turn runs, the status line, footer and history all
 belong to that turn's agent. On a narrow terminal whole items drop out; words
 are never cut.
+
+Where the checks run, and what they mean: everything XFRAME starts on its own
+(the `--version`/`--help` probes, `claude auth status`, Codex's app server for
+`account/read`, `model/list`, `config/read` and usage) runs in XFRAME's own
+private, empty folder (`~/.local/state/xframe/neutral`, or `/` if that would lie
+inside the folder in use), never in the folder you opened. A folder's config can
+change what the agent says about the login: measured with Claude 2.1.331, `claude
+auth status` started inside a folder whose `.claude/settings.json` sets
+`apiKeyHelper` answers "api_key_helper". So the login, plan and usage shown are
+always your own setup. Only after you approved a folder's config does XFRAME
+read what it changes for turns there (as text for Claude's settings, through
+`config/read` with that folder for Codex), and it shows it with the file it
+comes from: "turns here log in with apiKeyHelper from this folder's
+.claude/settings.json, not yours", and the folder's model. Usage windows are
+then hidden for that agent (they describe your plan, not that login).
 
 The state of each agent comes from what it says at every launch, checked in
 the background, each agent on its own (a slow one holds up nobody, and no
@@ -185,10 +201,23 @@ it is now. Config too large to check (over 20,000 files, 256 MB or 5 s to hash)
 cannot be bound: the screen says so and a yes counts for one turn. Instruction
 text is listed but not bound: once a project is trusted any file in it can carry
 text to the agent, so asking again when you edit a CLAUDE.md protects nothing.
-The yes stores what the screen showed (taken when the screen was built), and the
-check runs again right before the agent starts, so a change made while you were
-reading is caught. The folder must also still be the same folder (not one
-replaced under its name).
+The yes stores what the screen showed (taken when the screen was built), and it
+is compared with the folder at the moment you say yes: if anything that can run
+commands changed while you were reading, nothing is recorded, XFRAME says so at
+once and shows what it is now. The check runs again right before the agent
+starts. The folder must also still be the same folder (not one replaced under
+its name).
+
+Reading a folder never freezes the screen or hangs: it runs in a thread (sends,
+ctrl+t, `/trust`, status), the status line says "checking this folder's agent
+config" when it takes more than a moment, and Esc stops a send at once. A
+symlinked folder is followed once (a link loop ends), folders count toward the
+20,000 limit, only regular files are ever opened (a FIFO or device named like
+config is listed as what it is, never opened for reading), and a file that
+cannot be read is named on the screen and becomes a change once it can be. Files
+that did not change are not read again (a file changed in the last 2 s always
+is). Past 100 file names in one item the screen counts the rest; their content
+is still bound by the yes. Commands are never folded.
 
 A refused message stays in the input and the question opens right away (no is
 the default); after yes, Enter sends the message. ctrl+c clears the whole input.
@@ -363,8 +392,12 @@ To add one, subclass `AgentAdapter` and register an instance in
 `agents/__init__.py`:
 
 - `id` (stored in the database; never change it), `name`, `executable`;
-- `probe(path)` reads the CLI's `--version`/`--help`, and `report(facts)` turns
-  that into `Capabilities`. Each capability is `yes()` or `no("reason")`;
+- `probe(path, cwd)` reads the CLI's `--version`/`--help` (run it in `cwd`, the
+  neutral folder), and `report(facts)` turns that into `Capabilities`. Each
+  capability is `yes()` or `no("reason")`. Anything else the adapter starts on
+  its own uses `neutral_folder()` as its working folder;
+- optionally `folder_view(folder)`: what a turn in an approved folder uses
+  instead of your own setup (model, login), with the file it comes from;
 - `start_session`, `turn_argv`, and `parser()` (an object whose
   `feed(json_line)` returns the common events: TextDelta, Text, Tool, Notice,
   Error, Done, Usage, Model);

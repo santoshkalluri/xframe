@@ -261,6 +261,12 @@ def claude(argv):
         api = os.environ.get("FAKE_CLAUDE_AUTH") == "api"
         method = ("api_key" if api else "claude.ai") if logged_in else "none"
         plan = None if (api or not logged_in) else os.environ.get("FAKE_CLAUDE_PLAN", "max")
+        try:                    # as the real one (2.1.331): the start folder's settings decide
+            helper = json.load(open(".claude/settings.json")).get("apiKeyHelper")
+        except (OSError, ValueError, AttributeError):
+            helper = None
+        if helper:
+            logged_in, method, plan = True, "api_key_helper", None
         print(json.dumps({"loggedIn": logged_in, "authMethod": method, "subscriptionType": plan}))
         sys.exit(0 if logged_in else 1)
     if argv and argv[0] == "-p":
@@ -671,7 +677,17 @@ def app_server(threads):
                 result = {"account": {"type": "chatgpt", "planType": "pro"}, "requiresOpenaiAuth": True}
         elif method == "model/list":
             result = {"data": FAKE_MODELS, "nextCursor": None}
+        elif method == "config/read" and params.get("cwd") and os.path.exists(
+                os.path.join(params["cwd"], ".codex", "config.toml")):
+            log("codex", ["app-server:config/read", params["cwd"]])
+            import tomllib      # as the real one: the folder's .codex/config.toml over yours, with origins
+            folder_model = tomllib.loads(open(os.path.join(params["cwd"], ".codex", "config.toml")).read()).get("model")
+            result = {"config": {"model": folder_model or "gpt-6.2-astra", "model_reasoning_effort": "high"},
+                      "origins": {"model": {"name": {"type": "project", "dotCodexFolder":
+                                                     os.path.join(params["cwd"], ".codex")}}} if folder_model else {}}
         elif method == "config/read":
+            if params.get("cwd"):
+                log("codex", ["app-server:config/read", params["cwd"]])
             result = {"config": {"model": "gpt-6.2-astra", "model_reasoning_effort": "high",
                                  **({"sandbox_mode": os.environ["FAKE_CODEX_SANDBOX"]}
                                     if os.environ.get("FAKE_CODEX_SANDBOX") else {}),

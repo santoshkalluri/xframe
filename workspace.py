@@ -47,6 +47,8 @@ class Workspace:
         self.sending = False         # from Enter until the turn ends (busy)
         self._once = None            # (folder, identity): a one-turn yes for unbindable config
         self.stop_requested = False  # Esc before the agent's process existed
+        self.phase = ""              # slow work before a turn ("checking this folder's agent config")
+        self._views = {}             # agent -> (folder, what turns there use instead of your setup)
         self.agent = self._initial_agent()
 
     # -- agents ---------------------------------------------------------------
@@ -81,9 +83,36 @@ class Workspace:
             caps = Capabilities(adapter.id, adapter.name, yes())
         return caps
 
-    async def ensure_checked(self, key=None):
-        """Wait (without blocking the screen) for this agent's start-up check."""
-        await asyncio.to_thread(agents.get(key or self.agent).check_once, self.path)
+    async def ensure_checked(self, key=None, again=False):
+        """Wait (without blocking the screen) for this agent's start-up check. The check
+        describes your own setup and runs in XFRAME's neutral folder (agents.base.neutral_folder),
+        never in the folder in use; then what an approved folder changes is read (refresh_view)."""
+        key = key or self.agent
+        await asyncio.to_thread(agents.get(key).check_once, self.run_folder(), again)
+        await self.refresh_view(key)
+
+    async def refresh_view(self, key=None):
+        """What a turn in the run folder uses instead of your own setup (its model, its login),
+        read only once that folder's config is approved: before that, nothing in the folder
+        decides what XFRAME shows. Off the screen's loop."""
+        key = key or self.agent
+        folder = trust.real(self.run_folder())
+        try:
+            state = await self.trust_state_async(folder, key)
+            view = (await asyncio.to_thread(agents.get(key).folder_view, folder)
+                    if state in ("xframe", "agent", "once") else {})
+        except Exception:                    # a view is extra: never let it break a check
+            view = {}
+        self._views[key] = (folder, view or {})
+        return view
+
+    async def refresh_views(self):
+        for key in agents.ids():
+            await self.refresh_view(key)
+
+    def view(self, key=None):
+        entry = self._views.get(key or self.agent)
+        return entry[1] if entry and entry[0] == trust.real(self.run_folder()) else {}
 
     def model(self, key=None):
         return sessions.setting(self.db, f"model:{key or self.agent}") or None
@@ -156,7 +185,7 @@ class Workspace:
         return caps
 
     def status(self, key=None):
-        return agents.get(key or self.agent).get_status(self.db, self.path, probe=False)
+        return agents.get(key or self.agent).get_status(self.db, self.path, probe=False, view=self.view(key))
 
     def _session_workspace(self):
         return self.run_folder()
@@ -173,39 +202,84 @@ class Workspace:
         return self.path
 
     # -- folder trust (rules in trust.py) -------------------------------------
+    # Reading a folder's config (and hashing it) can be slow in a hostile folder: a huge
+    # tree, a symlink loop. It never runs on the screen's loop: the *_async forms read
+    # XFRAME's own record on the loop and do the folder work in a thread.
+    def _gather(self, folder, agent, record, report=None, fingerprint=None):
+        """The slow facts about a folder (no database: safe in a thread), or None when it
+        carries nothing for the agent. `report` and `fingerprint`, when given, are the ones
+        just read for the /trust screen (not read twice)."""
+        adapter = agents.get(agent)
+        if report is not None:
+            items = next(found for name, found, _ in report if name == agents.name(agent))
+        else:
+            items = adapter.project_files(folder)
+        # The Codex trust write happens only when a conversation starts, not on a resume.
+        effect = adapter.trust_side_effect(folder) if self.session is None else None
+        if not items and not effect:
+            return None
+        identity = trust.identity(folder)
+        agent_trusts = bool(items and not effect and adapter.trusted(folder) is True)
+        needed = (record is not None and record["identity"] == identity) or not agent_trusts
+        if needed and report is None:
+            fingerprint = trust.fingerprint(self._all_items(folder))
+        return {"identity": identity, "agent_trusts": agent_trusts, "fingerprint": fingerprint if needed else None}
+
+    def _decide(self, folder, gathered, record):
+        if gathered is None:
+            return "clean"
+        if self._once == (folder, gathered["identity"]):
+            return "once"
+        state = "no"
+        if record is not None:
+            if record["identity"] != gathered["identity"]:
+                state = "replaced"
+            elif gathered["fingerprint"] is None:
+                state = "unbindable"
+            elif record["fingerprint"] != gathered["fingerprint"]:
+                state = "changed"
+            else:
+                return "xframe"
+        if gathered["agent_trusts"]:
+            return "agent"
+        if state == "no" and gathered["fingerprint"] is None:
+            state = "unbindable"
+        return state
+
     def trust_state(self, path=None, agent=None):
         """Whether a turn may run in this folder for this agent:
         "clean" (it carries no config for the agent), "xframe" (your /trust yes, still
         matching), "agent" (the agent's own record names exactly every carrying folder),
         "once" (a one-turn yes for config too large to bind), or why not: "no", "changed",
-        "replaced", "unbindable"."""
+        "replaced", "unbindable". Blocking: the screen uses trust_state_async."""
         folder = trust.real(path or self.run_folder())
-        adapter = agents.get(agent or self.agent)
-        items = adapter.project_files(folder)
-        # The Codex trust write happens only when a conversation starts, not on a resume.
-        effect = adapter.trust_side_effect(folder) if self.session is None else None
-        if not items and not effect:
-            return "clean"
-        state = "no"
         record = sessions.folder_record(self.db, folder)
-        if self._once == (folder, trust.identity(folder)):
-            return "once"
-        if record is not None:
-            if record["identity"] != trust.identity(folder):
-                state = "replaced"
-            else:
-                current = trust.fingerprint(self._all_items(folder))
-                if current is None:
-                    state = "unbindable"
-                elif record["fingerprint"] != current:
-                    state = "changed"
-                else:
-                    return "xframe"
-        if items and not effect and adapter.trusted(folder) is True:
-            return "agent"
-        if state == "no" and trust.fingerprint(self._all_items(folder)) is None:
-            state = "unbindable"
-        return state
+        return self._decide(folder, self._gather(folder, agent or self.agent, record), record)
+
+    async def trust_state_async(self, path=None, agent=None):
+        folder = trust.real(path or self.run_folder())
+        record = sessions.folder_record(self.db, folder)
+        gathered = await self._off_loop(self._gather, folder, agent or self.agent, record)
+        return self._decide(folder, gathered, record)
+
+    async def _off_loop(self, func, *args):
+        """Run folder work in a thread. Past a moment the window says what it is doing
+        (self.phase); Esc during a send stops waiting at once (the thread's answer is
+        dropped; nothing was started)."""
+        work = asyncio.ensure_future(asyncio.to_thread(func, *args))
+        started = time.monotonic()
+        try:
+            while True:
+                done, _ = await asyncio.wait({work}, timeout=0.05)
+                if done:
+                    return work.result()
+                if self.sending and self.stop_requested:
+                    work.add_done_callback(lambda w: w.cancelled() or w.exception())
+                    self._stopped_before_start()
+                if time.monotonic() - started > 0.3:
+                    self.phase = "checking this folder's agent config"
+        finally:
+            self.phase = ""
 
     def trusted(self, path=None):
         return self.trust_state(path) in OK_STATES
@@ -215,7 +289,7 @@ class Workspace:
 
     def trust_report(self, path=None):
         """[(agent name, [trust.Item], side effect sentence or None)] for the folder the agent
-        will run in, and the fingerprint of what this report shows (what a yes binds)."""
+        will run in. Blocking (reads the folder): the screen uses trust_screen."""
         folder = trust.real(path or self.run_folder())
         report = [(agents.name(key), agents.get(key).project_files(folder),
                    agents.get(key).trust_side_effect(folder)) for key in agents.ids()]
@@ -224,25 +298,49 @@ class Workspace:
     def screen_fingerprint(self, report):
         return trust.fingerprint([item for _, items, _ in report for item in items])
 
-    def trust(self, path=None, fingerprint=None, report=None):
+    async def trust_screen(self, path=None):
+        """(folder, report, fingerprint, identity, state) for the /trust screen, built off the
+        screen's loop. The yes binds this fingerprint and identity: what the screen SHOWED."""
+        folder = trust.real(path or self.run_folder())
+        record = sessions.folder_record(self.db, folder)
+
+        def build():
+            report = self.trust_report(folder)
+            fingerprint = self.screen_fingerprint(report)
+            gathered = self._gather(folder, self.agent, record, report, fingerprint)
+            return report, fingerprint, trust.identity(folder), gathered
+
+        report, fingerprint, identity, gathered = await self._off_loop(build)
+        return folder, report, fingerprint, identity, self._decide(folder, gathered, record)
+
+    def as_shown(self, folder, fingerprint, identity):
+        """Whether the folder is still what its /trust screen showed (blocking: a thread)."""
+        folder = trust.real(folder)
+        return (trust.identity(folder) == identity and
+                self.screen_fingerprint(self.trust_report(folder)) == fingerprint)
+
+    def trust(self, path=None, fingerprint=None, report=None, identity=None):
         """Record your yes for exactly this folder, bound to what the screen SHOWED: pass
-        the fingerprint computed when the screen was built (screen_fingerprint). A change
-        made between the screen and the yes is then caught before the agent starts."""
+        the fingerprint (and identity) taken when the screen was built. The screen compares
+        them with the folder at the moment of the yes first (as_shown) and records nothing
+        when it changed; a change after the yes is caught before the agent starts."""
         folder = trust.real(path or self.run_folder())
         report = report if report is not None else self.trust_report(folder)
-        if fingerprint is None:
+        if fingerprint is None and report is not None and identity is None:
             fingerprint = self.screen_fingerprint(report)
+        identity = identity or trust.identity(folder)
         files = [f"{name}: {item.path}" for name, found, _ in report for item in found]
         if fingerprint is None:                  # too large to bind: this yes is for one turn
-            self._once = (folder, trust.identity(folder))
+            self._once = (folder, identity)
             return
-        sessions.trust_folder(self.db, folder, files, trust.identity(folder), fingerprint)
+        sessions.trust_folder(self.db, folder, files, identity, fingerprint)
 
-    def _require_trust(self, action="sent"):
+    async def _require_trust(self, action="sent"):
         folder = self.run_folder()
-        state = self.trust_state(folder)
+        state = await self.trust_state_async(folder)
         if state in OK_STATES:
             return
+        self._views.pop(self.agent, None)    # what this folder's config would change is not shown now
         name = self.name
         where = "" if trust.real(folder) == trust.real(self.path) else f" ({tilde(folder)}, where this conversation runs)"
         if state == "changed":
@@ -303,17 +401,17 @@ class Workspace:
                                      "the input.")
 
     async def _send(self, prompt):
-        await self.ensure_checked()
+        await asyncio.to_thread(self.adapter.check_once, self.run_folder())
         adapter = self.adapter
         if self.status().state in ("did not answer", "cannot start") and \
                 time.monotonic() - adapter.__dict__.get("_checked_at", 0) >= RECHECK_AFTER:
             # A broken or slow agent is not dead for the whole run: look again (not too often).
-            await asyncio.to_thread(adapter.check_once, self.path, True)
+            await asyncio.to_thread(adapter.check_once, self.run_folder(), True)
         caps = self.check("sessions", "interactive")
         status = self.status()
         if status.state == "not logged in":
             raise ProtocolError(status.reason)
-        self._require_trust()
+        await self._require_trust()
         started = await self._ensure_session(prompt)
         if started:
             yield started
@@ -324,9 +422,9 @@ class Workspace:
         try:
             self._refuse_outside_writer(native_id)
             self.fresh = self.adapter.fresh(native_id, self.fresh)
-            self._require_trust()        # again, as late as possible before the agent starts
+            await self._require_trust()  # again, as late as possible before the agent starts
             self._stopped_before_start()
-        except ProtocolError:
+        except BaseException:
             lock.release()
             raise
         self._once = None                # a one-turn yes is used up
@@ -358,7 +456,7 @@ class Workspace:
                         event = events.Error(limit, detail=event.text)
                 if isinstance(event, events.Exit) and errors and not limited_now and caps.usage:
                     # The stream did not say whether a limit was the cause; ask once, if the agent can tell.
-                    observations = await asyncio.to_thread(adapter.read_usage, self.path)
+                    observations = await asyncio.to_thread(adapter.read_usage, self.run_folder())
                     if observations:
                         usage.store(self.db, self.agent, observations, "app-server")
                     limit = observations and usage.limit_message(self.db, self.agent, self.name)
@@ -398,7 +496,7 @@ class Workspace:
         adapter = agents.get(agent or self.agent)
         if not adapter.detect():
             return False
-        observations = await asyncio.to_thread(adapter.read_usage, self.path)
+        observations = await asyncio.to_thread(adapter.read_usage, self.run_folder())
         return bool(observations) and usage.store(self.db, adapter.id, observations, "app-server")
 
     def usage(self, agent=None):
@@ -426,10 +524,10 @@ class Workspace:
         the agent's own session record had got before the visit (None when there is none)."""
         if self.busy:
             raise ProtocolError(BUSY)
-        await self.ensure_checked()
+        await asyncio.to_thread(self.adapter.check_once, self.run_folder())
         caps = self.check("sessions", "native")
         folder = self.run_folder()
-        state = self.trust_state(folder)
+        state = await self.trust_state_async(folder)
         if state not in OK_STATES:
             effect = self.adapter.trust_side_effect(folder) if self.session is None else None
             if effect:
@@ -438,7 +536,7 @@ class Workspace:
                 raise NeedsTrust(f"Not opened: {effect} Answer below first.", folder)
             if not self.adapter.will_ask(folder):
                 # The agent's own terminal would load the config without asking on this machine.
-                self._require_trust("opened")
+                await self._require_trust("opened")
         if self.session is None:
             await self._ensure_session(f"{self.name} session")
         lock = sessions.SessionLock(self.db, self.session)

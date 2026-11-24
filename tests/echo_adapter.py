@@ -29,8 +29,8 @@ class Echo(AgentAdapter):
     name = "Echo"
     executable = "echo-agent"
 
-    def probe(self, path):
-        version = subprocess.check_output([path, "--version"], text=True, timeout=8).split()[-1]
+    def probe(self, path, cwd):
+        version = subprocess.check_output([path, "--version"], text=True, timeout=8, cwd=cwd).split()[-1]
         return {"version": version}
 
     def report(self, facts):

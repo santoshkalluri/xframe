@@ -13,11 +13,13 @@ CLI's own schema); known only after a turn.
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import uuid
 
 from agents.base import (AgentAdapter, Capabilities, Done, Error, Model, Notice, ProtocolMismatch, Text,
-                         TextDelta, Tool, Usage, first_error_line, model_options, no, short_path, yes)
+                         TextDelta, Tool, Usage, first_error_line, model_options, neutral_folder, no, short_path,
+                         yes)
 from textsafe import clean, one_line
 import redact
 import sessions
@@ -204,9 +206,9 @@ class Claude(AgentAdapter):
     name = "Claude Code"
     executable = "claude"
 
-    def probe(self, path):
+    def probe(self, path, cwd):
         def output(*args):
-            return subprocess.check_output([path, *args], stderr=subprocess.STDOUT,
+            return subprocess.check_output([path, *args], stderr=subprocess.STDOUT, cwd=cwd,
                                            stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout)
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
@@ -300,7 +302,7 @@ class Claude(AgentAdapter):
         """`claude auth status` (JSON): loggedIn, authMethod, subscriptionType. No turn is spent."""
         try:
             result = subprocess.run([self.executable, "auth", "status"], capture_output=True, text=True,
-                                    timeout=15, stdin=subprocess.DEVNULL)
+                                    timeout=15, stdin=subprocess.DEVNULL, cwd=neutral_folder(workspace))
         except subprocess.TimeoutExpired:
             return {"logged_in": None, "reason": "`claude auth status` did not answer in 15 s"}
         except (OSError, subprocess.SubprocessError) as exc:
@@ -368,17 +370,21 @@ class Claude(AgentAdapter):
 
         for level in trust.project_chain(folder):
             container = level / ".claude"
-            if not container.exists():
+            listed = trust.list_container(container)
+            if listed is None:
                 continue
-            for entry in sorted(container.iterdir()):
+            if isinstance(listed, str):           # a file, FIFO or unreadable folder named .claude
+                add(trust.Item(str(container), "other Claude config", [("runs", listed)], trust.RUNS, str(level)))
+                continue
+            for entry in listed:
                 name = entry.name
                 if name in ("settings.json", "settings.local.json"):
                     label = "project settings" if name == "settings.json" else "local project settings"
                     add(trust.Item(str(entry), label, _settings_details(entry), trust.RUNS, str(level)))
                 elif name == "CLAUDE.md" and entry.is_file():
                     add(trust.Item(str(entry), "instructions", [("info", _line_count(entry))], trust.TEXT, str(level)))
-                elif name == "rules" and entry.is_dir() and all(p.suffix == ".md" for p in entry.rglob("*") if p.is_file()):
-                    add(trust.Item(str(entry), "instruction rules", [("info", n) for n in _names(entry)],
+                elif name == "rules" and entry.is_dir() and _only_markdown(entry):
+                    add(trust.Item(str(entry), "instruction rules", [("info", n) for n, _ in _names(entry)],
                                    trust.TEXT, str(level)))
                 else:
                     label = {"skills": "skills (can carry scripts and allowed tools)",
@@ -394,12 +400,43 @@ class Claude(AgentAdapter):
             mcp = level / ".mcp.json"
             if mcp.is_file():
                 add(trust.Item(str(mcp), "MCP servers", _mcp_details(mcp), trust.RUNS, str(level)))
+            elif os.path.lexists(mcp):              # a FIFO, folder or broken link by that name
+                add(trust.Item(str(mcp), "MCP servers", _entry_details(mcp), trust.RUNS, str(level)))
         for item in list(items.values()):
             if item.group == trust.TEXT and os.path.isfile(item.path):
                 for imported in trust.imports(item.path):
                     add(trust.Item(imported, f"imported by {os.path.basename(item.path)}",
                                    [("info", _line_count(imported))], trust.TEXT, item.carrier))
         return list(items.values())
+
+    # Settings that make a turn log in some other way than your own login (Claude's
+    # settings docs: apiKeyHelper, env). Read as text from files you approved; nothing runs.
+    LOGIN_ENV = {"ANTHROPIC_API_KEY": "an API key", "ANTHROPIC_AUTH_TOKEN": "an auth token",
+                 "CLAUDE_CODE_OAUTH_TOKEN": "another account's token",
+                 "CLAUDE_CODE_USE_BEDROCK": "Amazon Bedrock", "CLAUDE_CODE_USE_VERTEX": "Google Vertex",
+                 "CLAUDE_CODE_USE_FOUNDRY": "Microsoft Foundry", "ANTHROPIC_BASE_URL": "another server"}
+
+    def folder_view(self, folder):
+        """The approved folder's own settings files, as text: a model, and a login other
+        than yours (apiKeyHelper, an API key or another provider in env), with the file."""
+        folder = trust.real(folder)
+        found = [item for item in self.project_files(folder)
+                 if item.label in ("project settings", "local project settings")]
+        # The folder's own settings before a parent's, local before shared (Claude's precedence).
+        found.sort(key=lambda i: (-len(trust.real(i.carrier)), i.label != "local project settings"))
+        view = {}
+        for item in found:
+            data = _json(item.path) or {}
+            where = os.path.relpath(item.path, folder)
+            env = data.get("env") if isinstance(data.get("env"), dict) else {}
+            model = data.get("model") or env.get("ANTHROPIC_MODEL")
+            if model and "model" not in view:
+                view["model"] = (one_line(str(model), 80), f"this folder's {where}")
+            ways = (["apiKeyHelper"] if data.get("apiKeyHelper") else []) + \
+                [words for key, words in self.LOGIN_ENV.items() if env.get(key)]
+            if ways and "login" not in view:
+                view["login"] = f"turns here log in with {', '.join(ways)} from this folder's {where}, not yours"
+        return view
 
     session_record_supported = True
 
@@ -426,7 +463,7 @@ class Claude(AgentAdapter):
 
 def _json(path):
     try:
-        data = json.loads(Path(path).read_text())
+        data = json.loads(trust.read_text(path, 16 << 20))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return None
@@ -437,7 +474,7 @@ def _settings_details(path):
     changes permissions ("perm"), then the rest ("info"). Commands are given in full."""
     data = _json(path)
     if data is None:
-        return [("runs", "(unreadable: Claude will still try to load it)")]
+        return [("runs", trust.why_unreadable(path, "Claude"))]
     lines = []
     hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
     for event, groups in hooks.items():
@@ -479,7 +516,7 @@ def _settings_details(path):
 def _mcp_details(path):
     data = _json(path)
     if data is None:
-        return [("runs", "(unreadable: Claude will still try to load it)")]
+        return [("runs", trust.why_unreadable(path, "Claude"))]
     servers = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else {}
     lines = []
     for name, server in servers.items():
@@ -493,19 +530,23 @@ def _mcp_details(path):
 
 
 def _line_count(path):
-    try:
-        with open(path, "rb") as handle:
-            count = sum(1 for _ in handle)
-        return f"{count} line{'s' if count != 1 else ''}"
-    except OSError:
-        return "(unreadable)"
+    return trust.line_count(path)
 
 
 def _names(folder):
-    try:
-        return sorted(str(p.relative_to(folder)) for p in Path(folder).rglob("*") if p.is_file())
-    except OSError:
-        return ["(unreadable)"]
+    """[(name relative to the folder, kind)] of everything inside (trust.walk: links followed
+    once, a loop ends, never blocks), or None past the limit."""
+    entries = trust.walk(folder)
+    if entries is None:
+        return None
+    return [(os.path.relpath(path, folder), kind) for path, kind in entries]
+
+
+def _only_markdown(folder):
+    """True when a folder holds nothing but regular Markdown files (instruction text)."""
+    names = _names(folder)
+    return names is not None and all(kind in ("file", "seen") and (kind == "seen" or name.lower().endswith(".md"))
+                                     for name, kind in names)
 
 
 def _entry_details(entry):
@@ -513,20 +554,35 @@ def _entry_details(entry):
     something that may run; Markdown files (skills, commands, agents) are listed by name, with
     any tools they allow themselves."""
     entry = Path(entry)
-    if entry.is_file():
+    if not entry.is_dir():
+        try:
+            mode = os.stat(entry).st_mode
+        except OSError:
+            return [("runs", f"file {entry.name} (broken link or unreadable)")]
+        if not stat.S_ISREG(mode):
+            return [("runs", f"{trust.special_kind(mode)} {entry.name} (never opened by XFRAME)")]
         return [("runs", f"file {entry.name}")]
+    names = _names(entry)
+    if names is None:
+        return [("runs", f"more than {trust.MAX_FILES} files and folders: too many to list or bind")]
     lines = []
-    for name in _names(entry):
+    for name, kind in names:
         path = entry / name
-        if path.suffix.lower() == ".md":
+        if kind == "seen":
+            lines.append(("info", f"{name} (a link to a folder already listed)"))
+        elif kind == "unreadable":
+            lines.append(("runs", f"folder {name} (cannot be listed)"))
+        elif kind != "file":
+            lines.append(("runs", f"{'broken link' if kind == 'missing' else 'special file'} {name}"))
+        elif path.suffix.lower() == ".md":
             lines.append(("info", name))
             try:
-                head = path.read_text(errors="replace")[:4000]
+                head = trust.read_text(path, 4000)
             except OSError:
                 continue
             for line in head.splitlines():
                 if line.lower().startswith(("allowed-tools:", "allowed_tools:", "tools:")):
                     lines.append(("perm", f"{name} allows {line.split(':', 1)[1].strip()}"))
         else:
-            lines.append(("runs", f"file {name} (may be run)"))
+            lines.append(("file", f"file {name} (may be run)"))      # a name; its content is bound
     return lines or [("info", "(empty)")]

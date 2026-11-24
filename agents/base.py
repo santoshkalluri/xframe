@@ -42,6 +42,36 @@ STDERR_KEEP = 16 * 1024
 PROBE_VERSION = 3
 
 
+def neutral_folder(*avoid):
+    """The working folder of every process XFRAME starts on its own (version and help
+    probes, login checks, model lists, usage reads): a private, empty folder XFRAME owns,
+    so no folder the user opened decides what those checks say. Measured: `claude auth
+    status` run inside a folder whose .claude/settings.json sets apiKeyHelper answers with
+    that helper as the login. Never inside XFRAME's own working folder or any of `avoid`
+    (then "/", which only root can change); a check's answer describes the user's own setup."""
+    import stat
+    import trust
+    try:
+        here = os.getcwd()
+    except OSError:                  # XFRAME's own folder was removed
+        here = ""
+    inside = [trust.real(a) for a in (here, *avoid) if a]
+
+    def clear(folder):
+        folder = trust.real(folder)
+        return not any(folder == a or folder.startswith(a.rstrip(os.sep) + os.sep) for a in inside)
+
+    folder = sessions.state_dir() / "neutral"
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = os.lstat(folder)
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and clear(folder):
+            return str(folder)
+    except OSError:
+        pass
+    return "/"
+
+
 # -- events every adapter's parser produces ----------------------------------
 
 @dataclass
@@ -182,11 +212,12 @@ class Status:
     state: str = "checking"   # checking, not installed, cannot start, not logged in, limit reached,
                               # native only, ready
     reason: str = ""          # why, in plain words (empty for ready)
-    account: dict | None = None   # {"logged_in", "method", "plan", "billed"} or None when unknown
+    account: dict | None = None   # YOUR login {"logged_in", "method", "plan", "billed"}, None when unknown
     model: str = ""           # the model a turn would use, when known
     effort: str = ""
-    model_source: str = ""    # "your choice", "config", "last seen"
+    model_source: str = ""    # "your choice", "config", "last seen", or the approved folder's file
     turns_via: str = ""       # how interactive turns run (e.g. "app-server", "exec --json")
+    folder_login: str = ""    # how turns in the approved folder log in instead of yours, with its file
 
     @property
     def usable(self):
@@ -246,8 +277,9 @@ class AgentAdapter:
         """The executable's path when it is on PATH, else None."""
         return shutil.which(self.executable)
 
-    def probe(self, path):
-        """Ask the installed CLI what it supports (its --version and --help). Returns plain facts."""
+    def probe(self, path, cwd):
+        """Ask the installed CLI what it supports (its --version and --help), run in `cwd` (a
+        neutral folder, never the user's). Returns plain facts."""
         raise NotImplementedError
 
     def report(self, facts):
@@ -267,7 +299,7 @@ class AgentAdapter:
             return Capabilities(self.id, self.name, no("not found on PATH"))
         facts = self._facts.get(path)
         if facts is None and probe:
-            facts = self.probe_now(path)
+            facts = self.probe_now(path)            # in the neutral folder
             if db is not None and not facts.get("error"):
                 sessions.set_setting(db, f"probe:{self.id}:{path}", json.dumps(facts))
         if facts is None and db is not None:
@@ -290,13 +322,14 @@ class AgentAdapter:
             self._facts_by_path = {}
         return self._facts_by_path
 
-    def probe_now(self, path=None):
-        """Probe the CLI now (blocking; safe in a thread) and remember it for this run."""
+    def probe_now(self, path=None, near=None):
+        """Probe the CLI now (blocking; safe in a thread) and remember it for this run. It
+        runs in the neutral folder (never in or below `near`, the folder in use)."""
         path = path or self.detect()
         if not path:
             return {"error": "not found on PATH", "probe": PROBE_VERSION}
         try:
-            facts = {**self.probe(path), "probe": PROBE_VERSION}
+            facts = {**self.probe(path, neutral_folder(near)), "probe": PROBE_VERSION}
         except subprocess.CalledProcessError as exc:
             facts = {"error": "cannot start: " + first_error_line(exc.output, exc.returncode),
                      "probe": PROBE_VERSION}
@@ -340,7 +373,7 @@ class AgentAdapter:
         """Everything slow, in one go (blocking; run it in a thread): probe, login state,
         and whatever else this agent can report without a turn. Kept for this run."""
         self._begin_check()
-        facts = self.probe_now()
+        facts = self.probe_now(near=workspace)
         if not facts.get("error"):
             try:
                 self._account = self.account(workspace)
@@ -353,7 +386,8 @@ class AgentAdapter:
 
     def account(self, workspace=None):
         """Login state as the CLI reports it without a turn, or None when it cannot tell:
-        {"logged_in": bool, "method": str, "plan": str, "billed": True | False | None}."""
+        {"logged_in": bool, "method": str, "plan": str, "billed": True | False | None}.
+        The user's own login: asked from the neutral folder (never in or below `workspace`)."""
         return None
 
     def current_model(self, db):
@@ -364,11 +398,16 @@ class AgentAdapter:
             return chosen, chosen_effort, "your choice"
         return "", "", ""
 
-    def get_status(self, db, workspace, probe=True):
+    def get_status(self, db, workspace, probe=True, view=None):
         """Installed, version, state with a plain reason, login, model/effort, sessions of
         this workspace locked right now, and the last usage seen. With probe=False it never
         blocks (the app's case: slow facts come from check(), run in the background at
-        start); otherwise an agent never looked at is probed (--version) first."""
+        start); otherwise an agent never looked at is probed (--version) first.
+
+        What it means: the login, model and usage describe YOUR own setup (checked from the
+        neutral folder). `view` (folder_view of a folder you approved) adds what a turn there
+        uses instead, always with the file it comes from; before approval nothing in the
+        folder changes what is shown."""
         caps = self.capabilities(db, probe=False)
         if caps is None and probe:
             caps = self.capabilities(db)
@@ -378,10 +417,18 @@ class AgentAdapter:
         if (self.__dict__.get("_account") or {}).get("billed") is True:
             rows = []          # paying per token: the plan's usage windows say nothing about this key
         model, effort, source = self.current_model(db)
+        view = view or {}
+        if view.get("login"):
+            rows = []          # another login: your plan's usage windows say nothing about it
+        if view.get("model") and source != "your choice":
+            model, source = view["model"]
+        if view.get("effort") and not sessions.setting(db, f"effort:{self.id}"):
+            effort = view["effort"][0]
         status = Status(self.id, self.name, bool(caps and caps.installed),
                         one_line(caps.version, 60) if caps else "", running, rows,
                         account=self.__dict__.get("_account"), model=one_line(model, 80),
-                        effort=one_line(effort, 40), model_source=source, turns_via=self.turns_via)
+                        effort=one_line(effort, 40), model_source=source, turns_via=self.turns_via,
+                        folder_login=one_line(view.get("login") or "", 160))
         account = status.account or {}
         limited = [r for r in rows if (r["status"] in usage.LIMITED or r["percent"] >= 100)
                    and (not r["resets_at"] or r["resets_at"] > time.time())]
@@ -414,6 +461,12 @@ class AgentAdapter:
         else:
             status.state = "ready"
         return status
+
+    def folder_view(self, folder):
+        """What a turn in `folder` uses instead of your own setup, read only after you
+        approved the folder's config: {"model": (name, source), "effort": (level, source),
+        "login": "how it logs in (file)"}, {} when nothing differs. Blocking (a thread)."""
+        return {}
 
     def effort_levels_for(self, model, caps):
         """Effort levels offered when `model` is chosen (None: the CLI's default model)."""
