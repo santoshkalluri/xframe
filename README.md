@@ -409,17 +409,21 @@ DCS, APC) and reports with a private marker ending in c or u (device attributes,
 the kitty keyboard flags, which an agent opened with ctrl+t may ask for) are
 recognised and dropped. Keys are never dropped: a kitty-encoded key has no marker.
 
-The opening plays the "[X]FRAME" logo: pre-rendered frames (`ui/data/opening.bin`,
-made at build time by `tools/opening/` with PIL and numpy; the app itself only
-reads the file) at 24 frames a second, two pixels per cell, laid over your
-terminal's background. Its last frame stays as the banner. The 120-column logo
-from 120 columns, the 80-column one from 80; below that the small fallbacks. The
-frames are built in the background after the first paint, so opening XFRAME does
-not wait for them. Any key skips the opening and still reaches the input; the end
-is exactly the static welcome. Without truecolor (`COLORTERM` truecolor or
-24bit), with `NO_COLOR`, ASCII glyphs, a light background or
-`XFRAME_NO_ANIMATION=1`, the solid block banner is shown, static. Under the art:
-the version, the agents, "here" (the folder, its chats and tasks), the open tasks
+The opening plays the "[X]FRAME" logo: pre-rendered rainbow frames
+(`ui/data/opening.bin`, made at build time by `tools/opening/` with PIL and numpy;
+the app itself only reads the file) at 24 frames a second, laid over your
+terminal's background. Its last frame stays as the banner. The size is chosen by
+width AND height: 84 x 9 cells, 60 x 6 or 40 x 4, the largest whose columns fit
+and whose rows are at most about a third of the screen, with the whole welcome
+fitting above the input (the tip goes first, then the lists get shorter, before a
+smaller logo). Where no size fits, one line: "[X] FRAME" in the same rainbow. In
+truecolor the colours are exact; in 256 colours each is the nearest of the 256
+and the soft glow is left out. With `NO_COLOR` or ASCII glyphs the line is plain
+bold; on a light background or a 16-colour terminal the coloured line is shown.
+The frames are built in the background after the first paint. Any key skips the
+opening and still reaches the input; the end is exactly the static welcome;
+`XFRAME_NO_ANIMATION=1` shows the still at once. Under the art: the tagline, the
+version, the agents, "here" (the folder, its chats and tasks), the open tasks
 and recent chats, and one tip, different each launch.
 
 Fallbacks: `NO_COLOR` (no colour, no animation; secondary text is dim, never

@@ -116,9 +116,8 @@ class IntroTest(unittest.TestCase):
             still, wide, small, stopped, back = run(box, (120, 34), scenario)
         finally:
             box.__exit__(None, None, None)
-        self.assertFalse(still)
         self.assertTrue(stopped)
-        self.assertIn("XFRAME", small)
+        self.assertIn("FRAME", small)
         self.assertIn("AGENT ORCHESTRATION FRAMEWORK", back)
         from rich.text import Text
         self.assertTrue(all(Text(line).cell_len <= 100 for line in wide.split("\n")))

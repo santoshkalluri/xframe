@@ -9,7 +9,7 @@ import threading
 import time
 
 from rich.text import Text
-from textual import work
+from textual import events as tevents, work
 from textual.app import App, SuspendNotSupported
 from textual.binding import Binding
 from textual.css.query import NoMatches
@@ -31,7 +31,7 @@ from ui.chooser import Choice, Chooser, Picker
 from ui.composer import Composer
 from ui.actions import Actions
 from ui.items import (columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
-                      UserMessage, Welcome, WORDMARK_WIDTH, config_line, cut, error_line, footer_line, reply_from_text,
+                      UserMessage, Welcome, config_line, cut, error_line, footer_line, reply_from_text,
                       info_line, warn_line)
 from ui.theme import ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, PLAIN, THEME, WARN, Glyphs, unicode_ok
 from workspace import SessionStarted, Workspace, relative_time, tilde
@@ -438,7 +438,7 @@ class XframeApp(Actions, App):
 
     # -- opening animation (once per launch) ----------------------------------
     def start_intro(self):
-        frames = self.welcome.logo(self.size.width)
+        frames = self.welcome.logo()
         if not intro.wanted(self.glyphs) or frames is None:
             return
         self.welcome.intro = intro.Intro(frames)
@@ -462,6 +462,25 @@ class XframeApp(Actions, App):
         self.welcome.intro = None
         self.intro_timer.stop()
         self.welcome.refresh()
+
+    async def on_event(self, event):
+        """A printable key that arrives while the input has no focus yet (the first moments) goes
+        into the input right here, in arrival order. Sent on to the transcript (focused first at
+        start), it bubbles back to on_key and could land after a later key the input took directly
+        (seen in tmux as "abdc" for "abcd")."""
+        line_break = isinstance(event, tevents.Key) and event.key in ("enter", "ctrl+j")
+        if (isinstance(event, tevents.Key) and not event.is_forwarded
+                and (line_break or (event.is_printable and event.character))
+                and len(self.screen_stack) == 1 and self.is_mounted_input()
+                and (self.focused is None or isinstance(self.focused, Transcript))):
+            # A line break here is what on_key makes of it too: a new line, never a send (an
+            # unbracketed paste's line break must stay between its lines).
+            self.app_focus = True
+            self.finish_intro()
+            self.composer.focus()
+            self.composer.insert("\n" if line_break else event.character)
+            return
+        await super().on_event(event)
 
     def on_key(self, event):
         """A printable key no widget took (e.g. typed while focus is still settling at start)

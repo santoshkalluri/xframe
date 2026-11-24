@@ -7,12 +7,12 @@ XFO2, columns, rows, frames, fps, compressed size), then zlib of frames * rows *
 cells of 9 bytes: a quadrant pattern (bit 1 top-left, 2 top-right, 4 bottom-left, 8
 bottom-right: QUADRANTS[pattern]) and the foreground and background RGBA. A colour is laid
 over the terminal background as channel + background * (255 - A) / 255; A < 6 with
-R + G + B < 10 means "leave the terminal's own background". Sets: 116 x 12 (from 120
-columns) and 76 x 8 (from 80). The last frame is the still, which stays as the banner.
+R + G + B < 10 means "leave the terminal's own background". The last frame is the still, which stays as the banner.
 
-Played only where it looks right: truecolor (COLORTERM truecolor or 24bit), colour allowed,
-fancy glyphs, a dark background (the one the terminal reported; unknown counts as dark).
-Elsewhere the solid block banner (terminal_ui.WORDMARK) is used, static.
+Shown where it looks right: colour allowed, fancy glyphs, a dark background (the one the
+terminal reported; unknown counts as dark), truecolor or 256 colours (then each colour is the
+nearest of the 256). Elsewhere one line, "[X] FRAME". The set is chosen by the screen's
+width and height (Welcome.layout): 84 x 9, 60 x 6 or 40 x 4.
 """
 
 import json
@@ -30,13 +30,29 @@ DATA = Path(__file__).resolve().parent / "data" / "opening.bin"
 DARK = (12, 12, 12)            # assumed when the terminal did not say
 
 
-def usable(glyphs):
-    """Whether the logo can be shown here at all (else the solid banner)."""
-    if "NO_COLOR" in os.environ or not glyphs.fancy:
-        return False
-    if os.environ.get("COLORTERM", "").lower() not in ("truecolor", "24bit"):
-        return False
-    return not light_background()
+def colours():
+    """"truecolor", "256" or "16": what the terminal says it can show."""
+    if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit"):
+        return "truecolor"
+    if "256color" in os.environ.get("TERM", ""):
+        return "256"
+    return "16"
+
+
+def mode(glyphs):
+    """"logo" (truecolor, or 256 colours with each colour mapped to the nearest of them) or
+    "text": the one-line "[X] FRAME" (no colour, ASCII glyphs, a light background, or only
+    16 colours)."""
+    if "NO_COLOR" in os.environ or not glyphs.fancy or light_background() or colours() == "16":
+        return "text"
+    return "logo"
+
+
+def sets():
+    try:
+        return headers()
+    except OSError:
+        return []
 
 
 def background():
@@ -46,6 +62,12 @@ def background():
         return tuple(int(colour[i:i + 2], 16) for i in (1, 3, 5))
     except (ValueError, TypeError, AttributeError):
         return None
+
+
+def mixing_background():
+    """The background the colours are mixed over: none in 256 colours (the soft glow mapped to the
+    nearest of 256 showed as dark red blocks around the logo), else the reported one."""
+    return None if colours() == "256" else background()
 
 
 def light_background():
@@ -100,14 +122,14 @@ class Frames:
 
     def build(self):
         """Every frame's cells, once (call in a thread)."""
-        raw, bg = self.raw(), background()
+        raw, bg = self.raw(), mixing_background()
         self.texts = [frame_text(raw, self.width, self.rows, index, bg) for index in range(self.count)]
 
     def still(self):
         if self.texts is not None:
             return self.texts[-1]
         if self._still is None:
-            self._still = frame_text(self.raw(), self.width, self.rows, self.count - 1, background())
+            self._still = frame_text(self.raw(), self.width, self.rows, self.count - 1, mixing_background())
         return self._still
 
 

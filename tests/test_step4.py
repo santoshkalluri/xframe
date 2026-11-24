@@ -16,7 +16,6 @@ import agents  # noqa: E402
 from agents import base as ev  # noqa: E402
 import history  # noqa: E402
 import sessions  # noqa: E402
-from terminal_ui import WORDMARK  # noqa: E402
 from ui.app import XframeApp  # noqa: E402
 from ui.items import Line, Reply  # noqa: E402
 from workspace import NeedsTrust, Workspace  # noqa: E402
@@ -567,11 +566,6 @@ class LockHoles(unittest.TestCase):
 
 class Polish(unittest.TestCase):
     """14, 17, 19, 20."""
-
-    def test_wordmark_rows_start_in_the_same_column(self):
-        # ANSI Shadow X: rows 1, 2, 5, 6 start at the left edge; 3 and 4 one cell in.
-        self.assertEqual([len(row) - len(row.lstrip(" ")) for row in WORDMARK], [0, 0, 1, 1, 0, 0])
-        self.assertEqual(len({len(WORDMARK[i]) for i in (0, 1, 4, 5)}), 1)
 
     def test_ascii_markdown_status_gap_and_crash_detail(self):
         with Sandbox(LANG="C", LC_ALL="C") as box:

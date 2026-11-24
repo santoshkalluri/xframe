@@ -71,17 +71,67 @@ class Opening(unittest.TestCase):
                 self.assertIn("AGENT ORCHESTRATION FRAMEWORK", static_plain)
                 self.assertIn(f"tip        {TIP}", static_plain)
 
-    def test_without_truecolor_the_solid_banner(self):
-        for env in ({"COLORTERM": ""}, {"COLORTERM": "truecolor", "NO_COLOR": "1"}, {"COLORTERM": "truecolor", "XFRAME_ASCII": "1"},
+    def test_where_the_logo_cannot_show_one_line_mark(self):
+        for env in ({"COLORTERM": "", "TERM": "xterm"}, {"COLORTERM": "truecolor", "NO_COLOR": "1"},
+                    {"COLORTERM": "truecolor", "XFRAME_ASCII": "1"},
                     {"COLORTERM": "truecolor", "XFRAME_COLORS": '{"fg": "#000000", "bg": "#ffffff"}'}):
             with self.subTest(env=env), Sandbox(**env) as box:
                 async def scenario(pilot, app):
                     return app.welcome.intro, welcome_text(app)
                 intro, text = run_app(box, scenario)
                 self.assertIsNone(intro)
-                self.assertNotIn("▀", text)
-                if "XFRAME_ASCII" not in env:
-                    self.assertIn("██╗  ██╗███████╗", text)                   # the solid block banner
+                self.assertEqual(text.splitlines()[0].strip(), "[X] FRAME")
+                self.assertNotIn("██╗", text)                                # never the old block banner
+
+
+class Sizes(unittest.TestCase):
+    """Step 13: the set is chosen by width and height, the whole welcome fits, the first logo
+    row is on screen, and the old block banner never shows."""
+    CASES = {(124, 34): (84, 9), (100, 30): (84, 9), (80, 24): (60, 6), (64, 20): (60, 6), (50, 16): (40, 4),
+             (40, 12): None}
+
+    def look(self, size, long_lists=False, env=None):
+        import tasks
+        import sessions
+        import time
+        with Sandbox(**(env or TRUECOLOR)) as box:
+            if long_lists:
+                sessions.initialize(box.db)
+                tasks.initialize(box.db)
+                for index in range(6):
+                    tasks.create(box.db, f"job number {index}", str(box.workspace), "claude")
+                    box.db.execute("INSERT INTO agent_sessions(native_id, agent, workspace, title, updated) "
+                                   "VALUES (?, 'claude', ?, ?, ?)",
+                                   (f"0000000{index}-0000-4000-8000-000000000000",
+                                    __import__("textsafe").path_key(str(box.workspace)), f"chat {index}", time.time()))
+                box.db.commit()
+
+            async def scenario(pilot, app):
+                await until(pilot, lambda: all(s.state != "checking" for s in app.welcome.facts["agents"]), timeout=30)
+                await pilot.pause(0.3)
+                logo = app.welcome.logo()
+                from test_app import plain_screen
+                return ((logo.width, logo.rows) if logo else None), plain_screen(app), \
+                    [line.plain for line in (logo.still() if logo else [])]
+            return run_app(box, scenario, animated=False, size=size)
+
+    def test_every_size(self):
+        for size, expected in self.CASES.items():
+            with self.subTest(size=size):
+                chosen, screen, still = self.look(size)
+                self.assertEqual(chosen, expected)
+                self.assertNotIn("██╗", screen)
+                if still:
+                    top = next(line for line in still if line.strip())
+                    self.assertIn(top.rstrip(), screen)                       # the first logo row is on screen
+                else:
+                    self.assertIn("[X] FRAME", screen)
+
+    def test_long_lists_at_80x24(self):
+        chosen, screen, still = self.look((80, 24), long_lists=True)
+        self.assertEqual(chosen, (60, 6))
+        self.assertIn(next(line for line in still if line.strip()).rstrip(), screen)
+        self.assertNotIn("██╗", screen)
 
 
 class LogoData(unittest.TestCase):

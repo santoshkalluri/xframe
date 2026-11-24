@@ -73,11 +73,11 @@ class WelcomeTest(unittest.TestCase):
             text = asyncio.run(scenario(box, (100, 30)))
             self.assertIn("2.1.331", text)            # probed from the (fake) installed CLI
             self.assertIn("not installed", text)      # codex is not on PATH here
-            self.assertIn("██╗", text)
+            self.assertNotIn("██╗", text)                 # the old block banner is gone (step 13)
             self.assertIn("AGENT ORCHESTRATION FRAMEWORK", text)
             small = asyncio.run(scenario(box, (50, 14)))
             self.assertNotIn("██╗", small)
-            self.assertIn("XFRAME", small)
+            self.assertIn("[X] FRAME", small)
 
     def test_ascii_fallback(self):
         with Sandbox(XFRAME_ASCII="1") as box:

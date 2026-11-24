@@ -280,7 +280,7 @@ class RealTerminalTest(unittest.TestCase):
 
     def test_normal_exit_leaves_the_conversation_in_scrollback(self):
         with Sandbox() as box, self.started(box, "NO_COLOR=1", after="sleep 30"):
-            self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+            self.wait_for("[X] FRAME")                       # no colour: the one-line mark
             self.keys("-l", "remember PLUM-204 [fake:lines]")
             self.keys("Enter")
             self.wait_for("SECOND: COBALT")
@@ -293,7 +293,7 @@ class RealTerminalTest(unittest.TestCase):
 
     def test_lang_c_and_sixteen_colour_terminal(self):
         with Sandbox() as box, self.started(box, "LANG=C", "LC_ALL=C", "TERM=xterm"):
-            self.wait_for("AGENT ORCHESTRATION FRAMEWORK".lower())
+            self.wait_for("[X] FRAME")                       # 16 colours: the one-line mark
             self.wait_for("0.167.0")
             self.keys("-l", "hi [fake:toolfail]")
             self.keys("Enter")
@@ -312,7 +312,8 @@ class RealTerminalTest(unittest.TestCase):
     def run_flow(self, box):
         welcome = self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
         self.wait_for("0.167.0")
-        self.assertIn("██╗", welcome)
+        self.assertNotIn("██╗", welcome)                        # never the old block banner
+        self.assertTrue(any(ch in welcome for ch in "▀▄▌▐"))     # the logo, mapped to 256 colours in tmux
         self.keep("tmux-welcome-120x34")
 
         # A message streams in; the banner is not printed again.

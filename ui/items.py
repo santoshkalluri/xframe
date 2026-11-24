@@ -5,6 +5,8 @@ always wrapped in rich Text objects, so markup in it is never interpreted.
 Each item can describe itself as a history record and be rebuilt from one.
 """
 
+import os
+
 from pygments.token import Token
 from rich.segment import Segment, Segments
 from rich.style import Style
@@ -18,13 +20,12 @@ from textual.widgets._markdown import MarkdownFence
 
 from agents import name as agent_name
 from textsafe import clean, one_line
-from terminal_ui import SUBTITLE, WORDMARK
+from terminal_ui import SUBTITLE
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, LINE, PLAIN, QUIET_STRING, WARN,
                       WARN_BOLD, WARN_DIM)
 from version import VERSION
 from workspace import relative_time, tilde
 
-WORDMARK_WIDTH = max(len(line) for line in WORDMARK)    # the small screens' limit, as before
 
 # How a stored task state looks: (label, style). Unknown states show as stored, dim.
 TASK_LOOK = {"open": ("open", ACCENT), "closed": ("done", DIMMER)}
@@ -553,6 +554,29 @@ def reply_from_text(text):
     return reply
 
 
+RAINBOW = ("#ff4d4d", "#ff8c3d", "#ffd23d", "#5fd75f", "#3dd7d7", "#5f8fff", "#b46bff")
+
+
+def one_line_mark(glyphs):
+    """ "[X] FRAME" in bold: red/orange at the X through yellow, green, cyan, blue to violet at
+    the E (each colour kept readable on the reported background); plain bold without colour."""
+    from ui import theme
+    text = "[X] FRAME"
+    if "NO_COLOR" in os.environ or not glyphs.fancy:
+        return Text(text, style=BOLD)
+    out = Text()
+    letters = [i for i, ch in enumerate(text) if ch != " "]
+    for position, ch in enumerate(text):
+        if ch == " ":
+            out.append(ch)
+            continue
+        colour = RAINBOW[round(letters.index(position) * (len(RAINBOW) - 1) / (len(letters) - 1))]
+        if theme.KNOWN:
+            colour = theme.readable(colour, theme.REPORTED["fg"], theme.REPORTED["bg"])
+        out.append(ch, style=Style(color=colour, bold=True))
+    return out
+
+
 class Welcome(Static):
     """The banner (one of ui.banners, picked per launch), the subtitle, a facts block (xframe
     version, agents, here: folder, chats, tasks), the open tasks and recent chats lists, and
@@ -581,29 +605,48 @@ class Welcome(Static):
         self.facts = facts
         self.refresh(layout=True)
 
-    def logo(self, width):
-        """The logo frames for this width (ui.opening), or None: then the solid banner."""
+    def layout(self):
+        """(logo frames or None, tip shown, recent rows, task rows): the largest logo set that fits
+        the screen's width and about a third of its height, with the whole welcome fitting
+        above the input (the tip goes first, then the lists get shorter, before a smaller
+        logo; with no set at all the one-line "[X] FRAME")."""
         from ui import opening
-        if self.app.size.height < 22 or not opening.usable(self.glyphs):
-            return None
-        entry = opening.choose(self.app.size.width)   # sets are chosen by the screen's columns
-        if entry is None:
-            return None
+        width, height = self.app.size.width, self.app.size.height
+        cap = 9 if height >= 30 else 6 if height >= 20 else 4 if height >= 14 else 0
+        room = height - 7                      # the transcript area (input, rules, footer, padding)
+        sets = [e for e in (opening.sets() if opening.mode(self.glyphs) == "logo" else [])
+                if e[0] + 4 <= width and e[1] <= cap]
+        # (tip, recent rows, task rows, compact: no version line, no blank line under the tagline)
+        trims = [(True, None, None, False), (False, None, None, False), (False, 2, 2, False),
+                 (False, 1, 1, False), (False, 0, 0, False), (False, 0, 0, True)]
+        lines = {trim: self.body(max(10, self.size.width or width), *trim).plain.count("\n") + 1 for trim in trims}
+        for entry in sorted(sets, key=lambda e: -e[0]):
+            for trim in trims:
+                if entry[1] + (1 if trim[3] else 2) + lines[trim] <= room:
+                    return (self.frames_for(entry), *trim)
+        for trim in trims:                     # no logo fits: the one-line mark
+            if 2 + lines[trim] <= room:
+                return (None, *trim)
+        return (None, *trims[-1])
+
+    def frames_for(self, entry):
+        from ui import opening
         if entry[0] not in self._frames:
             self._frames[entry[0]] = opening.Frames(entry)
         return self._frames[entry[0]]
 
-    def big(self, width):
-        return self.logo(width) is not None or (
-            self.glyphs.fancy and width >= WORDMARK_WIDTH + 2 and self.app.size.height >= 22)
+    def logo(self, width=None):
+        return self.layout()[0]
+
+    def big(self, width=None):
+        return self.logo() is not None
 
     def render(self):
         text = self.full()
         if self.intro is None:
             return text
-        width = max(10, self.size.width or self.app.size.width)
-        if self.logo(width) is not self.intro.frames:
-            self.intro.finish()               # resized to another set or none: the still, now
+        if self.logo() is not self.intro.frames:
+            self.intro.finish()               # resized to another set or none: its still, now
             return text
         index = self.intro.frame()
         if index == -1:
@@ -616,31 +659,31 @@ class Welcome(Static):
 
     def full(self):
         width = max(10, self.size.width or self.app.size.width)
-        g = self.glyphs
+        logo, tip, recent_limit, task_limit, compact = self.layout()
         out = Text(no_wrap=True, overflow="ellipsis")
         gutter = "  "
-        logo = self.logo(width)
         if logo is not None:
             for line in logo.still():
                 out.append(gutter)
                 out.append_text(line)
                 out.append("\n")
-            out.append(gutter + SUBTITLE + "\n", style=ACCENT)
-        elif self.big(width):
-            for line in WORDMARK:
-                out.append(gutter + line + "\n", style=ACCENT_BOLD)
-            out.append(gutter + SUBTITLE + "\n", style=ACCENT)
+            out.append(gutter + SUBTITLE + "\n", style=PLAIN)    # plain: the rainbow logo leads
         else:
-            out.append(gutter + "XFRAME", style=ACCENT_BOLD)
-            subtitle = "  " + SUBTITLE.lower()
-            version = "  v" + VERSION
-            if width - 8 >= len(subtitle) + len(version):
-                out.append(subtitle, style=ACCENT)
-            if width - 8 >= len(version):
-                out.append(version, style=DIMMER)
+            # The one-line mark: the logo's rainbow, bold, or plain bold without colour or fancy glyphs.
+            out.append(gutter)
+            out.append_text(one_line_mark(self.glyphs))
             out.append("\n")
-        out.append("\n")
+        if not compact:
+            out.append("\n")
+        out.append_text(self.body(width, tip, recent_limit, task_limit, compact))
+        out.rstrip()
+        return out
 
+    def body(self, width, tip=True, recent_limit=None, task_limit=None, compact=False):
+        """Everything under the mark: version, agents, here, tasks, recent, tip."""
+        g = self.glyphs
+        out = Text(no_wrap=True, overflow="ellipsis")
+        gutter = "  "
         label_width = 11 if width >= 40 else 0
         avail = max(4, width - 2 - label_width)
 
@@ -671,7 +714,8 @@ class Welcome(Static):
                         used += 2
                 out.append("\n")
 
-        out.append(gutter + "xframe " + VERSION + "\n", style=DIM)
+        if not compact:
+            out.append(gutter + "xframe " + VERSION + "\n", style=DIM)
         agents = self.facts.get("agents")
         label("agents")
         if agents is None:
@@ -729,7 +773,7 @@ class Welcome(Static):
             out.append("\n")
 
         open_count, done_count, running = self.facts.get("tasks", (0, 0, 0))
-        recent_tasks = self.facts.get("recent_tasks") or []
+        recent_tasks = (self.facts.get("recent_tasks") or [])[:task_limit]
         chats = self.facts.get("chats", 0)
         label("here")
         here = [f"{chats} chat{'s' if chats != 1 else ''}"]
@@ -753,7 +797,7 @@ class Welcome(Static):
                 rows.append(row)
             table("tasks", rows)
 
-        recent = self.facts.get("recent") or []
+        recent = (self.facts.get("recent") or [])[:recent_limit]
         if recent:
             rows = []
             for item in recent:
@@ -762,7 +806,7 @@ class Welcome(Static):
                     row += [(item["native_id"][:8], DIMMER), (relative_time(item["updated"]), DIMMER)]
                 rows.append(row)
             table("recent", rows)
-        if self.tip:
+        if self.tip and tip:
             label("tip")
             out.append(cut(self.tip, avail, g.ellipsis) + "\n", style=DIM)
         out.rstrip()

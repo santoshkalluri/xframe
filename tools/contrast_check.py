@@ -75,6 +75,11 @@ def resolve(style, palette):
     return fg, bg
 
 
+from ui.opening import QUADRANTS  # noqa: E402
+
+LOGO_CELLS = set(QUADRANTS) - {" "}
+
+
 def measure(app, palette, found):
     from rich.console import Console
     import io
@@ -84,6 +89,9 @@ def measure(app, palette, found):
     for segment in console.render(app.screen._compositor.render_update(full=True)):
         if segment.control or not segment.text.strip() or segment.style is None:
             continue
+        if set(segment.text.strip()) <= LOGO_CELLS and segment.style.color is not None \
+                and not segment.style.color.is_default:
+            continue          # the logo's pixel art (ui/opening.py), not text: judged by eye in the PNGs
         fg, bg = resolve(segment.style, palette)
         plain = (segment.style.color is None or segment.style.color.is_default) and not segment.style.dim
         found.append((round(ratio(fg, bg), 2), segment.text.strip()[:40], str(segment.style), plain))
