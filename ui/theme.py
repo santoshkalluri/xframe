@@ -91,6 +91,10 @@ ACCENT = Style(color="green")
 ACCENT_BOLD = Style(color="green", bold=True)
 DIM = Style(color="bright_black") if LIGHT else Style(dim=True)
 DIMMER = Style(dim=True) if LIGHT else Style(color="bright_black")
+if "NO_COLOR" in os.environ:
+    # Without colour, grey is gone and only the dim attribute is left: both quiet levels use
+    # it, so nothing secondary ever becomes brighter than the main text.
+    DIM = DIMMER = Style(dim=True)
 ERROR = Style(color="red")
 ERROR_BOLD = Style(color="red", bold=True)
 WARN = Style(color="yellow")
@@ -108,7 +112,23 @@ def unicode_ok():
         return False
     if os.environ.get("TERM", "") in ("dumb", "linux", "vt100", "vt220"):
         return False
-    value = (os.environ.get("LC_ALL") or os.environ.get("LC_CTYPE") or os.environ.get("LANG") or "")
+    return locale_is_utf8()
+
+
+def locale_is_utf8(environ=None):
+    """From the locale the USER set. Python itself rewrites LC_CTYPE to C.UTF-8 when the
+    locale is C (PEP 538 coercion), so the launcher saves the user's values first
+    (XFRAME_USER_LOCALE); without it, a C.UTF-8 next to a C or POSIX LANG is taken to be
+    that coercion."""
+    env = os.environ if environ is None else environ
+    if "XFRAME_USER_LOCALE" in env:
+        value = env["XFRAME_USER_LOCALE"]
+    else:
+        value = env.get("LC_ALL") or env.get("LC_CTYPE") or env.get("LANG") or ""
+        coerced = env.get("LC_CTYPE", "").lower() in ("c.utf-8", "c.utf8") and not env.get("LC_ALL") \
+            and env.get("LANG", "C") in ("C", "POSIX", "")
+        if coerced:
+            value = env.get("LANG", "C")
     return "utf-8" in value.lower() or "utf8" in value.lower()
 
 

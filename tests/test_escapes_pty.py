@@ -16,7 +16,6 @@ raw stored events, the exit printout, and line mode.
 import fcntl
 import json
 import os
-from pathlib import Path
 import pty
 import select
 import sqlite3

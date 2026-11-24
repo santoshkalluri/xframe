@@ -21,6 +21,10 @@ class ProtocolError(RuntimeError):
     pass
 
 
+class StaleSession(ProtocolError):
+    """The stored conversation cannot be continued (its id is not valid)."""
+
+
 def initialize(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -86,8 +90,8 @@ class SessionLock:
         try:
             native_id = str(uuid.UUID(str(native_id)))
         except ValueError:
-            raise ProtocolError(f"This conversation's stored id ({str(native_id)[:40]!r}) is not a valid session "
-                                f"id, so it cannot be continued. /new starts a new conversation.") from None
+            raise StaleSession(f"This conversation's stored id ({str(native_id)[:40]!r}) is not a valid session "
+                               f"id, so it cannot be continued.") from None
         self.paths = [directory / native_id for directory in
                       (state_dir() / "session-locks", database.parent / (database.name + ".locks"))]
         self.handles = []
@@ -119,7 +123,7 @@ class SessionLock:
 
 def title_for(prompt, name):
     import redact
-    return " ".join(redact.text(prompt).split())[:72] or f"{name} session"
+    return " ".join(redact.text(prompt[:400]).split())[:72] or f"{name} session"
 
 
 def create_session(db, agent, workspace, title, task_id=None, native_id=None):

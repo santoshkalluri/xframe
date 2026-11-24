@@ -45,6 +45,7 @@ class Workspace:
         self.turn = None
         self.turn_agent = None       # the agent of the running turn (never relabelled mid-turn)
         self.sending = False         # from Enter until the turn ends (busy)
+        self._once = None            # (folder, identity): a one-turn yes for unbindable config
         self.stop_requested = False  # Esc before the agent's process existed
         self.agent = self._initial_agent()
 
@@ -146,72 +147,120 @@ class Workspace:
     def check(self, *needed):
         """Raise ProtocolError with the adapter's own reason when a needed capability is missing."""
         caps = self.agent_info()
+        if caps.installed and caps.problem:          # say what is wrong, not "not supported"
+            raise ProtocolError(f"{self.name} {caps.problem.removeprefix('cannot start: ')}. XFRAME checks it "
+                                f"again when you send (at most every {RECHECK_AFTER} s).")
         for what in ("installed", *needed):
             if not getattr(caps, what):
                 raise ProtocolError(caps.refusal(what))
-        if caps.problem:
-            raise ProtocolError(f"{self.name} cannot start: {caps.problem}")
         return caps
 
     def status(self, key=None):
         return agents.get(key or self.agent).get_status(self.db, self.path, probe=False)
 
     def _session_workspace(self):
-        row = self.session_row()
-        return textsafe.path_from_key(row["workspace"]) if row else self.path
+        return self.run_folder()
 
-    # -- folder trust ----------------------------------------------------------
-    def trust_state(self, path=None):
-        """("xframe" | "agent" | "changed" | "replaced" | "no"): why this folder does or does
-        not count as trusted for the current agent. See trust.py for the rules."""
-        folder = trust.real(path or self._session_workspace())
+    def run_folder(self):
+        """The folder the agent will really run in: the conversation's own folder, else the
+        task's, else this window's. Every gate decision and /trust use this one."""
+        row = self.session_row()
+        if row:
+            return textsafe.path_from_key(row["workspace"])
+        task = tasks.get(self.db, self.task) if self.task else None
+        if task:
+            return textsafe.path_from_key(task["workspace"])
+        return self.path
+
+    # -- folder trust (rules in trust.py) -------------------------------------
+    def trust_state(self, path=None, agent=None):
+        """Whether a turn may run in this folder for this agent:
+        "clean" (it carries no config for the agent), "xframe" (your /trust yes, still
+        matching), "agent" (the agent's own record names exactly every carrying folder),
+        "once" (a one-turn yes for config too large to bind), or why not: "no", "changed",
+        "replaced", "unbindable"."""
+        folder = trust.real(path or self.run_folder())
+        adapter = agents.get(agent or self.agent)
+        items = adapter.project_files(folder)
+        # The Codex trust write happens only when a conversation starts, not on a resume.
+        effect = adapter.trust_side_effect(folder) if self.session is None else None
+        if not items and not effect:
+            return "clean"
+        state = "no"
         record = sessions.folder_record(self.db, folder)
+        if self._once == (folder, trust.identity(folder)):
+            return "once"
         if record is not None:
             if record["identity"] != trust.identity(folder):
                 state = "replaced"
-            elif record["fingerprint"] != trust.fingerprint(self._all_items(folder)):
-                state = "changed"
             else:
-                return "xframe"
-        else:
-            state = "no"
-        if self.adapter.trusted(folder) is True:
+                current = trust.fingerprint(self._all_items(folder))
+                if current is None:
+                    state = "unbindable"
+                elif record["fingerprint"] != current:
+                    state = "changed"
+                else:
+                    return "xframe"
+        if items and not effect and adapter.trusted(folder) is True:
             return "agent"
+        if state == "no" and trust.fingerprint(self._all_items(folder)) is None:
+            state = "unbindable"
         return state
 
     def trusted(self, path=None):
-        return self.trust_state(path) in ("xframe", "agent")
+        return self.trust_state(path) in OK_STATES
 
     def _all_items(self, folder):
         return [item for key in agents.ids() for item in agents.get(key).project_files(folder)]
 
     def trust_report(self, path=None):
-        """[(agent name, [trust.Item], side effect sentence or None)] for the folder."""
-        folder = trust.real(path or self.path)
-        return [(agents.name(key), agents.get(key).project_files(folder), agents.get(key).trust_side_effect(folder))
-                for key in agents.ids()]
+        """[(agent name, [trust.Item], side effect sentence or None)] for the folder the agent
+        will run in, and the fingerprint of what this report shows (what a yes binds)."""
+        folder = trust.real(path or self.run_folder())
+        report = [(agents.name(key), agents.get(key).project_files(folder),
+                   agents.get(key).trust_side_effect(folder)) for key in agents.ids()]
+        return report
 
-    def trust(self, path=None):
-        """Record the user's yes for exactly this folder, bound to what /trust showed."""
-        folder = trust.real(path or self.path)
-        items = self._all_items(folder)
-        files = [f"{name}: {item.path}" for name, found, _ in self.trust_report(folder) for item in found]
-        sessions.trust_folder(self.db, folder, files, trust.identity(folder), trust.fingerprint(items))
+    def screen_fingerprint(self, report):
+        return trust.fingerprint([item for _, items, _ in report for item in items])
 
-    def _require_trust(self):
-        state = self.trust_state()
-        if state in ("xframe", "agent"):
+    def trust(self, path=None, fingerprint=None, report=None):
+        """Record your yes for exactly this folder, bound to what the screen SHOWED: pass
+        the fingerprint computed when the screen was built (screen_fingerprint). A change
+        made between the screen and the yes is then caught before the agent starts."""
+        folder = trust.real(path or self.run_folder())
+        report = report if report is not None else self.trust_report(folder)
+        if fingerprint is None:
+            fingerprint = self.screen_fingerprint(report)
+        files = [f"{name}: {item.path}" for name, found, _ in report for item in found]
+        if fingerprint is None:                  # too large to bind: this yes is for one turn
+            self._once = (folder, trust.identity(folder))
+            return
+        sessions.trust_folder(self.db, folder, files, trust.identity(folder), fingerprint)
+
+    def _require_trust(self, action="sent"):
+        folder = self.run_folder()
+        state = self.trust_state(folder)
+        if state in OK_STATES:
             return
         name = self.name
+        where = "" if trust.real(folder) == trust.real(self.path) else f" ({tilde(folder)}, where this conversation runs)"
         if state == "changed":
-            raise NeedsTrust("Not sent: this folder's project files changed since you trusted it. "
-                             "/trust shows them again.")
+            raise NeedsTrust(f"Not {action}: what can run commands in this folder{where} changed since you "
+                             f"said yes. Below is what it is now.", folder)
         if state == "replaced":
-            raise NeedsTrust("Not sent: this is not the folder you trusted (it was replaced or moved). "
-                             "/trust shows what it would load.")
-        raise NeedsTrust(f"Not sent: this folder is not trusted for {name}, and a turn would load its project "
-                         f"files without asking. ctrl+t opens {name}'s terminal (it asks), or /trust "
-                         f"shows what would load.")
+            raise NeedsTrust(f"Not {action}: this is not the folder you trusted{where} (it was replaced or "
+                             f"moved).", folder)
+        if state == "unbindable":
+            raise NeedsTrust(f"Not {action}: the agent config in this folder{where} is too large to check "
+                             f"for changes, so it asks every time.", folder)
+        if self.adapter.will_ask(folder):
+            native = f"ctrl+t opens {name}'s terminal, which asks"
+        else:
+            native = (f"ctrl+t would not ask here ({name}'s own settings already trust a folder above it), "
+                      f"so it needs your yes too")
+        raise NeedsTrust(f"Not {action}: this folder{where} carries {name} config you have not approved, "
+                         f"and a turn would load it without asking. {native}. Answer below.", folder)
 
     def _refuse_outside_writer(self, native_id):
         holder = self.adapter.outside_process(native_id)
@@ -255,6 +304,11 @@ class Workspace:
 
     async def _send(self, prompt):
         await self.ensure_checked()
+        adapter = self.adapter
+        if self.status().state in ("did not answer", "cannot start") and \
+                time.monotonic() - adapter.__dict__.get("_checked_at", 0) >= RECHECK_AFTER:
+            # A broken or slow agent is not dead for the whole run: look again (not too often).
+            await asyncio.to_thread(adapter.check_once, self.path, True)
         caps = self.check("sessions", "interactive")
         status = self.status()
         if status.state == "not logged in":
@@ -275,12 +329,14 @@ class Workspace:
         except ProtocolError:
             lock.release()
             raise
+        self._once = None                # a one-turn yes is used up
         log = history.TurnLog(self.db, native_id, self.agent, self.task)
         log.event("user", text=prompt)
         recorder = Recorder(log)
         code, interrupted, done = None, False, None
         warned = False
         errors = 0
+        error_texts = []
         limited_now = False
         try:
             adapter = self.adapter
@@ -296,6 +352,7 @@ class Workspace:
                     limited_now = limited_now or any(o["status"] in usage.LIMITED for o in event.observations)
                 if isinstance(event, events.Error):
                     errors += 1
+                    error_texts.append(f"{event.text} {event.detail}")
                     limit = limited_now and usage.limit_message(self.db, self.agent, self.name)
                     if limit and limit != event.text:      # this turn's stream said which limit, until when
                         event = events.Error(limit, detail=event.text)
@@ -323,6 +380,8 @@ class Workspace:
         finally:
             recorder.flush()
             log.finish(code, history.outcome(code, interrupted, done))
+            if not interrupted:
+                self.adapter.note_turn_result(error_texts, bool(done and done.ok and not error_texts))
             # From here on the id may exist. If it does not, an adapter that can tell
             # (adapter.retry) switches its session flag once on the next turn.
             self.fresh = False
@@ -369,13 +428,18 @@ class Workspace:
             raise ProtocolError(BUSY)
         await self.ensure_checked()
         caps = self.check("sessions", "native")
-        if self.session is None:
-            effect = self.adapter.trust_side_effect(self._session_workspace())
-            if effect and self.trust_state() not in ("xframe", "agent"):
+        folder = self.run_folder()
+        state = self.trust_state(folder)
+        if state not in OK_STATES:
+            effect = self.adapter.trust_side_effect(folder) if self.session is None else None
+            if effect:
                 # Starting the conversation would make the agent record this folder as
                 # trusted before its own terminal could ask.
-                raise NeedsTrust(f"Not opened: {effect} /trust shows what this folder would load and "
-                                 f"asks first.")
+                raise NeedsTrust(f"Not opened: {effect} Answer below first.", folder)
+            if not self.adapter.will_ask(folder):
+                # The agent's own terminal would load the config without asking on this machine.
+                self._require_trust("opened")
+        if self.session is None:
             await self._ensure_session(f"{self.name} session")
         lock = sessions.SessionLock(self.db, self.session)
         lock.acquire()
@@ -424,7 +488,16 @@ class Workspace:
 
 
 class NeedsTrust(ProtocolError):
-    """The folder is not trusted for interactive turns yet (shown as a warning, not an error)."""
+    """The folder carries agent config not approved yet (shown as a warning, not an error).
+    .folder is the folder the agent would run in: /trust must act on that one."""
+
+    def __init__(self, text, folder=None):
+        super().__init__(text)
+        self.folder = folder
+
+
+OK_STATES = ("clean", "xframe", "agent", "once")
+RECHECK_AFTER = 30          # seconds between checks of an agent that did not answer or could not start
 
 
 class StoppedBeforeStart(ProtocolError):

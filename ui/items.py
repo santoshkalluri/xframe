@@ -40,7 +40,7 @@ def usage_text(rows, g, ages=True, limit=2):
         if out:
             out.append("  ")
         tone = {"limit": ERROR, "warn": WARN, "ok": DIM}[_usage.level(row)]
-        out.append(f"{row['window']} ", style=DIMMER)
+        out.append(f"{row['window']}\u00a0", style=DIMMER)     # "7d" and "1%" never split by a wrap
         out.append(f"{row['percent']:.0f}%", style=tone)
     if out and ages:
         newest = max(row["observed"] for row in list(rows)[:limit])
@@ -74,6 +74,19 @@ def cut(text, width, ellipsis="…"):
 def pad(text, width, ellipsis="…"):
     value = cut(text, width, ellipsis)
     return value + " " * max(0, width - cells(value))
+
+
+def left_cut(text, width, ellipsis="…"):
+    """Shorten from the left (for folders): the end of a path is the part that tells them apart."""
+    text = str(text)
+    if cells(text) <= width:
+        return text
+    out = ""
+    for char in reversed(text):
+        if cells(out) + cells(char) + cells(ellipsis) > width:
+            break
+        out = char + out
+    return ellipsis + out
 
 
 def middle(text, width, ellipsis="…"):
@@ -543,7 +556,7 @@ class Welcome(Static):
                     piece.append(agent.model + (f" {agent.effort}" if agent.effort else ""), style=DIM)
                     if agent.model_source in ("config", "last seen"):
                         piece.append(f" ({agent.model_source})", style=DIMMER)
-                shown = usage_text((self.facts.get("usage") or {}).get(agent.id, ()), g)
+                shown = usage_text(agent.usage, g)       # empty when broken or paying per token
                 if agent.installed and shown and agent.state != "limit reached":
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append_text(shown)
@@ -668,14 +681,15 @@ def columns(sections, label_width=12):
     from rich.console import Group
     from rich.table import Table
     parts = []
+    widest = max([Text(label).cell_len if isinstance(label, str) else label.cell_len
+                  for _, rows in sections for label, _ in rows] + [1])
+    width = max(label_width, min(widest, 24))
     for heading, rows in sections:
         if heading is not None:
             parts.append(heading)
         table = Table.grid(padding=(0, 1))
         table.add_column(width=1, no_wrap=True)
-        widest = max([Text(label).cell_len if isinstance(label, str) else label.cell_len
-                      for label, _ in rows] + [1])
-        table.add_column(width=max(label_width, min(widest, 24)), no_wrap=True)
+        table.add_column(width=width, no_wrap=True)          # one column for every section
         table.add_column(ratio=1, overflow="fold")
         for label, value in rows:
             table.add_row("", label if isinstance(label, Text) else Text(label), value)

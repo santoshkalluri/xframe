@@ -28,7 +28,8 @@ def screen_text(app):
 
 def plain_screen(app):
     import re
-    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", screen_text(app))
+    # A no-break space looks like a space on screen; compare it as one.
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", screen_text(app)).replace("\u00a0", " ")
 
 
 async def until(pilot, check, timeout=10.0):
@@ -62,6 +63,9 @@ class WelcomeTest(unittest.TestCase):
             app = XframeApp(box.db, box.workspace)
             async with app.run_test(size=size) as pilot:
                 await ready(pilot, app)
+                # The version shows once this run's check has answered (slow on a busy machine).
+                await until(pilot, lambda: all(s.state != "checking" for s in app.welcome.facts["agents"]),
+                            timeout=30)
                 await pilot.pause(0.1)
                 return plain_screen(app)
 
@@ -291,7 +295,8 @@ class NativeHeadlessTest(unittest.TestCase):
                 async with app.run_test(size=(120, 34)) as pilot:
                     await ready(pilot, app)
                     await pilot.press("ctrl+t")
-                    await until(pilot, lambda: items(app, Line))
+                    await until(pilot, lambda: "Native handoff needs a real terminal" in plain_screen(app),
+                                timeout=30)
                     text = plain_screen(app)
                     # the lock was released: a turn on the same session works
                     await send(pilot, app, "still fine")

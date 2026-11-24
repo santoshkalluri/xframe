@@ -28,6 +28,8 @@ class Picker:
     title: str
     choices: list = field(default_factory=list)
     empty: str = "nothing here yet"
+    keeps_input: bool = False        # a question asked about the draft: it never filters by,
+                                     # or clears, what is typed in the input
 
 
 def score(query, choice):

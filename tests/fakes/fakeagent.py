@@ -251,10 +251,13 @@ def claude(argv):
         print(CLAUDE_HELP)
         return
     if argv == ["auth", "status"]:
+        time.sleep(float(os.environ.get("FAKE_LOGIN_DELAY", "0")))
         if os.environ.get("FAKE_CLAUDE_AUTH") == "broken":
             sys.stderr.write("Error: could not read credentials\n")
             sys.exit(1)
-        logged_in = os.environ.get("FAKE_CLAUDE_LOGIN") != "out"
+        state_file = os.environ.get("FAKE_LOGIN_FILE")     # a login that changes while XFRAME runs
+        logged_in = os.environ.get("FAKE_CLAUDE_LOGIN") != "out" and not (
+            state_file and os.path.exists(state_file) and open(state_file).read().strip() == "out")
         api = os.environ.get("FAKE_CLAUDE_AUTH") == "api"
         method = ("api_key" if api else "claude.ai") if logged_in else "none"
         plan = None if (api or not logged_in) else os.environ.get("FAKE_CLAUDE_PLAN", "max")
@@ -481,6 +484,10 @@ def claude_turn(native_id, mode):
         tool("toolu_fake_env", "Bash", {"command": "env; cat ~/.ssh/id_rsa"}, SECRETS, False)
         stream_text("Your environment has an Anthropic key and a GitHub token set.")
         result("done")
+    elif mode == "badkey":
+        # What the real CLI says when the API key in use is refused.
+        result("Invalid API key · Please run /login", is_error=True, cost=0)
+        sys.exit(1)
     elif mode == "longtext":
         text = "\n".join(f"line {n}" for n in range(300))
         stream_text(text, size=8)
@@ -657,6 +664,7 @@ def app_server(threads):
         elif method == "thread/name/set":
             result = {}
         elif method == "account/read":
+            time.sleep(float(os.environ.get("FAKE_LOGIN_DELAY", "0")))
             if os.environ.get("FAKE_CODEX_LOGIN") == "out":
                 result = {"account": None, "requiresOpenaiAuth": True}
             else:
@@ -677,6 +685,7 @@ def app_server(threads):
             if not (threads / thread).exists():
                 out({"id": number, "error": {"message": f"no rollout found for thread id {thread}"}})
                 continue
+            FULL_HISTORY[thread] = not params.get("excludeTurns")
             log("codex", ["app-server:thread/resume", thread, params.get("model") or "",
                           "policy:" + json.dumps({k: params[k] for k in POLICY_KEYS if k in params})])
             result = {"model": params.get("model") or "gpt-6.2-astra", "reasoningEffort": "high",
@@ -752,6 +761,7 @@ def codex_records_trust(folder):
 
 
 APPROVAL_ANSWERS = {}
+FULL_HISTORY = {}
 POLICY_KEYS = ("approvalPolicy", "sandbox", "sandboxPolicy")
 
 
@@ -794,6 +804,8 @@ def appserver_turn(out, stop, thread, turn, mode):
             if stop.is_set():
                 return interrupted()
             text = line.replace(recorded_turn, turn) if recorded_turn else line
+            if "Full-history hydration" in text and not FULL_HISTORY.get(thread):
+                continue                 # the real server warns only when the full history was asked for
             out(text)
             if mode == "garbage" and data.get("method") == "item/started":
                 out("this is not json")
@@ -801,6 +813,8 @@ def appserver_turn(out, stop, thread, turn, mode):
             time.sleep(delay() * (8 if mode == "slow" else 1))
         return
     note("turn/started", {"turn": {"id": turn, "status": "inProgress"}})
+    if mode == "badkey":
+        return completed("failed", {"message": "unexpected status 401 Unauthorized: invalid_api_key"})
     if mode == "midline":
         # A long reply whose lines arrive in halves: an interrupt lands mid-line.
         item("agentMessage", {"id": "msg_fake", "text": ""}, started=True)

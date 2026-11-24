@@ -59,13 +59,18 @@ async def turn(ws, prompt):
         show(event)
 
 
-def trust(ws):
+def trust(ws, folder=None):
     import trust as trust_mod
-    for kind, line in trust_mod.report_lines(ws.path, ws.trust_report(), state=ws.trust_state(ws.path)):
-        out({"detail": "      ", "more": "      ", "agent": "  ", "title": "  "}.get(kind, "    ") + line)
+    folder = folder or ws.run_folder()
+    report = ws.trust_report(folder)
+    fingerprint = ws.screen_fingerprint(report)         # the yes is bound to what is shown now
+    for kind, line in trust_mod.report_lines(folder, report, state=ws.trust_state(folder),
+                                             unbindable=fingerprint is None):
+        out({"detail": "      ", "danger": "      ", "more": "      ", "agent": "  ", "title": "  "}.get(kind, "    ")
+            + line)
     answer = input("  trust it? type yes to record it, anything else keeps asking: ").strip().lower()
     if answer == "yes":
-        ws.trust()
+        ws.trust(folder, fingerprint)
         out("  trusted; recorded in XFRAME's database for this folder")
     else:
         out("  not trusted")
@@ -134,13 +139,23 @@ def run(db):
                 what = "continued in" if grew else "opened"
                 out(f"  {what} {agents.name(ws.agent)}'s terminal, exit {code}, {seconds:.0f}s"
                       + (", nothing was sent" if grew is False else ""))
-            elif command.startswith("/"):
-                out("  unknown command, /help lists them")
+            elif command.startswith("/") and not ("/" in command[1:] or "." in command or "~" in command):
+                out(f"  {command} is not a command (/help lists them); start with // to send it as a message")
             elif entry:
+                if entry.startswith("//"):
+                    entry = entry[1:]
                 try:
                     asyncio.run(turn(ws, entry))
                 except KeyboardInterrupt:
                     ws.interrupt()
                     out("\n  interrupted")
         except ProtocolError as exc:
-            out(f"  {str(exc).replace('ctrl+t', '/native')}")
+            out(f"  {str(exc).replace('ctrl+t', '/native').replace(' Answer below.', '')}")
+            from workspace import NeedsTrust
+            if isinstance(exc, NeedsTrust) and entry and not entry.startswith("/"):
+                trust(ws, exc.folder)                       # the question the refusal points to
+                if ws.trusted(exc.folder) and input("  send the message now? type yes: ").strip().lower() == "yes":
+                    try:
+                        asyncio.run(turn(ws, entry))
+                    except ProtocolError as again:
+                        out(f"  {again}")

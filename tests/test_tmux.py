@@ -34,7 +34,7 @@ class RealTerminalTest(unittest.TestCase):
         args = ["capture-pane", "-p", "-t", "main"] + (["-e"] if ansi else [])
         return self.tmux(*args).stdout
 
-    def wait_for(self, text, timeout=15):
+    def wait_for(self, text, timeout=30):          # generous: a busy machine starts slowly
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             current = self.screen()
@@ -242,7 +242,7 @@ class RealTerminalTest(unittest.TestCase):
             for how in ("sigterm", "/exit", "C-c", "C-d"):
                 with self.subTest(agent=agent, how=how), Sandbox() as box, \
                         self.started(box, after="sleep 30"):
-                    self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                    self.wait_for("AGENT ORCHESTRATION FRAMEWORK", 40)      # slow under load
                     self.keys("-l", f"/agents {agent}")
                     self.keys("Enter")
                     time.sleep(0.3)

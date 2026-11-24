@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 root=$(dirname -- "$(readlink -f -- "$0")")
+# The locale the user set, before Python rewrites LC_CTYPE under LANG=C (PEP 538).
+XFRAME_USER_LOCALE="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+export XFRAME_USER_LOCALE
 if [ -x "$root/.venv/bin/python" ]; then
     exec "$root/.venv/bin/python" "$root/cli.py" "$@"
 fi

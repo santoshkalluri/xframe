@@ -29,7 +29,7 @@ from ui import safe_output
 from ui.chooser import Choice, Chooser, Picker
 from ui.composer import Composer
 from ui.actions import Actions
-from ui.items import (columns, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
+from ui.items import (columns, left_cut, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
                       UserMessage, Welcome, WORDMARK_WIDTH, config_line, cut, error_line, footer_line, reply_from_text,
                       info_line, warn_line)
 from ui.theme import ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, PLAIN, THEME, WARN, Glyphs, unicode_ok
@@ -111,6 +111,36 @@ class Ask:
     kind: str
     placeholder: str
     context: object = None
+
+
+def closest_command(word):
+    """The command a typo most likely meant (/modle -> /model, /exti -> /exit), or None.
+    Edit distance with swaps of neighbours counted as one step; at most two steps, and
+    fewer for short words."""
+    names = [name for name, _, _ in COMMANDS] + list(ALIASES)
+    best, best_cost = None, None
+    for name in names:
+        cost = _distance(word.lower(), name)
+        limit = 1 if len(name) <= 5 else 2
+        if cost <= limit and (best_cost is None or cost < best_cost):
+            best, best_cost = ALIASES.get(name, name), cost
+    return best
+
+
+def _distance(a, b):
+    """Damerau-Levenshtein (optimal string alignment) distance."""
+    rows = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+    for i in range(len(a) + 1):
+        rows[i][0] = i
+    for j in range(len(b) + 1):
+        rows[0][j] = j
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            rows[i][j] = min(rows[i - 1][j] + 1, rows[i][j - 1] + 1, rows[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                rows[i][j] = min(rows[i][j], rows[i - 2][j - 2] + 1)
+    return rows[-1][-1]
 
 
 def _flat(sections):
@@ -199,21 +229,23 @@ class StatusLine(Static):
             state.append(g.spin(app.frame) + " ", style=ACCENT)
             state.append(app.activity, style=ACCENT)
             state.append(" " + duration(time.monotonic() - app.busy_since), style=DIM)
+        elif ws.session and sessions.is_locked(ws.session):
+            state.append("in use in another window", style=WARN)      # not ready: it is running there
         else:
             tone = {"ready": DIMMER, "checking": DIMMER, "limit reached": ERROR}.get(status.state, WARN)
             state.append(status.state + ("" if status.state != "checking" else g.ellipsis), style=tone)
             if status.state == "limit reached" and status.reason:
                 state.append(f" {g.dot} " + status.reason.split(", ", 1)[-1], style=DIMMER)
         model = app.shown_model(agent, status)
-        rows = ws.usage(agent)
+        rows = status.usage            # empty when the agent is broken or the key pays per token
         used = usage_text(rows, g) if rows else None
         resets = None
         if rows and rows[-1]["resets_at"]:
             resets = Text(f"resets {usage_mod.when_text(rows[-1]['resets_at'])}", style=DIMMER)
         items = [  # in display order; (priority: lower is kept longer, text)
             (2, Text(agents.name(agent))),
-            (5, Text(model, style=DIM) if model else None),
-            (3, Text(ws.session[:8], style=DIM) if ws.session else Text("new session", style=DIMMER)),
+            (2.5, Text(model, style=DIM) if model else None),       # the model stays as long as it can
+            (5, Text(ws.session[:8], style=DIM) if ws.session else Text("new session", style=DIMMER)),
             (4, Text(f"task #{ws.task}", style=DIM) if ws.task else None),
             (4.5, used),
             (6, resets),
@@ -315,6 +347,7 @@ class XframeApp(Actions, App):
         self.turn_over = True
         self.unknown_once = None     # an unknown /word Enter was pressed on once
         self.groups_to_stop = set()  # process groups of turns stopped on the way out
+        self.leaving = False
         self.closing_transcript = []     # sessions this run touched, printed after exit
 
     # -- layout ---------------------------------------------------------------
@@ -389,8 +422,9 @@ class XframeApp(Actions, App):
     def on_key(self, event):
         """A printable key no widget took (e.g. typed while focus is still settling at start)
         belongs in the input, never on the floor."""
-        if event.key == "enter":
-            # An Enter no widget took (an unmarked paste's line break while the input is not
+        if event.key in ("enter", "ctrl+j"):
+            # ctrl+j is what a line break becomes when the terminal was briefly in cooked mode
+            # (between the start-up probe and the full screen). An Enter no widget took (an unmarked paste's line break while the input is not
             # there or not focused yet): a new line in the input, never a send.
             event.stop()
             if not self.is_mounted_input():
@@ -402,7 +436,7 @@ class XframeApp(Actions, App):
         if event.is_printable and event.character:
             try:
                 composer = self.composer
-            except NoMatches:
+            except Exception:                  # no screen yet, or no input on it yet
                 self.typeahead += event.character
                 return
             event.stop()
@@ -413,7 +447,7 @@ class XframeApp(Actions, App):
     def is_mounted_input(self):
         try:
             self.composer
-        except NoMatches:
+        except Exception:                  # no screen yet, or no input on it yet
             return False
         return True
 
@@ -443,8 +477,27 @@ class XframeApp(Actions, App):
 
     def terminate(self, number):
         """SIGTERM/SIGHUP: stop the agent's process group now, then leave cleanly."""
+        asyncio.ensure_future(self.leave_now(128 + number))
+
+    async def leave_now(self, code=0):
+        """Leave while a turn may run: SIGTERM its process group, give it up to 1.5 s, then
+        SIGKILL what is left, all before the screen's loop closes (a process still running
+        when the loop is gone makes asyncio print errors on the way out)."""
+        turn = self.ws.turn
+        self.leaving = True                       # nothing more is drawn from here on
         self.stop_turn_group()
-        self.exit(return_code=128 + number)
+        process = getattr(turn, "process", None)
+        if process is not None:
+            deadline = time.monotonic() + 1.5
+            while process.returncode is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            if process.returncode is None:
+                events.kill_group(process.pid, signal.SIGKILL)
+                deadline = time.monotonic() + 1.0
+                while process.returncode is None and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+        self.workers.cancel_group(self, "turn")   # its last events must not draw on a closing screen
+        self.exit(return_code=code)
 
     def facts(self, probe=True):
         """What the welcome block shows; per agent, so one slow or broken agent hides nothing."""
@@ -454,14 +507,20 @@ class XframeApp(Actions, App):
                 "tasks": tasks.summary(self.ws.db, self.ws.path), "recent_tasks": recent_tasks}
 
     @work(group="probe")
-    async def check_agents(self, keys=None):
+    async def check_agents(self, keys=None, again=False):
         """Every launch: probe each CLI, its login and what it reports without a turn (in
-        threads, during the intro), then usage. Results replace anything cached."""
+        threads, during the intro), then usage. Results replace anything cached. again=True
+        checks anew (back from the agent's own terminal, after a turn that failed): the
+        agent shows "checking" until the new answer is in."""
         keys = keys or agents.ids()
 
         async def one(key):
             # Each agent shows its own result as soon as it has one: a slow one holds up nobody.
-            await asyncio.to_thread(agents.get(key).check_once, self.ws.path)
+            if again:
+                agents.get(key).mark_checking()              # "checking" from this moment on
+                self.refresh_facts()
+            self.set_timer(0.1, self.refresh_facts)
+            await asyncio.to_thread(agents.get(key).check_once, self.ws.path, again)
             agents.get(key).capabilities(self.ws.db)      # already probed: just stored for next start
             self.refresh_facts()
         await asyncio.gather(*(one(key) for key in keys))
@@ -472,6 +531,8 @@ class XframeApp(Actions, App):
 
     def refresh_facts(self):
         """New agent facts and usage; the recent and task lists stay as they were at launch."""
+        if self._closing or self._closed:
+            return
         facts = dict(self.welcome.facts)
         facts["agents"] = [self.ws.status(key) for key in agents.ids()]
         facts["usage"] = {key: self.ws.usage(key) for key in agents.ids()}
@@ -510,14 +571,26 @@ class XframeApp(Actions, App):
             self.refresh_status()
 
     def refresh_status(self):
-        self.query_one(StatusLine).refresh()
+        try:
+            self.query_one(StatusLine).refresh()
+        except NoMatches:
+            pass            # the screen is gone (leaving while a late check finished): nothing to draw
 
     def shown_model(self, agent=None, status=None):
-        """Model (and effort) only when really known: what this session's stream reported,
-        else the agent's own status (your choice, its config, or the last one seen)."""
+        """What the next turn will really use: your choice when you made one (it is passed to
+        the agent), else what this conversation's stream last reported, else the agent's own
+        default (its config, or the last one seen)."""
+        agent = agent or self.ws.agent
+        caps = self.ws.agent_info(agent)
+        chosen = self.ws.model(agent) if caps.model else None          # only what is really passed
+        chosen_effort = self.ws.effort(agent) if caps.effort else None
         if self.ws.session and self.ws.session not in self.reported_model:
             self.reported_model[self.ws.session] = history.last_model(self.ws.db, self.ws.session)
         reported = self.reported_model.get(self.ws.session)
+        if chosen or chosen_effort:
+            if reported and chosen and chosen in reported and (not chosen_effort or chosen_effort in reported):
+                return reported                   # the stream's fuller name for the same choice
+            return " ".join(x for x in (chosen, chosen_effort) if x)
         if reported:
             return reported
         status = status or self.ws.status(agent)
@@ -576,6 +649,8 @@ class XframeApp(Actions, App):
 
     # -- transcript -----------------------------------------------------------
     async def add(self, widget):
+        if self.leaving:
+            raise asyncio.CancelledError()        # leaving: the turn's last events are not drawn
         await self.transcript.mount(widget)
         self.last_item = widget
         self.transcript.call_after_refresh(self.transcript.follow)
@@ -635,13 +710,16 @@ class XframeApp(Actions, App):
 
     def on_chooser_picked(self, message):
         self.close_chooser()
-        self.composer.set_value("")
+        if not message.picker.keeps_input:
+            self.composer.set_value("")
         self.run_worker(self.picked(message.picker.kind, message.choice.value, message.picker))
 
     def on_text_area_changed(self, event):
         text = self.composer.text
         chooser = self.chooser
-        if chooser.is_open and chooser.picker.kind != "palette":
+        if chooser.is_open and chooser.picker.keeps_input:
+            pass                                     # a question about the draft: the draft stays
+        elif chooser.is_open and chooser.picker.kind != "palette":
             chooser.filter(text)
         elif (self.ask is None and text.startswith("/") and not text.startswith("//")
               and "\n" not in text and " " not in text):
@@ -675,8 +753,9 @@ class XframeApp(Actions, App):
         self.finish_intro()
         if self.chooser.is_open:
             kind = self.chooser.picker.kind
+            keeps = self.chooser.picker.keeps_input
             self.close_chooser()
-            if kind != "palette" or self.composer.text.startswith("/"):
+            if not keeps and (kind != "palette" or self.composer.text.startswith("/")):
                 self.composer.set_value("")
             self.flow = None
         elif self.ask is not None:
@@ -694,8 +773,7 @@ class XframeApp(Actions, App):
         elif self.ws.busy:
             # First press stops the turn and arms leaving; a second press leaves.
             if self.exit_armed and time.monotonic() - self.exit_armed <= 2:
-                self.stop_turn_group()
-                self.exit()
+                self.run_worker(self.leave_now())
                 return
             self.ws.interrupt()
             self.exit_armed = time.monotonic()
@@ -765,7 +843,7 @@ class XframeApp(Actions, App):
         choices = []
         for row in self.ws.all_sessions():
             folder = textsafe.path_from_key(row["workspace"])
-            where = "" if folder == self.ws.path else tilde(folder)
+            where = "" if folder == self.ws.path else left_cut(tilde(folder), 40, self.glyphs.ellipsis)
             task = f"task #{row['task_id']}" if row["task_id"] else ""
             choices.append(Choice(row["native_id"], [
                 (agents.name(row["agent"]), DIM),
@@ -790,11 +868,28 @@ class XframeApp(Actions, App):
             self.update_placeholder()
         elif kind == "sessions":
             await self.resume_session(value)
-        elif kind == "trust":
+        elif kind == "didyoumean":
+            action, command, argument = value
+            if action == "run":
+                self.composer.set_value("")
+                await self.command(command, argument)
+            elif action == "send":
+                text = self.composer.text
+                self.composer.set_value("")
+                self.composer.remember(text)
+                self.ws.remember(text)
+                await self.start_turn(text)
+        elif kind == "newconv":
             if value == "yes":
-                self.ws.trust()
+                self.ws.new_conversation()
+                await self.note(f"new conversation {self.glyphs.dot} {self.ws.name}. Enter sends your message.")
+        elif kind == "trust":
+            answer, folder, fingerprint = value
+            if answer == "yes":
+                self.ws.trust(folder, fingerprint)      # what the screen showed, not what is there now
+                ready = " Your message is still in the input: Enter sends it." if self.composer.text.strip() else ""
                 await self.note(f"This folder is trusted for interactive turns {self.glyphs.dot} "
-                                f"recorded {self.glyphs.dot} {tilde(self.ws.path)}")
+                                f"recorded {self.glyphs.dot} {tilde(folder)}.{ready}")
             else:
                 await self.note("Not trusted. Interactive turns stay refused here.")
         else:
@@ -819,6 +914,7 @@ class XframeApp(Actions, App):
             await self.note(f" {self.glyphs.dot} ".join(parts))
         await self.replay(native_id)
         self.update_placeholder()
+        self.refresh_status()                     # the line must show this conversation now
 
     async def replay(self, native_id):
         turns, hidden = history.load(self.ws.db, native_id, HISTORY_TURNS)
@@ -865,7 +961,7 @@ class XframeApp(Actions, App):
         if self.ws.busy and name in self.BUSY_REFUSED:
             await self.note(f"A turn is running: {name} waits until it ends. Press esc to stop it first.")
             if not self.composer.text.strip():
-                self.composer.set_value(f"{name} {argument}".rstrip())     # kept for when it ends
+                self.composer.set_value(f"{name} {argument}".rstrip() + " ")     # kept for when it ends
             return
         if name == "/exit" and self.ws.busy:
             await self.leave_during_turn("/exit")
@@ -896,7 +992,7 @@ class XframeApp(Actions, App):
             if name in self.ws.adapter.native_commands:
                 await self.note(f"{name} belongs to {self.ws.name}'s own terminal: press ctrl+t, then "
                                 f"type {name} there.")
-                self.composer.set_value(f"{name} {argument}".rstrip())     # typed text is never lost
+                self.composer.set_value(f"{name} {argument}".rstrip() + " ")     # typed text is never lost
             else:
                 await self.note(f"Unknown command {name}. Type / to see the list, "
                                 "or start with // to send a message that begins with /.")
@@ -909,28 +1005,41 @@ class XframeApp(Actions, App):
             self.exit()
             return
         if self.leave_armed and time.monotonic() - self.leave_armed <= 3:
-            self.stop_turn_group()
-            self.exit()
+            await self.leave_now()
             return
         self.leave_armed = time.monotonic()
         await self.note(f"A turn is running. {how} again within 3 seconds stops it and leaves.")
 
-    async def show_trust(self):
-        """What interactive turns would load from this folder, then an explicit choice."""
+    def ask_new_conversation(self):
+        self.open_chooser(Picker("newconv", "start a new conversation for this message?", keeps_input=True,
+                                 choices=[Choice("no", [("no", PLAIN), ("keep it in the input", DIM)]),
+                                          Choice("yes", [("yes, new conversation", PLAIN),
+                                                         ("then Enter sends the message there", DIM)])]))
+
+    async def show_trust(self, folder=None):
+        """What a turn would load in the folder the agent will run in, then an explicit
+        choice. The yes is bound to what this screen shows (its fingerprint is taken now)."""
         import trust
+        from rich.console import Group
+        from rich.padding import Padding
         g = self.glyphs
-        styles = {"title": BOLD, "path": DIM, "agent": BOLD, "item": WARN, "detail": PLAIN, "more": DIMMER,
-                  "effect": WARN, "none": DIMMER, "note": DIMMER}
-        indent = {"title": "", "path": "  ", "agent": "", "item": "  ", "detail": "      ", "more": "      ",
-                  "effect": "  ", "none": "  ", "note": ""}
-        text = Text()
-        lines = trust.report_lines(self.ws.path, self.ws.trust_report(), state=self.ws.trust_state(self.ws.path))
-        for index, (kind, line) in enumerate(lines):
-            text.append(indent[kind] + line + ("\n" if index < len(lines) - 1 else ""), style=styles[kind])
-        await self.add(Line(g.warn, text, glyph_style=WARN))
-        self.open_chooser(Picker("trust", "trust this folder for interactive turns?", [
-            Choice("no", [("no", PLAIN), ("keep asking", DIM)]),
-            Choice("yes", [("yes, trust it", PLAIN), ("recorded in XFRAME's database for this folder", DIM)])]))
+        folder = folder or self.ws.run_folder()
+        report = self.ws.trust_report(folder)
+        fingerprint = self.ws.screen_fingerprint(report)
+        styles = {"title": BOLD, "path": DIM, "agent": BOLD, "item": WARN, "detail": PLAIN, "danger": PLAIN,
+                  "more": DIMMER, "effect": WARN, "none": DIMMER, "note": DIMMER}
+        indent = {"title": 0, "path": 2, "agent": 0, "item": 2, "detail": 6, "danger": 6, "more": 6,
+                  "effect": 2, "none": 2, "note": 0}
+        lines = trust.report_lines(folder, report, state=self.ws.trust_state(folder),
+                                   unbindable=fingerprint is None)
+        text = Text("\n".join(" " * indent[kind] + line for kind, line in lines))
+        # Long lines (full commands) wrap under their own indent, never back to the left edge.
+        body = Group(*(Padding(Text(line, style=styles[kind]), (0, 0, 0, indent[kind])) for kind, line in lines))
+        await self.add(Line(g.warn, text, glyph_style=WARN, body=body))
+        self.open_chooser(Picker("trust", "trust this folder for interactive turns?", keeps_input=True, choices=[
+            Choice(("no", folder, fingerprint), [("no", PLAIN), ("keep asking", DIM)]),
+            Choice(("yes", folder, fingerprint),
+                   [("yes, trust it", PLAIN), ("recorded in XFRAME's database for this folder", DIM)])]))
 
     def usage_report(self):
         """(plain text, laid-out body), as help_text."""
@@ -1028,6 +1137,17 @@ class XframeApp(Actions, App):
                 self.close_chooser()
                 await self.command(word, argument.strip())
                 return
+            near = None if self.looks_like_path(word) else closest_command(word)
+            if near:
+                # A near-miss of a real command: the easy choice is the command, never a
+                # silent send of the typo to the agent.
+                self.close_chooser()
+                self.open_chooser(Picker("didyoumean", f"{word} is not a command. Did you mean {near}?",
+                                         keeps_input=True, choices=[
+                    Choice(("run", near, argument.strip()), [(f"run {near}", PLAIN), ("enter", DIMMER)]),
+                    Choice(("send", None, None), [("send it as a message", PLAIN), (word, DIMMER)]),
+                    Choice(("edit", None, None), [("keep editing", PLAIN), ("esc", DIMMER)])]))
+                return
             if not self.looks_like_path(word) and self.unknown_once != stripped:
                 # Not a command and not clearly a path: keep it, say so; Enter again sends it.
                 self.unknown_once = stripped
@@ -1060,6 +1180,7 @@ class XframeApp(Actions, App):
     @work(group="turn", exclusive=True)
     async def run_turn(self, prompt):
         self.busy_since = time.monotonic()
+        turn_agent = self.ws.agent               # the turn keeps its own agent
         self.activity = "starting"           # until the agent says anything
         self.turn_over = False               # set when the agent's process has ended
         self.tool_rows = {}
@@ -1134,11 +1255,17 @@ class XframeApp(Actions, App):
         except ProtocolError as exc:
             # Nothing ran: say why, and give the message back so it is not lost.
             from workspace import NeedsTrust, StoppedBeforeStart
+            from sessions import StaleSession
             if isinstance(exc, StoppedBeforeStart):
                 await self.note(str(exc))
             else:
                 await self.add((warn_line if isinstance(exc, NeedsTrust) else error_line)(self.glyphs, str(exc)))
             self.give_back(prompt)
+            # Following the suggestion must not cost the draft: the question opens right here.
+            if isinstance(exc, NeedsTrust):
+                await self.show_trust(exc.folder)
+            elif isinstance(exc, StaleSession):
+                self.ask_new_conversation()
         except Exception as exc:  # keep the app alive; show what broke
             await self.add(error_line(self.glyphs, f"Turn failed inside XFRAME: {exc.__class__.__name__}",
                                       one_line(exc, 300)))
@@ -1148,18 +1275,23 @@ class XframeApp(Actions, App):
             self.busy_since = None
             self.turns_finished += 1
             self.idle_state = "ready"
-            if self._closing or self._closed:
-                return                # the app is closing: the widgets may already be gone
-            try:
-                if reply is not None and reply.streaming:
-                    await reply.finish()
-                self.update_placeholder()
-                self.refresh_status()
-            except NoMatches:
-                return
+            closing = self._closing or self._closed      # the widgets may already be gone
+            if not closing:
+                try:
+                    if reply is not None and reply.streaming:
+                        await reply.finish()
+                    self.update_placeholder()
+                    self.refresh_status()
+                except NoMatches:
+                    closing = True
+        if closing:
+            return
         if not clean_end:
             # A model named by a turn that did not complete is not "the model in use".
             self.reported_model.pop(self.ws.session, None)
+            if self.turn_over:
+                # It ran and failed: the login or the agent may have changed under it. Ask again.
+                self.check_agents([turn_agent], again=True)
         self.welcome.facts["usage"] = {k: self.ws.usage(k) for k in agents.ids()}
         self.refresh_usage([self.ws.agent])
         await self.after_turn(clean_end)
@@ -1206,10 +1338,16 @@ class XframeApp(Actions, App):
     @work(group="native", exclusive=True)
     async def native_handoff(self):
         name = self.ws.name
+        agent = self.ws.agent
         try:
             argv, cwd, lock = await self.ws.prepare_native()
         except (ProtocolError, OSError) as exc:
-            await self.add(error_line(self.glyphs, str(exc)))
+            from workspace import NeedsTrust
+            if isinstance(exc, NeedsTrust):
+                await self.add(warn_line(self.glyphs, str(exc)))
+                await self.show_trust(exc.folder)
+            else:
+                await self.add(error_line(self.glyphs, str(exc)))
             return
         started = time.monotonic()
         code, tail = None, ""
@@ -1249,3 +1387,5 @@ class XframeApp(Actions, App):
             await self.add(warn_line(g, f"Could not save to history: {one_line(error, 120)}"))
         self.transcript.follow(force=True)
         self.refresh_status()
+        # In its own terminal the user may have logged in or out: check that agent again.
+        self.check_agents([agent], again=True)

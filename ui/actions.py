@@ -13,11 +13,12 @@ from rich.text import Text
 import bench
 import tasks
 import agents
+import textsafe
 from textsafe import clean, one_line
 from ui.chooser import Choice, Picker
-from ui.items import Line, error_line, reply_from_text, task_look
+from ui.items import Line, error_line, left_cut, reply_from_text, task_look
 from ui.theme import ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR_BOLD, PLAIN
-from workspace import relative_time
+from workspace import relative_time, tilde
 
 
 def short_stamp(stamp):
@@ -115,12 +116,15 @@ class Actions:
         for row in tasks.listing(self.ws.db):
             label, style = task_look(row["state"])
             last = tasks.last_activity(self.ws.db, row["id"])
+            folder = textsafe.path_from_key(row["workspace"])
+            where = "" if folder == self.ws.path else left_cut(tilde(folder), 40, self.glyphs.ellipsis)
             choices.append(Choice(row["id"], [
                 (label, style),
                 (f"#{row['id']}", DIMMER),
                 (one_line(row["objective"], 200), PLAIN),
                 (agents.name(row["agent"]), DIM),
-                (relative_time(last) if last else "", DIMMER)],
+                (relative_time(last) if last else "", DIMMER),
+                (where, DIMMER)],                    # the folder it runs in, when not this one
                 search=row["workspace"], name_column=2))
         return Picker("tasks", "tasks", choices, empty="no tasks yet · /task creates one")
 

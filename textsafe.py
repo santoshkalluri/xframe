@@ -133,7 +133,7 @@ def _complete(sequence):
     return len(sequence) >= 2 and "0" <= sequence[-1] <= "~"
 
 
-def out(text, **kwargs):
+def out(text="", **kwargs):
     """print() for line mode and the exit printout: the only way they write text."""
     print(clean(text), **kwargs)
 

@@ -38,13 +38,24 @@ check ever runs on the screen's own loop): checking · not installed · cannot
 start (with the first useful line of its error) · did not answer (a probe
 that took longer than 8 s) · not logged in (`claude auth status`, Codex
 `account/read`) · login unknown (that check failed; the reason is shown, a
-turn may still be tried) · limit reached (with the reset time) · ready. The
-dot on the welcome line is green only when the agent is ready. A message sent
-while an agent is still being checked waits for that check. A message to an
+turn may still be tried) · login failed (the last turn was refused for its key;
+until a turn succeeds) · limit reached (with the reset time) · ready, or "in use
+in another window" for a conversation another window is running. A broken agent
+shows no model or usage, and usage windows are not shown for a key that pays per
+token. An agent that did not answer or could not start is checked again when you
+next send (at most every 30 s), with the true reason. The status line shows the
+model the next turn will really use (your choice once you make one). The
+dot on the welcome line is green only when the agent is ready. An agent is
+checked again after you come back from its own terminal (you may have logged
+in or out there) and after a turn that failed; while that runs it shows
+"checking", never the last answer. A message sent while an agent is still being
+checked waits for that check. A message to an
 agent that is not logged in is not sent; ctrl+t opens its terminal to log in.
 
 Only an exact command is a command. A message that starts with a path
-(`/etc/hosts has a weird line`) is sent as a message; an unknown `/word`
+(`/etc/hosts has a weird line`) is sent as a message. A near-miss of a command
+(`/modle`, `/exti`) asks "did you mean /model?" with running it as the default,
+so it is never sent to the agent by a second Enter. Any other unknown `/word`
 stays in the input with a hint, and Enter again sends it. Slash commands that
 live in an agent's own terminal (`/login`, `/mcp`, `/doctor` …) get a ctrl+t
 hint and stay in the input. XFRAME never clears text it did not act on.
@@ -128,42 +139,66 @@ screen comes back.
 
 ## Trust
 
-An interactive turn runs the agent without its own prompts, so it would load
-the folder's project files without asking: Claude's `.claude/settings.json`
-(hooks, permission rules, environment, helper and status-line commands),
-`.mcp.json`, `CLAUDE.md` files up the tree, `.claude/agents|commands|skills`;
-Codex's `AGENTS.md` files from the git root down, `.codex/`. XFRAME sends
-nothing in a folder until the folder counts as trusted, and that is decided
-strictly (being stricter than the agent is fine, looser is not):
+An interactive turn runs the agent without its own prompts, so whatever agent
+config the folder carries is loaded without asking. XFRAME therefore asks one
+question: does the folder the agent will really run in (the conversation's own
+folder, or a task's, not just the window's) carry agent config you have not
+approved?
 
-- you said yes in XFRAME's `/trust` for exactly this folder (compared as a
-  resolved real path, so symlinks and `..` do not matter), and it is still the
-  folder you saw: the same folder (not one replaced under the same name) with
-  the same project files (a hash of every file `/trust` listed). Any change asks
-  again; or
-- the agent's own record marks exactly this folder, or exactly the root of its
-  git repository, as trusted (Claude: `hasTrustDialogAccepted` in
-  `~/.claude.json`; Codex: `trust_level = "trusted"` in `~/.codex/config.toml`),
-  read only, never written by XFRAME. A trusted parent folder never counts:
-  Claude itself treats a trusted `/tmp` or home folder as covering every folder
-  below it; XFRAME does not. A repository nested in a trusted one, or a git
-  worktree, has its own root and is not covered.
+What a folder carries is found by the name of its container, not from a list of
+known files: any `.claude/`, `.codex/` or `.agents/` folder (unknown files in
+them count), `.mcp.json`, instruction files (`CLAUDE.md`, `CLAUDE.local.md`,
+`AGENTS.md`, `AGENTS.override.md`) and the files they import with `@path`.
+Which folders count was measured against the real agents
+(`tools/reality_check.py`, claude 2.1.331 and codex 0.167.0):
 
-The check runs again right before the agent starts. Otherwise one amber line
-offers ctrl+t (the agent's own terminal asks) or `/trust`, which shows, per
-agent, every hook with its command, permission rules that allow or bypass,
-environment overrides, commands the settings run, MCP servers with their
-commands and the instruction files, then asks (no is the default). Line mode
-has `/trust` too. Nothing is trusted automatically.
+| carried config | Claude loads it | Codex loads it |
+| --- | --- | --- |
+| `.claude/settings.json`, `settings.local.json` | from the start folder; the root's local settings also from a subfolder | no |
+| `.claude/skills`, `commands`, `agents` | from the start folder up to the git root | no |
+| `.mcp.json` | from every folder up to `/` | no |
+| `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `@imports` | from every folder up to `/` | no |
+| `AGENTS.md` / `AGENTS.override.md` | no | from the git root down to the start folder |
+| `.codex/config.toml` (MCP servers), `.codex/hooks.json`, `.codex/skills`, `.agents/skills` | no | from the git root down to the start folder |
 
-Codex writes its own trust record in one case (measured with codex 0.167.0 in a
-throwaway `CODEX_HOME`): when a new conversation starts in a git repository and
-your Codex `sandbox_mode` is `workspace-write` or `danger-full-access`, Codex adds
-`[projects."<folder>"] trust_level = "trusted"` to its `config.toml` (app-server
-`thread/start`, and `codex exec`; not on resume, not in a plain folder, not with
-a read-only sandbox). XFRAME therefore never starts a Codex conversation there
-before your yes in `/trust`, which says so in plain words; ctrl+t is refused for
-a new Codex conversation in such a folder for the same reason.
+XFRAME lists all of these (and every Claude container from the folder up to its
+git root). The home folder itself and the agents' own config folders are your
+own setup, not carried by a project.
+
+- No carried config: no question (an empty folder never asks). One exception:
+  Codex writes its own trust record when a new conversation starts in a git
+  repository and your `sandbox_mode` allows writes (measured: app-server
+  `thread/start` and `codex exec`; not on resume, not in a plain folder), so that
+  still needs your yes first, and `/trust` says so.
+- Carried config: a turn needs approval, either your yes in `/trust`, or the
+  agent's own record (Claude's `hasTrustDialogAccepted`, Codex's
+  `trust_level = "trusted"`, read only, never written by XFRAME) for exactly
+  every folder that carries it. A record for a parent or a git root never
+  approves config that sits in a folder below it: a home folder that is a git
+  repository and trusted does not approve `~/Downloads/some-repo/.claude/`.
+
+A yes is bound to the content of everything that can run commands or change
+permissions (settings, hooks, MCP config, plugin config, skills, commands,
+agents, anything unknown in a container), complete, through symlinks; the
+screen shows where a symlink points. A change there asks again and shows what
+it is now. Config too large to check (over 20,000 files, 256 MB or 5 s to hash)
+cannot be bound: the screen says so and a yes counts for one turn. Instruction
+text is listed but not bound: once a project is trusted any file in it can carry
+text to the agent, so asking again when you edit a CLAUDE.md protects nothing.
+The yes stores what the screen showed (taken when the screen was built), and the
+check runs again right before the agent starts, so a change made while you were
+reading is caught. The folder must also still be the same folder (not one
+replaced under its name).
+
+A refused message stays in the input and the question opens right away (no is
+the default); after yes, Enter sends the message. ctrl+c clears the whole input.
+The screen lists, per agent, what runs commands first (hooks, helpers, MCP
+commands, environment overrides, each command in full), then permission rules,
+then the rest; nothing that runs or changes permissions is folded away. ctrl+t
+(the agent's own terminal) is allowed without your yes only where the agent will
+really ask itself by its own rules; where it would not (Claude lets a trusted
+parent such as `/tmp` or your home cover every folder below it) it needs the
+same yes. Line mode asks the same question. Nothing is trusted automatically.
 
 Esc stops a turn: the agent's whole process group gets SIGTERM, then SIGKILL
 after 1.5 s; the session lock is released; the next message continues the
@@ -269,7 +304,10 @@ is off with `NO_COLOR`, ASCII glyphs, small terminals (one-line mark) and
 `XFRAME_NO_ANIMATION=1`. It stays on for 16-colour terminals: it uses only
 the ANSI green and the dim attribute, which look the same there.
 
-Fallbacks: `NO_COLOR` (no colour, no animation), a non-UTF-8 locale or
+Fallbacks: `NO_COLOR` (no colour, no animation; secondary text is dim, never
+brighter than the main text), a non-UTF-8 locale as you set it (`LC_ALL`,
+`LC_CTYPE`, `LANG`; the launcher records it before Python turns `LANG=C` into
+UTF-8 on its own) or
 `XFRAME_ASCII=1` (ASCII glyphs and a one-line mark), small terminals (one-line
 mark), `TERM=dumb` or no Textual (a plain line mode with `/agent NAME`,
 `/resume ID`, `/sessions`, `/native`), no terminal (prints `--help`).

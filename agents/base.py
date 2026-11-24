@@ -311,27 +311,44 @@ class AgentAdapter:
         self._facts[path] = facts
         return facts
 
-    def check_once(self, workspace=None):
-        """check(), once per run: a second caller (a message sent while the start-up check
-        still runs) waits for the first instead of probing again. Blocking: call it in a
-        thread, never from the screen's own loop."""
+    def check_once(self, workspace=None, again=False):
+        """check(), once per run unless `again`: a second caller (a message sent while the
+        start-up check still runs) waits for the first instead of probing again. again=True
+        checks anew (back from the agent's own terminal, after a failed turn). Blocking:
+        call it in a thread, never from the screen's own loop."""
         import threading
         lock = self.__dict__.setdefault("_check_lock", threading.Lock())
         with lock:
             path = self.detect()
-            if not self.__dict__.get("_checked") or (path and self._facts.get(path) is None):
-                self.check(workspace)       # first time, or a different executable on PATH
+            if again or not self.__dict__.get("_checked") or (path and self._facts.get(path) is None):
+                self.check(workspace)       # first time, asked again, or a different executable
+
+    def mark_checking(self):
+        """Show "checking" from the moment a new check is decided, before its thread runs."""
+        self._checked = False
+
+    def _begin_check(self):
+        """Forget what the last check found before this one starts: until it ends, the state
+        is "checking", never the old answer (an old "logged in" would show a green ready
+        that nothing supports)."""
+        self._checked = False
+        for name in ("_account", "_server_info"):
+            self.__dict__.pop(name, None)
+        self._facts.pop(self.detect(), None)
 
     def check(self, workspace=None):
         """Everything slow, in one go (blocking; run it in a thread): probe, login state,
         and whatever else this agent can report without a turn. Kept for this run."""
+        self._begin_check()
         facts = self.probe_now()
         if not facts.get("error"):
             try:
                 self._account = self.account(workspace)
-            except Exception:
-                self._account = None
+            except Exception as exc:          # the check itself broke: unknown, not ready
+                self._account = {"logged_in": None,
+                                 "reason": f"the login check failed: {one_line(exc, 120) or exc.__class__.__name__}"}
         self._checked = True
+        self._checked_at = time.monotonic()
         return facts
 
     def account(self, workspace=None):
@@ -358,6 +375,8 @@ class AgentAdapter:
         running = [row["native_id"] for row in sessions.list_sessions(db, workspace)
                    if row["agent"] == self.id and sessions.is_locked(row["native_id"])]
         rows = usage.latest(db, self.id)
+        if (self.__dict__.get("_account") or {}).get("billed") is True:
+            rows = []          # paying per token: the plan's usage windows say nothing about this key
         model, effort, source = self.current_model(db)
         status = Status(self.id, self.name, bool(caps and caps.installed),
                         one_line(caps.version, 60) if caps else "", running, rows,
@@ -371,6 +390,8 @@ class AgentAdapter:
         elif not caps.installed:
             status.state, status.reason = "not installed", caps.installed.reason
         elif caps.problem:
+            status.model = status.effort = ""           # a broken agent shows no model or usage
+            status.usage = []
             noanswer = (self._facts.get(self.detect()) or {}).get("noanswer")
             status.state, status.reason = ("did not answer" if noanswer else "cannot start"), caps.problem
         elif account.get("logged_in") is False:
@@ -380,6 +401,10 @@ class AgentAdapter:
             # The check failed: unknown is not ready. A turn may still be tried.
             status.state = "login unknown"
             status.reason = account["reason"]
+        elif self.__dict__.get("_auth_failure"):
+            # The last turn was refused for its credentials, whatever the login check says.
+            status.state = "login failed"
+            status.reason = self._auth_failure
         elif limited:
             when = usage.when_text(limited[0]["resets_at"])
             status.state = "limit reached"
@@ -425,15 +450,40 @@ class AgentAdapter:
     turns_via = ""
 
     def trusted(self, path):
-        """Whether the agent's own record marks exactly this folder (or exactly its git root,
-        trust.covered) as trusted: True, False, or None when it cannot be read reliably.
-        Read-only. A trusted parent folder never counts."""
+        """Whether the agent's own record approves the config this folder carries: it must
+        name exactly every carrying folder (trust.covered_exactly). True, False, or None when
+        it cannot be read reliably. Read-only. A parent or git root record never counts."""
         return None
 
     def project_files(self, path):
-        """[trust.Item] this agent would load from the folder on a turn, with the details a
-        careful person checks (hooks, permissions, environment, commands it runs)."""
-        return []
+        """[trust.Item] the agent config this folder carries: what the agent would load
+        because of where it runs, with the details a careful person checks. The default is
+        conservative for an agent that does not say: every config container and instruction
+        file from the folder up to its git root, all counted as able to run commands."""
+        import trust
+        items = []
+        for level in trust.project_chain(path):
+            for name in (*trust.CONTAINERS, ".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md",
+                         "AGENTS.override.md"):
+                candidate = level / name
+                if candidate.exists() or candidate.is_symlink():
+                    items.append(trust.Item(str(candidate), "agent config", [("info", name)], trust.RUNS,
+                                            str(level)))
+        return items
+
+    AUTH_FAILURE = re.compile(r"invalid api key|invalid_api_key|authentication_error|401 unauthorized|"
+                              r"\bunauthorized\b|invalid x-api-key|please run /login|not logged in", re.I)
+
+    def note_turn_result(self, errors, ok):
+        """After a turn: an error that says the credentials were refused makes the state
+        "login failed" (shown until a turn succeeds); a turn that succeeds clears it."""
+        if ok:
+            self.__dict__.pop("_auth_failure", None)
+            return
+        for text in errors:
+            if self.AUTH_FAILURE.search(text):
+                self._auth_failure = f"the last turn was refused: {one_line(text, 120)}"
+                return
 
     def outside_process(self, native_id):
         """Best effort: "name (pid N)" of a live process XFRAME did not start whose command
@@ -441,6 +491,11 @@ class AgentAdapter:
         else None. Linux (/proc) only; an agent whose other process does not carry the id
         (e.g. `claude --continue`) can override this."""
         return sessions.outside_process(native_id)
+
+    def will_ask(self, path):
+        """Whether the agent's own terminal will ask before loading this folder's config, by
+        the agent's own rules. False when unknown: then XFRAME asks first."""
+        return False
 
     def trust_side_effect(self, path):
         """A plain sentence when starting a conversation here makes the agent write a trust

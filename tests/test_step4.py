@@ -368,26 +368,31 @@ class TrustGate(unittest.TestCase):
                     app.ws.set_agent(agent)
                     await send(pilot, app, "hello")
                     refused = notes(app), app.composer.text
-                    app.composer.set_value("/trust")
-                    await pilot.press("enter")
+                    # Step 6: the trust question opens by itself; the draft stays in the input.
                     await pilot.pause(0.2)
+                    self.assertEqual(app.chooser.picker.kind, "trust")
                     report = plain_screen(app)
                     await pilot.press("down", "enter")                 # yes, trust it
                     await pilot.pause(0.2)
-                    await send(pilot, app, "hello")
+                    self.assertEqual(app.composer.text, "hello")
+                    await pilot.press("enter")                         # the kept draft is sent
+                    await until(pilot, lambda: len(box.turn_calls()) == 1 and app.busy_since is None)
                     return refused, report
                 (refused_text, kept), report = run_app(box, (150, 50), scenario)
                 self.assertIn("ctrl+t opens", refused_text)
-                self.assertIn("/trust shows what would load", refused_text)
+                self.assertIn("Answer below", refused_text)
                 self.assertEqual(kept, "hello")
                 self.assertIn(".claude/settings.json  (project settings)", report)
-                self.assertIn("hook UserPromptSubmit: touch RAN", report)
-                self.assertIn("AGENTS.md  (instructions)", report)
+                self.assertIn("hook UserPromptSubmit runs: touch RAN", report)
+                self.assertIn("AGENTS.md  (instructions, text only", report)
                 self.assertEqual(len(box.turn_calls()), 1)               # only after /trust
                 self.assertEqual(box.db.execute("SELECT count(*) FROM trusted_folders").fetchone()[0], 1)
 
     def test_the_agents_own_record_is_honoured_and_never_written(self):
+        # Step 7: the agent's own record counts only for exactly the folder carrying the config.
         with Sandbox(trusted=False) as box:
+            (box.workspace / ".claude").mkdir()
+            (box.workspace / ".claude" / "settings.json").write_text("{}")
             before = (box.claude_home / ".claude.json").exists()
             ws = Workspace(box.db, box.workspace)
             ws.set_agent("claude")
@@ -395,7 +400,7 @@ class TrustGate(unittest.TestCase):
                 asyncio.run(drain(ws, "hi"))
             (box.claude_home / ".claude.json").write_text(json.dumps(
                 {"projects": {str(box.workspace.parent.resolve()): {"hasTrustDialogAccepted": True}}}))
-            with self.assertRaises(NeedsTrust):                         # step 5: a parent never counts
+            with self.assertRaises(NeedsTrust):                         # a parent never counts
                 asyncio.run(drain(ws, "hi"))
             (box.claude_home / ".claude.json").write_text(json.dumps(
                 {"projects": {str(box.workspace.resolve()): {"hasTrustDialogAccepted": True}}}))
@@ -403,24 +408,12 @@ class TrustGate(unittest.TestCase):
             self.assertEqual(len(box.turn_calls()), 1)
             self.assertFalse(before)
 
-    def test_codex_trust_is_the_folder_or_its_git_root_not_any_parent(self):
-        # Measured with the real codex 0.167.0: a plain folder under a trusted /tmp is refused
-        # ("Not inside a trusted directory"), while Claude honours a trusted parent.
-        with Sandbox(trusted=False) as box:
-            codex = agents.get("codex")
-            parent = box.workspace.parent.resolve()
-            (box.codex_home / "config.toml").write_text(f'[projects."{parent}"]\ntrust_level = "trusted"\n')
-            self.assertFalse(codex.trusted(str(box.workspace)))
-            (parent / ".git").mkdir()
-            self.assertTrue(codex.trusted(str(box.workspace)))         # inside a trusted repository
-            (box.claude_home / ".claude.json").write_text(json.dumps(
-                {"projects": {str(parent): {"hasTrustDialogAccepted": True}}}))
-            self.assertTrue(agents.get("claude").trusted(str(box.workspace)))
-
     def test_line_mode_refuses_too(self):
         import pty
         import select
         with Sandbox(trusted=False) as box:
+            (box.workspace / ".claude").mkdir()
+            (box.workspace / ".claude" / "settings.json").write_text("{}")
             master, slave = pty.openpty()
             process = subprocess.Popen([str(ROOT / "xframe"), "--db", str(box.db_path)], stdin=slave,
                                        stdout=slave, stderr=slave, env={**os.environ, "TERM": "dumb"},
@@ -429,13 +422,13 @@ class TrustGate(unittest.TestCase):
             os.write(master, b"hello\n")
             output = b""
             deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and b"/trust" not in output:
+            while time.monotonic() < deadline and b"trust it?" not in output:
                 if select.select([master], [], [], 0.2)[0]:
                     output += os.read(master, 65536)
-            os.write(master, b"/exit\n")
+            os.write(master, b"no\n/exit\n")
             process.wait(timeout=10)
             os.close(master)
-            self.assertIn(b"/trust", output)
+            self.assertIn(b"trust it?", output)          # the question opens right away
             self.assertEqual(box.turn_calls(), [])
 
 

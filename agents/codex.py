@@ -297,8 +297,10 @@ class AppServerTurn(Turn):
                                                              "version": VERSION}})
                 rpc.notify("initialized")
                 # No approval policy or sandbox is sent: the user's own Codex config applies.
+                # excludeTurns: the turn does not need the history sent back (and the app
+                # server warns that full-history hydration is deprecated).
                 resumed = await rpc.call("thread/resume", {
-                    "threadId": self.session_id, "cwd": self.workspace,
+                    "threadId": self.session_id, "cwd": self.workspace, "excludeTurns": True,
                     **({"model": self.model} if self.model else {})})
             except _RpcError as exc:
                 raise _Fallback(str(exc))
@@ -586,9 +588,11 @@ class Codex(AgentAdapter):
 
     def check(self, workspace=None):
         """Probe, then one app-server conversation: login, models with their efforts, config."""
+        self._begin_check()
         facts = self.probe_now()
         if facts.get("error"):
             self._checked = True
+            self._checked_at = time.monotonic()
             return facts
         info = {}
         try:
@@ -610,6 +614,7 @@ class Codex(AgentAdapter):
         except (ProtocolError, OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as exc:
             info["error"] = one_line(exc, 120) or exc.__class__.__name__
         self._server_info = info
+        self._checked_at = time.monotonic()
         self._account = (self._account_from(info["account"]) if "account" in info else
                          {"logged_in": None, "reason": f"its app server did not answer: {info.get('error', '?')}"})
         self._checked = True
@@ -663,19 +668,37 @@ class Codex(AgentAdapter):
         with open(self._home() / "config.toml", "rb") as handle:
             return tomllib.load(handle)
 
-    def trusted(self, path):
-        """Codex records trust as [projects."<folder>"] trust_level = "trusted" in its
-        config.toml (read only here). Codex counts the folder itself or the root of its git
-        repository; XFRAME counts exactly those too, never a parent."""
+    def recorded_trust(self):
+        """Folders Codex's own config.toml marks trusted, read only; None when unreadable."""
         try:
             projects = self._config().get("projects") or {}
         except FileNotFoundError:
-            return False
+            return set()
         except (OSError, ValueError):
             return None
-        recorded = {key for key, entry in projects.items()
-                    if isinstance(entry, dict) and entry.get("trust_level") == "trusted"}
-        return trust.covered(path, recorded)
+        return {key for key, entry in projects.items()
+                if isinstance(entry, dict) and entry.get("trust_level") == "trusted"}
+
+    def _codex_trusts(self, path):
+        """Codex's own rule: the folder itself or the root of its git repository is recorded."""
+        recorded = {trust.real(p) for p in (self.recorded_trust() or set())}
+        folder = trust.real(path)
+        return folder in recorded or (trust.git_root(folder) or "\0") in recorded
+
+    def trusted(self, path):
+        """Whether Codex's own record names exactly every folder that carries Codex config
+        here (trust.covered_exactly). A record for a git root never approves config that
+        sits in a folder below it."""
+        recorded = self.recorded_trust()
+        if recorded is None:
+            return None
+        carriers = {item.carrier for item in self.project_files(path)}
+        return trust.covered_exactly(carriers, recorded)
+
+    def will_ask(self, path):
+        """Whether Codex's own terminal will ask before loading this folder's config: only
+        when its own record does not already trust the folder (or its git root)."""
+        return not self._codex_trusts(path)
 
     def trust_side_effect(self, path):
         """Measured with codex 0.167.0 (throwaway CODEX_HOME): starting a new thread
@@ -684,7 +707,7 @@ class Codex(AgentAdapter):
         [projects."<folder>"] trust_level = "trusted" into its config.toml. Not in a plain
         folder, not with a read-only sandbox, not on resume. Returns the plain sentence
         to show before that happens, or None."""
-        if trust.git_root(path) is None or self.trusted(path):
+        if trust.git_root(path) is None or self._codex_trusts(path):
             return None
         sandbox = (self.__dict__.get("_server_info") or {}).get("configured_sandbox")
         if sandbox == "read-only":
@@ -694,22 +717,35 @@ class Codex(AgentAdapter):
                 f"({self._home() / 'config.toml'}) when the first conversation starts here{maybe}.")
 
     def project_files(self, path):
-        """What a Codex turn in this folder would load: AGENTS.md files from the git root
-        down to the folder, and project .codex/ config."""
-        folder = Path(trust.real(path))
-        root = trust.git_root(folder)
+        """What Codex loads because of where it runs. Measured with codex 0.167.0
+        (tools/reality_check.py): from the git root down to the folder (only the folder
+        outside a repository): AGENTS.override.md (else AGENTS.md), everything in `.codex/`
+        (config.toml with MCP servers, hooks.json, skills, anything else) and in `.agents/`
+        (skills). Nothing above the git root; Codex's own home is the user's own."""
+        folder = trust.real(path)
+        home = trust.real(self._home())
         items = []
-        for parent in reversed(trust.up_to(folder, root) if root else [folder]):
+        for level in reversed(trust.project_chain(folder)):
             for name in ("AGENTS.override.md", "AGENTS.md"):
-                candidate = parent / name
+                candidate = level / name
                 if candidate.is_file():
-                    items.append(trust.Item(str(candidate), "instructions", [_line_count(candidate)]))
+                    items.append(trust.Item(str(candidate), "instructions", [("info", _line_count(candidate))],
+                                            trust.TEXT, str(level)))
                     break               # Codex reads the override instead of AGENTS.md
-            config = parent / ".codex" / "config.toml"
-            if config.is_file():
-                items.append(trust.Item(str(config), "project config", _codex_config_details(config)))
-            elif (parent / ".codex").is_dir():
-                items.append(trust.Item(str(parent / ".codex"), "project Codex folder", _names_in(parent / ".codex")))
+            for container in (".codex", ".agents"):
+                box = level / container
+                if not box.exists() or trust.real(box) == home:
+                    continue
+                for entry in sorted(box.iterdir()):
+                    if entry.name == "config.toml":
+                        items.append(trust.Item(str(entry), "project config", _codex_config_details(entry),
+                                                trust.RUNS, str(level)))
+                    elif entry.name == "hooks.json":
+                        items.append(trust.Item(str(entry), "hooks", _codex_hooks_details(entry),
+                                                trust.RUNS, str(level)))
+                    else:
+                        label = "skills (can carry scripts)" if entry.name == "skills" else f"{container} content"
+                        items.append(trust.Item(str(entry), label, _entry_details(entry), trust.RUNS, str(level)))
         return items
 
     session_record_supported = True
@@ -772,18 +808,34 @@ class Codex(AgentAdapter):
 
 def _line_count(path):
     try:
-        count = sum(1 for _ in open(path, 'rb'))
+        with open(path, "rb") as handle:
+            count = sum(1 for _ in handle)
         return f"{count} line{'s' if count != 1 else ''}"
     except OSError:
         return "(unreadable)"
 
 
-def _names_in(folder):
+def _entry_details(entry):
+    from agents.claude import _entry_details as details
+    return details(entry)
+
+
+def _hook_lines(hooks):
+    lines = []
+    for event, groups in (hooks or {}).items() if isinstance(hooks, dict) else []:
+        for group in groups if isinstance(groups, list) else []:
+            for hook in (group.get("hooks") if isinstance(group, dict) else None) or []:
+                if isinstance(hook, dict):
+                    lines.append(("runs", f"hook {event} runs: {hook.get('command') or json.dumps(hook)}"))
+    return lines
+
+
+def _codex_hooks_details(path):
     try:
-        names = sorted(p.name for p in Path(folder).iterdir())
-    except OSError:
-        return ["(unreadable)"]
-    return [trust.short(", ".join(names), 100)] if names else ["(empty)"]
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return [("runs", "(unreadable: Codex will still try to load it)")]
+    return _hook_lines(data.get("hooks") if isinstance(data, dict) else None) or [("info", "(no hooks)")]
 
 
 def _codex_config_details(path):
@@ -792,27 +844,23 @@ def _codex_config_details(path):
         with open(path, "rb") as handle:
             data = tomllib.load(handle)
     except (OSError, ValueError):
-        return ["(unreadable: it will still be loaded)"]
-    lines = []
+        return [("runs", "(unreadable: Codex will still try to load it)")]
+    lines = _hook_lines(data.get("hooks"))
     for name, server in (data.get("mcp_servers") or {}).items():
         if isinstance(server, dict):
             command = " ".join(str(p) for p in [server.get("command") or server.get("url") or "?",
                                                  *(server.get("args") or [])])
-            lines.append(f"MCP server {trust.short(name, 30)}: {trust.short(command)}")
-    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
-    for event, groups in hooks.items():
-        for group in groups if isinstance(groups, list) else []:
-            for hook in (group.get("hooks") if isinstance(group, dict) else None) or []:
-                if isinstance(hook, dict) and hook.get("command"):
-                    lines.append(f"hook {event}: {trust.short(hook['command'])}")
-    for key in ("sandbox_mode", "approval_policy", "model_provider", "model"):
-        if data.get(key):
-            lines.append(f"sets {key} = {trust.short(data[key], 60)}")
+            lines.append(("runs", f"MCP server {name} runs: {command}"))
     for key, value in (data.get("shell_environment_policy") or {}).get("set", {}).items() \
             if isinstance(data.get("shell_environment_policy"), dict) else []:
-        lines.append(f"sets {trust.short(key, 40)}={trust.short(redact.text(str(value)), 60)}")
-    other = sorted(set(data) - {"mcp_servers", "hooks", "sandbox_mode", "approval_policy",
-                                "model_provider", "model", "shell_environment_policy"})
-    if other:
-        lines.append("other settings: " + trust.short(", ".join(other), 80))
-    return lines or ["(empty)"]
+        lines.append(("runs", f"sets {key}={redact.text(str(value))}"))
+    for key in ("sandbox_mode", "approval_policy"):
+        if data.get(key):
+            lines.append(("perm", f"sets {key} = {data[key]}"))
+    for key in ("model_provider", "model"):
+        if data.get(key):
+            lines.append(("info", f"sets {key} = {data[key]}"))
+    for key in sorted(set(data) - {"mcp_servers", "hooks", "sandbox_mode", "approval_policy",
+                                   "model_provider", "model", "shell_environment_policy"}):
+        lines.append(("info", f"also sets {key}"))
+    return lines or [("info", "(empty)")]

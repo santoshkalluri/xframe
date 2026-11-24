@@ -258,7 +258,7 @@ class InputAttacks(unittest.TestCase):
                 await until(pilot, lambda: app.busy_since is not None)
                 await pilot.press(*"second", "enter")
                 queued = plain_screen(app)
-                await until(pilot, lambda: app.turns_finished >= 2, timeout=20)
+                await until(pilot, lambda: app.turns_finished >= 2, timeout=60)    # slow under load
                 return queued
             queued = run_app(box, (110, 30), scenario)
             self.assertIn("queued second", queued)

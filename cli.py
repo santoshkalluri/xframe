@@ -126,6 +126,18 @@ def stop_groups(groups, grace=1.5):
             pass
 
 
+def _quiet_closed_loop_notes():
+    """asyncio logs "Loop ... that handles pid N is closed" when an agent that ignored
+    SIGTERM exits after the screen's loop is gone. That process is still made sure of
+    (stop_groups kills it); the note is noise on the user's terminal, so it is dropped."""
+    import logging
+
+    class Drop(logging.Filter):
+        def filter(self, record):
+            return "that handles pid" not in record.getMessage()
+    logging.getLogger("asyncio").addFilter(Drop())
+
+
 def interactive(db):
     """The full-screen workspace, or plain line mode where it cannot run. Returns an exit code."""
     plain = os.environ.get("TERM", "dumb") == "dumb" or os.environ.get("XFRAME_PLAIN")
@@ -148,6 +160,7 @@ def interactive(db):
         linemode.run(db)
         return 0
     app = XframeApp(db, typeahead=typeahead)
+    _quiet_closed_loop_notes()
     app.run()
     stop_groups(app.groups_to_stop)
     code = app.return_code or 0
