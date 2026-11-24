@@ -513,7 +513,7 @@ def claude_turn(native_id, mode):
     elif mode == "hostile":
         # Hostile bytes in every field a Claude stream can carry.
         emit({"type": "rate_limit_event", "session_id": native_id, "rate_limit_info": {
-            "unifiedWindows": {"SRC-STREAMWINDOW" + HOSTILE: {"utilization": 0.3,
+            "unifiedWindows": {"SRC-STREAMWINDOW" + HOSTILE: {"utilization": 0.85,
                                                               "resetsAt": int(time.time()) + 3600}}}})
         tool("toolu_" + "h1", "SRC-TOOLNAME" + HOSTILE, {"command": "echo SRC-TOOLIN" + HOSTILE},
              "SRC-TOOLOUT" + HOSTILE, True)

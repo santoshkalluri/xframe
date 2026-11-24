@@ -133,6 +133,29 @@ async def scenes(found):
             await until(pilot, lambda: app.chooser.picker is not None, timeout=30)
             await pilot.pause(0.3)
             measure(app, palette, found)                      # warning, trust question, picker
+    # Two frames of the opening: boot lines while the checks run, and the banner mid-decode.
+    os.environ.pop("XFRAME_NO_ANIMATION", None)
+    with Sandbox(trusted=False, XFRAME_BANNER="scan") as box:
+        os.environ.pop("XFRAME_NO_ANIMATION", None)
+        app = XframeApp(box.db, box.workspace)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await ready(pilot, app)
+            current = app.welcome.intro
+            clock = [current.started]
+            current.clock = lambda: clock[0]
+            app.intro_timer.pause()
+            await until(pilot, lambda: len(current.boot) >= 3, timeout=60)
+            current.checks_done_at = None
+            current.add("warn", "Codex", "not logged in")             # every mark colour
+            current.add("fail", "Other", "cannot start")
+            app.welcome.refresh()
+            await pilot.pause(0.1)
+            measure(app, palette, found)                              # boot lines
+            current.checks_done_at = current.started
+            clock[0] = current.started + 0.5
+            app.welcome.refresh()
+            await pilot.pause(0.1)
+            measure(app, palette, found)                              # the decode sweep
 
 
 def main():

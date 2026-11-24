@@ -107,7 +107,7 @@ def seed(box, workspace):
     db.execute("INSERT INTO settings(key, value) VALUES ('model:claude', ?)", ("SRC-MODEL" + PAYLOAD,))
     db.execute("INSERT INTO settings(key, value) VALUES ('effort:codex', ?)", ("SRC-EFFORT" + PAYLOAD,))
     db.execute("INSERT INTO usage(agent, window, percent, resets_at, status, plan, observed, source) "
-               "VALUES ('codex', ?, 12, NULL, NULL, ?, ?, 'stream')",
+               "VALUES ('codex', ?, 85, NULL, NULL, ?, ?, 'stream')",   # shown: other limits from 80%
                ("SRC-WINDOW" + PAYLOAD, "SRC-PLAN" + PAYLOAD, now))
     turn = db.execute("INSERT INTO turns(native_id, agent, task_id, started, finished, exit_code, outcome) "
                       "VALUES (?, 'claude', NULL, ?, ?, 0, 'completed')", (session, now - 50, now - 49)).lastrowid

@@ -166,8 +166,8 @@ class RealTerminalTest(unittest.TestCase):
                         break
                 time.sleep(0.03)
             plain = [re.sub(r"\x1b\[[0-9;]*m", "", f) for f in frames]
-            partial = [f for f in plain if "██" in f and "AGENT ORCHESTRATION" not in f]
-            self.assertTrue(partial, "no frame caught the wordmark before the subtitle")
+            booting = [f for f in plain if "[+] state" in f and "AGENT ORCHESTRATION" not in f]
+            self.assertTrue(booting, "no frame caught the boot lines before the banner")
             self.assertIn("AGENT ORCHESTRATION FRAMEWORK", plain[-1])
             if self.capture_dir:
                 chosen = [f for f in frames if "██" in re.sub(r"\x1b\[[0-9;]*m", "", f)]

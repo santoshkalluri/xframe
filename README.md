@@ -406,12 +406,18 @@ DCS, APC) and reports with a private marker ending in c or u (device attributes,
 the kitty keyboard flags, which an agent opened with ctrl+t may ask for) are
 recognised and dropped. Keys are never dropped: a kitty-encoded key has no marker.
 
-The opening animation (the wordmark wipes in, then the subtitle and the
-overview settle) plays once per launch, about a second; any key skips it and
-still reaches the input. Agent probing and usage reads run while it plays. It
-is off with `NO_COLOR`, ASCII glyphs, small terminals (one-line mark) and
-`XFRAME_NO_ANIMATION=1`. It stays on for 16-colour terminals: it uses only
-the ANSI green and the dim attribute, which look the same there.
+The opening: while the real start-up checks run, one line appears as each one
+really ends ("[+] state ready", "[+] Claude Code 2.1.331 · ready", "[!] Codex not
+logged in", "[-]" for a check that failed); nothing is delayed for show. When they
+are done (or after 1.5 s) the banner decodes into place in about a second, then
+the screen is exactly the normal welcome. The banner is one of six designs (solid,
+slant, shadow, led, scan, framed), a different one each launch and never the
+same twice in a row (`XFRAME_BANNER=<name>` pins one); each has a 120-column and
+an 80-column form. Under it: the version, the agents, "here" (the folder, its
+chats and tasks), the open tasks and recent chats, and one tip, different each
+launch. Any key skips the opening and still reaches the input. It is off with
+`NO_COLOR`, ASCII glyphs, small terminals (one-line mark) and
+`XFRAME_NO_ANIMATION=1`.
 
 Fallbacks: `NO_COLOR` (no colour, no animation; secondary text is dim, never
 brighter than the main text), a non-UTF-8 locale as you set it (`LC_ALL`,

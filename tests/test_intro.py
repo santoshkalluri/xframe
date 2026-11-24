@@ -55,10 +55,11 @@ class IntroTest(unittest.TestCase):
             early, final, took, after = run(box, (120, 34), scenario)
         finally:
             box.__exit__(None, None, None)
-        self.assertNotIn("AGENT ORCHESTRATION FRAMEWORK", early)     # subtitle comes after the wipe
+        self.assertIn("[+] state", early)                             # boot lines, then the banner settles
+        self.assertNotEqual(early, final)
         self.assertIn("AGENT ORCHESTRATION FRAMEWORK", final)
         self.assertEqual(early.count("\n"), final.count("\n"))         # same height: nothing jumps
-        self.assertLess(took, 1.6)
+        self.assertLess(took, 2.0 + 1.6)                               # checks (fakes) + at most 2 s
         self.assertIsNone(after)                                        # /new and resize do not replay it
 
     def test_any_key_skips_and_the_key_reaches_the_input(self):
@@ -94,7 +95,7 @@ class IntroTest(unittest.TestCase):
                 finally:
                     box.__exit__(None, None, None)
                 self.assertIsNone(intro)
-                self.assertIn("workspace", screen)          # final frame right away
+                self.assertIn("here", screen)               # final frame right away
 
     def test_resize_during_the_animation(self):
         box = self.sandbox()

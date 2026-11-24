@@ -389,7 +389,10 @@ class XframeApp(Actions, App):
 
     # -- layout ---------------------------------------------------------------
     def compose(self):
-        self.welcome = Welcome(self.glyphs, self.ws.path, self.facts(probe=False))
+        from ui import banners
+        # This launch's banner (never the same as the last one) and tip.
+        self.welcome = Welcome(self.glyphs, self.ws.path, self.facts(probe=False),
+                               banner=banners.pick(sessions.state_dir()), tip=banners.tip())
         with Transcript(id="transcript"):
             yield self.welcome
         yield Chooser(self.glyphs, id="chooser")
@@ -437,8 +440,24 @@ class XframeApp(Actions, App):
     def start_intro(self):
         if not intro.wanted(self.glyphs) or not self.welcome.big(self.size.width):
             return
-        self.welcome.intro = intro.Intro(WORDMARK_WIDTH, 0)
+        self.welcome.intro = intro.Intro()
+        self.welcome.intro.add("ok", "state", "ready")          # the database opened: already true
         self.intro_timer = self.set_interval(1 / 30, self.intro_tick)
+
+    def intro_boot(self, key):
+        """One boot line, at the moment this agent's real check ended."""
+        current = self.welcome.intro
+        if current is None:
+            return
+        status = self.ws.status(key)
+        if status.state == "ready":
+            kind, words = "ok", " · ".join(x for x in (status.version, "ready") if x)
+        elif status.state in ("cannot start", "did not answer"):
+            kind, words = "fail", status.reason or status.state
+        else:
+            kind, words = "warn", status.state + (f": {status.reason}" if status.reason and
+                                                  status.state not in ("not logged in",) else "")
+        current.add(kind, status.name, words)
 
     def intro_tick(self):
         current = self.welcome.intro
@@ -544,7 +563,9 @@ class XframeApp(Actions, App):
         recent_tasks = tasks.listing(self.ws.db, self.ws.path)[:3]
         return {"agents": [self.ws.status(key) for key in agents.ids()], "recent": self.ws.recent(),
                 "usage": {key: self.ws.usage(key) for key in agents.ids()},
-                "tasks": tasks.summary(self.ws.db, self.ws.path), "recent_tasks": recent_tasks}
+                "tasks": tasks.summary(self.ws.db, self.ws.path), "recent_tasks": recent_tasks,
+                "chats": len([r for r in sessions.list_sessions(self.ws.db, self.ws.path)
+                              if agents.known(r["agent"])])}
 
     @work(group="probe")
     async def check_agents(self, keys=None, again=False):
@@ -563,8 +584,11 @@ class XframeApp(Actions, App):
             # In XFRAME's neutral folder, never the one in use; then what an approved folder changes.
             await self.ws.ensure_checked(key, again)
             agents.get(key).capabilities(self.ws.db)      # already probed: just stored for next start
+            self.intro_boot(key)
             self.refresh_facts()
         await asyncio.gather(*(one(key) for key in keys))
+        if self.welcome.intro is not None:
+            self.welcome.intro.checks_done()
         if not any(s.installed for s in self.welcome.facts["agents"]):
             await self.no_agents_hint()
         self.update_placeholder()
@@ -1220,7 +1244,10 @@ class XframeApp(Actions, App):
                 rows.append((caps.name, Text(caps.refusal("usage"), style=DIMMER)))
                 continue
             status = self.ws.status(key)
-            shown = sorted(status.usage or [], key=lambda r: (r["window"] != "7d", r["window"]))
+            from ui.items import WINDOW_WORDS
+            shown = sorted([r for r in status.usage or [] if r["window"] in WINDOW_WORDS or (
+                not r.get("reset") and (r["status"] in usage_mod.LIMITED or r["percent"] >= 80))],
+                key=lambda r: (r["window"] != "7d", r["window"]))
             entries = usage_entries(status, g)
             for index, (word, percent, level, words) in enumerate(entries):
                 row = shown[index] if index < len(shown) else None

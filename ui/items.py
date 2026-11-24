@@ -21,11 +21,10 @@ from textsafe import clean, one_line
 from terminal_ui import SUBTITLE, WORDMARK
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, LINE, PLAIN, QUIET_STRING, WARN,
                       WARN_BOLD, WARN_DIM)
-from ui.intro import EDGE
 from version import VERSION
 from workspace import relative_time, tilde
 
-WORDMARK_WIDTH = max(len(line) for line in WORDMARK)
+WORDMARK_WIDTH = max(len(line) for line in WORDMARK)    # the small screens' limit, as before
 
 # How a stored task state looks: (label, style). Unknown states show as stored, dim.
 TASK_LOOK = {"open": ("open", ACCENT), "closed": ("done", DIMMER)}
@@ -90,6 +89,9 @@ def usage_entries(status, g, now=None):
     if not rows:
         return [("", None, "none", status.usage_note or "not known yet")]
     out = []
+    # A window other than the week and 5 hours is listed only from 80% up (or at its limit).
+    rows = [r for r in rows if r["window"] in WINDOW_WORDS or r.get("reset") is False and (
+        r["status"] in _usage.LIMITED or r["percent"] >= 80)]
     for row in sorted(rows, key=lambda r: (r["window"] != "7d", r["window"])):     # the week first
         word = window_word(row["window"])
         resets = row["resets_at"] and row["resets_at"] > now
@@ -552,22 +554,24 @@ def reply_from_text(text):
 
 
 class Welcome(Static):
-    """Wordmark plus a real overview of the workspace. Lays itself out for its width.
+    """The banner (one of ui.banners, picked per launch), the subtitle, a facts block (xframe
+    version, agents, here: folder, chats, tasks), the open tasks and recent chats lists, and
+    one tip. Lays itself out for its width.
 
-    facts: {"agents": [Agent] or None while probing, "recent": [session rows],
+    facts: {"agents": [Agent] or None while probing, "recent": [session rows], "chats": n,
             "tasks": (open, done, running), "recent_tasks": [task rows]}
     Empty sections are left out.
     """
     DEFAULT_CSS = "Welcome { width: 1fr; height: auto; padding: 1 0 0 0; }"
 
-    HEADER = len(WORDMARK) + 2        # wordmark, subtitle line, blank line
-
-    def __init__(self, glyphs, workspace_path, facts):
+    def __init__(self, glyphs, workspace_path, facts, banner="solid", tip=""):
         super().__init__()
         self.glyphs = glyphs
         self.workspace_path = workspace_path
         self.facts = facts
-        self.intro = None                 # ui.intro.Intro while the opening animation plays
+        self.banner = banner
+        self.tip = tip
+        self.intro = None                 # ui.intro.Intro while the opening plays
 
     @property
     def agents(self):
@@ -577,62 +581,76 @@ class Welcome(Static):
         self.facts = facts
         self.refresh(layout=True)
 
+    def art(self, width):
+        """This launch's banner for this width, or None (the one-line mark)."""
+        from ui import banners
+        if not self.glyphs.fancy or self.app.size.height < 22:
+            return None
+        return banners.fit(self.banner, width)
+
     def big(self, width):
-        return (self.glyphs.fancy and width >= WORDMARK_WIDTH + 2
-                and self.app.size.height >= 22)
+        return self.art(width) is not None
 
     def render(self):
         text = self.full()
         if self.intro is None:
             return text
         width = max(10, self.size.width or self.app.size.width)
-        if not self.big(width):
+        art = self.art(width)
+        if art is None:
             self.intro.finish()
             return text
-        return self.animated(text)
+        return self.animated(text, art)
 
-    def animated(self, text):
-        """The same lines (same height, nothing below moves), partly revealed."""
+    def animated(self, text, art):
+        """The opening: same height as the final screen (nothing below moves). The art area
+        is empty while the checks run, then decodes; under the subtitle the boot lines show
+        what really finished so far."""
+        from ui import intro as intro_mod
+        phase, progress = self.intro.frame()
+        if phase == "done":
+            return text
         lines = text.split("\n")
-        self.intro.rows = max(0, len(lines) - self.HEADER)
-        columns, subtitle, shown, fresh = self.intro.frame()
+        header = len(art) + 2
         out = []
+        art_width = max(len(line) for line in art)
+        decoded = intro_mod.decoded(art, progress, self.intro.frame_number(), art_width) \
+            if phase == "decode" else None
+        styles = {"final": ACCENT_BOLD, "edge": BOLD, "noise": DIMMER, "space": PLAIN}
+        boot = [self.boot_line(item) for item in self.intro.boot]
         for index, line in enumerate(lines):
-            if index < len(WORDMARK):
-                visible = line[: 2 + columns]
-                if columns < self.intro.width:
-                    edge = max(2, 2 + columns - EDGE)
-                    visible.stylize(DIM, edge, 2 + columns)
-                out.append(visible)
-            elif index == len(WORDMARK):
-                if subtitle == "hidden":
-                    out.append(Text(""))
-                else:
-                    if subtitle == "dim":
-                        line.stylize(DIM)
-                    out.append(line)
-            elif index < self.HEADER:
-                out.append(line)
+            if index < len(art):
+                row = Text("  ")
+                if decoded is not None:
+                    for chunk, kind in decoded[index]:
+                        row.append(chunk, style=styles[kind])
+                out.append(row)
+            elif index < header:
+                out.append(line if phase == "decode" else Text(""))
             else:
-                row = index - self.HEADER
-                if row >= shown:
-                    out.append(Text(""))
-                else:
-                    if fresh and row == shown - 1:
-                        line.stylize(DIM)
-                    out.append(line)
+                row = index - header
+                out.append(boot[row] if row < len(boot) else Text(""))
         return Text("\n", no_wrap=True, overflow="ellipsis").join(out)
+
+    def boot_line(self, item):
+        mark, name, words, kind = item
+        style = {"ok": ACCENT, "warn": WARN, "fail": ERROR}[kind]
+        line = Text("  ")
+        line.append(mark, style=style)
+        line.append(f" {name:<12} ", style=PLAIN)
+        line.append(words, style=DIM if kind == "ok" else style)
+        return line
 
     def full(self):
         width = max(10, self.size.width or self.app.size.width)
         g = self.glyphs
         out = Text(no_wrap=True, overflow="ellipsis")
         gutter = "  "
-        if self.big(width):
-            for line in WORDMARK:
+        art = self.art(width)
+        if art is not None:
+            for line in art:
                 out.append(gutter + line + "\n", style=ACCENT_BOLD)
-            out.append(gutter + SUBTITLE, style=ACCENT)
-            out.append("   v" + VERSION + "\n", style=DIMMER)
+            out.append(gutter + SUBTITLE + "\n", style=ACCENT)
         else:
             out.append(gutter + "XFRAME", style=ACCENT_BOLD)
             subtitle = "  " + SUBTITLE.lower()
@@ -674,9 +692,7 @@ class Welcome(Static):
                         used += 2
                 out.append("\n")
 
-        label("workspace")
-        out.append(middle(tilde(self.workspace_path), avail, g.ellipsis) + "\n")
-
+        out.append(gutter + "xframe " + VERSION + "\n", style=DIM)
         agents = self.facts.get("agents")
         label("agents")
         if agents is None:
@@ -735,12 +751,20 @@ class Welcome(Static):
 
         open_count, done_count, running = self.facts.get("tasks", (0, 0, 0))
         recent_tasks = self.facts.get("recent_tasks") or []
+        chats = self.facts.get("chats", 0)
+        label("here")
+        here = [f"{chats} chat{'s' if chats != 1 else ''}"]
         if open_count or done_count:
-            label("tasks")
-            parts = [f"{open_count} open", f"{done_count} completed"]
+            here.append(f"{open_count} open task{'s' if open_count != 1 else ''}")
+            if done_count:
+                here.append(f"{done_count} done")
             if running:
-                parts.append(f"{running} running")
-            out.append(f" {g.dot} ".join(parts) + "\n", style=DIM)
+                here.append(f"{running} running")
+        place = middle(tilde(self.workspace_path), max(8, avail - 40), g.ellipsis)
+        out.append(place, style=PLAIN)
+        out.append(cut(f" {g.dot} " + f" {g.dot} ".join(here), max(0, avail - cells(place)), g.ellipsis) + "\n",
+                   style=DIM)
+        if open_count or done_count:
             rows = []
             for task in recent_tasks:
                 state_label, state_style = task_look(task["state"])
@@ -748,7 +772,7 @@ class Welcome(Static):
                 if avail >= 60:
                     row.append((agent_name(task["agent"]), DIMMER))
                 rows.append(row)
-            table("", rows)
+            table("tasks", rows)
 
         recent = self.facts.get("recent") or []
         if recent:
@@ -759,6 +783,9 @@ class Welcome(Static):
                     row += [(item["native_id"][:8], DIMMER), (relative_time(item["updated"]), DIMMER)]
                 rows.append(row)
             table("recent", rows)
+        if self.tip:
+            label("tip")
+            out.append(cut(self.tip, avail, g.ellipsis) + "\n", style=DIM)
         out.rstrip()
         return out
 

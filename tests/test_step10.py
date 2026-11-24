@@ -62,14 +62,15 @@ class OtherWindows(unittest.TestCase):
         self.assertRegex(bottom, r"Claude Code  week ▰▱{9} 12% used · resets")
         self.assertNotIn("overage", bottom)
         self.assertNotIn("seven day", report)                     # never the raw key turned into words
+        self.assertNotIn("other limit", report)                   # under 80%: not listed at all
+
+    def test_a_limit_is_never_left_out(self):
+        bottom, report = self.run_turn(FAKE_CLAUDE_OVERAGE_UTIL="0.97")
+        self.assertRegex(bottom, r"other limit \(seven_day_overage_included\) ▰{9}▱ 97% used")
         week = next(l for l in report.splitlines() if "12% used" in l)
         other = next(l for l in report.splitlines() if "other limit (seven_day_overage_included)" in l)
         self.assertEqual(week.index("█"), other.index("█"))       # one column, wide enough
-        self.assertIn("5% used", other)
-
-    def test_a_limit_is_never_left_out(self):
-        bottom, _ = self.run_turn(FAKE_CLAUDE_OVERAGE_UTIL="0.97")
-        self.assertRegex(bottom, r"other limit \(seven_day_overage_included\) ▰{9}▱ 97% used")
+        self.assertIn("97% used", other)
 
 
 class Bars(unittest.TestCase):
@@ -115,7 +116,7 @@ class FooterUsage(unittest.TestCase):
             self.assertRegex(line, r"Codex  week ▰{2}▱{8} 18% used")
             agents_line = next(l for l in welcome.splitlines() if "Codex 0.167.0" in l)
             self.assertNotIn("%", agents_line)                           # numbers left the agents lines
-            self.assertNotIn("7d", welcome)
+            self.assertNotRegex(welcome, r"\b7d\b")       # (a temp folder name may hold "7d")
             self.assertRegex(report, r"week\s+█{7}░{13}\s+34% used .*plan max\s+from its replies")
 
     def test_no_reading_reset_and_limit(self):
