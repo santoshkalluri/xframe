@@ -7,7 +7,8 @@ adapter's id never changes.
 
 from agents.base import AgentAdapter, Capabilities, Capability
 
-__all__ = ["AgentAdapter", "Capabilities", "Capability", "register", "unregister", "get", "ids", "name", "known"]
+__all__ = ["AgentAdapter", "Capabilities", "Capability", "register", "unregister", "get", "ids", "name", "known",
+           "commands"]
 
 REGISTRY = {}
 
@@ -38,6 +39,20 @@ def name(agent_id):
 
 def known(agent_id):
     return agent_id in REGISTRY
+
+
+def commands(taken=()):
+    """{"/claude": "claude", "/codex": "codex", ...}: one command per registered agent, from its
+    id. An id whose command would clash with one XFRAME already has (`taken`, e.g. an adapter
+    called "help" or "new") gets "-agent" added ("/help-agent"), so no command changes meaning."""
+    out = {}
+    taken = set(taken)
+    for agent_id in REGISTRY:
+        command = "/" + agent_id
+        if command in taken or command in out:
+            command += "-agent"
+        out[command] = agent_id
+    return out
 
 
 from agents import claude, codex  # noqa: E402

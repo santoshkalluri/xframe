@@ -1,7 +1,7 @@
 """Plain line mode for TERM=dumb or when Textual is not installed.
 
 One input() loop. Commands take their argument on the same line, so there
-are no menus: /agent ID, /resume 3f2a9c1e.
+are no menus: /claude or /codex (one command per agent), /resume 3f2a9c1e.
 """
 
 import asyncio
@@ -15,13 +15,17 @@ from textsafe import clean, one_line, out
 from version import VERSION
 from workspace import SessionStarted, Workspace, relative_time, tilde
 
-HELP = """  /new               start a new conversation
-  /agent ID          one of the registered agents (/agent alone lists them)
-  /sessions          list saved conversations
+HELP = """  /new               start a new chat
+  /AGENT             switch agent: {agents}
+  /sessions          list saved chats
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
   /trust             show what this folder would load, then trust it or not
   /exit              leave"""
+
+
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/resume", "/native", "/trust", "/exit", "/quit", "/agent",
+                 "/agents"}
 
 
 def show(event):
@@ -113,15 +117,20 @@ def run(db):
             if command in ("/exit", "/quit"):
                 return
             if command == "/help":
-                out(HELP)
+                out(HELP.replace("{agents}", "  ".join(agents.commands(LINE_COMMANDS))))
             elif command == "/new":
                 ws.new_conversation()
-                out(f"  new conversation with {ws.name}")
+                out(f"  new chat with {ws.name}")
             elif command in ("/agent", "/agents"):
-                if not agents.known(argument):
-                    out("  /agent " + "  or  /agent ".join(agents.ids()))
+                out(f"  {command} is gone: switch agents with " + " or ".join(agents.commands(LINE_COMMANDS)))
+            elif command in agents.commands(LINE_COMMANDS):
+                key = agents.commands(LINE_COMMANDS)[command]
+                status = ws.status(key)
+                if status.state in ("not installed", "not logged in", "cannot start"):
+                    out(f"  not switched: {agents.name(key)} is {status.state}"
+                        + (f" ({status.reason})" if status.reason else ""))
                 else:
-                    ws.set_agent(argument)
+                    ws.set_agent(key)
                     out(f"  agent: {ws.name}")
             elif command == "/sessions":
                 for row in ws.all_sessions()[:20]:

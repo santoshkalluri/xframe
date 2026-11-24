@@ -245,6 +245,10 @@ class Glyphs:
         self.dot_off = "○" if fancy else "o"
         self.bar = "│" if fancy else "|"
         self.dash = "—" if fancy else "-"
+        # Usage bars: full and empty cells (welcome, /usage) and the small ones (status line).
+        # ASCII: "[####------]" (the brackets and the words carry the meaning without colour).
+        self.bar_full, self.bar_empty = ("█", "░") if fancy else ("#", "-")
+        self.meter_full, self.meter_empty = ("▰", "▱") if fancy else ("#", "-")
 
     def spin(self, frame):
         """One spinner frame; the app ticks every 80 ms, a frame lasts two ticks."""

@@ -31,6 +31,125 @@ WORDMARK_WIDTH = max(len(line) for line in WORDMARK)
 TASK_LOOK = {"open": ("open", ACCENT), "closed": ("done", DIMMER)}
 
 
+WINDOW_WORDS = {"7d": "week", "5h": "5 hours"}
+
+
+def window_word(window):
+    return WINDOW_WORDS.get(window, window)
+
+
+def bar_cells(percent, cells, limited=False):
+    """How many of `cells` are filled, honest at the edges: none at 0%, at least one for
+    any use above 0 (1% is visibly more than nothing), all of them only at 100% or when the
+    agent says the limit is reached."""
+    if limited or percent >= 100:
+        return cells
+    if percent <= 0:
+        return 0
+    return min(cells - 1, max(1, round(percent / 100 * cells)))
+
+
+def usage_bar(g, percent, level, cells, small=False):
+    """A bar as Text: filled cells in the level's colour (normal, amber, red), the rest in the
+    quiet colour. Without fancy glyphs: "[####------]"."""
+    import os
+    plain = not g.fancy or "NO_COLOR" in os.environ     # no colour: the shape alone must say it
+    full, empty = (("#", "-") if plain else (g.meter_full, g.meter_empty) if small else (g.bar_full, g.bar_empty))
+    filled = 0 if percent is None else bar_cells(percent, cells, level == "limit" and percent >= 100)
+    tone = {"limit": ERROR, "warn": WARN}.get(level, PLAIN)
+    out = Text()
+    if plain:
+        out.append("[", style=DIMMER)
+    out.append(full * filled, style=tone)
+    out.append(empty * (cells - filled), style=DIMMER)
+    if plain:
+        out.append("]", style=DIMMER)
+    return out
+
+
+def usage_entries(status, g, now=None):
+    """What the usage block says for one agent: [(window word, percent or None, level, words)].
+    Never a made-up number: no reading gives no percent and the plain reason."""
+    import time as _time
+    import usage as _usage
+    now = now or _time.time()
+    rows = list(status.usage or [])
+    if not rows:
+        return [("", None, "none", status.usage_note or "not known yet")]
+    out = []
+    for row in sorted(rows, key=lambda r: (r["window"] != "7d", r["window"])):     # the week first
+        word = window_word(row["window"])
+        resets = row["resets_at"] and row["resets_at"] > now
+        when = f" {g.dot} resets {_usage.when_text(row['resets_at'])}" if resets else ""
+        if row.get("reset"):
+            out.append((word, None, "none", "reset, no reading since"))
+        elif row["status"] in _usage.LIMITED or row["percent"] >= 100:
+            out.append((word, 100.0, "limit", "limit reached" + when))
+        else:
+            seen = ""
+            if now - row["observed"] > 3600:
+                seen = f" {g.dot} seen {relative_time(row['observed'])}"
+            out.append((word, row["percent"], _usage.level(row), f"{row['percent']:.0f}% used{when}{seen}"))
+    return out
+
+
+def footer_pieces(status, g, level):
+    """One agent's part of the usage line at a level of detail: 0 with bars and reset times,
+    1 without reset times, 2 without bars, 3 short ("week 34%")."""
+    import time as _time
+    import usage as _usage
+    out = Text(status.name, style=PLAIN)
+    rows = sorted([r for r in status.usage or []], key=lambda r: (r["window"] != "7d", r["window"]))
+    if not rows:
+        words = "usage not shown" if (status.usage_note or "").startswith("not shown") else "no reading yet"
+        out.append("  ")
+        if level <= 1:
+            out.append_text(usage_bar(g, None, "none", 10, small=True))
+            out.append(" ")
+        out.append(words, style=DIMMER)
+        return out
+    for row in rows:
+        word = window_word(row["window"])
+        out.append(f"  {word} ", style=DIM)
+        if row.get("reset"):
+            percent, tone, words = None, DIMMER, ("reset, no reading since" if level <= 2 else "reset")
+        elif row["status"] in _usage.LIMITED or row["percent"] >= 100:
+            percent, tone, words = 100.0, ERROR, "limit reached"
+        else:
+            percent = row["percent"]
+            tone = {"limit": ERROR, "warn": WARN}.get(_usage.level(row), PLAIN)
+            words = f"{percent:.0f}% used" if level <= 2 else f"{percent:.0f}%"
+        level_name = "limit" if percent == 100.0 and tone is ERROR else _usage.level(row)
+        if level <= 1:
+            out.append_text(usage_bar(g, percent, level_name, 10, small=True))
+            out.append(" ")
+        out.append(words, style=tone)
+        if level == 0 and not row.get("reset") and row["resets_at"] and row["resets_at"] > _time.time():
+            out.append(f" {g.dot} resets {_usage.when_text(row['resets_at'])}", style=DIMMER)
+    return out
+
+
+def footer_usage(statuses, g, width):
+    """The second footer line: every installed agent's usage, each with its name, always.
+    Narrow: reset times go first, then the bars; "Claude Code week 34% · Codex week 19%" stays."""
+    shown = [s for s in statuses if s.installed]
+    if not shown:
+        return Text("")
+    for level in (0, 1, 2, 3):
+        parts = [footer_pieces(status, g, level) for status in shown]
+        gap = "     " if level < 3 else f" {g.dot} "
+        line = Text("  ")
+        for index, part in enumerate(parts):
+            if index:
+                line.append(gap, style=DIMMER)
+            line.append_text(part)
+        if line.cell_len <= width or level == 3:
+            if line.cell_len > width:
+                line.truncate(width, overflow="ellipsis")
+            return line
+    return line
+
+
 def usage_text(rows, g, ages=True, limit=2):
     """'7d 18%' per reported window (shortest first), coloured by level; age when old. Empty if unknown."""
     import time as _time
@@ -567,25 +686,13 @@ class Welcome(Static):
                     piece.append(words, style=DIMMER if quiet else (ERROR if agent.state == "limit reached"
                                                                     else WARN))
                 broken = agent.state in ("cannot start", "did not answer", "not installed")
-                if agent.installed and agent.model:
+                if agent.installed and not broken and (agent.model or agent.effort):
                     piece.append(f" {g.dot} ", style=DIMMER)
-                    piece.append(agent.model + (f" {agent.effort}" if agent.effort else ""), style=DIM)
-                    if agent.model_source not in ("", "your choice"):
-                        piece.append(f" ({agent.model_source})", style=DIMMER)
-                elif agent.installed and not broken and agent.state != "checking" and agent.unknown_model:
-                    piece.append(f" {g.dot} ", style=DIMMER)
-                    piece.append(agent.unknown_model, style=DIMMER)
+                    piece.append(" · ".join([*([agent.model] if agent.model else []),
+                                             *([f"{agent.effort} effort"] if agent.effort else [])]), style=DIM)
                 if agent.installed and agent.folder_login:
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append(agent.folder_login, style=WARN)
-                shown = usage_text(agent.usage, g)       # empty when broken or paying per token
-                if agent.installed and shown and agent.state != "limit reached":
-                    piece.append(f" {g.dot} ", style=DIMMER)
-                    piece.append_text(shown)
-                elif agent.installed and not shown and not broken and agent.state != "checking" and \
-                        agent.usage_note:
-                    piece.append(f" {g.dot} ", style=DIMMER)
-                    piece.append(agent.usage_note, style=DIMMER)
                 if piece.cell_len > avail:
                     # Too long for one line: wrap it under itself, never back to column 0.
                     from rich.console import Console

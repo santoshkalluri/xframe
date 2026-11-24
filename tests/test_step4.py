@@ -95,7 +95,7 @@ class StatusTruth(unittest.TestCase):
             async def scenario(pilot, app):
                 await send(pilot, app, "go [fake:limit]")
                 await pilot.pause(0.2)
-                return app.ws.status().state, plain_screen(app).splitlines()[-1]
+                return app.ws.status().state, plain_screen(app).splitlines()[-2]
             state, line = run_app(box, (130, 34), scenario)
             self.assertEqual(state, "limit reached")
             self.assertIn("limit reached", line)
@@ -152,7 +152,7 @@ class StatusTruth(unittest.TestCase):
                     return plain_screen(app)
                 screen = run_app(box, (130, 34), scenario)
                 self.assertEqual("$0.0053" in screen, shown)
-                self.assertIn("69.7k in", screen)
+                self.assertIn("69.7k tokens in", screen)
 
     def test_versions_are_probed_again_on_every_launch(self):
         """5: same binary, same mtime, different answer: the new version shows."""
@@ -176,11 +176,11 @@ class TurnKeepsItsAgent(unittest.TestCase):
                 await pilot.press("enter")
                 await until(pilot, lambda: app.busy_since is not None)
                 await pilot.pause(0.5)
-                for command in ("/agents codex", "/model sonnet", "/effort high", "/new", "/sessions"):
+                for command in ("/codex", "/model sonnet", "/effort high", "/new", "/sessions"):
                     app.composer.set_value(command)
                     await pilot.press("enter")
                     await pilot.pause(0.05)
-                during = plain_screen(app).splitlines()[-1]
+                during = plain_screen(app).splitlines()[-2]
                 await until(pilot, lambda: app.busy_since is None, timeout=20)
                 return during, plain_screen(app), notes(app), app.ws.agent
             during, after, text, agent = run_app(box, (140, 40), scenario)
@@ -188,8 +188,8 @@ class TurnKeepsItsAgent(unittest.TestCase):
             self.assertNotIn("Codex ·", during)
             self.assertIn("Claude Code · ", after)                 # the footer
             self.assertEqual(agent, "claude")
-            for command in ("/agents", "/model", "/effort", "/new", "/sessions"):
-                self.assertIn(f"A turn is running: {command} waits until it ends", text)
+            for command in ("/codex", "/model", "/effort", "/new", "/sessions"):
+                self.assertIn(f"A reply is running: {command} waits until it ends", text)
             row = box.db.execute("SELECT agent FROM turns ORDER BY id DESC").fetchone()
             self.assertEqual(row["agent"], "claude")
 
@@ -203,7 +203,7 @@ class CodexModelsAndStreaming(unittest.TestCase):
                 app.ws.set_agent("codex")
                 app.refresh_status()
                 await pilot.pause(0.1)
-                status_line = plain_screen(app).splitlines()[-1]
+                status_line = plain_screen(app).splitlines()[-2]
                 await send(pilot, app, "first")             # the stream now reports astra · high
                 app.composer.set_value("/model")
                 await pilot.press("enter")
@@ -220,16 +220,16 @@ class CodexModelsAndStreaming(unittest.TestCase):
                 app.composer.set_value("/effort xhigh")
                 await pilot.press("enter")
                 await pilot.pause(0.1)
-                chosen_line = plain_screen(app).splitlines()[-1]
+                chosen_line = plain_screen(app).splitlines()[-2]
                 await send(pilot, app, "hi")
-                after_turn = plain_screen(app).splitlines()[-1]
+                after_turn = plain_screen(app).splitlines()[-2]
                 argv, _, lock = await app.ws.prepare_native()
                 app.ws.finish_native(lock, 0, 0)
                 return status_line, models, efforts, argv, chosen_line, after_turn
             status_line, models, efforts, argv, chosen_line, after_turn = run_app(box, (140, 40), scenario)
-            self.assertIn("gpt-6.2-sol xhigh", chosen_line)        # your choice, before any turn
+            self.assertIn("gpt-6.2-sol · xhigh effort", chosen_line)        # your choice, before any turn
             self.assertIn("gpt-6.2-sol · xhigh", after_turn)       # what the turn really used
-            self.assertIn("gpt-6.2-astra high (config)", status_line)
+            self.assertIn("gpt-6.2-astra · high effort", status_line)
             self.assertEqual(models[1:3], ["gpt-6.2-sol", "gpt-6.2-astra"])
             self.assertEqual(efforts[1:], ["low", "medium", "high", "xhigh"])
             turn = [c for c in box.calls() if c["argv"][:1] == ["app-server:turn/start"]][-1]["argv"]
@@ -586,7 +586,7 @@ class Polish(unittest.TestCase):
             self.assertIn("- Affects", markdown)
             self.assertIn("its last output was cut off", crash)
             self.assertNotIn('{"type"', crash)
-            status = markdown.splitlines()[-1]
+            status = markdown.splitlines()[-2]
             left, _, right = status.partition("    ")
             self.assertTrue(right.strip(), status)                     # at least four spaces before hints
 
@@ -620,7 +620,7 @@ class Polish(unittest.TestCase):
                 for width in range(50, 121):
                     await pilot.resize_terminal(width, 30)
                     await pilot.pause(0.02)
-                    lines.append((width, plain_screen(app).splitlines()[-1], app.hints()))
+                    lines.append((width, plain_screen(app).splitlines()[-2], app.hints()))
                 return lines
             for width, line, hints in run_app(box, (120, 30), scenario):
                 text = line.rstrip()
@@ -631,11 +631,13 @@ class Polish(unittest.TestCase):
                     # whatever hints are shown are whole: the line ends with a complete one
                     self.assertTrue(any(text.endswith(hint) for hint in hints), (width, line, hints))
 
-    def test_agents_description_comes_from_the_registry(self):
+    def test_agent_commands_come_from_the_registry(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
-                return [c.cells[1][0] for c in app.palette().choices if c.value == "/agents"][0]
-            self.assertEqual(run_app(box, (120, 34), scenario), "Switch agent: Claude Code, Codex")
+                return {c.value: c.cells[1][0] for c in app.palette().choices if c.value in ("/claude", "/codex")}
+            rows = run_app(box, (120, 34), scenario)
+            self.assertEqual(rows["/claude"], "switch to Claude Code · ready (current)")
+            self.assertEqual(rows["/codex"], "switch to Codex · ready")
 
 
 if __name__ == "__main__":

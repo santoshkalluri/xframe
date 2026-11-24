@@ -334,7 +334,7 @@ class InterruptTruth(unittest.TestCase):
                 app.composer.set_value("do not run this")
                 await pilot.press("enter")
                 await until(pilot, lambda: app.activity == "starting" and app.busy_since is not None)
-                status = plain_screen(app).splitlines()[-1]
+                status = plain_screen(app).splitlines()[-2]
                 await pilot.press("escape")
                 await until(pilot, lambda: app.busy_since is None, timeout=10)
                 await pilot.pause(0.2)
@@ -372,7 +372,7 @@ class StateTruth(unittest.TestCase):
             self.assertIn("login unknown: `claude auth status`: Error: could not read credentials", screen)
             first = [line for line in screen.splitlines() if "Claude Code 2.1.331" in line][0]
             self.assertNotIn("●", first.split("Claude Code")[0][-3:])        # no green "ready" dot
-            self.assertNotIn("Claude Code · new session · ready", screen)
+            self.assertNotIn("Claude Code · new chat · ready", screen)
 
     def test_slow_probe_never_freezes_or_lies(self):
         with Sandbox(FAKE_CLAUDE_VERSION_DELAY="20") as box:
@@ -424,13 +424,13 @@ class StateTruth(unittest.TestCase):
                 app.composer.set_value("/model bogus-model-x")
                 await pilot.press("enter")
                 await send(pilot, app, "again")
-                after_bad = plain_screen(app).splitlines()[-1]
+                after_bad = plain_screen(app).splitlines()[-2]
                 app.composer.set_value("/model")
                 await pilot.press("enter")
                 await pilot.pause(0.1)
                 await pilot.press("enter")                # CLI default
                 await pilot.pause(0.2)
-                after_reset = plain_screen(app).splitlines()[-1]
+                after_reset = plain_screen(app).splitlines()[-2]
                 return after_bad, after_reset, app.ws.status("claude")
             after_bad, after_reset, status = run_app(box, (140, 34), scenario)
             self.assertNotIn("bogus-model-x (last seen)", after_bad)

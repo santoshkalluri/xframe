@@ -28,7 +28,7 @@ async def capture(box, width, height=40):
                 await pilot.press("escape")
         await send(pilot, app, "check [fake:toolfail]")
         shots["toolfail"] = plain_screen(app)
-        for name, command in (("sessions", "/sessions"), ("agents", "/agents")):
+        for name, command in (("sessions", "/sessions"), ("palette", "/")):
             app.composer.set_value(command)
             await pilot.press("enter")
             await pilot.pause(0.3)

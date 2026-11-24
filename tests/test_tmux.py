@@ -243,7 +243,7 @@ class RealTerminalTest(unittest.TestCase):
                 with self.subTest(agent=agent, how=how), Sandbox() as box, \
                         self.started(box, after="sleep 30"):
                     self.wait_for("AGENT ORCHESTRATION FRAMEWORK", 40)      # slow under load
-                    self.keys("-l", f"/agents {agent}")
+                    self.keys("-l", f"/{agent}")
                     self.keys("Enter")
                     time.sleep(0.3)
                     self.keys("-l", "wait [fake:hang]")
@@ -259,7 +259,7 @@ class RealTerminalTest(unittest.TestCase):
                         press = (lambda: (self.keys("-l", "/exit"), self.keys("Enter"))) if how == "/exit" \
                             else (lambda: self.keys(how))
                         press()
-                        first = self.wait_for(re.compile(r"turn is running|ctrl\+c again to exit"))
+                        first = self.wait_for(re.compile(r"reply is running|ctrl\+c again to exit"))
                         self.assertNotIn("XFRAME-EXITED", first)
                         press()
                         code = "0"
@@ -318,19 +318,19 @@ class RealTerminalTest(unittest.TestCase):
         # A message streams in; the banner is not printed again.
         self.keys("-l", "Why does the parser drop the last line? [fake:showcase]")
         self.keys("Enter")
-        screen = self.wait_for(re.compile(r"\d+ tools · [\d.]+k? in"))
+        screen = self.wait_for(re.compile(r"\d+ tools · [\d.]+k? tokens in"))
         self.assertNotIn("$0.0042", screen)                 # a subscription: no dollar figure
         self.wait_for("must stay visible")
         self.keep("tmux-chat-120x34")
 
         # The palette opens on "/", filters, and Esc closes it.
         self.keys("-l", "/se")
-        palette = self.wait_for("Resume a saved conversation")
+        palette = self.wait_for("Open a saved chat")
         self.assertNotIn("Leave XFRAME", palette)
         self.keep("tmux-palette-120x34")
         self.keys("Escape")
         time.sleep(0.4)
-        self.assertNotIn("Resume a saved conversation", self.screen())
+        self.assertNotIn("Open a saved chat", self.screen())
 
         # Native handoff: the fake full-screen CLI takes the terminal, a key exits it.
         self.keys("C-t")

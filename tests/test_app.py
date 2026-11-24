@@ -112,10 +112,10 @@ class ChatTest(unittest.TestCase):
                     text = plain_screen(app)
                     # A subscription account (the fake's default): tokens, never dollars.
                     self.assertNotIn("$0.0053", text)
-                    self.assertIn("69.7k in", text)
+                    self.assertIn("69.7k tokens in", text)
                     self.assertIn("2 tools", text)
                     self.assertIn("File does not exist", text)   # failed tool shows its output
-                    self.assertIn(app.ws.session[:8], text)      # status line shows the real id
+                    self.assertNotIn("new chat", text.splitlines()[-2])   # the status line names this chat
             asyncio.run(scenario())
 
     def test_markup_and_escapes_in_agent_and_user_text_are_literal(self):
@@ -243,16 +243,16 @@ class PaletteTest(unittest.TestCase):
                     self.assertEqual(row["title"], "Write the docs")
                     self.assertEqual(app.ws.agent, "codex")
                     text = plain_screen(app)
-                    self.assertIn("resumed Codex", text)
-                    self.assertIn(app.ws.session[:8], text.splitlines()[-1])
+                    self.assertIn("Chat: ", text)
+                    self.assertIn("Codex", text.splitlines()[-2])
                     # Esc closes a list without running anything.
                     await pilot.press("/")
                     await pilot.press("escape")
                     self.assertFalse(app.chooser.is_open)
                     self.assertEqual(app.composer.text, "")
                     # Tab completes a command name.
-                    await pilot.press("/", "a", "g", "tab")
-                    self.assertEqual(app.composer.text, "/agents")
+                    await pilot.press("/", "c", "o", "d", "tab")
+                    self.assertEqual(app.composer.text, "/codex")
             asyncio.run(scenario())
 
     def test_agent_picker_switches_and_is_remembered(self):
@@ -262,12 +262,9 @@ class PaletteTest(unittest.TestCase):
                 async with app.run_test(size=(120, 34)) as pilot:
                     await ready(pilot, app)
                     self.assertEqual(app.ws.agent, "claude")
-                    app.composer.set_value("/agents")
+                    app.composer.set_value("/codex")
                     await pilot.press("enter")
-                    await pilot.pause(0.1)
-                    self.assertEqual(app.chooser.picker.kind, "agents")
-                    await pilot.press(*"codex", "enter")
-                    await pilot.pause(0.1)
+                    await pilot.pause(0.2)
                     self.assertEqual(app.ws.agent, "codex")
                     self.assertIn("Message Codex", plain_screen(app))
             asyncio.run(scenario())

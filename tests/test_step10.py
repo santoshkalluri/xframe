@@ -1,0 +1,275 @@
+"""Step 10: usage you can read at a glance (named bars for both agents at the bottom), and one
+command per agent instead of /agents."""
+
+import asyncio
+import contextlib
+import os
+import re
+import time
+import unittest
+
+from helpers import Sandbox
+
+import agents  # noqa: E402
+import usage  # noqa: E402
+from test_app import plain_screen, ready, send, until  # noqa: E402
+from ui.app import XframeApp  # noqa: E402
+from ui.items import Line, bar_cells  # noqa: E402
+
+
+def notes(app):
+    return " ".join(str(line.text) for line in app.query(Line))
+
+
+def run_app(box, scenario, size=(140, 40)):
+    async def main():
+        app = XframeApp(box.db, box.workspace)
+        async with app.run_test(size=size) as pilot:
+            await ready(pilot, app)
+            await until(pilot, lambda: all(s.state != "checking" for s in app.welcome.facts["agents"]), timeout=60)
+            await pilot.pause(1.2)               # the start-up usage read (fake Codex app server)
+            return await scenario(pilot, app)
+    return asyncio.run(main())
+
+
+def store(box, agent, *rows, age=0):
+    usage.initialize(box.db)
+    usage.store(box.db, agent, [{"window": w, "percent": p, "resets_at": r, "status": s, "plan": "max"}
+                                for w, p, r, s in rows], "stream")
+    if age:
+        box.db.execute("UPDATE usage SET observed=? WHERE agent=?", (time.time() - age, agent))
+        box.db.commit()
+
+
+class Bars(unittest.TestCase):
+    """A7: honest at the edges."""
+
+    def test_edges(self):
+        self.assertEqual(bar_cells(0, 20), 0)                 # 0%: no filled cell
+        for percent in (0.5, 1, 2, 4):
+            self.assertGreaterEqual(bar_cells(percent, 20), 1)    # 1-4%: visibly more than nothing
+        self.assertEqual(bar_cells(50, 20), 10)
+        for percent in (95, 99, 99.9):
+            self.assertEqual(bar_cells(percent, 20), 19)      # almost full is not full
+        self.assertEqual(bar_cells(100, 20), 20)
+        self.assertEqual(bar_cells(60, 20, limited=True), 20)  # the agent says the limit is reached
+        for percent in (0.4, 1, 3):
+            self.assertGreaterEqual(bar_cells(percent, 8), 1)
+            self.assertLess(bar_cells(percent, 8), 8)
+
+
+def footer(screen):
+    return screen.splitlines()[-1]
+
+
+class FooterUsage(unittest.TestCase):
+    """Usage of BOTH agents on the second footer line, each with its name, words not codes."""
+
+    def test_rows(self):
+        now = time.time()
+        with Sandbox(FAKE_CODEX_RATE="fivehour") as box:
+            store(box, "claude", ("7d", 34, now + 3 * 86400, "allowed"), ("5h", 3, now + 3600, "allowed"),
+                  age=3 * 3600)
+
+            async def scenario(pilot, app):
+                welcome = plain_screen(app)
+                app.composer.set_value("/usage")
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+                return welcome, plain_screen(app)
+            welcome, report = run_app(box, scenario, size=(220, 40))
+            line = footer(welcome)
+            self.assertRegex(line, r"Claude Code  week ▰{3}▱{7} 34% used · resets \w{3} \d\d:\d\d  "
+                                   r"5 hours ▰▱{9} 3% used")
+            self.assertRegex(line, r"Codex  week ▰{2}▱{8} 18% used")
+            agents_line = next(l for l in welcome.splitlines() if "Codex 0.167.0" in l)
+            self.assertNotIn("%", agents_line)                           # numbers left the agents lines
+            self.assertNotIn("7d", welcome)
+            self.assertRegex(report, r"week\s+█{7}░{13}\s+34% used .*plan max\s+via stream")
+
+    def test_no_reading_reset_and_limit(self):
+        now = time.time()
+        with Sandbox(FAKE_CODEX_RATE="error") as box:
+            store(box, "codex", ("7d", 97, now - 3600, "allowed"), ("5h", 100, now + 1800, "rejected"))
+
+            async def scenario(pilot, app):
+                return footer(plain_screen(app))
+            line = run_app(box, scenario, size=(220, 40))
+            self.assertIn("Claude Code  ▱▱▱▱▱▱▱▱▱▱ no reading yet", line)
+            self.assertIn("week ▱▱▱▱▱▱▱▱▱▱ reset, no reading since", line)
+            self.assertRegex(line, r"5 hours ▰{10} limit reached · resets \w{3} \d\d:\d\d")
+            self.assertNotIn("97", line)                                 # never the old number
+
+    def test_shrinks_in_order(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                seen = {}
+                for width in range(160, 39, -3):
+                    await pilot.resize_terminal(width, 30)
+                    await pilot.pause(0.05)
+                    seen[width] = footer(plain_screen(app))
+                return seen
+            seen = run_app(box, scenario, size=(160, 30))
+            full = [w for w, l in seen.items() if "▰" in l and "resets" in l]
+            bars = [w for w, l in seen.items() if "▰" in l and "resets" not in l]
+            words = [w for w, l in seen.items() if "▰" not in l and "18% used" in l]
+            short = [w for w, l in seen.items() if "18%" in l and "used" not in l]
+            self.assertTrue(full and bars and words and short, seen)
+            self.assertGreater(min(full), max(bars))          # the reset times go first
+            self.assertGreater(min(bars), max(words))         # then the bars
+            self.assertGreater(min(words), max(short))
+            for line in seen.values():
+                self.assertIn("Claude Code", line)            # always both names
+                if "18%" in line:
+                    self.assertIn("Codex", line)
+
+    def test_ascii_and_no_colour(self):
+        for env in ({"XFRAME_ASCII": "1"}, {"NO_COLOR": "1"}):
+            with self.subTest(env=env), Sandbox(**env) as box:
+                async def scenario(pilot, app):
+                    app.composer.set_value("/usage")
+                    await pilot.press("enter")
+                    await pilot.pause(0.3)
+                    return plain_screen(app)
+                screen = run_app(box, scenario, size=(220, 40))
+                self.assertIn("Codex  week [##--------] 18% used", footer(screen))
+                self.assertIn("Claude Code  [----------] no reading yet", footer(screen))
+                self.assertRegex(screen, r"week\s+\[#{4}-{16}\]\s+18% used")
+
+
+class SlashAlwaysWorks(unittest.TestCase):
+    """Item 1: with any list open, "/" on an empty filter closes it and opens the commands.
+    Every command of the palette, one after another, no Esc in between."""
+
+    def walk(self, box, with_tasks):
+        import tasks
+        if with_tasks:
+            tasks.initialize(box.db)
+            tasks.create(box.db, "write the README", str(box.workspace), "claude")
+
+        async def scenario(pilot, app):
+            ran, palette_seen = [], []
+            real = app.command
+
+            async def logged(name, argument):
+                ran.append(name)
+                return await real(name, argument)
+            app.command = logged
+            names = [c.value for c in app.palette().choices if c.value not in ("/exit", "/native")]
+            for name in [*names, "/tasks", "/sessions", "/model", "/tasks"]:
+                await pilot.press("/")
+                await pilot.pause(0.1)
+                palette_seen.append(app.chooser.is_open and app.chooser.picker.kind == "palette")
+                await pilot.press(*name[1:], "enter")
+                await pilot.pause(0.4)
+            return names, ran, palette_seen
+        return run_app(box, scenario)
+
+    def test_every_command_in_a_row(self):
+        for with_tasks in (False, True):
+            with self.subTest(with_tasks=with_tasks), Sandbox() as box:
+                names, ran, seen = self.walk(box, with_tasks)
+                self.assertTrue(all(seen), list(zip([*names, "/tasks", "/sessions", "/model", "/tasks"], seen)))
+                self.assertEqual(ran, [*names, "/tasks", "/sessions", "/model", "/tasks"])
+
+    def test_a_list_with_nothing_to_pick_does_not_open(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await pilot.press(*"/sessions", "enter")
+                await pilot.pause(0.3)
+                return app.chooser.is_open, notes(app)
+            is_open, said = run_app(box, scenario)
+            self.assertFalse(is_open)
+            self.assertIn("No saved chats yet. Send a message to start one.", said)
+
+
+class AgentCommands(unittest.TestCase):
+    """B: one command per registered agent, its state in the palette; /agents is gone."""
+
+    def test_switch_refuse_and_hint(self):
+        with Sandbox(agents=("claude", "codex"), FAKE_CODEX_LOGIN="out") as box:
+            async def scenario(pilot, app):
+                rows = {c.value: str(c.cells[1][0]) for c in app.palette().choices}
+                for command in ("/codex", "/claude", "/agents", "/agent codex"):
+                    app.composer.set_value(command)
+                    await pilot.press("enter")
+                    await pilot.pause(0.2)
+                help_text = app.help_text()[0]
+                return rows, notes(app), app.ws.agent, help_text
+            rows, said, agent, help_text = run_app(box, scenario)
+            self.assertEqual(rows["/claude"], "switch to Claude Code · ready (current)")
+            self.assertEqual(rows["/codex"], "switch to Codex · not logged in")
+            self.assertNotIn("/agents", rows)
+            self.assertIn("Not switched: Codex is not logged in", said)
+            self.assertIn("Claude Code is already the agent here.", said)
+            self.assertIn("/agents is gone: switch agents with /claude or /codex", said)
+            self.assertIn("/agent is gone: switch agents with /claude or /codex", said)
+            self.assertEqual(agent, "claude")
+            self.assertNotIn("/agents", help_text)
+            self.assertIn("/codex", help_text)
+
+    def test_not_installed_and_switching(self):
+        with Sandbox(agents=("claude",)) as box:
+            async def scenario(pilot, app):
+                row = next(str(c.cells[1][0]) for c in app.palette().choices if c.value == "/codex")
+                app.composer.set_value("/codex")
+                await pilot.press("enter")
+                await pilot.pause(0.2)
+                return row, notes(app), app.ws.agent
+            row, said, agent = run_app(box, scenario)
+            self.assertEqual(row, "switch to Codex · not installed")
+            self.assertIn("Not switched: Codex is not installed (not found on PATH).", said)
+            self.assertEqual(agent, "claude")
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await pilot.press(*"/codex", "enter")
+                await pilot.pause(0.3)
+                return app.ws.agent, plain_screen(app)
+            agent, screen = run_app(box, scenario)
+            self.assertEqual(agent, "codex")
+            self.assertIn("Message Codex", screen)
+
+    def test_a_clashing_adapter_name_gets_a_suffix(self):
+        """An adapter registered as "help" or "new" never takes over /help or /new: its command
+        gets "-agent" added."""
+        from echo_adapter import Echo
+        for name in ("help", "new"):
+            adapter = type("Clash", (Echo,), {"id": name, "name": f"Agent {name}"})()
+            agents.register(adapter)
+            try:
+                from ui.app import agent_commands
+                commands = agent_commands()
+                self.assertEqual(commands.get(f"/{name}-agent"), name)
+                self.assertNotIn(f"/{name}", commands)
+                with Sandbox() as box:
+                    async def scenario(pilot, app):
+                        app.composer.set_value(f"/{name}")
+                        await pilot.press("enter")
+                        await pilot.pause(0.2)
+                        return notes(app), app.ws.agent
+                    said, agent = run_app(box, scenario)
+                    self.assertEqual(agent, "claude")              # /help and /new kept their meaning
+                    if name == "help":
+                        self.assertIn("Keys and commands", said)
+            finally:
+                agents.unregister(name)
+
+    def test_line_mode(self):
+        import io
+        import linemode
+        from unittest import mock
+        from workspace import Workspace
+        with Sandbox() as box:
+            ws = Workspace(box.db, box.workspace)
+            printed = io.StringIO()
+            answers = iter(["/codex", "/agents", "/exit"])
+            with mock.patch("builtins.input", lambda prompt="": next(answers)), \
+                    contextlib.redirect_stdout(printed), mock.patch.object(linemode, "Workspace", lambda db: ws):
+                linemode.run(box.db)
+            text = printed.getvalue()
+            self.assertIn("agent: Codex", text)
+            self.assertIn("/agents is gone: switch agents with /claude or /codex", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

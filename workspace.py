@@ -360,13 +360,22 @@ class Workspace:
         if state == "unbindable":
             raise NeedsTrust(f"Not {action}: the agent config in this folder{where} is too large to check "
                              f"for changes, so it asks every time.", folder, state)
-        if self.adapter.will_ask(folder):
+        adapter = self.adapter
+        carried, effect = await self._off_loop(
+            lambda: (bool(adapter.project_files(folder)),
+                     adapter.trust_side_effect(folder) if self.session is None else None))
+        if not carried and effect:
+            # Nothing is loaded from here: the only reason to ask is the agent's own trust write.
+            raise NeedsTrust(f"Not {action}: nothing in this folder{where} carries agent config, but {effect} "
+                             f"Answer below.", folder)
+        if adapter.will_ask(folder):
             native = f"ctrl+t opens {name}'s terminal, which asks"
         else:
             native = (f"ctrl+t would not ask here ({name}'s own settings already trust a folder above it), "
                       f"so it needs your yes too")
+        also = f" Also: {effect}" if effect else ""
         raise NeedsTrust(f"Not {action}: this folder{where} carries {name} config you have not approved, "
-                         f"and a turn would load it without asking. {native}. Answer below.", folder)
+                         f"and a turn would load it without asking. {native}.{also} Answer below.", folder)
 
     def _refuse_outside_writer(self, native_id):
         holder = self.adapter.outside_process(native_id)
@@ -646,7 +655,7 @@ class StoppedBeforeStart(ProtocolError):
     """Esc arrived before the agent's process existed: the turn never started."""
 
 
-BUSY = "A turn is running. Press esc to stop it first."
+BUSY = "A reply is running. Press esc to stop it first."
 
 
 class Recorder:

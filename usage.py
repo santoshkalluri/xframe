@@ -99,7 +99,8 @@ def limit_message(db, agent, name):
             continue
         if row["status"] in LIMITED or row["percent"] >= 100:
             when = when_text(row["resets_at"])
-            return f"{name}'s {row['window']} usage limit is reached" + (f"; it resets {when}." if when else ".")
+            window = {"7d": "weekly", "5h": "5-hour"}.get(row["window"], row["window"])
+            return f"{name}'s {window} usage limit is reached" + (f"; it resets {when}." if when else ".")
     return None
 
 

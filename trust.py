@@ -525,6 +525,10 @@ def report_lines(folder, report, state=None, unbindable=False):
                                 "that records every folder listed below."))
     if root and root != folder:
         lines.append(("note", one_line(f"inside the git repository {shown(root)}")))
+    carried = any(items for _, items, _ in report)
+    if not carried and any(effect for _, _, effect in report):
+        lines.append(("effect", "Nothing here carries agent config: no agent loads anything from this folder. "
+                                "The only reason to ask is the agent's own trust record, below."))
     order = {"runs": 0, "perm": 1, "file": 2, "info": 3, "name": 4}
     for name, items, effect in report:
         lines.append(("agent", one_line(name)))
@@ -558,6 +562,11 @@ def report_lines(folder, report, state=None, unbindable=False):
                                       f"every command is listed above)"))
         if effect:
             lines.append(("effect", one_line(effect)))
-    lines.append(("note", "A turn loads all of this without asking. Trust only folders whose contents you know. "
-                          "A change to anything that can run commands asks again; instruction text does not."))
+    if carried:
+        lines.append(("note", "A turn loads all of this without asking. Trust only folders whose contents you "
+                              "know. A change to anything that can run commands asks again; instruction text "
+                              "does not."))
+    else:
+        lines.append(("note", "A yes lets the first conversation start here, and the agent then writes the "
+                              "trust record described above into your own config."))
     return lines

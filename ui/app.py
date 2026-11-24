@@ -29,20 +29,18 @@ from ui import safe_output
 from ui.chooser import Choice, Chooser, Picker
 from ui.composer import Composer
 from ui.actions import Actions
-from ui.items import (columns, left_cut, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
+from ui.items import (columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
                       UserMessage, Welcome, WORDMARK_WIDTH, config_line, cut, error_line, footer_line, reply_from_text,
                       info_line, warn_line)
 from ui.theme import ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, PLAIN, THEME, WARN, Glyphs, unicode_ok
 from workspace import SessionStarted, Workspace, relative_time, tilde
 
 COMMANDS = [
-    ("/new", "Start a new conversation", "clear fresh reset"),
-    ("/sessions", "Resume a saved conversation", "resume history"),
-    ("/agents", "Switch agent", "agent switch"),
-    ("/model", "Model and effort for interactive turns", "models alias"),
-    ("/effort", "Effort level for interactive turns", "reasoning thinking"),
-    ("/task", "Create a tracked task", "todo add"),
-    ("/tasks", "Browse tracked tasks", "todo list"),
+    ("/new", "Start a new chat", "clear fresh reset conversation"),
+    ("/sessions", "Open a saved chat", "resume history conversation"),
+    ("/model", "Which model the agent uses", "models alias"),
+    ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
+    ("/tasks", "Job cards: a named job, the chat for it, notes, done or not", "task todo job new"),
     ("/benchmark", "Run or reopen a benchmark trial", "trial bench"),
     ("/native", "Open this conversation in the agent's own terminal", "open terminal handoff tui"),
     ("/usage", "Plan usage as the agent CLIs report it", "limits quota weekly"),
@@ -50,11 +48,33 @@ COMMANDS = [
     ("/help", "Keys and commands", "keys shortcuts"),
     ("/exit", "Leave XFRAME", "quit close"),
 ]
-ALIASES = {"/resume": "/sessions", "/agent": "/agents", "/quit": "/exit", "/clear": "/new",
+ALIASES = {"/resume": "/sessions", "/quit": "/exit", "/clear": "/new",
            "/bench": "/benchmark", "/models": "/model", "/open": "/native"}
+RETIRED = ("/agents", "/agent")           # replaced by one command per agent (/claude, /codex)
+HIDDEN = ("/task",)                        # "/task some text": a quiet shortcut, not listed (/tasks is the door)
+
+
+def agent_commands():
+    """{"/claude": "claude", ...} from the adapter registry (agents.commands): never hardcoded.
+    A clash with an XFRAME command or alias gets "-agent" added."""
+    return agents.commands({name for name, _, _ in COMMANDS} | set(ALIASES) | set(RETIRED) | set(HIDDEN))
+
+
+def retired_hint(word):
+    """The one line for a command that no longer exists, naming the new ones."""
+    return (f"{word} is gone: switch agents with " + " or ".join(agent_commands()) +
+            " (the palette shows each with its state).")
 HISTORY_TURNS = 40
 
 safe_output.install()      # every character drawn passes ui/safe_output.py
+
+
+def plain_model(model, effort):
+    """ "fable · high effort", "gpt-6.2-astra", "high effort", or "" when nothing is known."""
+    parts = [model] if model else []
+    if effort:
+        parts.append(f"{effort} effort")
+    return " · ".join(parts)
 
 
 def duration(seconds):
@@ -99,7 +119,7 @@ def turn_end(g, name, seconds, tool_count, interrupted, done, show_cost=False, p
     if show_cost and done is not None and done.cost:    # only when the account pays per token
         parts.append(f"${done.cost:.4f}")
     if done is not None and done.tokens_in:
-        parts.append(f"{tokens(done.tokens_in)} in")
+        parts.append(f"{tokens(done.tokens_in)} tokens in")
     if done is not None and done.tokens_out:
         parts.append(f"{tokens(done.tokens_out)} out")
     return footer_line(g, parts)
@@ -117,7 +137,7 @@ def closest_command(word):
     """The command a typo most likely meant (/modle -> /model, /exti -> /exit), or None.
     Edit distance with swaps of neighbours counted as one step; at most two steps, and
     fewer for short words."""
-    names = [name for name, _, _ in COMMANDS] + list(ALIASES)
+    names = [name for name, _, _ in COMMANDS] + list(ALIASES) + list(agent_commands())
     best, best_cost = None, None
     for name in names:
         cost = _distance(word.lower(), name)
@@ -211,11 +231,11 @@ def render_turn(g, row, logged, locked_now=False, show_cost=False):
 
 
 class StatusLine(Static):
-    """agent · model · session · task · state on the left, the keys that matter on the right.
-
-    When space is short whole items are dropped by priority; a word is never cut.
-    """
-    DEFAULT_CSS = "StatusLine { height: 1; width: 1fr; }"
+    """Two lines at the bottom. First: agent · model · effort · chat title · state on the left,
+    the keys that matter on the right (when space is short whole items are dropped by
+    priority; a word is never cut). Second: plan usage of every agent, each with its name
+    (items.footer_usage)."""
+    DEFAULT_CSS = "StatusLine { height: 2; width: 1fr; }"
 
     def parts(self):
         app = self.app
@@ -240,18 +260,14 @@ class StatusLine(Static):
             if status.state == "limit reached" and status.reason:
                 state.append(f" {g.dot} " + status.reason.split(", ", 1)[-1], style=DIMMER)
         model = app.shown_model(agent, status)
-        rows = status.usage            # empty when the agent is broken or the key pays per token
-        used = usage_text(rows, g) if rows else None
-        resets = None
-        if rows and rows[-1]["resets_at"] and not rows[-1].get("reset"):     # never a past time as future
-            resets = Text(f"resets {usage_mod.when_text(rows[-1]['resets_at'])}", style=DIMMER)
+        row = sessions.get_session(ws.db, ws.session) if ws.session else None
+        title = one_line(row["title"], 200) if row else ""
+        chat = (Text(cut(title, 32, g.ellipsis), style=DIM) if title else Text("new chat", style=DIMMER))
         items = [  # in display order; (priority: lower is kept longer, text)
             (2, Text(agents.name(agent))),
             (2.5, Text(model, style=DIM) if model else None),       # the model stays as long as it can
-            (5, Text(ws.session[:8], style=DIM) if ws.session else Text("new session", style=DIMMER)),
+            (5, chat),                                              # the chat's title, never its id
             (4, Text(f"task #{ws.task}", style=DIM) if ws.task else None),
-            (4.5, used),
-            (6, resets),
             (1, state),
         ]
         return [(p, t) for p, t in items if t is not None]
@@ -263,7 +279,13 @@ class StatusLine(Static):
         left_items = self.parts()
         hints = [(1.5 if index == 0 else 6 + index, Text(h, style=DIMMER))
                  for index, h in enumerate(self.app.hints())]
-        everything = [("L", p, t) for p, t in left_items] + [("R", p, t) for p, t in hints]
+        # An item is one text, or variants from longest to shortest [(priority, text), ...]: a
+        # variant is shortened (next one, with its own priority) before it is dropped.
+        everything = [["L", p, t] for p, t in left_items] + [["R", p, t] for p, t in hints]
+        for entry in everything:
+            if isinstance(entry[2], list):
+                entry.append(entry[2])
+                entry[1], entry[2] = entry[2][0]
         keep = set(range(len(everything)))
 
         def size(chosen):
@@ -274,10 +296,15 @@ class StatusLine(Static):
                 total += 4 + sum(t.cell_len for t in right) + 3 * (len(right) - 1) + 1
             return total
 
-        for index in sorted(keep, key=lambda i: -everything[i][1]):
-            if size(keep) <= width:
-                break
-            keep.discard(index)
+        while size(keep) > width and keep:
+            index = max(keep, key=lambda i: everything[i][1])
+            entry = everything[index]
+            variants = entry[3] if len(entry) > 3 else []
+            position = next((n for n, v in enumerate(variants) if v[1] is entry[2]), -1)
+            if 0 <= position < len(variants) - 1:
+                entry[1], entry[2] = variants[position + 1]
+            else:
+                keep.discard(index)
         left = Text("  ")
         for count, index in enumerate(i for i in sorted(keep) if everything[i][0] == "L"):
             if count:
@@ -291,6 +318,9 @@ class StatusLine(Static):
         if right:
             left.append(" " * max(4, width - left.cell_len - right.cell_len - 1))   # a clear gap
             left.append_text(right)
+        statuses = [self.app.ws.status(key) for key in agents.ids()]
+        left.append("\n")
+        left.append_text(footer_usage(statuses, g, width))
         return left
 
 
@@ -596,12 +626,16 @@ class XframeApp(Actions, App):
             pass            # the screen is gone (leaving while a late check finished): nothing to draw
 
     def shown_model(self, agent=None, status=None):
-        """What the next turn will really use: your choice when you made one (it is passed to
-        the agent), else, for an agent whose conversation keeps its model (Codex), what this
-        conversation last reported, else the agent's own default with where it comes from
-        (environment, its settings, its config, an approved folder's file), else what the
-        agent says when it is unknown. A model only seen in earlier turns is never shown as
-        the next one's (it is history: the turn footers keep it)."""
+        """What the next turn will really use, in plain words: "fable · high effort". Your
+        choice when you made one (it is passed to the agent), else, for an agent whose chat
+        keeps its model (Codex), what this chat last reported, else the agent's own default
+        when XFRAME can read it. Where it comes from is told in /help, not here. Unknown:
+        nothing is shown (a model only seen in earlier turns is history, never the next one)."""
+        model, effort = self.next_model(agent, status)
+        return plain_model(model, effort)
+
+    def next_model(self, agent=None, status=None):
+        """(model, effort) the next turn uses, each "" when not known."""
         agent = agent or self.ws.agent
         adapter = agents.get(agent)
         caps = self.ws.agent_info(agent)
@@ -614,22 +648,12 @@ class XframeApp(Actions, App):
             if self.ws.session not in self.reported_model:
                 self.reported_model[self.ws.session] = history.last_model(self.ws.db, self.ws.session)
             reported = self.reported_model.get(self.ws.session)
+        said_model, _, said_effort = (reported or "").partition(" · ")
         status = status or self.ws.status(agent)
-        if chosen:
-            if reported and chosen in reported and (not chosen_effort or chosen_effort in reported):
-                return reported                   # the stream's fuller name for the same choice
-            return " ".join(x for x in (chosen, chosen_effort) if x)
-        base = (reported.split(" · ")[0] if reported else "") or status.model
-        if chosen_effort:                         # an effort alone keeps the model in view
-            return " ".join(x for x in (base, chosen_effort) if x)
-        if reported:
-            return reported
-        if not status.model:
-            if status.effort:
-                return f"effort {status.effort}" + (f" ({status.model_source})" if status.model_source else "")
-            return ""            # unknown: the welcome line says so; the status line stays short
-        text = status.model + (f" {status.effort}" if status.effort else "")
-        return text + (f" ({status.model_source})" if status.model_source not in ("", "your choice") else "")
+        model = chosen or said_model or status.model or ""
+        effort = chosen_effort or (said_effort if said_model and (not chosen or chosen == said_model) else "") \
+            or status.effort or ""
+        return model, effort
 
     def hints(self):
         g = self.glyphs
@@ -691,6 +715,14 @@ class XframeApp(Actions, App):
     async def note(self, text, tight=False):
         await self.add(info_line(self.glyphs, text, tight))
 
+    async def chat_header(self, title, detail=""):
+        """A chat starts on a clean area with a header saying which chat it is."""
+        await self.clear_transcript()
+        text = Text(title, style=BOLD)
+        if detail:
+            text.append("\n" + detail, style=DIMMER)
+        await self.add(Line(self.glyphs.bar, text, glyph_style=ACCENT))
+
     async def clear_transcript(self):
         """Remove everything after the welcome block (switching conversations)."""
         await self.transcript.query("Item").remove()
@@ -724,7 +756,9 @@ class XframeApp(Actions, App):
             if picker.kind == "palette" and self.looks_like_path(typed.partition(" ")[0]):
                 self.close_chooser()          # a path, not a command: Enter sends it as text
                 return False
-            if picker.kind == "palette" and (typed in ALIASES or typed in [c[0] for c in COMMANDS]):
+            if picker.kind == "palette" and (typed in ALIASES or typed in [c[0] for c in COMMANDS]
+                                             or typed in agent_commands() or typed in RETIRED
+                                             or typed in HIDDEN):
                 self.close_chooser()
                 self.composer.set_value("")
                 self.run_worker(self.command(typed, ""))
@@ -749,8 +783,14 @@ class XframeApp(Actions, App):
     def on_text_area_changed(self, event):
         text = self.composer.text
         chooser = self.chooser
-        if chooser.is_open and chooser.picker.keeps_input:
+        if chooser.is_open and chooser.picker.keeps_input and text != "/":
             pass                                     # a question about the draft: the draft stays
+        elif chooser.is_open and chooser.picker.kind != "palette" and text == "/" and self.ask is None:
+            # "/" on an empty filter: this list closes and the commands open, so a command
+            # always works, whatever list is showing (found by the owner on /tasks).
+            self.close_chooser()
+            self.open_chooser(self.palette())
+            self.chooser.filter("")
         elif chooser.is_open and chooser.picker.kind != "palette":
             chooser.filter(text)
         elif (self.ask is None and text.startswith("/") and not text.startswith("//")
@@ -765,6 +805,10 @@ class XframeApp(Actions, App):
         self.refresh_status()
 
     def open_chooser(self, picker):
+        if not picker.choices:
+            # Nothing to pick: no list at all, one line saying what to do; the input stays free.
+            self.run_worker(self.note(picker.empty))
+            return
         self.chooser.open(picker)
         self.update_placeholder()
         self.refresh_status()
@@ -849,10 +893,34 @@ class XframeApp(Actions, App):
         for name, text, extra in COMMANDS:
             if name in needs and not getattr(caps, needs[name]):
                 continue          # only offer what this agent supports
-            if name == "/agents":
-                text = "Switch agent: " + ", ".join(agents.name(key) for key in agents.ids())
             rows.append(Choice(name, [(name, PLAIN), (text, DIM)], search=extra))
+            if name == "/sessions":
+                rows.extend(self.agent_rows())       # /claude, /codex: right after the conversations
         return Picker("palette", "commands", rows)
+
+    def agent_rows(self):
+        """One palette row per agent command, with the agent's real state."""
+        rows = []
+        for command, key in agent_commands().items():
+            status = self.ws.status(key)
+            current = " (current)" if key == self.ws.agent else ""
+            rows.append(Choice(command, [(command, PLAIN),
+                                         (f"switch to {agents.name(key)} {self.glyphs.dot} {status.state}{current}",
+                                          DIM)], search=f"agent switch {agents.name(key)}"))
+        return rows
+
+    async def switch_agent(self, key):
+        """/claude, /codex: switch now, or say plainly why not."""
+        status = self.ws.status(key)
+        name = agents.name(key)
+        if key == self.ws.agent:
+            await self.note(f"{name} is already the agent here.")
+            return
+        if status.state in ("not installed", "not logged in", "cannot start"):
+            await self.note(f"Not switched: {name} is {status.state}"
+                            + (f" ({status.reason})" if status.reason else "") + ".")
+            return
+        await self.picked("agents", key)
 
     def agents_picker(self):
         choices = []
@@ -889,8 +957,8 @@ class XframeApp(Actions, App):
                 (task, DIMMER),
                 (where, DIMMER)], search=row["native_id"] + " " + row["workspace"], name_column=1,
                 enabled=known))
-        return Picker("sessions", "saved conversations", choices,
-                      empty="no saved conversations yet · send a message to start one")
+        return Picker("sessions", "saved chats", choices,
+                      empty="No saved chats yet. Send a message to start one.")
 
     @guarded
     async def picked(self, kind, value, picker=None):
@@ -898,10 +966,10 @@ class XframeApp(Actions, App):
             await self.command(value, "")
         elif kind == "agents":
             if self.ws.busy:
-                await self.note("A turn is running: /agents waits until it ends. Press esc to stop it first.")
+                await self.note("A reply is running: switching agents waits until it ends. Press esc to stop it first.")
             elif value != self.ws.agent:
                 self.ws.set_agent(value)
-                await self.note(f"{agents.name(value)} {self.glyphs.dot} new conversation")
+                await self.chat_header(f"New chat with {agents.name(value)}", "the previous chat is in /sessions")
                 self.update_view()
             self.update_placeholder()
         elif kind == "sessions":
@@ -920,7 +988,8 @@ class XframeApp(Actions, App):
         elif kind == "newconv":
             if value == "yes":
                 self.ws.new_conversation()
-                await self.note(f"new conversation {self.glyphs.dot} {self.ws.name}. Enter sends your message.")
+                await self.chat_header(f"New chat with {self.ws.name}",
+                                       "the previous chat is in /sessions · enter sends your message")
         elif kind == "trust":
             answer, folder, fingerprint, identity = value
             if answer == "yes":
@@ -933,20 +1002,21 @@ class XframeApp(Actions, App):
 
     async def resume_session(self, native_id, announce=True):
         if self.ws.busy:
-            await self.note("A turn is running. Press esc to interrupt it first.")
+            await self.note("A reply is running. Press esc to stop it first.")
             return
         try:
             row = self.ws.resume(native_id)
         except ProtocolError as exc:
             await self.add(error_line(self.glyphs, str(exc)))
             return
-        await self.clear_transcript()
         if announce:
-            parts = [f"resumed {agents.name(row['agent'])}", one_line(row["title"], 80),
-                     row["native_id"][:8]]
-            if textsafe.path_from_key(row["workspace"]) != self.ws.path:
-                parts.append(tilde(textsafe.path_from_key(row["workspace"])))
-            await self.note(f" {self.glyphs.dot} ".join(parts))
+            where = (f" {self.glyphs.dot} in {tilde(textsafe.path_from_key(row['workspace']))}"
+                     if textsafe.path_from_key(row["workspace"]) != self.ws.path else "")
+            await self.chat_header(f"Chat: {one_line(row['title'], 80)} {self.glyphs.dot} {agents.name(row['agent'])}"
+                                   f" {self.glyphs.dot} last used {relative_time(row['updated'])}{where}",
+                                   "its earlier messages follow")
+        else:
+            await self.clear_transcript()
         await self.replay(native_id)
         self.update_placeholder()
         self.refresh_status()                     # the line must show this conversation now
@@ -985,7 +1055,8 @@ class XframeApp(Actions, App):
         """Only an exact known command (or one of the agent's own, which gets a hint) is
         a command. Anything else starting with / is text the user means to send."""
         word = ALIASES.get(word, word)
-        return word in {name for name, _, _ in COMMANDS} or word in self.ws.adapter.native_commands
+        return (word in {name for name, _, _ in COMMANDS} or word in agent_commands() or word in RETIRED
+                or word in HIDDEN or word in self.ws.adapter.native_commands)
 
     @staticmethod
     def looks_like_path(word):
@@ -994,13 +1065,17 @@ class XframeApp(Actions, App):
     # One rule while a turn runs: anything that would change which agent, conversation,
     # model or effort the turn belongs to is refused with one plain line; reading things
     # (help, usage, tasks list, benchmark) is fine. The running turn keeps its own agent.
-    BUSY_REFUSED = {"/new", "/sessions", "/agents", "/model", "/effort", "/native", "/trust"}
+    BUSY_REFUSED = {"/new", "/sessions", "/model", "/effort", "/native", "/trust"}   # and every agent command
 
     @guarded
     async def command(self, name, argument):
         name = ALIASES.get(name, name)
-        if self.ws.busy and name in self.BUSY_REFUSED:
-            await self.note(f"A turn is running: {name} waits until it ends. Press esc to stop it first.")
+        if name in RETIRED:
+            await self.note(retired_hint(name))
+            return
+        switch = agent_commands().get(name)
+        if self.ws.busy and (name in self.BUSY_REFUSED or switch):
+            await self.note(f"A reply is running: {name} waits until it ends. Press esc to stop it first.")
             if not self.composer.text.strip():
                 self.composer.set_value(f"{name} {argument}".rstrip() + " ")     # kept for when it ends
             return
@@ -1009,14 +1084,11 @@ class XframeApp(Actions, App):
             return
         if name == "/new":
             self.ws.new_conversation()
-            await self.note(f"new conversation {self.glyphs.dot} {self.ws.name}")
+            await self.chat_header(f"New chat with {self.ws.name}", "the previous chat is in /sessions")
         elif name == "/sessions":
             self.open_chooser(self.sessions_picker())
-        elif name == "/agents":
-            if agents.known(argument):
-                await self.picked("agents", argument)
-            else:
-                self.open_chooser(self.agents_picker())
+        elif switch:
+            await self.switch_agent(switch)
         elif name == "/native":
             self.action_native()
         elif name == "/usage":
@@ -1049,12 +1121,12 @@ class XframeApp(Actions, App):
             await self.leave_now()
             return
         self.leave_armed = time.monotonic()
-        await self.note(f"A turn is running. {how} again within 3 seconds stops it and leaves.")
+        await self.note(f"A reply is running. {how} again within 3 seconds stops it and leaves.")
 
     def ask_new_conversation(self):
-        self.open_chooser(Picker("newconv", "start a new conversation for this message?", keeps_input=True,
+        self.open_chooser(Picker("newconv", "start a new chat for this message?", keeps_input=True,
                                  choices=[Choice("no", [("no", PLAIN), ("keep it in the input", DIM)]),
-                                          Choice("yes", [("yes, new conversation", PLAIN),
+                                          Choice("yes", [("yes, new chat", PLAIN),
                                                          ("then Enter sends the message there", DIM)])]))
 
     @work(group="trust", exclusive=True)
@@ -1074,7 +1146,7 @@ class XframeApp(Actions, App):
             return
         self.ws.trust(folder, fingerprint, identity=identity)       # what the screen showed
         ready = " Your message is still in the input: Enter sends it." if self.composer.text.strip() else ""
-        await self.note(f"This folder is trusted for interactive turns {self.glyphs.dot} "
+        await self.note(f"This folder is trusted for chats {self.glyphs.dot} "
                         f"recorded {self.glyphs.dot} {tilde(folder)}.{ready}")
         await self.ws.refresh_views()       # approved: what its config changes may now be shown
         self.refresh_facts()
@@ -1105,7 +1177,7 @@ class XframeApp(Actions, App):
         # Long lines (full commands) wrap under their own indent, never back to the left edge.
         body = Group(*(Padding(Text(line, style=styles[kind]), (0, 0, 0, indent[kind])) for kind, line in lines))
         await self.add(Line(g.warn, text, glyph_style=WARN, body=body))
-        self.open_chooser(Picker("trust", "trust this folder for interactive turns?", keeps_input=True, choices=[
+        self.open_chooser(Picker("trust", "trust this folder for chats?", keeps_input=True, choices=[
             Choice(("no", folder, fingerprint, identity), [("no", PLAIN), ("keep asking", DIM)]),
             Choice(("yes", folder, fingerprint, identity),
                    [("yes, trust it", PLAIN), ("recorded in XFRAME's database for this folder", DIM)])]))
@@ -1120,31 +1192,24 @@ class XframeApp(Actions, App):
             if not caps.usage:
                 rows.append((caps.name, Text(caps.refusal("usage"), style=DIMMER)))
                 continue
-            if not observed:
-                rows.append((caps.name, Text(f"7d {g.dash}  no data yet {g.dash} shown once {caps.name} "
-                                             f"reports it", style=DIMMER)))
-                continue
-            for index, row in enumerate(observed):
-                value = Text()
-                tone = {"limit": ERROR, "warn": WARN, "ok": PLAIN}[usage_mod.level(row)]
-                value.append(f"{row['window']:<4}", style=DIM)
-                if row.get("reset"):
-                    # Read before the window reset: history, not the current use.
-                    value.append(f"reset {usage_mod.when_text(row['resets_at'])}, no reading since "
-                                 f"(it was {row['percent']:.0f}% before)", style=DIMMER)
-                    value.append(f"  seen {relative_time(row['observed'])}", style=DIMMER)
+            status = self.ws.status(key)
+            shown = sorted(status.usage or [], key=lambda r: (r["window"] != "7d", r["window"]))
+            entries = usage_entries(status, g)
+            for index, (word, percent, level, words) in enumerate(entries):
+                row = shown[index] if index < len(shown) else None
+                value = Text(f"{word:<8}", style=DIM)
+                value.append_text(usage_bar(g, percent, level, 20))
+                tone = {"limit": ERROR, "warn": WARN}.get(level, PLAIN if percent is not None else DIMMER)
+                value.append(f"  {words}", style=tone)
+                if row is not None:
+                    if row.get("reset"):
+                        value.append(f" (reset {usage_mod.when_text(row['resets_at'])}; it was "
+                                     f"{row['percent']:.0f}% before)", style=DIMMER)
+                    if not row.get("reset") and words.count(f" {g.dot} seen ") == 0:
+                        value.append(f"  seen {relative_time(row['observed'])}", style=DIMMER)
+                    if row["plan"]:
+                        value.append(f"  plan {row['plan']}", style=DIMMER)
                     value.append(f"  via {row['source']}", style=DIMMER)
-                    rows.append((caps.name if index == 0 else "", value))
-                    continue
-                value.append(f"{row['percent']:>5.0f}%", style=tone)
-                if row["status"] in usage_mod.LIMITED:
-                    value.append("  limit reached", style=ERROR)
-                if row["resets_at"]:
-                    value.append(f"  resets {usage_mod.when_text(row['resets_at'])}", style=DIM)
-                value.append(f"  seen {relative_time(row['observed'])}", style=DIMMER)
-                if row["plan"]:
-                    value.append(f"  plan {row['plan']}", style=DIMMER)
-                value.append(f"  via {row['source']}", style=DIMMER)
                 rows.append((caps.name if index == 0 else "", value))
         heading = Text("usage", style=BOLD)
         heading.append("  as the CLIs report it; never estimated", style=DIMMER)
@@ -1160,12 +1225,13 @@ class XframeApp(Actions, App):
         sections = []
         rows = []
         for name, about, _ in COMMANDS:
-            if name == "/agents":
-                about = "Switch agent: " + ", ".join(agents.name(key) for key in agents.ids())
             value = Text(about, style=DIM)
             if aliases.get(name):
                 value.append(f"  (also {', '.join(aliases[name])})", style=DIMMER)
             rows.append((name, value))
+            if name == "/sessions":
+                for command, key in agent_commands().items():
+                    rows.append((command, Text(f"Switch to {agents.name(key)}", style=DIM)))
         sections.append((Text("commands", style=BOLD), rows))
         keys = [
             ("enter", "send; while a turn runs, queue one message"),
@@ -1183,6 +1249,9 @@ class XframeApp(Actions, App):
         for key in agents.ids():
             status = self.ws.status(key)
             value = Text(f"{status.state}" + (f" {g.dash} {status.reason}" if status.reason else ""), style=DIM)
+            if status.model or status.effort:       # where the default comes from: told here only
+                value.append(f"  model {plain_model(status.model, status.effort)}"
+                             + (f" (from {status.model_source})" if status.model_source else ""), style=DIMMER)
             if status.turns_via:
                 value.append(f"  turns via {status.turns_via}", style=DIMMER)
             rows.append((status.name, value))
@@ -1416,7 +1485,7 @@ class XframeApp(Actions, App):
         self.finish_intro()
         if self.ws.busy:
             self.bell()
-            self.run_worker(self.note("A turn is running. Press esc to interrupt it before ctrl+t."))
+            self.run_worker(self.note("A reply is running. Press esc to stop it before ctrl+t."))
             return
         self.close_chooser()
         self.native_handoff()

@@ -459,11 +459,11 @@ class TerminalGone(unittest.TestCase):
         for agent in ("claude", "codex"):
             with self.subTest(agent=agent), Sandbox() as box, self.started(box, after="sleep 1"):
                 self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
-                self.wait_for(re.compile(r"new session .*ready"))
-                self.keys("-l", f"/agents {agent}")
+                self.wait_for(re.compile(r"new chat .*ready"))
+                self.keys("-l", f"/{agent}")
                 self.keys("Enter")
                 time.sleep(0.5)
-                self.wait_for(re.compile(r"new session .*ready"))
+                self.wait_for(re.compile(r"new chat .*ready"))
                 self.keys("-l", "x [fake:stubborn]")
                 self.keys("Enter")
                 agent_pid, child = self.stubborn_turn(box)
@@ -622,9 +622,9 @@ class UsageAfterAReset(unittest.TestCase):
                 return flat(app), app.ws.status("claude")
             screen, status = run_app(box, scenario)
             self.assertNotIn("97%", screen.split("usage as the CLIs")[0])           # not as the current use
-            self.assertIn("7d reset, no reading since", screen)
+            self.assertRegex(screen, r"Claude Code\s+week\s+\S+\s+reset, no reading since")
             self.assertNotIn(f"resets {usage.when_text(past)}", screen)
-            self.assertIn(f"reset {usage.when_text(past)}, no reading since (it was 97% before)", screen)
+            self.assertIn(f"reset, no reading since (reset {usage.when_text(past)}; it was 97% before)", screen)
             self.assertNotEqual(status.state, "limit reached")
             self.assertIsNone(usage.limit_message(box.db, "claude", "Claude Code"))
 
@@ -641,12 +641,12 @@ class NextModel(unittest.TestCase):
                 screen = flat(app)
                 return first, screen
             first, screen = run_app(box, scenario)
-            self.assertEqual(first, "fable high (your Claude settings)")
-            self.assertIn("Claude Code 2.1.331 · fable high (your Claude settings)", screen)
+            self.assertEqual(first, "fable · high effort")
+            self.assertIn("Claude Code 2.1.331 · fable · high effort", screen)
         with Sandbox(ANTHROPIC_MODEL="opus-x") as box:
             (box.claude_home / "settings.json").write_text(json.dumps({"model": "fable"}))
             self.assertEqual(run_app(box, lambda pilot, app: asyncio.sleep(0, app.shown_model("claude"))),
-                             "opus-x (environment)")
+                             "opus-x")
         with Sandbox() as box:
             async def scenario(pilot, app):
                 from test_app import send
@@ -655,7 +655,8 @@ class NextModel(unittest.TestCase):
                 return before, app.shown_model("claude"), flat(app)
             before, after, screen = run_app(box, scenario)
             self.assertEqual((before, after), ("", ""))                      # a seen model is history
-            self.assertIn("Claude Code 2.1.331 · model unknown until the first turn", screen)
+            self.assertIn("Claude Code 2.1.331", screen)
+            self.assertNotIn("model unknown", screen)
             self.assertNotIn("last seen", screen)
 
     def test_codex_effort_alone_keeps_the_model(self):
@@ -664,7 +665,7 @@ class NextModel(unittest.TestCase):
                 app.ws.set_agent("codex")
                 app.ws.set_effort("low", "codex")
                 return app.shown_model("codex")
-            self.assertEqual(run_app(box, scenario), "gpt-6.2-astra low")
+            self.assertEqual(run_app(box, scenario), "gpt-6.2-astra · low effort")
 
 
 class UsageExplained(unittest.TestCase):
@@ -678,7 +679,7 @@ class UsageExplained(unittest.TestCase):
                 await send(pilot, app, "hello")
                 return before, flat(app), app.welcome.facts["agents"][0].usage
             before, after, rows = run_app(box, scenario)
-            self.assertIn("usage known after the first turn", before)
+            self.assertIn("Claude Code ▱▱▱▱▱▱▱▱▱▱ no reading yet", before)        # flat(): one space
             self.assertTrue(rows, "the welcome block was not refreshed after the turn")
 
 
@@ -787,6 +788,105 @@ class LargePaste(unittest.TestCase):
             self.assertIn("30,000 lines, 1.", screen)
             self.assertIn("in all, sent in full", screen)
             self.assertNotIn("line 29999", screen)
+
+
+
+class OnlyCodexsTrustWrite(unittest.TestCase):
+    """Leftover 1: a clean repository, Codex, a sandbox that writes: nothing is carried, the only
+    reason to ask is the record Codex writes. Said as such; the carried-config words only when
+    config is carried, and both when both apply."""
+
+    def refusal(self, box, start):
+        agents.get("codex").check(str(start))
+        ws = Workspace(box.db, start)
+        ws.set_agent("codex")
+        with self.assertRaises(NeedsTrust) as refused:
+            asyncio.run(drain(ws, "hello"))
+        text = " ".join(t for _, t in trust.report_lines(ws.run_folder(), ws.trust_report()))
+        return str(refused.exception), text
+
+    def test_nothing_carried(self):
+        with Sandbox(trusted=False, FAKE_CODEX_SANDBOX="workspace-write") as box:
+            root = repo(box.workspace / "repo", ("sub/keep",))
+            said, screen = self.refusal(box, root / "sub")
+            self.assertIn("nothing in this folder carries agent config, but Codex will record", said)
+            self.assertIn(f"{root.resolve()}, the root of this repository", said)
+            self.assertNotIn("carries Codex config", said)
+            self.assertNotIn("load it without asking", said)
+            self.assertIn("Nothing here carries agent config", screen)
+            self.assertNotIn("A turn loads all of this", screen)
+            self.assertEqual(box.turn_calls(), [])
+
+    def test_carried_and_the_write(self):
+        with Sandbox(trusted=False, FAKE_CODEX_SANDBOX="workspace-write") as box:
+            root = repo(box.workspace / "repo", ("sub/keep",))
+            (root / "sub" / ".codex").mkdir()
+            (root / "sub" / ".codex" / "hooks.json").write_text("{}")
+            said, screen = self.refusal(box, root / "sub")
+            self.assertIn("carries Codex config you have not approved", said)
+            self.assertIn("Also: Codex will record", said)
+            self.assertIn("A turn loads all of this", screen)
+            self.assertNotIn("Nothing here carries agent config", screen)
+
+
+class PrivateMarkerReplies(unittest.TestCase):
+    """Leftover 2: late reports with a private marker (ESC [ > ... c, ESC [ ? ... u) are dropped,
+    whole or split; real keys, kitty-encoded ones included, still arrive."""
+    REPLIES = (b"\x1b[>0;10;1c", b"\x1b[?1u")
+
+    def typed_between(self, reply, split):
+        import time
+        from helpers import ROOT
+        with Sandbox() as box:
+            env = dict(os.environ)
+            term = ControllingPty([str(ROOT / "xframe"), "--db", str(box.db_path)], box.workspace, env)
+            try:
+                self.assertTrue(term.wait_for("AGENT ORCHESTRATION FRAMEWORK", 30))
+                term.pump(1.5)
+                os.write(term.master, b"a")
+                term.pump(0.3)
+                parts = [reply[:split], reply[split:]] if split else [reply]
+                for part in parts:
+                    os.write(term.master, part)
+                    term.pump(0.05)
+                os.write(term.master, b"\x1b[122u")         # "z", kitty-encoded: a real key
+                term.pump(0.3)
+                os.write(term.master, b"\r")
+                deadline = time.monotonic() + 20
+                while not box.turn_calls() and time.monotonic() < deadline:
+                    term.pump(0.1)
+                return [c["argv"][-1] for c in box.turn_calls()]
+            finally:
+                term.process.kill()
+                term.process.wait(5)
+                os.close(term.master)
+
+    def test_dropped_whole_and_split(self):
+        for reply in self.REPLIES:
+            for split in (0, 1, 2, 4, len(reply) - 1):
+                with self.subTest(reply=reply, split=split):
+                    self.assertEqual(self.typed_between(reply, split), ["az"])
+
+    def test_the_guard_alone(self):
+        from ui.paste import TerminalReplies
+        guard = TerminalReplies()
+        self.assertEqual(guard.strip("a\x1b[>0;10;1cz"), "az")
+        self.assertEqual(guard.strip("a\x1b[?1uz"), "az")
+        self.assertEqual(guard.strip("\x1b[97;5u\x1b[13u\x1b[1;5A\x1b[c"), "\x1b[97;5u\x1b[13u\x1b[1;5A\x1b[c")
+        self.assertEqual(guard.strip("\x1b[>0;10"), "")             # held: the rest is on its way
+        self.assertEqual(guard.strip(";1cq"), "q")
+
+
+class PasteLineCount(unittest.TestCase):
+    """Leftover 3: lines counted as a person would."""
+
+    def test_counts(self):
+        from ui.composer import size_words
+        cases = {"a": "1 line", "a\n": "1 line", "a\nb": "2 lines", "a\nb\n": "2 lines", "a\n\n": "2 lines",
+                 "x\n" * 30001: "30,001 lines", ("x\n" * 30000) + "x": "30,001 lines"}
+        for text, words in cases.items():
+            with self.subTest(text=text[:8]):
+                self.assertTrue(size_words(text).startswith(words + ","), size_words(text))
 
 
 if __name__ == "__main__":

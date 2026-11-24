@@ -95,12 +95,19 @@ async def scenes(found):
     from ui.app import XframeApp
     palette = PALETTES[NAME]
     with Sandbox(trusted=False) as box:
+        import time
+        import usage
+        usage.initialize(box.db)                # usage bars in every level: amber and a limit
+        usage.store(box.db, "claude", [
+            {"window": "7d", "percent": 85, "resets_at": time.time() + 86400, "status": "allowed", "plan": "max"},
+            {"window": "5h", "percent": 100, "resets_at": time.time() + 3600, "status": "rejected", "plan": "max"}],
+            "stream")
         app = XframeApp(box.db, box.workspace)
         async with app.run_test(size=(120, 40)) as pilot:
             await ready(pilot, app)
             await until(pilot, lambda: all(s.state != "checking" for s in app.welcome.facts["agents"]), timeout=60)
             await pilot.pause(1.0)
-            measure(app, palette, found)                      # welcome, status line, input
+            measure(app, palette, found)                      # welcome (usage bars), status line, input
             finished = app.turns_finished
             app.composer.set_value("Show me the parser [fake:showcase]")
             await pilot.press("enter")

@@ -475,7 +475,7 @@ class Claude(AgentAdapter):
 
     unknown_model = "model unknown until the first turn"
     # Claude reports plan usage only inside a turn's stream (rate limit events).
-    usage_note = "usage known after the first turn"
+    usage_note = "not known yet, Claude reports it after its first turn"
 
 
 def _json(path):

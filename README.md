@@ -94,7 +94,7 @@ hint and stay in the input. XFRAME never clears text it did not act on.
 
 While a turn runs, `/exit`, ctrl+c and ctrl+d say once that a turn is running;
 the same key again within a few seconds stops the turn and leaves. `/new`,
-`/sessions`, `/agents`, `/model`, `/effort`, `/native`, `/trust` and opening a
+`/sessions`, `/claude`, `/codex`, `/model`, `/effort`, `/native`, `/trust` and opening a
 task are refused with one line until the turn ends.
     //text         send a message that starts with /
 
@@ -102,14 +102,19 @@ task are refused with one line until the turn ends.
 
     /new                start a new conversation
     /sessions           resume a saved conversation (also /resume); its history is shown again
-    /agents             switch agent (the registered ones)
+    /claude, /codex     switch to that agent: one command per registered agent, built from the
+                        adapter registry; the palette shows each with its state ("switch to Codex ·
+                        ready"); an agent that is not installed, not logged in or cannot start is
+                        not switched to, and the reason is said. An adapter whose id would clash
+                        with a command (an agent called "help" or "new") gets "-agent" added
+                        (/help-agent). /agents and /agent are gone; typed, they name these.
     /model              model for interactive turns (also /models); Codex lists model/list
     /effort             effort level; Codex offers what model/list says the chosen model supports
     /task [objective]   create a tracked task for the current agent
     /tasks              browse tasks; a task opens its timeline and actions
     /benchmark          start or reopen a benchmark trial
     /native             open the agent's own terminal (also /open)
-    /usage              plan usage per agent: window, percent, reset time, when it was seen, plan
+    /usage              plan usage per agent: the same bars, reset time, when it was seen, plan, source
     /trust              show what this folder would load, then trust it for interactive turns or not
     /help               keys, commands, each agent's state and how its turns run
     /exit               leave
@@ -119,21 +124,33 @@ mouse wheel move, Enter or a click picks, Esc closes.
 
 ## Plan usage
 
-XFRAME shows the 7-day (and, when reported, 5-hour) usage of each agent: on
-the welcome agents line, in the status line for the current agent, and in full
-with `/usage`. Amber from 80%, red from 95% or when the CLI says the limit is
-reached; an old number shows its age ("7d 18% · 3h ago"). Numbers come only
-from what the CLIs report, never estimated:
+XFRAME shows each agent's weekly (and, when reported, 5-hour) plan usage as a
+bar in its own block on the welcome screen, one row per agent and window:
+
+    usage      Claude Code  week     ███████░░░░░░░░░░░░░  34% used · resets Mon 20:00 · seen 3h ago
+               Codex        week     ████░░░░░░░░░░░░░░░░  19% used · resets Wed 05:35
+
+The status line says the current agent's ("Codex week ▰▰▱▱▱▱▱▱ 19% used ·
+resets Wed 05:35"; when space is short the reset time goes first, then the bar,
+and "week 19% used" stays). `/usage` shows the same bars with the plan, when it
+was seen and where from. Amber from 80%, red from 95% or when the CLI says the
+limit is reached. The bar is honest at the edges: 0% fills nothing, any use
+above 0 fills at least one cell, and it is full only at 100% or a reached limit.
+No reading yet: an empty bar and the reason ("not known yet, Claude reports it
+after its first turn"); a limit: a full bar, "limit reached" and the reset time.
+Without fancy glyphs or with `NO_COLOR` a bar is "[####----------------]", and
+the words carry the meaning. Numbers come only from what the CLIs report, never
+estimated:
 
 - Claude Code: the `rate_limit_event` lines of its stream (`utilization` is a
   0–1 fraction per the CLI's own schema). Known only after a turn; until then
-  the welcome line says so ("usage known after the first turn").
+  its row says so.
 - Codex: `account/rateLimits/read` of `codex app-server` (its documented
   protocol), read at start and after each Codex turn, without spending a turn.
 
 A reading from before its window reset says nothing about now: it is shown as
-"7d reset, no reading since" (in `/usage` with the old number marked as before
-the reset), never as the current percent, never as a limit, and a reset time in
+"reset, no reading since" with an empty bar (in `/usage` with the old number
+marked as before the reset), never as the current percent, never as a limit, and a reset time in
 the past is never shown as one to come.
 
 No credential files, private web endpoints or interactive screens are read.
@@ -204,7 +221,8 @@ not carried by a project.
   (`tools/reality_check.py --codex-trust`) is the repository's root from any
   subfolder, the MAIN checkout from a worktree, and the start folder itself in a
   submodule: the sentence names that folder and says when it makes the whole
-  repository trusted for your own Codex.
+  repository trusted for your own Codex. When nothing is carried, the question says
+  so: the only reason to ask is that record.
 - Carried config: a turn needs approval, either your yes in `/trust`, or the
   agent's own record (Claude's `hasTrustDialogAccepted`, Codex's
   `trust_level = "trusted"`, read only, never written by XFRAME) for exactly
@@ -373,7 +391,10 @@ If the terminal answers nothing, secondary text uses the normal text colour.
 the background on Solarized Dark and Light, Dracula, Gruvbox dark, Tilix's
 default, xterm's default, a light GNOME profile and Ubuntu's (in the suite).
 The terminal's answers are never typed into the input, however late they come
-or however they are split (a slow link): replies are recognised and dropped.
+or however they are split (a slow link): colour and other string replies (OSC,
+DCS, APC) and reports with a private marker ending in c or u (device attributes,
+the kitty keyboard flags, which an agent opened with ctrl+t may ask for) are
+recognised and dropped. Keys are never dropped: a kitty-encoded key has no marker.
 
 The opening animation (the wordmark wipes in, then the subtitle and the
 overview settle) plays once per launch, about a second; any key skips it and
@@ -387,7 +408,7 @@ brighter than the main text), a non-UTF-8 locale as you set it (`LC_ALL`,
 `LC_CTYPE`, `LANG`; the launcher records it before Python turns `LANG=C` into
 UTF-8 on its own) or
 `XFRAME_ASCII=1` (ASCII glyphs and a one-line mark), small terminals (one-line
-mark), `TERM=dumb` or no Textual (a plain line mode with `/agent NAME`,
+mark), `TERM=dumb` or no Textual (a plain line mode with `/claude`, `/codex`,
 `/resume ID`, `/sessions`, `/native`), no terminal (prints `--help`).
 `XFRAME_NO_ANIMATION=1` turns the animation off.
 

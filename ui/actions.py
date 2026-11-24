@@ -90,7 +90,10 @@ class Actions:
 
     async def extra_picked(self, kind, value, picker):
         if kind == "tasks":
-            await self.show_task(value)
+            if value == "new":
+                self.start_ask("task", f"What is the job? One line; enter creates the task, esc cancels")
+            else:
+                await self.show_task(value)
         elif kind == "task-actions":
             await self.task_action(*value)
         elif kind == "bench":
@@ -112,7 +115,9 @@ class Actions:
         await self.show_task(task_id)
 
     def tasks_picker(self):
-        choices = []
+        """/tasks: one door. "+ new task" first (asks for one line), then the tasks."""
+        choices = [Choice("new", [("+ new task", PLAIN), ("", DIMMER), ("asks for one line: what the job is", DIM),
+                                  ("", DIM), ("", DIMMER), ("", DIMMER)], name_column=0)]
         for row in tasks.listing(self.ws.db):
             label, style = task_look(row["state"])
             last = tasks.last_activity(self.ws.db, row["id"])
@@ -126,7 +131,7 @@ class Actions:
                 (relative_time(last) if last else "", DIMMER),
                 (where, DIMMER)],                    # the folder it runs in, when not this one
                 search=row["workspace"], name_column=2))
-        return Picker("tasks", "tasks", choices, empty="no tasks yet · /task creates one")
+        return Picker("tasks", "tasks", choices)
 
     async def show_task(self, task_id):
         task = tasks.get(self.ws.db, task_id)
@@ -158,8 +163,9 @@ class Actions:
         if task["state"] not in tasks.FINISHED:
             linked = tasks.linked_session(self.ws.db, task_id)
             rows.append(Choice(("open", task_id), [(f"open in {name}", PLAIN),
-                                                   ("continue its conversation" if linked
-                                                    else "start a conversation for it", DIM)]))
+                                                   ("go back to its chat" if linked
+                                                    else "starts a new chat and sends the task text as the "
+                                                         "first message", DIM)]))
             rows.append(Choice(("note", task_id), [("add a note", PLAIN), ("progress or what is left", DIM)]))
             rows.append(Choice(("finish", task_id), [("finish", PLAIN), ("close it with a review line", DIM)]))
             for other in agents.ids():
@@ -189,7 +195,7 @@ class Actions:
 
     async def open_task(self, task_id):
         if self.ws.busy:
-            await self.note("A turn is running: /task open waits until it ends. Press esc to stop it first.")
+            await self.note("A reply is running: opening a task waits until it ends. Press esc to stop it first.")
             return
         task = tasks.get(self.ws.db, task_id)
         linked = tasks.linked_session(self.ws.db, task_id)
@@ -201,30 +207,41 @@ class Actions:
             self.ws.set_agent(task["agent"])
             self.ws.new_conversation()
             self.ws.task = task_id
-            await self.note(f"task #{task_id} {self.glyphs.dot} new conversation with "
-                            f"{agents.name(task['agent'])} {self.glyphs.dot} the objective and notes are "
-                            "in the input; enter sends")
-            self.composer.set_value(tasks.prompt(self.ws.db, task_id))
+            await self.chat_header(f"New chat for task #{task_id} with {agents.name(task['agent'])}",
+                                   "the task text goes as the first message")
+            self.update_placeholder()
+            await self.start_turn(tasks.prompt(self.ws.db, task_id))
+            return
         self.update_placeholder()
 
     # -- model and effort -----------------------------------------------------
     def model_picker(self):
         info = self.ws.agent_info()
         current = self.ws.model() or ""
-        rows = [Choice("", [("CLI default", PLAIN), ("let the CLI choose", DIM),
-                            ("current" if not current else "", DIMMER)])]
+        default = self.default_choice("model")
+        rows = [Choice("", [("Default", PLAIN), (default, DIM), ("current" if not current else "", DIMMER)])]
         for alias in info.model_aliases:
-            rows.append(Choice(alias, [(alias, PLAIN), (f"listed by {info.name} {self.ws.adapter.models_from}", DIM),
-                                       ("current" if alias == current else "", DIMMER)]))
+            rows.append(Choice(alias, [(alias, PLAIN), ("", DIM), ("current" if alias == current else "", DIMMER)]))
         if current and current not in info.model_aliases:
-            rows.append(Choice(current, [(current, PLAIN), ("set by you", DIM), ("current", DIMMER)]))
+            rows.append(Choice(current, [(current, PLAIN), ("", DIM), ("current", DIMMER)]))
         rows.append(Choice(None, [("other" + self.glyphs.ellipsis, PLAIN), ("type a model name", DIM), ("", DIMMER)]))
         return Picker("model", f"model for {info.name}", rows)
+
+    def default_choice(self, what):
+        """What "Default" means when XFRAME can read it (the agent's own setting), else plainly
+        that it is the agent's own setting: "fable", "your Claude Code setting"."""
+        status = self.ws.status()
+        value = status.model if what == "model" else status.effort
+        own = status.model_source not in ("", "your choice")
+        if value and own:
+            return value
+        return f"your {self.ws.name} setting"
 
     def effort_picker(self):
         info = self.ws.agent_info()
         current = self.ws.effort() or ""
-        rows = [Choice("", [("CLI default", PLAIN), ("current" if not current else "", DIMMER)])]
+        rows = [Choice("", [("Default", PLAIN), (self.default_choice("effort"), DIM),
+                            ("current" if not current else "", DIMMER)])]
         for level in self.ws.adapter.effort_levels_for(self.ws.model() or None, info):
             rows.append(Choice(level, [(level, PLAIN), ("current" if level == current else "", DIMMER)]))
         return Picker("effort", f"effort for {info.name}", rows)
@@ -237,7 +254,7 @@ class Actions:
         self.ws.set_model(value)
         self.reported_model[self.ws.session] = ""     # show your choice until a turn reports
         name = self.ws.name
-        await self.note(f"model for {name}: {value or 'CLI default'} {self.glyphs.dot} from the next turn")
+        await self.note(f"Model for {name}: {value or 'default'}, from your next message.")
 
     async def set_effort(self, value):
         # The levels the chosen model supports (Codex says so per model), not every level.
@@ -247,8 +264,7 @@ class Actions:
             return
         self.ws.set_effort(value)
         self.reported_model[self.ws.session] = ""
-        await self.note(f"effort for {self.ws.name}: {value or 'CLI default'} "
-                        f"{self.glyphs.dot} from the next turn")
+        await self.note(f"Effort for {self.ws.name}: {value or 'default'}, from your next message.")
 
     # -- benchmark ------------------------------------------------------------
     def bench_picker(self):

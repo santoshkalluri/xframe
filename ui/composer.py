@@ -21,7 +21,8 @@ TOKEN = re.compile(r"\[pasted text #\d+: [^\]]*\]")
 
 
 def size_words(text):
-    lines = text.count("\n") + 1
+    # As a person counts: a newline at the very end does not start another line.
+    lines = text.count("\n") + (0 if text.endswith("\n") else 1) if text else 0
     size = len(text.encode("utf-8", "surrogateescape"))
     amount = (f"{size / (1 << 20):.1f} MB" if size >= 1 << 20 else f"{size / 1024:.0f} KB" if size >= 1024
               else f"{size} bytes")

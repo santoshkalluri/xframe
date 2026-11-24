@@ -36,8 +36,8 @@ HOLD_PARTIAL = 1.0          # seconds an unfinished reply is held before it coun
 
 class TerminalReplies:
     """Removes terminal reply strings from input: OSC (ESC ] digits ...), DCS (ESC P ...) and
-    APC (ESC _ G ...), ended by BEL or ST, also in their 8-bit forms, and the device
-    attributes answer (ESC [ ? ... c). A reply split across
+    APC (ESC _ G ...), ended by BEL or ST, also in their 8-bit forms, and reports with a
+    private marker ending in c or u (ESC [ ? ... c, ESC [ > ... c, ESC [ ? ... u). A reply split across
     reads is held until its end arrives. Something that only looks like the start of one
     (Alt+] then text, a control character inside, no end within HOLD_PARTIAL s or 4 KB) is
     given back unchanged: typed keys are never lost. A lone ESC at the end of a read is held
@@ -70,16 +70,19 @@ class TerminalReplies:
                     break
                 if buf[index + 1] in "]P_":
                     intro, start = INTRODUCERS[buf[index + 1]], index + 2
-                elif buf[index + 1] == "[" and (index + 2 == len(buf) or buf[index + 2] == "?"):
-                    # The device-attributes answer (ESC [ ? 6 2 ; ... c): the start-up probe
-                    # asks for it last; a late one must not become keys either.
+                elif buf[index + 1] == "[" and (index + 2 == len(buf) or buf[index + 2] in "?>"):
+                    # A report with a private marker: device attributes (ESC [ ? 6 2 ; ... c,
+                    # secondary ESC [ > 0 ; 10 ; 1 c) and the kitty keyboard flags (ESC [ ? 1 u).
+                    # XFRAME asks for the first at start; an agent opened with ctrl+t may ask for
+                    # the others and leave before the answer comes. A key never has such a
+                    # marker (a kitty-encoded key is ESC [ number ; mods u, without one).
                     scan = index + 3
                     while scan < len(buf) and (buf[scan].isdigit() or buf[scan] == ";"):
                         scan += 1
                     if scan >= len(buf):
                         self._hold(buf[index:])
                         break
-                    if buf[scan] == "c" and index + 2 < len(buf):
+                    if buf[scan] in "cu" and index + 2 < len(buf):
                         index = scan + 1
                         continue
             elif char in "\x9d\x90\x9f":

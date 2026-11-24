@@ -57,8 +57,10 @@ class ShowTest(unittest.TestCase):
                 await send(pilot, app, "hello")
                 return before, plain_screen(app)
             before, after = run_app(box, (130, 34), first)
-            self.assertNotIn("7d", before)                       # never seen: nothing shown
-            self.assertIn("7d 1%", after.splitlines()[-1])         # status line, from the stream
+            # Step 10: never seen, nothing made up: the reason instead of a number.
+            self.assertNotIn("% used", before)
+            self.assertIn("Claude Code  ▱▱▱▱▱▱▱▱▱▱ no reading yet", before)
+            self.assertRegex(after.splitlines()[-1], r"Claude Code  week \S+ 1% used")   # usage line, from the stream
             with box.db:
                 box.db.execute("UPDATE usage SET observed=observed-3*3600")
 
@@ -66,12 +68,13 @@ class ShowTest(unittest.TestCase):
                 return plain_screen(app)
             restarted = run_app(box, (130, 34), later)
             # Step 9 (D2): the model an earlier turn reported is history, not the next turn's.
-            self.assertIn("Claude Code 2.1.331 · model unknown until the first turn · 7d 1% · 3h ago", restarted)
+            self.assertIn("Claude Code 2.1.331", restarted)
+            self.assertRegex(restarted.splitlines()[-1], r"Claude Code  week \S+ 1% used")
 
     def test_codex_is_read_at_start_without_a_turn(self):
         with Sandbox(FAKE_CODEX_RATE="fivehour") as box:
             async def scenario(pilot, app):
-                await until(pilot, lambda: "7d 18%" in plain_screen(app), timeout=10)
+                await until(pilot, lambda: "18% used" in plain_screen(app), timeout=10)
                 app.ws.set_agent("codex")
                 app.refresh_status()
                 await pilot.pause(0.1)
@@ -80,10 +83,12 @@ class ShowTest(unittest.TestCase):
                 await pilot.pause(0.2)
                 return plain_screen(app)
             screen = run_app(box, (140, 40), scenario)
-            self.assertIn("Codex 0.167.0 · gpt-6.2-astra high (config) · 5h 42%  7d 18%", screen)
+            self.assertIn("Codex 0.167.0 · gpt-6.2-astra · high effort", screen)
+            self.assertRegex(screen, r"Codex\s+week\s+\S+\s+18% used")
+            self.assertRegex(screen, r"5 hours\s+\S+\s+42% used")
             self.assertIn("plan pro", screen)
             self.assertIn("via app-server", screen)
-            self.assertIn("no data yet", screen)                   # Claude: nothing seen yet
+            self.assertIn("not known yet, Claude reports it after its first turn", screen)   # nothing seen yet
             self.assertEqual(box.turn_calls(), [])                 # no turn was spent to learn it
 
     def test_thresholds(self):
@@ -110,9 +115,9 @@ class ShowTest(unittest.TestCase):
                 await send(pilot, app, "go [fake:limit]")
                 return claude, plain_screen(app)
             claude, codex = run_app(box, (140, 40), scenario)
-            self.assertRegex(claude, r"Claude Code's 7d usage limit is reached; it resets \w{3} \d\d:\d\d")
-            self.assertRegex(codex, r"Codex's 7d usage limit is reached; it resets \w{3} \d\d:\d\d")
-            self.assertIn("100%", codex)
+            self.assertRegex(claude, r"Claude Code's weekly usage limit is reached; it resets \w{3} \d\d:\d\d")
+            self.assertRegex(codex, r"Codex's weekly usage limit is reached; it resets \w{3} \d\d:\d\d")
+            self.assertIn("limit reached", codex.splitlines()[-1])
 
     def test_bad_usage_events_and_bad_app_server_answers_do_not_crash(self):
         with Sandbox(FAKE_CODEX_RATE="garbage") as box:

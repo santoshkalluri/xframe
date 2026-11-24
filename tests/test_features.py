@@ -109,15 +109,12 @@ class TaskTest(unittest.TestCase):
                 await pilot.press("down", "enter")                       # add a note
                 await pilot.press(*"repro in tests", "enter")
                 await pilot.pause(0.2)
-                await pilot.press("enter")                                # open in Claude Code
-                await pilot.pause(0.2)
-                draft = app.composer.text
-                status = plain_screen(app).splitlines()[-1]
-                await pilot.press("enter")                                # send the prefilled prompt
+                await pilot.press("enter")                                # open in Claude Code: it sends
                 await until(pilot, lambda: app.turns_finished > 0, timeout=60)
-                return draft, status, app.ws.session
+                status = plain_screen(app).splitlines()[-2]
+                return box.turn_calls()[-1]["argv"][-1], status, app.ws.session
             draft, status, session = run_app(box, (120, 40), scenario)
-            self.assertEqual(draft, "Fix the parser\n\nrepro in tests")
+            self.assertEqual(draft, "Fix the parser\n\nrepro in tests")         # the task text, sent first
             self.assertIn("task #1", status)
             self.assertEqual(sessions.get_session(box.db, session)["task_id"], 1)
             events = [e["message"] for e in tasks.events(box.db, 1)]
@@ -127,14 +124,14 @@ class TaskTest(unittest.TestCase):
             async def later(pilot, app):                                  # a new app: restart
                 app.composer.set_value("/tasks")
                 await pilot.press("enter")
-                await pilot.press("enter")                                # task view
+                await pilot.press("down", "enter")                        # task view (after "+ new task")
                 await pilot.pause(0.2)
                 view = plain_screen(app)
                 await pilot.press("enter")                                # open: reuses the session
                 await pilot.pause(0.3)
                 reused = app.ws.session
                 app.composer.set_value("/tasks")
-                await pilot.press("enter", "enter")
+                await pilot.press("enter", "down", "enter")
                 await pilot.press("down", "down", "enter")                # finish
                 await pilot.press(*"works now", "enter")
                 await pilot.pause(0.2)
@@ -211,7 +208,7 @@ class ModelTest(unittest.TestCase):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await send(pilot, app, "default")
-                default_status = plain_screen(app).splitlines()[-1]
+                default_status = plain_screen(app).splitlines()[-2]
                 app.composer.set_value("/models")                          # the document's name
                 await pilot.press("enter")
                 await pilot.pause(0.1)
@@ -229,10 +226,10 @@ class ModelTest(unittest.TestCase):
                 app.composer.set_value("/model gpt-6.2-astra")
                 await pilot.press("enter")
                 await send(pilot, app, "codex with model")
-                codex_status = plain_screen(app).splitlines()[-1]
+                codex_status = plain_screen(app).splitlines()[-2]
                 return labels, default_status, codex_effort, codex_status
             labels, default_status, codex_effort, codex_status = run_app(box, (130, 40), scenario)
-            self.assertEqual(labels, ["CLI default", "fable", "opus", "sonnet", "other…"])
+            self.assertEqual(labels, ["Default", "fable", "opus", "sonnet", "other…"])
             # What an earlier turn reported is history, not the next turn's model (step 9, D2).
             self.assertNotIn("claude-haiku-5-5", default_status)
             self.assertNotIn("last seen", default_status)
@@ -240,7 +237,7 @@ class ModelTest(unittest.TestCase):
             self.assertNotIn("--model", calls[0]["argv"])
             self.assertEqual(calls[1]["argv"][5:9], ["--model", "sonnet", "--effort", "high"])
             # Codex: model/list offers the efforts; only the model was chosen, so only it is passed.
-            self.assertEqual(codex_effort, ["CLI default", "low", "medium", "high"])    # gpt-6.2-astra (config)
+            self.assertEqual(codex_effort, ["Default", "low", "medium", "high"])    # gpt-6.2-astra (config)
             self.assertEqual(calls[2]["argv"][:1], ["app-server:turn/start"])
             self.assertEqual(calls[2]["argv"][2:4], ["gpt-6.2-astra", ""])          # "" = no effort sent
             self.assertIn("gpt-6.2-astra", codex_status)                      # set by the user

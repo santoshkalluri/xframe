@@ -33,12 +33,11 @@ class EchoSeamTest(unittest.TestCase):
 
             async def scenario(pilot, app):
                 welcome = plain_screen(app)
-                app.composer.set_value("/agents")
+                # One command per registered agent (step 10): Echo gets /echo from the registry.
+                picker = " ".join(str(c.cells[1][0]) for c in app.palette().choices if c.value == "/echo")
+                app.composer.set_value("/echo")
                 await pilot.press("enter")
-                await pilot.pause(0.1)
-                picker = [c.cells[0][0] for c in app.chooser.matches if c.enabled]
-                await pilot.press(*"echo", "enter")
-                await pilot.pause(0.1)
+                await pilot.pause(0.2)
                 app.ws.set_model("some-model")     # stored, but Echo has no model choice: must not be passed
                 palette_names = [c.value for c in app.palette().choices]
                 await send(pilot, app, "hello seam")
@@ -59,7 +58,7 @@ class EchoSeamTest(unittest.TestCase):
             welcome, picker, palette_names, chat, notes, last, session = asyncio.run(self._run(box, scenario))
             # it shows up like the others
             self.assertIn("● Echo 1.0", welcome)
-            self.assertIn("Echo", picker)
+            self.assertIn("switch to Echo", picker)
             # a streamed turn end to end, with the common footer
             self.assertIn("echo: hello seam", chat)
             self.assertIn("Echo · ", chat)
@@ -71,7 +70,7 @@ class EchoSeamTest(unittest.TestCase):
             # what Echo cannot do is not offered, and refused with Echo's own reason when asked
             for hidden in ("/model", "/effort", "/native", "/usage"):
                 self.assertNotIn(hidden, palette_names)
-            self.assertNotIn("ctrl+t native", last.splitlines()[-1])
+            self.assertNotIn("ctrl+t native", last.splitlines()[-2])
             self.assertEqual(notes.count("A native terminal is not supported by Echo: "
                                          "Echo has no terminal of its own."), 2)   # ctrl+t and /open
             self.assertIn("Model choice is not supported by Echo: Echo has no model choice.", notes)

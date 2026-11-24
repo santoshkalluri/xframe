@@ -441,8 +441,9 @@ class AgentAdapter:
                         unknown_model=self.unknown_model)
         if not rows:
             billed = (self.__dict__.get("_account") or {}).get("billed") is True or view.get("login")
-            status.usage_note = ("no usage windows: this login pays per token" if billed else
-                                 self.usage_note)
+            status.usage_note = ("not shown: this login pays per token, the plan's windows say nothing "
+                                 "about it" if billed else
+                                 self.usage_note or f"not known yet, {self.name} has not reported it")
         account = status.account or {}
         limited = [r for r in rows if (r["status"] in usage.LIMITED or r["percent"] >= 100)
                    and (not r["resets_at"] or r["resets_at"] > time.time())]

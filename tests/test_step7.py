@@ -315,7 +315,7 @@ class Truth(unittest.TestCase):
                 await pilot.press("enter")
                 await app.resume_session(old)                             # an older session
                 await pilot.pause(0.2)
-                line = plain_screen(app).splitlines()[-1]
+                line = plain_screen(app).splitlines()[-2]
                 await send(pilot, app, "next")
                 return line
             line = run_app(box, (140, 34), scenario)
@@ -373,7 +373,7 @@ class Truth(unittest.TestCase):
                 async def scenario(pilot, app):
                     await app.resume_session(first.session)
                     await pilot.pause(0.2)
-                    return plain_screen(app).splitlines()[-1]
+                    return plain_screen(app).splitlines()[-2]
                 line = run_app(box, (140, 34), scenario)
             finally:
                 lock.release()
@@ -455,7 +455,7 @@ class Fallbacks(unittest.TestCase):
                                 output += os.read(master, 65536)
                             except OSError:
                                 return
-                os.write(master, f"/agent {agent}\n".encode())
+                os.write(master, f"/{agent}\n".encode())
                 until(b"agent: ")
                 os.write(master, b"first [fake:lines]\n")
                 until(b"COBALT")
@@ -538,7 +538,7 @@ class Looks(unittest.TestCase):
             async def scenario(pilot, app):
                 app.ws.set_agent("codex")
                 await send(pilot, app, "hello")
-                return plain_screen(app).splitlines()[-1]
+                return plain_screen(app).splitlines()[-2]
             line = run_app(box, (80, 34), scenario)
             self.assertIn("gpt-6.2-astra", line)
 
@@ -583,7 +583,7 @@ class LeavingIsQuiet(unittest.TestCase):
         for agent in ("claude", "codex"):
             with self.subTest(agent=agent), Sandbox() as box, self.started(box, after="sleep 30"):
                 self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
-                self.keys("-l", f"/agents {agent}")
+                self.keys("-l", f"/{agent}")
                 self.keys("Enter")
                 time.sleep(0.3)
                 self.keys("-l", "x [fake:stubborn]")

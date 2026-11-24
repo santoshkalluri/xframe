@@ -161,10 +161,10 @@ class HostileBytesNeverReachTheTerminal(unittest.TestCase):
                                         ("/tasks", "SRC-TASK")):
                     term.type(command)
                     term.wait_for(marker)
-                term.type("", enter=True)                 # open the task: its timeline (note)
+                term.type("\x1b[B", enter=True)          # the task (after "+ new task"): its timeline
                 term.wait_for("SRC-NOTE")
                 term.type("\x1b", enter=False)
-                term.type("/agents codex")
+                term.type("/codex")
                 term.wait_for("SRC-EFFORT")
                 term.type("/exit")
             finally:
