@@ -12,7 +12,7 @@ from export import cells, picture, HERE
 N = "/usr/share/fonts/truetype/noto/"
 D = "/usr/share/fonts/truetype/dejavu/"
 SAMPLES = [
-    ("C  the pixel logo you called a good direction, gap closed (6 rows)", {"x_style": "strokes"}),
+    ("[X]FRAME  6 rows", {"x_style": "strokes", "full_brackets": True}),
 ]
 W, H = 60, 12
 
