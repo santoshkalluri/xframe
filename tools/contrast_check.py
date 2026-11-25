@@ -4,8 +4,8 @@
     python3 tools/contrast_check.py PALETTE [--unreported]
 
 Runs the app (fake agents) through its main screens as a terminal with that palette would
-show them: the welcome block, a turn with tools, an error, a warning and the trust
-question, /help, /usage, the status line and the input. By default the terminal reports
+show them: the welcome block, a turn with tools, an error, a warning, a "needs you" line and a
+picker, /help, /usage, the status line and the input. By default the terminal reports
 its colours (as termprobe reads them); --unreported is a terminal that answers nothing.
 Every visible character's colour is worked out the way the terminal draws it (default
 colour, palette slot, exact colour, dim as half way to the background, reverse) and its
@@ -102,7 +102,7 @@ async def scenes(found):
     from test_app import ready, until
     from ui.app import XframeApp
     palette = PALETTES[NAME]
-    with Sandbox(trusted=False) as box:
+    with Sandbox() as box:
         import time
         import usage
         usage.initialize(box.db)                # usage bars in every level: amber and a limit
@@ -148,14 +148,19 @@ async def scenes(found):
                 await pilot.press("enter")
                 await pilot.pause(0.5)
                 measure(app, palette, found)
-            (box.workspace / ".claude").mkdir()
-            (box.workspace / ".claude" / "settings.json").write_text(json.dumps(
-                {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}, "model": "x"}))
+            # Claude Code would ask about this folder now: its "needs you" line, the waiting row
+            # and the mark on the agents line.
+            (box.claude_home / ".claude.json").write_text(json.dumps({"projects": {}}))
             app.composer.set_value("hello")
+            await pilot.press("enter")
+            await until(pilot, lambda: app.pane.needs is not None, timeout=30)
+            await pilot.pause(0.3)
+            measure(app, palette, found)                      # warning, waiting row, needs-you mark
+            app.composer.set_value("/model")
             await pilot.press("enter")
             await until(pilot, lambda: app.chooser.picker is not None, timeout=30)
             await pilot.pause(0.3)
-            measure(app, palette, found)                      # warning, trust question, picker
+            measure(app, palette, found)                      # a picker
 
 
 def main():

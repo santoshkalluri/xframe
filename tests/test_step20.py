@@ -200,6 +200,7 @@ class AfterTheBlock(unittest.TestCase):
 
 class Trust(unittest.TestCase):
     def test_no_band_for_a_message_that_was_not_sent_and_one_when_it_goes(self):
+        # Step 27: it waits for Claude Code's own OK; its band appears when it really goes out.
         import json
         with Sandbox(trusted=False) as box:
             (box.workspace / ".claude").mkdir()
@@ -209,18 +210,19 @@ class Trust(unittest.TestCase):
                 from ui.items import UserMessage
                 await to(pilot, app, "claude")
                 await send(pilot, app, "hello")
-                await until(pilot, lambda: app.chooser.is_open, timeout=20)   # the trust question
+                await until(pilot, lambda: app.queue, timeout=20)             # it waits
                 bands = len(app.query(UserMessage))
-                await pilot.press("down", "enter")                    # yes
-                await until(pilot, lambda: "trusted for chats" in " ".join(said(app)), timeout=30)
-                await pilot.press("enter")                            # the message, now sent
+                await pilot.press("escape")                                   # taken back
+                (box.claude_home / ".claude.json").write_text(json.dumps(     # answered in its window
+                    {"projects": {str(box.workspace.resolve()): {"hasTrustDialogAccepted": True}}}))
+                await pilot.press("enter")                                    # the message, now sent
                 await settle(pilot, app, 1)
                 return bands, [m.text for m in app.query(UserMessage)]
             bands, after = run(box, scenario)
         self.assertEqual(bands, 0)
         self.assertEqual(after, ["hello"])
 
-    def test_trust_in_a_trusted_folder_says_so_in_one_line(self):
+    def test_trust_in_a_trusted_folder_says_so_and_asks_nothing(self):
         import json
         with Sandbox() as box:                                        # the agents' own records trust it
             (box.workspace / ".claude").mkdir()                       # and it carries config
@@ -229,10 +231,11 @@ class Trust(unittest.TestCase):
             async def scenario(pilot, app):
                 await send(pilot, app, "/trust")
                 await pilot.pause(1.0)
-                return said(app), app.chooser.is_open
-            lines, asking = run(box, scenario)
+                return plain_screen(app), app.chooser.is_open
+            screen, asking = run(box, scenario)
         self.assertFalse(asking)
-        self.assertEqual(len([t for t in lines if "already trusted" in t]), 1)
+        self.assertIn("Claude Code: trusts this folder · loads .claude/settings.json", screen)
+        self.assertIn("Codex: trusts this folder", screen)
 
 
 class WaitingRows(unittest.TestCase):

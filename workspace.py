@@ -4,6 +4,7 @@ Shared by the full-screen app and the plain line mode. No printing here.
 """
 
 import asyncio
+import os
 import uuid
 import sqlite3
 import dataclasses
@@ -115,9 +116,9 @@ class Workspace:
         key = key or self.agent
         folder = trust.real(self.run_folder())
         try:
-            state = await self.trust_state_async(folder, key)
-            view = (await asyncio.to_thread(agents.get(key).folder_view, folder)
-                    if state in ("xframe", "agent", "once") else {})
+            # What the folder's config changes is shown once the agent itself trusts the folder.
+            trusted = not await asyncio.to_thread(agents.get(key).will_ask, folder)
+            view = await asyncio.to_thread(agents.get(key).folder_view, folder) if trusted else {}
         except Exception:                    # a view is extra: never let it break a check
             view = {}
         self._views[key] = (folder, view or {})
@@ -381,38 +382,51 @@ class Workspace:
         sessions.trust_folder(self.db, folder, files, identity, fingerprint)
 
     async def _require_trust(self, action="sent"):
+        """Sending follows the agent's own trust record, nothing else: when the agent's own
+        terminal would ask about this folder, the message waits until the owner answered it
+        there (NeedsTrust; the window shows one "needs your OK" line). XFRAME never asks its own
+        question, and its old trusted_folders records are not consulted."""
         folder = self.run_folder()
-        state = await self.trust_state_async(folder)
-        if state in OK_STATES:
-            return
-        self._views.pop(self.agent, None)    # what this folder's config would change is not shown now
-        name = self.name
-        where = "" if trust.real(folder) == trust.real(self.path) else f" ({tilde(folder)}, where this conversation runs)"
-        if state == "changed":
-            raise NeedsTrust(f"Not {action}: what can run commands in this folder{where} changed since you "
-                             f"said yes. Below is what it is now.", folder)
-        if state == "replaced":
-            raise NeedsTrust(f"Not {action}: this is not the folder you trusted{where} (it was replaced or "
-                             f"moved).", folder)
-        if state == "unbindable":
-            raise NeedsTrust(f"Not {action}: the agent config in this folder{where} is too large to check "
-                             f"for changes, so it asks every time.", folder, state)
         adapter = self.adapter
-        carried, effect = await self._off_loop(
-            lambda: (bool(adapter.project_files(folder)),
-                     adapter.trust_side_effect(folder) if self.session is None else None))
-        if not carried and effect:
-            # Nothing is loaded from here: the only reason to ask is the agent's own trust write.
-            raise NeedsTrust(f"Not {action}: nothing in this folder{where} carries agent config, but {effect} "
-                             f"Answer below.", folder)
-        if adapter.will_ask(folder):
-            native = f"ctrl+t opens {name}'s terminal, which asks"
-        else:
-            native = (f"ctrl+t would not ask here ({name}'s own settings already trust a folder above it), "
-                      f"so it needs your yes too")
-        also = f" Also: {effect}" if effect else ""
-        raise NeedsTrust(f"Not {action}: this folder{where} carries {name} config you have not approved, "
-                         f"and a turn would load it without asking. {native}.{also} Answer below.", folder)
+        if not await self._off_loop(adapter.will_ask, folder):
+            return
+        raise NeedsTrust(f"{self.name} needs your OK for this folder.", folder, "ask")
+
+    def trust_facts(self, folder):
+        """What /trust shows (blocking: reads the folder): [(agent id, asks, [shown paths])] for
+        each installed agent; asks is False (its own record trusts the folder), True (its own
+        terminal would ask) or None (not known). Read-only."""
+        out = []
+        for key in agents.ids():
+            adapter = agents.get(key)
+            if not self.agent_info(key).installed:
+                continue
+            try:
+                recorded = adapter.recorded_trust() if hasattr(adapter, "recorded_trust") else None
+                asks = adapter.will_ask(folder) if recorded is not None else None
+            except Exception:
+                asks = None
+            try:
+                items = adapter.project_files(folder)
+            except Exception:
+                items = []
+            names = []
+            for item in items:
+                shown = (os.path.relpath(item.path, folder) if item.path.startswith(folder + os.sep)
+                         else tilde(item.path))
+                files = [text[5:].split(" (")[0] for kind, text in item.details
+                         if kind == "file" and text.startswith("file ")]
+                if files:                                  # a folder of config: its files, briefly
+                    shown += f" ({', '.join(files[:3])}{', ...' if len(files) > 3 else ''})"
+                if shown not in names:
+                    names.append(shown)
+            out.append((key, asks, names))
+        return out
+
+    async def trusted_by_agent(self, folder=None, agent=None):
+        """Whether the agent's own terminal would go on here without asking (its own record)."""
+        folder = folder or self.run_folder()
+        return not await self._off_loop(agents.get(agent or self.agent).will_ask, folder)
 
     def _refuse_outside_writer(self, native_id):
         holder = self.adapter.outside_process(native_id)
@@ -631,16 +645,13 @@ class Workspace:
         await asyncio.to_thread(self.adapter.check_once, self.run_folder())
         caps = self.check("sessions", "native")
         folder = self.run_folder()
-        state = await self.trust_state_async(folder)
-        if state not in OK_STATES:
-            effect = self.adapter.trust_side_effect(folder) if self.session is None else None
-            if effect:
-                # Starting the conversation would make the agent record this folder as
-                # trusted before its own terminal could ask.
-                raise NeedsTrust(f"Not opened: {effect} Answer below first.", folder)
-            if not self.adapter.will_ask(folder):
-                # The agent's own terminal would load the config without asking on this machine.
-                await self._require_trust("opened")
+        # Its own window is where the agent asks about the folder itself. Only when creating the
+        # session first would make the agent record the folder as trusted without asking
+        # (Codex in a repository), it is not opened.
+        effect = self.adapter.trust_side_effect(folder) if self.session is None else None
+        if effect and await self._off_loop(self.adapter.will_ask, folder):
+            raise NeedsTrust(f"Not opened: {effect} Run {self.name} once in a terminal in this folder "
+                             f"and answer it there; then it opens here.", folder, "effect")
         if self.session is None:
             await self._ensure_session(f"{self.name} session")
         lock = sessions.SessionLock(self.db, self.session)

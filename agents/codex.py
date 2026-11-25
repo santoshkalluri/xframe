@@ -91,15 +91,20 @@ class AppServer:
 
     def __enter__(self):
         self.errors = tempfile.TemporaryFile()
-        self.process = subprocess.Popen(["codex", "app-server"], cwd=neutral_folder(self.near),
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=self.errors, bufsize=0)
-        self.ready = selectors.DefaultSelector()
-        self.ready.register(self.process.stdout, selectors.EVENT_READ)
-        self.pending = bytearray()
-        self.number = 0
-        self.request("initialize", {"clientInfo": {"name": "xframe", "title": "XFRAME", "version": VERSION}})
-        self.send({"method": "initialized"})
+        self.process = self.ready = None
+        try:
+            self.process = subprocess.Popen(["codex", "app-server"], cwd=neutral_folder(self.near),
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=self.errors, bufsize=0)
+            self.ready = selectors.DefaultSelector()
+            self.ready.register(self.process.stdout, selectors.EVENT_READ)
+            self.pending = bytearray()
+            self.number = 0
+            self.request("initialize", {"clientInfo": {"name": "xframe", "title": "XFRAME", "version": VERSION}})
+            self.send({"method": "initialized"})
+        except BaseException:
+            self.__exit__()                  # a start that failed leaves no process and no open file
+            raise
         return self
 
     def send(self, message):
@@ -133,18 +138,25 @@ class AppServer:
         raise ProtocolError(f"Codex timed out during {method}")
 
     def __exit__(self, *exc):
-        self.process.stdin.close()
-        try:
-            self.process.wait(timeout=4)
-        except subprocess.TimeoutExpired:
-            self.process.terminate()
+        process = self.process
+        if process is not None:
             try:
-                self.process.wait(timeout=2)
+                process.stdin.close()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=4)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-        self.ready.close()
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            process.stdout.close()
+        if self.ready is not None:
+            self.ready.close()
         self.errors.close()
-        self.process.stdout.close()
 
 
 class Parser:

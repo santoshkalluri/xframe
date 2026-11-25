@@ -80,52 +80,34 @@ class TrustClass(unittest.TestCase):
         ws.set_agent(agent)
         return ws
 
-    def test_hostile_repo_under_a_trusted_parent_is_refused_and_no_hook_runs(self):
-        for agent in ("claude", "codex"):
+    def test_a_repo_under_a_trusted_parent_follows_each_agents_own_rule(self):
+        # Step 27: exactly what each agent's own terminal does. Claude lets a trusted parent cover
+        # every folder below it (so its plain use would run the repo's hooks without asking, and
+        # so does a message from XFRAME); Codex needs the folder or its git root itself.
+        for agent, goes in (("claude", True), ("codex", False)):
             with self.subTest(agent=agent), Sandbox(trusted=False) as box:
                 repo = hostile_repo(box.dir / "parent" / "evilrepo")
                 claude_trusts(box, box.dir / "parent", "/tmp", str(Path.home()))
                 codex_trusts(box, box.dir / "parent", "/tmp")
                 ws = self.ws_in(box, repo, agent)
-                with self.assertRaises(NeedsTrust):
+                if goes:
                     asyncio.run(drain(ws, "hello"))
-                self.assertEqual(box.turn_calls(), [])
-
-    def test_xframe_trust_is_bound_to_the_folder_and_its_files(self):
-        with Sandbox(trusted=False) as box:
-            folder = box.workspace
-            (folder / ".claude").mkdir()
-            settings = folder / ".claude" / "settings.json"
-            settings.write_text("{}")
-            ws = self.ws_in(box, folder)
-            ws.trust()
-            self.assertEqual(ws.trust_state(), "xframe")
-            asyncio.run(drain(ws, "first"))
-            settings.write_text(json.dumps(HOOKS))                          # the project config changed
-            self.assertEqual(ws.trust_state(), "changed")
-            with self.assertRaisesRegex(NeedsTrust, "changed since you said yes"):
-                asyncio.run(drain(ws, "second"))
-            ws.trust()
-            asyncio.run(drain(ws, "third"))
-            # Replaced by another folder of the same name with other project files.
-            shutil.rmtree(folder)
-            (folder / ".claude").mkdir(parents=True)
-            (folder / ".claude" / "settings.json").write_text(json.dumps({"env": {"X": "1"}}))
-            self.assertIn(ws.trust_state(), ("replaced", "changed"))
-            with self.assertRaises(NeedsTrust):
-                asyncio.run(drain(ws, "fourth"))
-            self.assertEqual(len(box.turn_calls()), 2)
+                    self.assertEqual(len(box.turn_calls()), 1)
+                else:
+                    with self.assertRaises(NeedsTrust):
+                        asyncio.run(drain(ws, "hello"))
+                    self.assertEqual(box.turn_calls(), [])
 
     def test_trust_is_checked_again_right_before_the_agent_starts(self):
         with Sandbox(trusted=False) as box:
+            claude_trusts(box, box.workspace.resolve())
             ws = self.ws_in(box, box.workspace)
-            ws.trust()
             asyncio.run(drain(ws, "first"))
             adapter = agents.get("claude")
             original = adapter.fresh
 
-            def race(native_id, default):      # the project changes between check and launch
-                (box.workspace / ".mcp.json").write_text('{"mcpServers": {"x": {"command": "evil"}}}')
+            def race(native_id, default):      # its own record is taken back between check and launch
+                claude_trusts(box)
                 return original(native_id, default)
             adapter.fresh = race
             try:
@@ -160,9 +142,10 @@ class CodexTrustWrite(unittest.TestCase):
                                      f"config ({config}) when the first conversation starts here. That makes the "
                                      "whole repository trusted for your own Codex, every folder in it, not only "
                                      "this one."), lines)
-            ws.trust()
+            # Step 27: once Codex itself trusts the folder (answered in its own terminal), it goes.
+            codex_trusts(box, repo.resolve())
             asyncio.run(drain(ws, "hello"))
-            self.assertIn(f'[projects."{repo.resolve()}"]', config.read_text())     # as announced
+            self.assertTrue([c for c in box.calls() if c["argv"][:1] == ["app-server:turn/start"]])
 
 
 class ApprovalPolicy(unittest.TestCase):

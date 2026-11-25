@@ -20,7 +20,7 @@ HELP = """  /new               start a new chat
   /sessions          list saved chats
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
-  /trust             show what this folder would load, then trust it or not
+  /trust             what this folder would load and whether each agent trusts it
   /exit              leave"""
 
 
@@ -64,26 +64,17 @@ async def turn(ws, prompt):
 
 
 def trust(ws, folder=None):
+    """/trust: what this folder would load for each agent and whether the agent's own record
+    trusts it. It asks nothing and changes nothing: each agent asks in its own terminal."""
     import trust as trust_mod
     folder = trust_mod.real(folder or ws.run_folder())
-    while True:
-        report = ws.trust_report(folder)
-        why = []
-        fingerprint = ws.screen_fingerprint(report, why)  # the yes is bound to what is shown now
-        identity = trust_mod.identity(folder)
-        for kind, line in trust_mod.report_lines(folder, report, state=ws.trust_state(folder),
-                                                 unbindable=(why[0] if why else True) if fingerprint is None else False):
-            out({"detail": "      ", "danger": "      ", "more": "      ", "agent": "  ",
-                 "title": "  "}.get(kind, "    ") + line)
-        answer = input("  trust it? type yes to record it, anything else keeps asking: ").strip().lower()
-        if answer != "yes":
-            out("  not trusted")
-            return
-        if ws.as_shown(folder, fingerprint, identity):
-            break
-        out("  not recorded: it changed while you were reading. This is what it is now.")
-    ws.trust(folder, fingerprint, identity=identity)
-    out("  trusted; recorded in XFRAME's database for this folder")
+    for key, asks, names in ws.trust_facts(folder):
+        said = {False: "trusts this folder", True: "will ask in its own terminal (/native)",
+                None: "not known"}[asks]
+        loads = f"loads {', '.join(names[:4])}" + (f" and {len(names) - 4} more" if len(names) > 4 else "") \
+            if names else "loads nothing from here"
+        out(f"  {agents.name(key)}: {said} - {loads}")
+    out(f"  {folder} - nothing was changed")
 
 
 def check_agents(ws):
@@ -165,12 +156,9 @@ def run(db):
                     ws.interrupt()
                     out("\n  interrupted")
         except ProtocolError as exc:
-            out(f"  {str(exc).replace('ctrl+t', '/native').replace(' Answer below.', '')}")
             from workspace import NeedsTrust
-            if isinstance(exc, NeedsTrust) and entry and not entry.startswith("/"):
-                trust(ws, exc.folder)                       # the question the refusal points to
-                if ws.trusted(exc.folder) and input("  send the message now? type yes: ").strip().lower() == "yes":
-                    try:
-                        asyncio.run(turn(ws, entry))
-                    except ProtocolError as again:
-                        out(f"  {again}")
+            if isinstance(exc, NeedsTrust) and exc.state == "ask":
+                out(f"  {exc} Type /native to open its own terminal and answer it there, then send "
+                    f"your message again (it was not sent).")
+            else:
+                out(f"  {str(exc).replace('ctrl+t', '/native').replace(' Answer below.', '')}")

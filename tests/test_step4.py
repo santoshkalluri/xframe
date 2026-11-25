@@ -61,16 +61,18 @@ class StatusTruth(unittest.TestCase):
                     self.assertIn("not logged in", screen)
 
     def test_not_logged_in_refuses_before_any_turn(self):
+        # Step 27: one "needs you" line; the message waits (not lost, not sent).
         with Sandbox(FAKE_CODEX_LOGIN="out") as box:
             async def scenario(pilot, app):
                 app.ws.set_agent("codex")
-                await send(pilot, app, "hello")
-                return notes(app), app.composer.text
-            text, kept = run_app(box, (130, 34), scenario)
-            self.assertIn("Codex is not logged in", text)
-            self.assertIn("ctrl+t opens its terminal to log in", text)
+                app.composer.set_value("hello")
+                await pilot.press("enter")
+                await pilot.pause(0.5)
+                return notes(app), list(app.queue)
+            text, queue = run_app(box, (130, 34), scenario)
+            self.assertIn("Codex needs you to log in. Press Tab+← to open its window.", text)
             self.assertEqual(box.turn_calls(), [])
-            self.assertEqual(kept, "hello")                       # the message is not lost
+            self.assertEqual(queue, [("codex", "hello")])          # the message is not lost
 
     def test_one_broken_agent_shows_its_own_reason_and_hides_nothing(self):
         with Sandbox() as box:
@@ -368,6 +370,7 @@ class TrustGate(unittest.TestCase):
     """11: no interactive turn in a folder nobody said is trusted."""
 
     def test_untrusted_folder_is_refused_until_trusted(self):
+        # Step 27: the agent's own record decides; XFRAME asks nothing and records nothing.
         for agent in ("claude", "codex"):
             with self.subTest(agent=agent), Sandbox(trusted=False) as box:
                 (box.workspace / ".claude").mkdir()
@@ -377,30 +380,26 @@ class TrustGate(unittest.TestCase):
 
                 async def scenario(pilot, app):
                     app.ws.set_agent(agent)
-                    await send(pilot, app, "hello")
-                    refused = notes(app), app.composer.text
-                    # Step 6: the trust question opens by itself; the draft stays in the input.
-                    await pilot.pause(0.2)
-                    self.assertEqual(app.chooser.picker.kind, "trust")
-                    report = plain_screen(app)
-                    await pilot.press("down", "enter")                 # yes, trust it
-                    await pilot.pause(0.2)
-                    self.assertEqual(app.composer.text, "hello")
-                    await pilot.press("enter")                         # the kept draft is sent
-                    await until(pilot, lambda: len(box.turn_calls()) == 1 and app.busy_since is None)
-                    return refused, report
-                (refused_text, kept), report = run_app(box, (150, 50), scenario)
-                self.assertIn("ctrl+t opens", refused_text)
-                self.assertIn("Answer below", refused_text)
-                self.assertEqual(kept, "hello")
-                self.assertIn(".claude/settings.json  (project settings)", report)
-                self.assertIn("hook UserPromptSubmit runs: touch RAN", report)
-                self.assertIn("AGENTS.md  (instructions, text only", report)
-                self.assertEqual(len(box.turn_calls()), 1)               # only after /trust
-                self.assertEqual(box.db.execute("SELECT count(*) FROM trusted_folders").fetchone()[0], 1)
+                    app.composer.set_value("hello")
+                    await pilot.press("enter")
+                    await pilot.pause(0.5)
+                    refused = notes(app), list(app.queue), app.chooser.is_open
+                    app.composer.set_value("/trust")
+                    await pilot.press("enter")
+                    await pilot.pause(1.0)
+                    return refused, plain_screen(app)
+                (refused_text, queue, asking), report = run_app(box, (150, 50), scenario)
+                self.assertIn(f"{agents.name(agent)} needs your OK for this folder.", refused_text)
+                self.assertEqual(queue, [(agent, "hello")])
+                self.assertFalse(asking)
+                self.assertIn(".claude/settings.json", report)
+                self.assertIn("AGENTS.md", report)
+                self.assertEqual(box.turn_calls(), [])
+                self.assertFalse((box.workspace / "RAN").exists())
+                self.assertEqual(box.db.execute("SELECT count(*) FROM trusted_folders").fetchone()[0], 0)
 
     def test_the_agents_own_record_is_honoured_and_never_written(self):
-        # Step 7: the agent's own record counts only for exactly the folder carrying the config.
+        # Step 27: exactly the agent's own rule (Claude: this folder or a parent it trusts).
         with Sandbox(trusted=False) as box:
             (box.workspace / ".claude").mkdir()
             (box.workspace / ".claude" / "settings.json").write_text("{}")
@@ -409,15 +408,12 @@ class TrustGate(unittest.TestCase):
             ws.set_agent("claude")
             with self.assertRaises(NeedsTrust):
                 asyncio.run(drain(ws, "hi"))
-            (box.claude_home / ".claude.json").write_text(json.dumps(
-                {"projects": {str(box.workspace.parent.resolve()): {"hasTrustDialogAccepted": True}}}))
-            with self.assertRaises(NeedsTrust):                         # a parent never counts
-                asyncio.run(drain(ws, "hi"))
-            (box.claude_home / ".claude.json").write_text(json.dumps(
-                {"projects": {str(box.workspace.resolve()): {"hasTrustDialogAccepted": True}}}))
-            asyncio.run(drain(ws, "hi"))                                # exactly this folder does
+            record = json.dumps({"projects": {str(box.workspace.parent.resolve()): {"hasTrustDialogAccepted": True}}})
+            (box.claude_home / ".claude.json").write_text(record)
+            asyncio.run(drain(ws, "hi"))                                # a trusted parent: Claude goes on
             self.assertEqual(len(box.turn_calls()), 1)
             self.assertFalse(before)
+            self.assertEqual((box.claude_home / ".claude.json").read_text(), record)   # never written
 
     def test_line_mode_refuses_too(self):
         import pty
@@ -433,13 +429,14 @@ class TrustGate(unittest.TestCase):
             os.write(master, b"hello\n")
             output = b""
             deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and b"trust it?" not in output:
+            while time.monotonic() < deadline and b"needs your OK" not in output:
                 if select.select([master], [], [], 0.2)[0]:
                     output += os.read(master, 65536)
-            os.write(master, b"no\n/exit\n")
+            os.write(master, b"/exit\n")
             process.wait(timeout=10)
             os.close(master)
-            self.assertIn(b"trust it?", output)          # the question opens right away
+            self.assertIn(b"Claude Code needs your OK for this folder. Type /native", output)   # step 27
+            self.assertNotIn(b"trust it?", output)       # no question of XFRAME's own
             self.assertEqual(box.turn_calls(), [])
 
 

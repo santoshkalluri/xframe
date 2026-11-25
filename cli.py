@@ -310,6 +310,7 @@ def native_run(job_path):
     runs the program, and releases the lock when it exits; the XFRAME window watches the lock
     and the status file. When the program cannot start, the reason stays in the window until
     a key is pressed."""
+    import signal
     import time
 
     def hold(prompt="\nPress Enter to close this window."):
@@ -345,6 +346,14 @@ def native_run(job_path):
     write_status(status, state="running", pid=os.getpid())
     started = time.monotonic()
     code = ran = None
+
+    class Closed(Exception):
+        """XFRAME closed this window (/close, or XFRAME is leaving): TERM or HUP."""
+
+    def closed(number, frame):
+        raise Closed()
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, closed)
     try:
         code, tail = sessions.run_native(job["argv"], job["cwd"], tuple(h.fileno() for h in lock.handles))
         ran = time.monotonic() - started
@@ -358,7 +367,11 @@ def native_run(job_path):
     except OSError as exc:
         print(f"xframe: could not start {name}: {exc.strerror or exc}")
         hold()
+    except Closed:
+        code = None                          # the program got the same signal (its own group)
     finally:
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, signal.SIG_IGN)      # the bookkeeping below is not cut short
         write_status(status, state="done", code=code, seconds=ran)
         lock.release()
     return code or 0

@@ -149,8 +149,11 @@ of starting, whatever its exit code, its window stays open with "Claude Code end
 here says "window closed after N s.". Opening it again while it is
 open only says so. When no window can be opened (no display, plain SSH, an unknown
 terminal, the terminal failed), one line says why and how to set `XFRAME_TERMINAL`;
-ctrl+t and `/native` do the same as Tab+arrow for the chosen agent. Leaving XFRAME leaves
-the window open.
+ctrl+t and `/native` do the same as Tab+arrow for the chosen agent. `/close` closes the
+selected entry and its window. Leaving XFRAME (/exit, ctrl+c twice, ctrl+d, closing its window,
+SIGTERM or SIGHUP) closes every window it opened, records those visits as finished, and stops
+its running replies, a running terminal-mode command and the hidden voice session; nothing it
+did not start is touched.
 
 Only one reply runs at a time in the window. Selecting the other agent while a reply
 runs is fine: it only decides what is sent next. `/exit`, ctrl+c and ctrl+d say once
@@ -170,7 +173,7 @@ first three, then "+N more waiting"), so the queue can hold messages for both ag
 When the reply ends cleanly the oldest one is sent to ITS agent, and so on, one at a
 time. Esc takes back the newest waiting one (into the input if it is empty, with its
 agent selected again); with none waiting, Esc interrupts. A reply that fails, is
-interrupted or needs the trust question leaves the queue paused: "N messages waiting
+interrupted leaves the queue paused: "N messages waiting
 · enter sends the next · esc takes them back". Waiting messages are not stored before
 they are sent: a crash loses them.
     //text         send a message that starts with /
@@ -201,7 +204,8 @@ they are sent: a crash loses them.
     /native             open the agent's own terminal (also /open)
     /usage              plan usage per agent: the same bars, reset time, when it was seen, plan,
                         and whether it came from the agent's replies or from the agent itself
-    /trust              show what this folder would load, then trust it for chats or not
+    /trust              what this folder would load and whether each agent trusts it (changes nothing)
+    /close              close the selected entry here and its own window (its chat is kept)
     /help               keys, commands, each agent's state and how its turns run
     /exit               leave
 
@@ -276,11 +280,29 @@ about your own hooks config) is shown once per chat, in the quiet colour.
 
 ## Trust
 
-An interactive turn runs the agent without its own prompts, so whatever agent
-config the folder carries is loaded without asking. XFRAME therefore asks one
-question: does the folder the agent will really run in (the conversation's own
-folder, or a task's, not just the window's) carry agent config you have not
-approved?
+XFRAME asks no trust question of its own. A message goes out exactly when the
+agent's own terminal would go on in that folder without asking, by the agent's own
+record and its own rules (Claude Code: `hasTrustDialogAccepted` for the folder or a
+folder above it; Codex: `trust_level = "trusted"` for the folder or its git root),
+read only and never written by XFRAME. That is never less safe than opening the same
+folder in plain Claude Code or Codex, and never more permissive either.
+
+When the agent would ask (or needs a login, or cannot start), the message is not
+sent. It waits in that entry's line with the reason on its waiting row ("waits until
+Claude Code is allowed in this folder"), the entry shows "needs you" on the agents
+line, and one line says what to do: "Claude Code needs your OK for this folder. Press
+Tab+→ to open its window and answer it there." (Tab+← for Codex). When that window is
+closed and the agent's own record now trusts the folder, the waiting message goes out
+by itself; if it still does not, the line is said once more and the message keeps
+waiting (Esc takes it back as usual). The check runs again right before the agent
+starts. One case is not opened at all: a new Codex conversation in a git repository
+with a sandbox that writes makes Codex record the whole repository as trusted without
+asking; then XFRAME says so and asks you to run Codex there once yourself.
+
+`/trust` only tells: for each agent, whether its own record trusts this folder (or it
+will ask in its own window) and what the folder would make it load. It changes
+nothing. Records from older XFRAME versions (its own yes) stay in the database and are
+no longer used.
 
 What a folder carries is found by the name of its container, not from a list of
 known files: any `.claude/`, `.codex/` or `.agents/` folder (unknown files in
@@ -307,65 +329,9 @@ reports what it loaded, Codex answers `hooks/list`, `skills/list`,
 The home folder itself and the agents' own config folders are your own setup,
 not carried by a project.
 
-- No carried config: no question (an empty folder never asks). One exception:
-  Codex writes its own trust record when a new conversation starts in a git
-  repository and your `sandbox_mode` allows writes (measured: app-server
-  `thread/start` and `codex exec`; not on resume, not in a plain folder), so that
-  still needs your yes first, and `/trust` says so. What it writes
-  (`tools/reality_check.py --codex-trust`) is the repository's root from any
-  subfolder, the MAIN checkout from a worktree, and the start folder itself in a
-  submodule: the sentence names that folder and says when it makes the whole
-  repository trusted for your own Codex. When nothing is carried, the question says
-  so: the only reason to ask is that record.
-- Carried config: a turn needs approval, either your yes in `/trust`, or the
-  agent's own record (Claude's `hasTrustDialogAccepted`, Codex's
-  `trust_level = "trusted"`, read only, never written by XFRAME) for exactly
-  every folder that carries it. A record for a parent or a git root never
-  approves config that sits in a folder below it: a home folder that is a git
-  repository and trusted does not approve `~/Downloads/some-repo/.claude/`.
-
-A yes is bound to the content of everything that can run commands or change
-permissions (settings, hooks, MCP config, plugin config, skills, commands,
-agents, anything unknown in a container), complete, through symlinks; the
-screen shows where a symlink points. A change there asks again and shows what
-it is now. Config too large to check (over 20,000 files, 256 MB or 5 s to hash)
-cannot be bound: the screen says why (for example "more than 20,000 files and
-folders") and what you can do (move what is not agent config out, or accept it
-in the agent's own terminal if that records every folder listed), and a yes
-counts for one turn. After that full screen once, the question before each
-message is one short line. Instruction
-text is listed but not bound: once a project is trusted any file in it can carry
-text to the agent, so asking again when you edit a CLAUDE.md protects nothing.
-The yes stores what the screen showed (taken when the screen was built), and it
-is compared with the folder at the moment you say yes: if anything that can run
-commands changed while you were reading, nothing is recorded, XFRAME says so at
-once and shows what it is now. The check runs again right before the agent
-starts. The folder must also still be the same folder (not one replaced under
-its name).
-
-Reading a folder never freezes the screen or hangs: it runs in a thread (sends,
-ctrl+t, `/trust`, status), the status line says "checking this folder's agent
-config" when it takes more than a moment, and Esc stops a send at once. A
-symlinked folder is followed once (a link loop ends), folders count toward the
-20,000 limit, only regular files are ever opened (a FIFO or device named like
-config is listed as what it is, never opened for reading), and a file that
-cannot be read is named on the screen and becomes a change once it can be. Files
-that did not change are not read again (a file changed in the last 2 s always
-is). Past 100 file names in one item the screen counts the rest; their content
-is still bound by the yes. Commands are never folded.
-
-A refused message stays in the input and the question opens right away (no is
-the default); after yes, Enter sends the message. ctrl+c clears the whole input.
-The screen lists, per agent, every key each settings or config file sets, with
-its value: what runs commands first (hooks, helpers, MCP commands, environment
-overrides, each command in full), then permission and sandbox settings, then the
-rest. A key XFRAME does not know is shown as able to run commands. Only lists of
-file names inside skill, command and agent folders are counted instead of listed
-(their content is still bound). ctrl+t
-(the agent's own terminal) is allowed without your yes only where the agent will
-really ask itself by its own rules; where it would not (Claude lets a trusted
-parent such as `/tmp` or your home cover every folder below it) it needs the
-same yes. Line mode asks the same question. Nothing is trusted automatically.
+Reading a folder never freezes the screen: it runs in a thread, the status line says
+"checking this folder's agent config" when it takes more than a moment, and Esc stops
+a send at once.
 
 Esc stops a turn: the agent's whole process group gets SIGTERM, then SIGKILL
 after 1.5 s; the session lock is released; the next message continues the

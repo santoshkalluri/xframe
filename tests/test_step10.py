@@ -236,7 +236,7 @@ class FastCommandsWithAListOpen(unittest.TestCase):
 
     def test_every_kind_of_list(self):
         import json as _json
-        with Sandbox(trusted=False) as box, self.started(box, size=(130, 45)):
+        with Sandbox() as box, self.started(box, size=(130, 45)):
             self.wait_for(re.compile(r"new chat .*ready"))
             self.fast("hello", "Enter")                               # a saved chat for /sessions
             self.wait_for(re.compile(r"[●*]  (Claude Code|Codex)  [^\n]*  \d[\d.ms]*s(  | *[│|]? *$)", re.M))     # the reply's last line: it is over
@@ -260,11 +260,11 @@ class FastCommandsWithAListOpen(unittest.TestCase):
             screen = self.wait_for("+ new task")
             self.assertNotIn("no match for", screen)
             self.fast("Escape")
-            # the trust question with an empty draft: "/help" fast runs /help
+            # /trust asks nothing (step 27): "/help" fast right after it runs /help
             (box.workspace / ".claude").mkdir()
             (box.workspace / ".claude" / "settings.json").write_text(_json.dumps({"model": "x"}))
             self.fast("/trust", "Enter")
-            self.wait_for("trust this folder for chats?")
+            self.wait_for("nothing was changed")
             self.fast("/help", "Enter")
             self.ran_help()
             # the two one-line prompts: a leading "/" is the text itself

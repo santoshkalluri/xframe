@@ -118,13 +118,16 @@ class CodexWritesTheRepositoryRoot(unittest.TestCase):
     from a subfolder writes the repository root; from a worktree, the main checkout."""
 
     def run_codex_there(self, box, start):
+        # Step 27: Codex does not trust it yet, so no thread is started there: Codex is never
+        # made to write its record by XFRAME (its own terminal asks the owner instead).
         ws = Workspace(box.db, start)
         ws.set_agent("codex")
         agents.get("codex").check(str(start))
         effect = agents.get("codex").trust_side_effect(str(start))
-        ws.trust(start)
-        asyncio.run(drain(ws, "hello"))
-        return effect, (box.codex_home / "config.toml").read_text()
+        with self.assertRaises(NeedsTrust):
+            asyncio.run(drain(ws, "hello"))
+        config = box.codex_home / "config.toml"
+        return effect, config.read_text() if config.exists() else ""
 
     def test_subfolder(self):
         with Sandbox(trusted=False, FAKE_CODEX_SANDBOX="workspace-write") as box:
@@ -134,9 +137,10 @@ class CodexWritesTheRepositoryRoot(unittest.TestCase):
             effect, written = self.run_codex_there(box, root / "sub")
             self.assertIn(f"Codex will record {root.resolve()}, the root of this repository, as trusted", effect)
             self.assertIn("whole repository trusted", effect)
-            self.assertIn(f'[projects."{root.resolve()}"]', written)          # what the fake (as Codex) wrote
+            self.assertNotIn(f'[projects."{root.resolve()}"]', written)       # nothing written by a turn
             self.assertNotIn(f'[projects."{(root / "sub").resolve()}"]', written)
-            # "already recorded" is judged against that same folder: no sentence any more.
+            # "already recorded" is judged against the root: once Codex trusts it, no sentence.
+            (box.codex_home / "config.toml").write_text(f'[projects."{root.resolve()}"]\ntrust_level = "trusted"\n')
             self.assertIsNone(agents.get("codex").trust_side_effect(str(root / "sub")))
 
     def test_worktree(self):
@@ -146,7 +150,8 @@ class CodexWritesTheRepositoryRoot(unittest.TestCase):
             effect, written = self.run_codex_there(box, box.dir / "wt")
             self.assertIn(f"Codex will record {main.resolve()}, the root of this repository (the main checkout "
                           "of this worktree),", effect)
-            self.assertIn(f'[projects."{main.resolve()}"]', written)
+            self.assertNotIn(f'[projects."{main.resolve()}"]', written)
+            (box.codex_home / "config.toml").write_text(f'[projects."{main.resolve()}"]\ntrust_level = "trusted"\n')
             self.assertIsNone(agents.get("codex").trust_side_effect(str(box.dir / "wt")))   # recorded now
 
     def test_keys(self):
@@ -282,13 +287,18 @@ class TooLargeToBind(unittest.TestCase):
                             last = now
                     watcher = asyncio.create_task(ticker())
                     out = {}
+                    # Step 27: /trust only tells; messages wait for Claude Code's own answer.
+                    app.composer.set_value("/trust")
+                    await pilot.press("enter")
+                    await until(pilot, lambda: "nothing was changed" in plain_screen(app), timeout=60)
+                    out[1] = plain_screen(app)
                     for round_ in (1, 2):
                         app.composer.set_value(f"message {round_}")
                         await pilot.press("enter")
-                        await until(pilot, lambda: app.chooser.picker is not None, timeout=60)
-                        out[round_] = plain_screen(app)
-                        await pilot.press("enter")                  # no
+                        await until(pilot, lambda: len(app.queue) == round_, timeout=60)
                         await pilot.pause(0.3)
+                    out[2] = plain_screen(app)
+                    out["asked"] = app.chooser.is_open
                     running = False
                     await watcher
                     out["gap"] = max(gaps)
@@ -296,10 +306,10 @@ class TooLargeToBind(unittest.TestCase):
                     return out
             out = asyncio.run(main())
             self.assertLess(out["gap"], 1.0)              # the 25,000-name screen froze 1.9 s before
-            self.assertIn("more than 20,000 files", " ".join(out[1].split()))
-            self.assertIn("To stop it", " ".join(out[1].split()))
-            self.assertIn("trust this folder for one more turn?", out[2])
-            self.assertNotIn("To stop it", out[2].split("message 2")[-1])
+            self.assertIn("Claude Code: will ask in its own window", out[1])
+            self.assertIn(".claude/skills", out[1])
+            self.assertEqual(out[2].count("Claude Code needs your OK for this folder."), 1)   # said once
+            self.assertFalse(out["asked"])
             self.assertEqual(box.turn_calls(), [])
 
 
@@ -811,10 +821,7 @@ class OnlyCodexsTrustWrite(unittest.TestCase):
         with Sandbox(trusted=False, FAKE_CODEX_SANDBOX="workspace-write") as box:
             root = repo(box.workspace / "repo", ("sub/keep",))
             said, screen = self.refusal(box, root / "sub")
-            self.assertIn("nothing in this folder carries agent config, but Codex will record", said)
-            self.assertIn(f"{root.resolve()}, the root of this repository", said)
-            self.assertNotIn("carries Codex config", said)
-            self.assertNotIn("load it without asking", said)
+            self.assertEqual(said, "Codex needs your OK for this folder.")      # step 27: one plain line
             self.assertIn("Nothing here carries agent config", screen)
             self.assertNotIn("A turn loads all of this", screen)
             self.assertEqual(box.turn_calls(), [])
@@ -825,8 +832,7 @@ class OnlyCodexsTrustWrite(unittest.TestCase):
             (root / "sub" / ".codex").mkdir()
             (root / "sub" / ".codex" / "hooks.json").write_text("{}")
             said, screen = self.refusal(box, root / "sub")
-            self.assertIn("carries Codex config you have not approved", said)
-            self.assertIn("Also: Codex will record", said)
+            self.assertEqual(said, "Codex needs your OK for this folder.")
             self.assertIn("A turn loads all of this", screen)
             self.assertNotIn("Nothing here carries agent config", screen)
 

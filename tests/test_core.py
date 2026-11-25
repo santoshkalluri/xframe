@@ -11,6 +11,7 @@ from helpers import ROOT, Sandbox, alive
 
 from agents import base as ev
 from agents import claude, codex
+import agents
 import sessions
 from textsafe import clean
 from workspace import SessionStarted, Workspace
@@ -129,11 +130,17 @@ class TurnTest(unittest.TestCase):
             os.environ["CLAUDE_CONFIG_DIR"] = str(config)
             ws = Workspace(box.db, box.workspace)
             ws.set_agent("claude")
-            ws.trust()                                  # what /trust records
-            native = sessions.create_session(box.db, "claude", str(box.workspace), "x",
-                                             native_id=str(__import__("uuid").uuid4()))
-            ws.resume(native)
-            events = asyncio.run(collect(ws, "hi"))
+            # Step 27: sending follows Claude's own trust record, which cannot be read here either;
+            # this test is about the session retry, so Claude is taken to trust the folder.
+            adapter = agents.get("claude")
+            adapter.will_ask = lambda path: False
+            try:
+                native = sessions.create_session(box.db, "claude", str(box.workspace), "x",
+                                                 native_id=str(__import__("uuid").uuid4()))
+                ws.resume(native)
+                events = asyncio.run(collect(ws, "hi"))
+            finally:
+                del adapter.will_ask
             self.assertFalse(kinds(events, ev.Error), events)
             self.assertEqual([c["argv"][5] for c in box.turn_calls()], ["--resume", "--session-id"])
 

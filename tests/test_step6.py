@@ -1,6 +1,7 @@
 """Checks for the supervisor's step 6 findings."""
 
 import asyncio
+import json
 import os
 import re
 import threading
@@ -136,8 +137,10 @@ class RefusalKeepsTheDraft(unittest.TestCase):
     next step, and survives it."""
     R = test_tmux.RealTerminalTest
     setUp, tmux, screen, wait_for, keys, started = R.setUp, R.tmux, R.screen, R.wait_for, R.keys, R.started
+    wait_window, window_keys, close_window = R.wait_window, R.window_keys, R.close_window
 
-    def test_trust_question_opens_and_the_draft_is_sent_after_yes(self):
+    def test_a_draft_waits_with_one_line_and_goes_once_the_agent_trusts_the_folder(self):
+        # Step 27: no question of XFRAME's own; Claude Code's own window is where it is answered.
         with Sandbox(trusted=False) as box, self.started(box):
             (box.workspace / ".claude").mkdir(exist_ok=True)            # it carries config
             (box.workspace / ".claude" / "settings.json").write_text("{}")
@@ -146,22 +149,21 @@ class RefusalKeepsTheDraft(unittest.TestCase):
             self.keys("C-j")
             self.keys("-l", "second line [fake:lines]")
             self.keys("Enter")
-            screen = self.wait_for("trust this folder for interactive turns?")
-            self.assertIn("Not sent: this folder carries Claude Code config", screen)
-            self.assertIn("first line of the draft", screen.split("type to filter")[0][-400:] + screen[-600:])
+            screen = self.wait_for("Claude Code needs your OK for this folder. Press Tab+→")
+            self.assertIn("waits until Claude Code is allowed in this folder", screen)
+            self.assertNotIn("trust this folder", screen)
             self.assertEqual(box.turn_calls(), [])
-            self.keys("Down")
-            self.keys("Enter")                                # yes
-            screen = self.wait_for("Enter sends it.")
-            tail = screen[-500:]
-            self.assertIn("first line of the draft", tail)
-            self.assertIn("second line [fake:lines]", tail)
-            self.assertEqual(box.turn_calls(), [])            # nothing was sent by itself
-            self.keys("Enter")
-            self.wait_for("SECOND: COBALT")
-            self.assertEqual(box.turn_calls()[0]["argv"][-1], "first line of the draft\nsecond line [fake:lines]")
+            self.keys("Tab")
+            self.keys("Right")                                 # its own window
+            self.wait_window("FAKE CLAUDE INTERACTIVE")
+            (box.claude_home / ".claude.json").write_text(json.dumps(
+                {"projects": {str(box.workspace.resolve()): {"hasTrustDialogAccepted": True}}}))
+            self.close_window("q")                            # answered there, then closed
+            self.wait_for("SECOND: COBALT", 30)
+            self.assertEqual([c["argv"][-1] for c in box.turn_calls()],
+                             ["first line of the draft\nsecond line [fake:lines]"])   # sent once, whole
 
-    def test_saying_no_or_esc_keeps_the_draft_and_ctrl_c_clears_it_all(self):
+    def test_esc_takes_the_waiting_draft_back_whole_and_ctrl_c_clears_it_all(self):
         with Sandbox(trusted=False) as box, self.started(box):
             (box.workspace / ".claude").mkdir(exist_ok=True)            # it carries config
             (box.workspace / ".claude" / "settings.json").write_text("{}")
@@ -170,8 +172,8 @@ class RefusalKeepsTheDraft(unittest.TestCase):
             self.keys("C-j")
             self.keys("-l", "line two")
             self.keys("Enter")
-            self.wait_for("trust this folder for interactive turns?")
-            self.keys("Escape")
+            self.wait_for("needs your OK for this folder")
+            self.keys("Escape")                               # the waiting message comes back
             time.sleep(0.5)
             tail = self.screen()[-500:]
             self.assertIn("line one", tail)

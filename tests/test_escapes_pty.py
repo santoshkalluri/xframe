@@ -121,6 +121,13 @@ def seed(box, workspace):
     return session
 
 
+def trust_both(box, workspace):
+    """What the owner does in each agent's own terminal: its own record now trusts the folder."""
+    (box.claude_home / ".claude.json").write_text(json.dumps(
+        {"projects": {str(workspace.resolve()): {"hasTrustDialogAccepted": True}}}))
+    (box.codex_home / "config.toml").write_text(f'[projects."{workspace.resolve()}"]\ntrust_level = "trusted"\n')
+
+
 class HostileBytesNeverReachTheTerminal(unittest.TestCase):
     def check(self, data, markers):
         for name, sequence in FORBIDDEN.items():
@@ -136,17 +143,16 @@ class HostileBytesNeverReachTheTerminal(unittest.TestCase):
             (workspace / ".claude" / "commands").mkdir(parents=True)
             (workspace / ".claude" / "commands" / ("SRC-FILE" + NAME_PAYLOAD)).write_text("x")
             seed(box, workspace)
+            trust_both(box, workspace)                   # the agents' own records trust it (step 27)
             env = {**os.environ, "TERM": "xterm-256color", "XFRAME_NO_ANIMATION": "1", "LANG": "C.UTF-8"}
             term = Pty([str(ROOT / "xframe"), "--db", str(box.db_path)], workspace, env)
             try:
                 self.assertTrue(term.wait_for("SRC-CWD"), bytes(term.data[-2000:]))
                 term.wait_for("SRC-VERSION")
-                # Not trusted yet: /trust shows what the folder carries (the hostile file name too),
-                # and the yes is given right there (an already trusted folder only says so).
+                # /trust shows what the folder carries (the hostile file name too); it asks nothing.
                 term.type("/trust")
                 term.wait_for("SRC-FILE")
-                term.type("\x1b[B", enter=True)          # "yes, trust it"
-                term.wait_for("trusted for chats")
+                term.wait_for("nothing was changed")
                 term.type("/sessions")
                 term.wait_for("SRC-TITLE")
                 term.type("SRC-TITLE", enter=True)       # resume it: the history replays
@@ -180,6 +186,7 @@ class HostileBytesNeverReachTheTerminal(unittest.TestCase):
             workspace = box.dir / ("SRC-CWD" + NAME_PAYLOAD)
             workspace.mkdir()
             seed(box, workspace)
+            trust_both(box, workspace)                   # the agents' own records trust it (step 27)
             env = {**os.environ, "TERM": "dumb", "LANG": "C.UTF-8"}
             term = Pty([str(ROOT / "xframe"), "--db", str(box.db_path)], workspace, env)
             try:
@@ -187,8 +194,7 @@ class HostileBytesNeverReachTheTerminal(unittest.TestCase):
                 term.type("/sessions")
                 term.wait_for("SRC-TITLE")
                 term.type("/trust")
-                term.wait_for("trust it?")
-                term.type("yes")
+                term.wait_for("nothing was changed")
                 term.type("go [fake:hostile]")
                 term.wait_for(" end", 20)
                 term.type("/exit")
