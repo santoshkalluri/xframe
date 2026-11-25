@@ -127,9 +127,10 @@ class StatusTruth(unittest.TestCase):
             text = run_app(box, (130, 40), scenario)
             self.assertEqual(text.count("Reconnecting"), 1, text)
 
-    def test_help_says_how_turns_run(self):
-        for env, words in (({}, "turns via app-server (streamed)"),
-                           ({"FAKE_CODEX_APPSERVER": "off"}, "turns via codex exec --json (last turn: app-server")):
+    def test_how_turns_run_is_known_but_not_in_help(self):
+        # /help is plain words (step 20): how turns run is kept on the agent, not shown there.
+        for env, words in (({}, "app-server (streamed)"),
+                           ({"FAKE_CODEX_APPSERVER": "off"}, "codex exec --json (last turn: app-server")):
             with self.subTest(env=env), Sandbox(**env) as box:
                 agents.get("codex").__dict__.pop("turns_via", None)
 
@@ -139,8 +140,10 @@ class StatusTruth(unittest.TestCase):
                     app.composer.set_value("/help")
                     await pilot.press("enter")
                     await pilot.pause(0.1)
-                    return str(items(app, Line)[-1].text)
-                self.assertIn(words, run_app(box, (150, 60), scenario))
+                    return str(items(app, Line)[-1].text), agents.get("codex").turns_via
+                help_text, turns_via = run_app(box, (150, 60), scenario)
+                self.assertIn(words, turns_via)
+                self.assertNotIn("turns via", help_text)
             agents.get("codex").__dict__.pop("turns_via", None)
 
     def test_cost_only_when_billed_per_token(self):

@@ -5,7 +5,7 @@ import random
 
 
 TIPS = (
-    "ctrl+t opens the agent's own terminal on the same chat",
+    "tab+left or tab+right opens an agent in its own window",
     "/sessions brings back any saved chat with its history",
     "/new starts a clean chat; the old one stays in /sessions",
     "/claude and /codex switch agents in one step",

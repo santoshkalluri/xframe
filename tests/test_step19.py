@@ -302,7 +302,7 @@ class AgentsLineTest(unittest.TestCase):
                     return seen
                 seen = run(box, scenario)
         line, looks = seen["start"]
-        self.assertRegex(line, r"^── ●  Codex gpt-6.2-astra high ── ●  Claude Code ─+$")
+        self.assertRegex(line, r"^── ●  Codex gpt-6.2-astra high ── ●  Claude Code default ─+$")
         self.assertEqual(looks, [(red, True), (red, False)])               # nobody working: red; Codex bold
         self.assertEqual(seen["claude"][1], [(red, False), (red, True)])  # bold follows Tab
         (line, _), model = seen["model"]

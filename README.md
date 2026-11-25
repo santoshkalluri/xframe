@@ -37,8 +37,8 @@ token (an API key); on a subscription it would be a made-up number, so it is
 left out.
 
 The first message goes to the agent you used last, or the first one
-installed. **Native** mode (ctrl+t, `/native`, `/open`) hands the terminal to the
-real CLI on the same session; exit it (`/exit` there) to come back.
+installed. ctrl+t, `/native` and `/open` open the chosen agent's real CLI on the same
+session in its own window (see "An agent in its own window"); this window stays as it is.
 
 The footer has two lines. The first: the chat's title (or "new chat") · task ·
 state, and on the right only the keys that matter now (the agent and its model are
@@ -110,7 +110,7 @@ hint and stay in the input. XFRAME never clears text it did not act on.
     tab + right    the same for Claude Code
     tab + up/down  the previous / next model of the selected agent (also the wheel); from the
                    next message, also while a reply runs
-    ctrl+t         open the selected agent's own program on this chat, here (in this terminal)
+    ctrl+t         open the chosen agent's own program in its own window (as tab+left/right)
     pgup / pgdn    scroll; the transcript follows new output unless you scrolled up
     ctrl+c         interrupt, else clear the input, else twice to exit
     ctrl+d         exit when the input is empty
@@ -138,7 +138,7 @@ arguments, `{cwd}` the folder, for example
 
 The placeholders are filled in after the template is split, so a folder name can never add
 an argument or a command. The window runs `cli.py native-run` (XFRAME's own small wrapper):
-it holds the session's lock while the program runs (the same lock and trust rules as ctrl+t)
+it holds the session's lock while the program runs (the session lock and the trust rules)
 and releases it when the program exits; the command line names only a private file that
 holds what to run, read once and removed. While the window is open the footer
 says "⧉ in its own window" next to its name, and a message to that agent waits (one line says so) while
@@ -146,7 +146,8 @@ messages to the other agent go on. When it closes, one quiet line says so ("what
 there is not shown here") and the waiting messages go out. Opening it again while it is
 open only says so. When no window can be opened (no display, plain SSH, an unknown
 terminal, the terminal failed), one line says why and how to set `XFRAME_TERMINAL`;
-ctrl+t still opens the program in this terminal. Leaving XFRAME leaves the window open.
+ctrl+t and `/native` do the same as Tab+arrow for the chosen agent. Leaving XFRAME leaves
+the window open.
 
 Only one reply runs at a time in the window. Selecting the other agent while a reply
 runs is fine: it only decides what is sent next. `/exit`, ctrl+c and ctrl+d say once

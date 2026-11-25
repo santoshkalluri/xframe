@@ -48,8 +48,9 @@ class TabAndArrow(unittest.TestCase):
             return run(box, scenario)
 
     def test_tab_wait_then_an_arrow_changes_the_first_agents_model_and_keeps_it_selected(self):
-        for first_wait, repeat_for, arrow in ((0.6, 0, "down"), (0.6, 0.5, "down"), (0.05, 0, "up"),
-                                              (0.5, 2.5, "down")):      # held 3 s: key repeat from 0.5 s
+        # (an arrow counts within 0.55 s of the last Tab; a held Tab repeats from 0.45 s here)
+        for first_wait, repeat_for, arrow in ((0.3, 0, "down"), (0.45, 0.5, "down"), (0.05, 0, "up"),
+                                              (0.45, 2.5, "down")):     # held 3 s
             with self.subTest(wait=first_wait, repeat=repeat_for, arrow=arrow):
                 before, after, shown, current = self.arrow_after(first_wait, repeat_for, arrow)
                 self.assertEqual(current, "codex")                     # the selection did not move
@@ -93,7 +94,7 @@ class TabAndArrow(unittest.TestCase):
             with Sandbox(**window.env()) as box:
                 async def scenario(pilot, app):
                     await to(pilot, app, "claude")
-                    await hold_tab(pilot, 0.6, 0.5)
+                    await hold_tab(pilot, 0.45, 0.5)
                     await pilot.press("left")
                     await until(pilot, lambda: "FAKE CODEX INTERACTIVE" in window.screen(), timeout=20)
                     current = app.current
@@ -134,7 +135,7 @@ class WelcomeModel(unittest.TestCase):
                 await pilot.pause(0.2)
                 start = plain_screen(app)
                 await pilot.press("tab")
-                await pilot.pause(0.6)
+                await pilot.pause(0.3)
                 await pilot.press("down")
                 await pilot.pause(0.15)
                 return start, plain_screen(app), app.shown_model("codex")
@@ -190,7 +191,7 @@ class NoBar(unittest.TestCase):
             self.assertFalse(set("\n".join(outside_box(lines))) & set("▸━"))   # (the context box marks its own)
             self.assertNotIn("Claude Code", lines[0])                  # no entry per agent at the top
             self.assertTrue(lines[-2].startswith("  new chat · ready"), lines[-2])
-            self.assertTrue(lines[-5].startswith("── ●  Codex gpt-6.2-astra high ── ●  Claude Code ──"), lines[-5])
+            self.assertTrue(lines[-5].startswith("── ●  Codex gpt-6.2-astra high ── ●  Claude Code default ──"), lines[-5])
             self.assertEqual(sum("Claude Code" in line for line in lines[-2:-1]), 0)   # only the selected one
 
 

@@ -300,11 +300,12 @@ class UserMessage(Widget):
     DEFAULT_CSS = "UserMessage { height: auto; width: 1fr; margin-top: 1; }"
     SHOWN_LINES = 6
 
-    def __init__(self, text, glyphs, agent=None):
+    def __init__(self, text, glyphs, agent=None, terminal=False):
         super().__init__()
         self.text = text
         self.glyphs = glyphs
         self.agent = agent              # who it went to: "→ Codex" at the right of the first line
+        self.terminal = terminal        # a terminal-mode command: "$ " and "terminal", in green
 
     def shown_text(self):
         """The message as drawn (cleaned: nothing in it reaches the terminal as a control)."""
@@ -338,7 +339,14 @@ class UserMessage(Widget):
         looks = self.styles_of_band()
         arrow = "→" if g.fancy else "->"
         tag = Text()
-        if self.agent:
+        prompt, prompt_look = g.prompt, None
+        if self.terminal:
+            from ui.theme import meta_style
+            prompt = "$"
+            prompt_look = meta_style("green", bold=True) + (looks[0] if looks else PLAIN)
+            tag.append("terminal", style=meta_style("green") + (looks[0] if looks else PLAIN))
+            tag.append(" ", style=looks[0] if looks else PLAIN)
+        elif self.agent:
             tag.append(arrow + " ", style=looks[1] if looks else DIMMER)
             name_style = agent_style(self.agent)
             if looks:
@@ -368,14 +376,14 @@ class UserMessage(Widget):
         for index, row in enumerate(rows):
             line = Text(no_wrap=True)
             if looks is None:
-                line.append((g.prompt + " ") if index == 0 else "  ", style=ACCENT_BOLD)
+                line.append((prompt + " ") if index == 0 else "  ", style=prompt_look or ACCENT_BOLD)
                 line.append(row)
-                if index == 0 and self.agent:
+                if index == 0 and tag.plain:
                     line.append("  ")
                     line.append_text(tag)
             else:
                 band, prompt_style, text_style = looks
-                line.append((g.prompt + " ") if index == 0 else "  ", style=prompt_style)
+                line.append((prompt + " ") if index == 0 else "  ", style=prompt_look or prompt_style)
                 line.append(row, style=text_style)
                 fill = width - line.cell_len - (tag.cell_len if index == 0 else 0)
                 line.append(" " * max(0, fill), style=band)
@@ -772,7 +780,7 @@ class Welcome(Static):
             "tasks": (open, done, running), "recent_tasks": [task rows]}
     Empty sections are left out.
     """
-    DEFAULT_CSS = "Welcome { width: 1fr; height: auto; padding: 1 0 0 0; margin-bottom: 1; }"
+    DEFAULT_CSS = "Welcome { width: 1fr; height: auto; padding: 1 0 0 0; }"
 
     def __init__(self, glyphs, workspace_path, facts, tip=""):
         super().__init__()
@@ -1052,6 +1060,11 @@ class Transcript(VerticalScroll):
 
     def on_resize(self):
         self.call_after_refresh(self.follow)
+
+    def watch_scroll_y(self, old_value, new_value):
+        super().watch_scroll_y(old_value, new_value)
+        if getattr(self.app, "unseen_reply", None):
+            self.app.refresh_status()             # "↓ Codex replied" goes once the bottom is reached
 
     def _on_mouse_scroll_up(self, event):
         if getattr(self.app, "switch_mode", False):      # Tab held: the wheel steps the model

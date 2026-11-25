@@ -34,6 +34,11 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS trusted_folders (
             path TEXT PRIMARY KEY, trusted_at REAL NOT NULL, files TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS terminal_runs (
+            id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, started REAL NOT NULL,
+            finished REAL NOT NULL, cwd TEXT NOT NULL, command TEXT NOT NULL, output TEXT NOT NULL,
+            state TEXT NOT NULL, code INTEGER);
+        CREATE INDEX IF NOT EXISTS terminal_runs_conversation ON terminal_runs(conversation, finished);
         CREATE TABLE IF NOT EXISTS context (
             native_id TEXT PRIMARY KEY, agent TEXT NOT NULL, used INTEGER NOT NULL,
             size INTEGER NOT NULL, observed REAL NOT NULL);
@@ -133,6 +138,29 @@ def store_context(db, native_id, agent, used, size):
                        "observed=excluded.observed", (native_id, agent, int(used), int(size), time.time()))
     except (sqlite3.Error, TypeError, ValueError):
         pass
+
+
+def store_terminal_run(db, conversation, started, finished, cwd, command, output, state, code):
+    """A terminal-mode command of a conversation, as shown (never sent to an agent). Returns an
+    error text, or None."""
+    import redact
+    try:
+        with db:
+            db.execute("INSERT INTO terminal_runs(conversation, started, finished, cwd, command, output, state, code) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       stored((conversation, started, finished, path_key(cwd), redact.text(command),
+                               redact.text(output), state, code)))
+    except sqlite3.Error as exc:
+        return str(exc)
+    return None
+
+
+def terminal_runs(db, conversation):
+    try:
+        return db.execute("SELECT * FROM terminal_runs WHERE conversation=? ORDER BY finished",
+                          (conversation,)).fetchall()
+    except sqlite3.Error:
+        return []
 
 
 def context_of(db, native_id):

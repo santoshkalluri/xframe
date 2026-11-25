@@ -194,7 +194,8 @@ class OneWindow(unittest.TestCase):
             stored = {r["native_id"]: r["agent"] for r in box.db.execute("SELECT native_id, agent FROM agent_sessions")}
             self.assertEqual(stored, {sessions_now["codex"]: "codex", sessions_now["claude"]: "claude"})
 
-    def test_waiting_messages_for_both_agents_go_one_at_a_time_in_order(self):
+    def test_messages_for_both_agents_go_in_each_agents_order_and_never_wait_for_the_other(self):
+        """Step 21: the agents reply at the same time; each one reply at a time, in typing order."""
         with Sandbox(FAKE_DELAY="0.05") as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "codex")
@@ -204,26 +205,22 @@ class OneWindow(unittest.TestCase):
                 await send(pilot, app, "two")
                 await to(pilot, app, "codex")
                 await send(pilot, app, "three")
-                await to(pilot, app, "claude")
-                await send(pilot, app, "four")
                 waiting = list(app.queue)
                 shown = plain_screen(app)
-                busy_calls = len(box.turn_calls())
-                await settle(pilot, app, 4)
-                return waiting, shown, busy_calls
-            waiting, shown, busy_calls = run(box, scenario)
-            self.assertEqual(waiting, [("claude", "two"), ("codex", "three"), ("claude", "four")])
-            self.assertEqual(busy_calls, 1)                             # only the running one went out
-            self.assertRegex(shown, r"1 waiting  two +→ Claude Code")
-            self.assertRegex(shown, r"2 waiting  three +→ Codex")
-            self.assertRegex(shown, r"3 waiting  four +→ Claude Code")
-            self.assertEqual([(a, p) for a, _, p in turns(box)],
-                             [("codex", "one [fake:slow]"), ("claude", "two"), ("codex", "three"), ("claude", "four")])
+                await settle(pilot, app, 3)
+                return waiting, shown
+            waiting, shown = run(box, scenario)
+            self.assertEqual(waiting, [("codex", "three")])            # Claude's "two" did not wait
+            self.assertRegex(shown, r"waiting  Codex 1  three +→ Codex")
             logged = box.db.execute("SELECT t.started, t.finished, s.agent FROM turns t "
                                     "JOIN agent_sessions s ON s.native_id = t.native_id ORDER BY t.id").fetchall()
-            self.assertEqual([r["agent"] for r in logged], ["codex", "claude", "codex", "claude"])
-            for previous, following in zip(logged, logged[1:]):
-                self.assertGreaterEqual(following["started"], previous["finished"])   # one after another
+            prompts = [(a, p) for a, _, p in turns(box)]
+            self.assertEqual([p for a, p in prompts if a == "codex"], ["one [fake:slow]", "three"])
+            self.assertEqual([p for a, p in prompts if a == "claude"], ["two"])
+            codex = [r for r in logged if r["agent"] == "codex"]
+            claude = [r for r in logged if r["agent"] == "claude"]
+            self.assertGreaterEqual(codex[1]["started"], codex[0]["finished"])   # one at a time per agent
+            self.assertLess(claude[0]["started"], codex[0]["finished"])          # at the same time
 
     # Tab+Left / Tab+Right open the agent's own window: tests/test_step17.py.
 

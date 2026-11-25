@@ -133,8 +133,10 @@ def load_conversation(db, conversation, max_turns=40):
     where = ("(conversation=? OR (conversation IS NULL AND native_id IN "
              "(SELECT native_id FROM agent_sessions WHERE conversation=?)))")
     total = db.execute(f"SELECT count(*) FROM turns WHERE {where}", (conversation, conversation)).fetchone()[0]
-    rows = db.execute(f"SELECT * FROM turns WHERE {where} ORDER BY started DESC, id DESC LIMIT ?",
-                      (conversation, conversation, max_turns)).fetchall()[::-1]
+    # In the order the replies FINISHED: what the window showed (a running exchange stays at
+    # the bottom until it ends).
+    rows = db.execute(f"SELECT * FROM turns WHERE {where} ORDER BY COALESCE(finished, started) DESC, id DESC "
+                      "LIMIT ?", (conversation, conversation, max_turns)).fetchall()[::-1]
     result = []
     for row in rows:
         events = [(kind, textsafe.stored(json.loads(payload))) for kind, payload in db.execute(

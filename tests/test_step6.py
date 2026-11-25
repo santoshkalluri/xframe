@@ -100,6 +100,7 @@ class NativeReturnRechecks(unittest.TestCase):
     """1, in a real terminal: logging out inside the agent's own terminal shows on return."""
     R = test_tmux.RealTerminalTest
     setUp, tmux, screen, wait_for, keys, started = R.setUp, R.tmux, R.screen, R.wait_for, R.keys, R.started
+    wait_window, window_keys = R.wait_window, R.window_keys
 
     def test_logout_in_the_native_terminal(self):
         with Sandbox() as box:
@@ -107,10 +108,10 @@ class NativeReturnRechecks(unittest.TestCase):
             with self.started(box, f"FAKE_LOGIN_FILE={login}"):
                 self.wait_for(re.compile(r"●  Claude Code[^\n]*\n(?:.*\n)+  new chat · ready"))
                 self.keys("C-t")
-                self.wait_for("FAKE CLAUDE INTERACTIVE")
+                self.wait_window("FAKE CLAUDE INTERACTIVE")  # its own window
                 login.write_text("out")                     # the user logs out in there
-                self.keys("q")
-                self.wait_for("opened Claude Code's terminal")
+                self.window_keys("q")
+                self.wait_for("Claude Code's own window was closed")
                 screen = self.wait_for("not logged in", 15)
                 self.assertNotIn("new chat · ready", screen.splitlines()[-2])
 

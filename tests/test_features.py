@@ -231,8 +231,8 @@ class ModelTest(unittest.TestCase):
                 return labels, default_status, codex_effort, codex_status
             labels, default_status, codex_effort, codex_status = run_app(box, (130, 40), scenario)
             self.assertEqual(labels, ["Default", "fable", "opus", "sonnet", "haiku", "other…"])
-            # What an earlier turn reported is history, not the next turn's model (step 9, D2).
-            self.assertNotIn("claude-haiku-5-5", default_status)
+            # The default, once Claude has said which model it is, is shown by that name (step 20).
+            self.assertIn("●  Claude Code claude-haiku-5-5", default_status)
             self.assertNotIn("last seen", default_status)
             calls = box.turn_calls()
             self.assertNotIn("--model", calls[0]["argv"])
@@ -290,7 +290,7 @@ class AliasTest(unittest.TestCase):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await pilot.press(*"/open", "enter")
-                await until(pilot, lambda: "Native handoff needs a real terminal" in plain_screen(app))
+                await until(pilot, lambda: "No terminal window could be opened" in plain_screen(app))
                 return True
             self.assertTrue(run_app(box, (120, 34), scenario))
 

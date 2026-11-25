@@ -35,7 +35,7 @@ class RealTerminalTest(unittest.TestCase):
                               check=check, timeout=20)
 
     def screen(self, ansi=False):
-        args = ["capture-pane", "-p", "-t", "main"] + (["-e"] if ansi else [])
+        args = ["capture-pane", "-p", "-t", "main:0"] + (["-e"] if ansi else [])   # XFRAME's own window
         return self.tmux(*args).stdout
 
     def wait_for(self, text, timeout=30):          # generous: a busy machine starts slowly
@@ -52,7 +52,20 @@ class RealTerminalTest(unittest.TestCase):
             Path(self.capture_dir, name + ".ansi").write_text(self.screen(ansi=True).rstrip("\n").replace("\n", "\r\n"))
 
     def keys(self, *keys):
-        self.tmux("send-keys", "-t", "main", *keys)
+        self.tmux("send-keys", "-t", "main:0", *keys)
+
+    def wait_window(self, text, timeout=30):
+        """An agent's own window (window 1 of this private server) showing text."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            done = self.tmux("capture-pane", "-p", "-t", "main:1", check=False)
+            if done.returncode == 0 and text in done.stdout:
+                return done.stdout
+            time.sleep(0.15)
+        self.fail(f"the own window never showed {text!r}")
+
+    def window_keys(self, *keys):
+        self.tmux("send-keys", "-t", "main:1", *keys)
 
     @contextlib.contextmanager
     def started(self, box, *extra, size=(120, 34), after="sleep 30"):
@@ -66,7 +79,9 @@ class RealTerminalTest(unittest.TestCase):
         env = [f"{key}={value}" for key, value in os.environ.items()
                if key.startswith(("FAKE_", "XFRAME_")) or key in ("PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME")]
         env += [f"HOME={home}", "FAKE_NATIVE_SECONDS=30", "LANG=" + os.environ.get("LANG", "C.UTF-8"), *extra]
-        pinned = "env -i TERM=\"$TERM\" " + " ".join(shlex.quote(item) for item in env)
+        # TMUX too (set by this private server for its pane): an agent's own window then opens
+        # as a new window of this same private server.
+        pinned = "env -i TERM=\"$TERM\" TMUX=\"$TMUX\" " + " ".join(shlex.quote(item) for item in env)
         found = subprocess.run(["sh", "-c", f"{pinned} sh -c 'command -v claude; command -v codex'"],
                                capture_output=True, text=True).stdout.split()
         self.assertEqual(found, [str(box.bin / a) for a in ("claude", "codex") if a in box.agents],
@@ -88,7 +103,7 @@ class RealTerminalTest(unittest.TestCase):
             socket.unlink(missing_ok=True)
 
     def xframe_pid(self):
-        shell = int(self.tmux("display", "-p", "-t", "main", "#{pane_pid}").stdout.strip())
+        shell = int(self.tmux("display", "-p", "-t", "main:0", "#{pane_pid}").stdout.strip())
         for line in subprocess.run(["ps", "-o", "pid=,args=", "--ppid", str(shell)], capture_output=True,
                                    text=True).stdout.splitlines():
             pid, _, args = line.strip().partition(" ")
@@ -97,7 +112,7 @@ class RealTerminalTest(unittest.TestCase):
         self.fail("xframe process not found")
 
     def flags(self):
-        out = self.tmux("display", "-p", "-t", "main",
+        out = self.tmux("display", "-p", "-t", "main:0",
                         "#{alternate_on} #{cursor_flag} #{mouse_any_flag} #{mouse_sgr_flag}").stdout.split()
         return dict(zip(("alternate", "cursor", "mouse", "mouse_sgr"), out))
 
@@ -152,11 +167,13 @@ class RealTerminalTest(unittest.TestCase):
     def test_native_program_crashing_in_full_screen_is_cleaned_up(self):
         with Sandbox() as box, self.started(box, "FAKE_NATIVE_CRASH=1", after="stty -a; sleep 30"):
             self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
-            self.keys("C-t")
-            self.wait_for("FAKE CLAUDE INTERACTIVE")
-            back = self.wait_for("opened Claude Code's terminal · nothing was sent · exit -9")
+            self.keys("C-t")                              # its own window: this one stays as it is
+            crashed = self.wait_window("ended with exit -9 right away")
+            self.assertIn("Press Enter to close this window.", crashed)
+            self.assertIn("⧉", self.screen())             # the agents line: its own window is open
+            self.window_keys("Enter")
+            back = self.wait_for("Claude Code's own window was closed")
             self.assertIn("AGENT ORCHESTRATION FRAMEWORK", back)
-            self.assertIn("Claude Code was stopped by SIGKILL right away", back)
             self.keys("-l", "still works [fake:normal]")
             self.keys("Enter")
             self.wait_for(re.compile(r"[●*]  (Claude Code|Codex)  [^\n]*  \d[\d.ms]*s(  | *[│|]? *$)", re.M))    # the reply's last line: it is over
@@ -238,7 +255,7 @@ class RealTerminalTest(unittest.TestCase):
                 buffer = Path(box.dir, "paste.txt")
                 buffer.write_bytes(text.encode())
                 self.tmux("load-buffer", "-b", "p", str(buffer))
-                self.tmux("paste-buffer", "-p", "-b", "p", "-t", "main")
+                self.tmux("paste-buffer", "-p", "-b", "p", "-t", "main:0")
                 time.sleep(1.5 if name != "40k" else 4)
                 self.assertEqual(box.turn_calls(), [], "the paste sent a message by itself")
                 self.keys("Enter")
@@ -290,10 +307,11 @@ class RealTerminalTest(unittest.TestCase):
         with Sandbox() as box, self.started(box, "FAKE_NATIVE_FAIL=1"):
             self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
             self.keys("C-t")
-            back = self.wait_for("right away")
-            self.assertIn("Claude Code exited with status 1 right away", back)
-            self.assertIn("Error: No conversation found with session ID", back)
-            self.assertIn("nothing was sent", back)
+            failed = self.wait_window("right away")           # its words stay in its own window
+            self.assertIn("ended with exit 1 right away", failed)
+            self.assertIn("Error: No conversation found with session ID", failed)
+            self.window_keys("Enter")
+            self.wait_for("Claude Code's own window was closed")
 
     def test_normal_exit_leaves_the_conversation_in_scrollback(self):
         with Sandbox() as box, self.started(box, "NO_COLOR=1", after="sleep 30"):
@@ -352,13 +370,12 @@ class RealTerminalTest(unittest.TestCase):
 
         # Native handoff: the fake full-screen CLI takes the terminal, a key exits it.
         self.keys("C-t")
-        native = self.wait_for("FAKE CLAUDE INTERACTIVE")
+        native = self.wait_window("FAKE CLAUDE INTERACTIVE")   # in its own window
         session = re.search(r"session ([0-9a-f-]{36})", native).group(1)
         self.keep("tmux-native-120x34")
-        self.keys("m")                                  # "m": a message is sent in there
-        back = self.wait_for("continued in Claude Code's terminal · exit 0")
-        self.assertIn(session[:8], back)
-        self.assertIn("must stay visible", back)        # the transcript survived the handoff
+        self.window_keys("m")                           # "m": a message is sent in there
+        back = self.wait_for("Claude Code's own window was closed")
+        self.assertIn("must stay visible", back)        # this window was never taken over
         native_calls = [c for c in box.calls() if c["argv"][:1] == ["--resume"]]
         self.assertEqual(native_calls[-1]["argv"], ["--resume", session])
         self.keep("tmux-after-native-120x34")

@@ -108,8 +108,8 @@ class OwnWindow(unittest.TestCase):
             self.assertEqual(queue, [("codex", "for codex"), ("codex", "again for codex")])
             self.assertEqual(codex_turns, 1)                          # nothing went to Codex meanwhile
             self.assertNotIn("waits until", said)                     # no note per message in the chat
-            self.assertRegex(screen, r"1 waiting  for codex +→ Codex   goes out when Codex's own window is closed")
-            self.assertRegex(screen, r"2 waiting  again for codex +→ Codex *\n")   # the reason once
+            self.assertRegex(screen, r"waiting  Codex 1  for codex +→ Codex   goes out when Codex's own window is closed")
+            self.assertRegex(screen, r" {11}Codex 2  again for codex +→ Codex *\n")   # the reason once
             self.assertIn("⧉  Codex", footer)
             self.assertNotIn("enter sends the next", footer)           # Enter cannot send it now
             self.assertEqual(second[0], 1)
@@ -199,7 +199,6 @@ class OwnWindow(unittest.TestCase):
                 self.assertEqual(len(lines), 1, said)
                 self.assertIn(reason, lines[0])
                 self.assertIn("XFRAME_TERMINAL", lines[0])
-                self.assertIn("ctrl+t opens Codex here instead", lines[0])
                 self.assertEqual(windows, {})
                 self.assertNotIn("⧉", top)
                 self.assertEqual(sessions_made, 0)                      # nothing left behind

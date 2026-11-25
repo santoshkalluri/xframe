@@ -261,7 +261,7 @@ class InputAttacks(unittest.TestCase):
                 await until(pilot, lambda: app.turns_finished >= 2, timeout=60)    # slow under load
                 return queued
             queued = run_app(box, (110, 30), scenario)
-            self.assertIn("1 waiting  second", queued)
+            self.assertRegex(queued, r"waiting  Claude Code 1  second")
             self.assertEqual([c["argv"][-1] for c in box.turn_calls()], ["first [fake:slow]", "second"])
 
 

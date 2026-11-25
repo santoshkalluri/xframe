@@ -311,15 +311,15 @@ class NativeHeadlessTest(unittest.TestCase):
                 app = XframeApp(box.db, box.workspace)
                 async with app.run_test(size=(120, 34)) as pilot:
                     await ready(pilot, app)
-                    await pilot.press("ctrl+t")
-                    await until(pilot, lambda: "Native handoff needs a real terminal" in plain_screen(app),
+                    await pilot.press("ctrl+t")                 # its own window: none can open here
+                    await until(pilot, lambda: "No terminal window could be opened" in plain_screen(app),
                                 timeout=30)
                     text = plain_screen(app)
                     # the lock was released: a turn on the same session works
                     await send(pilot, app, "still fine")
                     return text, items(app, Reply)
             text, replies = asyncio.run(scenario())
-            self.assertIn("Native handoff needs a real terminal", text)
+            self.assertIn("No terminal window could be opened", text)
             self.assertTrue(replies)
 
 

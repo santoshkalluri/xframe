@@ -15,7 +15,7 @@ from helpers import ROOT, Sandbox
 from test_app import ready, until  # noqa: E402
 from ui import banners  # noqa: E402
 
-TIP = "ctrl+t opens the agent's own terminal on the same chat"
+TIP = "tab+left or tab+right opens an agent in its own window"
 TRUECOLOR = {"COLORTERM": "truecolor"}
 
 

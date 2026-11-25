@@ -136,19 +136,17 @@ class HostileBytesNeverReachTheTerminal(unittest.TestCase):
             (workspace / ".claude" / "commands").mkdir(parents=True)
             (workspace / ".claude" / "commands" / ("SRC-FILE" + NAME_PAYLOAD)).write_text("x")
             seed(box, workspace)
-            import workspace as workspace_mod
-            db = sqlite3.connect(box.db_path)
-            workspace_mod.Workspace(db, workspace).trust()
-            db.close()
             env = {**os.environ, "TERM": "xterm-256color", "XFRAME_NO_ANIMATION": "1", "LANG": "C.UTF-8"}
             term = Pty([str(ROOT / "xframe"), "--db", str(box.db_path)], workspace, env)
             try:
                 self.assertTrue(term.wait_for("SRC-CWD"), bytes(term.data[-2000:]))
                 term.wait_for("SRC-VERSION")
-                for command in ("/trust",):
-                    term.type(command)
-                    term.wait_for("SRC-FILE")
-                    term.type("\x1b", enter=False)
+                # Not trusted yet: /trust shows what the folder carries (the hostile file name too),
+                # and the yes is given right there (an already trusted folder only says so).
+                term.type("/trust")
+                term.wait_for("SRC-FILE")
+                term.type("\x1b[B", enter=True)          # "yes, trust it"
+                term.wait_for("trusted for chats")
                 term.type("/sessions")
                 term.wait_for("SRC-TITLE")
                 term.type("SRC-TITLE", enter=True)       # resume it: the history replays

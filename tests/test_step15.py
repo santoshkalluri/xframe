@@ -140,8 +140,8 @@ class Waiting(unittest.TestCase):
                 return waiting, shown
             waiting, shown = run(box, scenario)
             self.assertEqual(waiting, ["two", "three", "four"])
-            self.assertIn("1 waiting  two", shown)
-            self.assertIn("3 waiting  four", shown)
+            self.assertRegex(shown, r"waiting  Claude Code 1  two")
+            self.assertRegex(shown, r"\n {11}Claude Code 3  four")
             self.assertEqual([p for _, p in prompts(box)], ["one [fake:slow]", "two", "three", "four"])
             turns = box.db.execute("SELECT started, finished FROM turns ORDER BY id").fetchall()
             self.assertEqual(len(turns), 4)
@@ -158,14 +158,19 @@ class Waiting(unittest.TestCase):
                 await send(pilot, app, "third")
                 await pilot.press("escape")
                 first = ([t for _, t in app.queue], app.composer.text, app.ws.busy)
-                await pilot.press("escape")
+                await pilot.press("escape")                      # text in the input: nothing is taken
                 second = ([t for _, t in app.queue], app.composer.text, app.ws.busy)
+                app.composer.set_value("")
+                await pilot.press("escape")                      # empty input: the next one comes back
+                third = ([t for _, t in app.queue], app.composer.text)
+                app.composer.set_value("")
                 await pilot.press("escape")                      # nothing waits now: this one interrupts
                 await until(pilot, lambda: not app.ws.busy, timeout=15)
-                return first, second
-            first, second = run(box, scenario)
+                return first, second, third
+            first, second, third = run(box, scenario)
             self.assertEqual(first, (["second"], "third", True))
-            self.assertEqual(second, ([], "third", True))       # the input was not empty: text kept
+            self.assertEqual(second, (["second"], "third", True))   # kept: it had nowhere to go
+            self.assertEqual(third, ([], "second"))
             self.assertEqual(len(box.turn_calls()), 1)
 
     def test_a_reply_that_did_not_end_cleanly_pauses_the_queue(self):
@@ -184,7 +189,7 @@ class Waiting(unittest.TestCase):
                 return paused
             queue, calls, screen = run(box, scenario)
             self.assertEqual((queue, calls), (["after"], 1))
-            self.assertIn("1 message waiting", screen)
+            self.assertIn("1 message for Claude Code waiting", screen)
             self.assertEqual(prompts(box)[-1][1], "after")
 
 if __name__ == "__main__":

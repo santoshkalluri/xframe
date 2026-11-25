@@ -1,0 +1,427 @@
+"""Step 21: Codex and Claude Code reply at the same time; each agent has its own line of
+waiting messages and its own pause. Fakes only."""
+import re
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from helpers import Sandbox  # noqa: E402
+from test_app import plain_screen, until  # noqa: E402
+from test_step16 import run, send, settle, to, turns  # noqa: E402
+
+
+def logged(box):
+    """(agent, prompt, started, finished, outcome) of every turn, in order of start."""
+    rows = box.db.execute("SELECT t.agent, t.started, t.finished, t.outcome, e.payload FROM turns t "
+                          "JOIN turn_events e ON e.turn_id = t.id AND e.kind = 'user' ORDER BY t.started").fetchall()
+    import json
+    return [(r["agent"], json.loads(r["payload"])["text"], r["started"], r["finished"], r["outcome"]) for r in rows]
+
+
+async def all_done(pilot, app, count, timeout=90):
+    await until(pilot, lambda: app.turns_finished >= count and not app.running and not app.queue, timeout=timeout)
+    await pilot.pause(0.4)
+
+
+class AtTheSameTime(unittest.TestCase):
+    def test_a_codex_message_starts_at_once_while_claude_replies_and_finishes_first(self):
+        with Sandbox(FAKE_DELAY="0.05") as box:
+            async def scenario(pilot, app):
+                from ui.items import ReplyBlock
+                await to(pilot, app, "claude")
+                await send(pilot, app, "explain [fake:slow]")
+                await until(pilot, lambda: app.panes["claude"].replying)
+                await to(pilot, app, "codex")
+                await send(pilot, app, "hi")
+                await until(pilot, lambda: app.panes["codex"].replying, timeout=5)
+                both = (app.panes["claude"].replying, list(app.queue), plain_screen(app))
+                await all_done(pilot, app, 2)
+                blocks = [(b.agent, [w.glyph.plain + w.text.plain for w in b.query("Line")][-1])
+                          for b in app.query(ReplyBlock)]
+                return both, blocks
+            (claude_running, queue, screen), blocks = run(box, scenario, size=(146, 60))
+            rows = logged(box)
+        self.assertTrue(claude_running)
+        self.assertEqual(queue, [])                                       # it did not wait
+        self.assertIn("2 replying", screen)
+        self.assertRegex(screen, r"●  Codex [^\n]*working \d+s ── ●  Claude Code [^\n]*working \d+s")
+        self.assertEqual([b[0] for b in blocks], ["codex", "claude"])    # finished first: above the other
+        self.assertRegex(blocks[1][1], r"^ ●  Claude Code  .*context 35k / 1M$")
+        self.assertRegex(blocks[0][1], r"^ ●  Codex  .*context 23k / 258k$")   # each its own numbers
+        claude, codex = rows
+        self.assertEqual((claude[0], codex[0]), ("claude", "codex"))
+        self.assertLess(codex[2], claude[3])                             # Codex started before Claude ended
+        self.assertLess(codex[3], claude[3])                             # and finished first
+        self.assertEqual({r[4] for r in rows}, {"completed"})
+
+    def test_a_burst_for_both_agents_finishes_in_each_agents_order(self):
+        with Sandbox(FAKE_DELAY="0.02") as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                for text in ("a1 [fake:slow]", "a2", "a3"):
+                    await send(pilot, app, text)
+                await to(pilot, app, "claude")
+                for text in ("b1 [fake:slow]", "b2", "b3"):
+                    await send(pilot, app, text)
+                await pilot.pause(0.2)
+                shown = plain_screen(app)
+                await all_done(pilot, app, 6)
+                return shown
+            shown = run(box, scenario, size=(146, 40))
+            rows = logged(box)
+        self.assertRegex(shown, r"  waiting  Codex 1        a2 +→ Codex")
+        self.assertRegex(shown, r"\n {11}Codex 2        a3 +→ Codex")
+        self.assertRegex(shown, r"\n {11}Claude Code 1  b2 +→ Claude Code")
+        for agent, order in (("codex", ["a1 [fake:slow]", "a2", "a3"]), ("claude", ["b1 [fake:slow]", "b2", "b3"])):
+            own = [r for r in rows if r[0] == agent]
+            self.assertEqual([r[1] for r in own], order)
+            for previous, following in zip(own, own[1:]):
+                self.assertGreaterEqual(following[2], previous[3])       # one at a time per agent
+        first_b = next(r for r in rows if r[1].startswith("b1"))
+        last_a = [r for r in rows if r[0] == "codex"][-1]
+        self.assertLess(first_b[2], last_a[3])                           # the agents overlapped
+
+    def test_a_failure_pauses_only_that_agents_queue(self):
+        with Sandbox(FAKE_DELAY="0.03") as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await send(pilot, app, "c1 [fake:slow]")
+                await send(pilot, app, "c2")
+                await to(pilot, app, "claude")
+                await send(pilot, app, "first [fake:slow]")              # busy: the next two wait
+                await send(pilot, app, "boom [fake:exit]")
+                await send(pilot, app, "after the failure")
+                await until(pilot, lambda: app.panes["claude"].paused, timeout=30)
+                await until(pilot, lambda: not app.panes["codex"].replying and not
+                            any(a == "codex" for a, _ in app.queue), timeout=60)
+                await pilot.pause(0.5)
+                state = (list(app.queue), app.panes["claude"].paused, app.panes["codex"].paused)
+                await pilot.press("enter")                                # resumes Claude's line
+                await all_done(pilot, app, 5)
+                return state
+            queue, claude_paused, codex_paused = run(box, scenario)
+            prompts = [(a, p) for a, _, p in turns(box)]
+        self.assertEqual(queue, [("claude", "after the failure")])
+        self.assertTrue(claude_paused)
+        self.assertFalse(codex_paused)
+        self.assertIn(("codex", "c2"), prompts)                          # Codex went on meanwhile
+        self.assertEqual(prompts[-1], ("claude", "after the failure"))
+
+    def test_esc_stops_only_the_chosen_agents_reply(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "claude")
+                await send(pilot, app, "wait [fake:hang]")
+                await to(pilot, app, "codex")
+                await send(pilot, app, "wait too [fake:hang]")
+                await until(pilot, lambda: app.panes["codex"].ws.turn is not None
+                            and app.panes["claude"].ws.turn is not None, timeout=20)
+                await pilot.press("escape")                               # Codex is chosen
+                await until(pilot, lambda: not app.panes["codex"].ws.busy, timeout=15)
+                state = (app.panes["claude"].ws.busy, app.panes["codex"].ws.busy)
+                await pilot.press("escape")                               # Codex idle, one other runs: it
+                await until(pilot, lambda: not app.panes["claude"].ws.busy, timeout=15)
+                return state
+            self.assertEqual(run(box, scenario), (True, False))
+
+    def test_a_restart_shows_both_agents_turns_intact(self):
+        with Sandbox(FAKE_DELAY="0.03") as box:
+            async def first(pilot, app):
+                await to(pilot, app, "claude")
+                await send(pilot, app, "explain [fake:slow]")
+                await until(pilot, lambda: app.panes["claude"].replying)
+                await to(pilot, app, "codex")
+                await send(pilot, app, "hi")
+                await all_done(pilot, app, 2)
+                from test_step19 import meta_lines
+                return meta_lines(app)
+
+            async def again(pilot, app):
+                await send(pilot, app, "/sessions")
+                await pilot.pause(0.4)
+                await pilot.press("enter")
+                await pilot.pause(0.6)
+                from test_step19 import meta_lines
+                from test_step16 import stream
+                return meta_lines(app), stream(app)
+            before = run(box, first)
+            after, shown = run(box, again)
+        import re
+        same = lambda lines: [re.sub(r" [\d.]+s ", " Ns ", line) for line in lines]
+        self.assertEqual(same(after), same(before))
+        self.assertEqual(shown, [("user", "hi", "codex"), ("reply", "codex"),           # the order they
+                                 ("user", "explain [fake:slow]", "claude"), ("reply", "claude")])   # finished
+
+
+def exchanges(app):
+    """The chat's exchanges in screen order: (agent, the user's text)."""
+    from ui.items import UserMessage
+    return [(w.agent, w.text) for w in app.transcript.children if isinstance(w, UserMessage)]
+
+
+class FinishedGoesToTheBottom(unittest.TestCase):
+    def test_a_finished_answer_moves_below_what_came_meanwhile(self):
+        with Sandbox(FAKE_DELAY="0.05") as box:
+            async def scenario(pilot, app):
+                from ui.items import ReplyBlock
+                await to(pilot, app, "codex")
+                await send(pilot, app, "codex slow [fake:slow]")
+                await until(pilot, lambda: app.panes["codex"].replying)
+                await to(pilot, app, "claude")
+                await send(pilot, app, "claude one")
+                await until(pilot, lambda: app.turns_finished >= 1, timeout=30)
+                await send(pilot, app, "claude two")
+                await until(pilot, lambda: app.turns_finished >= 2, timeout=30)
+                await pilot.pause(0.3)
+                during = (exchanges(app), app.panes["codex"].replying)
+                await all_done(pilot, app, 3)
+                blocks = [b.agent for b in app.transcript.children if isinstance(b, ReplyBlock)]
+                at_bottom = app.transcript.scroll_y >= app.transcript.max_scroll_y - 1
+                return during, exchanges(app), blocks, at_bottom
+            (order_during, codex_running), order, blocks, at_bottom = run(box, scenario, size=(146, 40))
+            rows = box.db.execute("SELECT agent FROM turns ORDER BY finished").fetchall()
+        self.assertTrue(codex_running)
+        self.assertEqual(order_during, [("codex", "codex slow [fake:slow]"), ("claude", "claude one"),
+                                        ("claude", "claude two")])        # it grows in place, above them
+        self.assertEqual(order, [("claude", "claude one"), ("claude", "claude two"),
+                                 ("codex", "codex slow [fake:slow]")])     # finished: moved to the bottom
+        self.assertEqual(blocks, ["claude", "claude", "codex"])
+        self.assertTrue(at_bottom)
+        self.assertEqual([r["agent"] for r in rows], ["claude", "claude", "codex"])   # stored: finishing order
+
+    def test_three_agents_every_answer_lands_at_the_bottom_when_it_finishes(self):
+        import agents
+        from echo_adapter import Echo
+        agents.register(Echo())
+        try:
+            with Sandbox(agents=("claude", "codex", "echo-agent"), FAKE_DELAY="0.04") as box:
+                import sessions
+                import workspace
+                sessions.initialize(box.db)
+                workspace.Workspace(box.db, box.workspace).trust()        # Echo keeps no record of its own
+
+                async def scenario(pilot, app):
+                    finished = []
+                    original = app.settle_exchange
+
+                    def watch(pane, *args):
+                        original(pane, *args)
+                        finished.append((exchanges(app)[-1], pane.key))
+                    app.settle_exchange = watch
+                    await to(pilot, app, "codex")
+                    await send(pilot, app, "codex slow [fake:slow]")
+                    await to(pilot, app, "claude")
+                    await send(pilot, app, "claude slow [fake:slow]")
+                    await to(pilot, app, "echo")
+                    await send(pilot, app, "echo quick")
+                    await all_done(pilot, app, 3)
+                    return finished, exchanges(app)
+                finished, order = run(box, scenario, size=(146, 40))
+        finally:
+            agents.unregister("echo")
+        for last, agent in finished:
+            self.assertEqual(last[0], agent)                               # at its finish: the last one
+        self.assertEqual([a for a, _ in order], [agent for _, agent in finished])
+
+    def test_scrolled_up_the_view_stays_and_the_footer_says_who_replied(self):
+        with Sandbox(FAKE_DELAY="0.05") as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await send(pilot, app, "codex slow [fake:slow]")
+                await until(pilot, lambda: app.panes["codex"].replying)
+                await to(pilot, app, "claude")
+                for n in range(3):
+                    await send(pilot, app, f"claude {n}")
+                    await until(pilot, lambda: app.turns_finished >= n + 1, timeout=30)
+                await pilot.pause(0.3)
+                app.transcript.scroll_home(animate=False)                 # the user scrolls up
+                await pilot.pause(0.2)
+                view = app.transcript.scroll_y
+                await until(pilot, lambda: not app.panes["codex"].replying, timeout=60)
+                await pilot.pause(0.4)
+                hint = plain_screen(app).splitlines()[-2]
+                still = app.transcript.scroll_y
+                app.transcript.scroll_end(animate=False)
+                await pilot.pause(0.4)
+                return view, still, hint, plain_screen(app)
+            view, still, hint, later = run(box, scenario, size=(146, 32))
+        self.assertEqual(still, view)                                     # the view did not move
+        self.assertNotIn("↓ Codex replied", hint)        # another agent's reply: its one line says it
+        self.assertIn("▸ ●  Codex replied", later)        # at the bottom, as one line
+
+
+def folds(app):
+    """The one-line exchanges on show, as plain text."""
+    from ui.app import Fold
+    return [f.line(140).plain for f in app.query(Fold) if f.display and f.is_attached]
+
+
+def screen_rows(app):
+    return plain_screen(app).splitlines()
+
+
+class OtherAgentsFold(unittest.TestCase):
+    """The selected agent is the one being talked with; another agent's exchanges are one line
+    until it is selected."""
+
+    def test_a_reply_finishing_for_the_other_agent_is_one_line_and_does_not_move_the_screen(self):
+        with Sandbox(FAKE_DELAY="0.05") as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "claude")
+                await send(pilot, app, "explain this function to me")
+                await settle(pilot, app, 1)
+                await to(pilot, app, "codex")
+                await send(pilot, app, "find the bug in the tests [fake:slow]")
+                await until(pilot, lambda: app.panes["codex"].replying)
+                await to(pilot, app, "claude")
+                await send(pilot, app, "and what does the second part do")
+                await until(pilot, lambda: app.turns_finished >= 2, timeout=30)
+                await pilot.pause(0.4)
+                before = screen_rows(app)
+                running = folds(app)
+                await until(pilot, lambda: not app.panes["codex"].replying, timeout=60)
+                await pilot.pause(0.5)
+                after = screen_rows(app)
+                folded = folds(app)
+                await send(pilot, app, "one more for claude")             # said after Codex finished
+                await until(pilot, lambda: app.turns_finished >= 4, timeout=30)
+                await pilot.pause(0.3)
+                await pilot.press("tab")                                  # a lone Tab: to Codex
+                await until(pilot, lambda: app.current == "codex", timeout=3)
+                await pilot.pause(1.0)
+                opened = screen_rows(app)
+                bottom = (app.transcript.scroll_y, app.transcript.max_scroll_y)
+                return before, running, after, folded, opened, bottom, folds(app)
+            before, running, after, folded, opened, bottom, left = run(box, scenario, size=(146, 32))
+        self.assertEqual(len(running), 1)
+        self.assertRegex(running[0], r'^▸ ●  Codex working \d+s  "find the bug in the tests \[fake:slow\]"$')
+        self.assertEqual(len(folded), 1)
+        self.assertRegex(folded[0], r'^▸ ●  Codex replied  ".+"  \d+ lines?   tab to read$')
+        chat_after = "\n".join(after)
+        self.assertEqual(chat_after.count("▸ ●  Codex replied"), 1)       # exactly one line
+        self.assertNotIn("→ Codex", chat_after)                          # its band is not shown
+        self.assertRegex(after[-5], r"●  Codex [^─]+  1 new ─")             # the agents line
+        # The Claude exchange rows on screen: where they were (at most the line + its blank above).
+        mark = next(i for i, row in enumerate(before) if "and what does the second part do" in row)
+        moved = next(i for i, row in enumerate(after) if "and what does the second part do" in row)
+        self.assertLessEqual(mark - moved, 2)
+        self.assertGreaterEqual(mark - moved, 0)
+        # Tab to Codex: opened in full at the bottom, "1 new" gone, the view at the bottom.
+        text = "\n".join(opened)
+        self.assertEqual(left, [])
+        self.assertIn("→ Codex", text)
+        self.assertLess(text.index("one more for claude"), text.index("find the bug in the tests"))   # at the bottom
+        self.assertNotIn("1 new", opened[-5])
+        self.assertRegex(text, r"●  Codex  [^\n]*done|●  Codex  [^\n]*\d+(\.\d)?s")
+        self.assertGreaterEqual(bottom[0], bottom[1] - 1)
+
+    def test_a_running_reply_of_the_other_agent_is_one_live_line_and_opens_running(self):
+        with Sandbox(FAKE_DELAY="0.15") as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await send(pilot, app, "hi")
+                await settle(pilot, app, 1)
+                await to(pilot, app, "claude")
+                await send(pilot, app, "explain [fake:slow]")
+                await until(pilot, lambda: app.panes["claude"].replying)
+                await to(pilot, app, "codex")
+                await pilot.pause(0.3)
+                first = folds(app)
+                await pilot.pause(2.2)
+                second = folds(app)
+                await to(pilot, app, "claude")
+                await pilot.pause(0.4)
+                opened = plain_screen(app)
+                still = app.panes["claude"].replying
+                await until(pilot, lambda: not app.panes["claude"].replying, timeout=150)
+                return first, second, opened, still, folds(app)
+            first, second, opened, still, left = run(box, scenario, size=(146, 32))
+        self.assertEqual(len(first), 1)
+        self.assertRegex(first[0], r'^▸ ●  Claude Code working (\d+)s  "explain \[fake:slow\]"$')
+        seconds = [int(re.search(r"working (\d+)s", f[0]).group(1)) for f in (first, second)]
+        self.assertGreater(seconds[1], seconds[0])                        # live seconds
+        self.assertTrue(still)
+        self.assertIn("→ Claude Code", opened)                            # in full again
+        self.assertRegex(opened, r"▎ ●  Claude Code  [^\n]*working \d+s")  # and still running
+        self.assertEqual(left, [])                                        # read: never folds again
+
+    def test_a_failed_reply_of_the_other_agent_is_red_and_folded_lines_sit_together(self):
+        with Sandbox(FAKE_DELAY="0.1") as box:
+            async def scenario(pilot, app):
+                from ui.app import Fold
+                from ui.theme import meta_style
+                await to(pilot, app, "codex")
+                await send(pilot, app, "hi")
+                await settle(pilot, app, 1)
+                await to(pilot, app, "claude")
+                await send(pilot, app, "first [fake:slow]")
+                await send(pilot, app, "boom [fake:exit]")               # waits for the first
+                await to(pilot, app, "codex")
+                await until(pilot, lambda: app.turns_finished >= 3 and not app.panes["claude"].replying, timeout=60)
+                await pilot.pause(0.5)
+                shown = [f for f in app.query(Fold) if f.display]
+                lines = [f.line(140) for f in shown]
+                red = meta_style("red")
+                def circle_red(line):                                     # the circle itself
+                    at = line.plain.index("●")
+                    return any(span.style == red and span.start <= at < span.end for span in line.spans)
+                failed = [circle_red(line) for line in lines]
+                return ([l.plain for l in lines], failed, [f.has_class("tight") for f in shown],
+                        app.unread_count("claude"), screen_rows(app)[-5])
+            lines, red, tight, unread, agents_line = run(box, scenario, size=(146, 32))
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[0], r"^▸ ●  Claude Code replied  ")
+        self.assertRegex(lines[1], r"^▸ ●  Claude Code failed  ")
+        self.assertEqual(red, [False, True])
+        self.assertEqual(tight, [False, True])                            # on consecutive lines
+        self.assertEqual(unread, 2)
+        self.assertIn("2 new", agents_line)
+
+    def test_with_one_agent_in_use_nothing_folds(self):
+        with Sandbox(FAKE_DELAY="0.05") as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await send(pilot, app, "find the bug [fake:slow]")
+                await until(pilot, lambda: app.panes["codex"].replying)
+                await to(pilot, app, "claude")
+                await pilot.pause(0.3)
+                running = folds(app)
+                await settle(pilot, app, 1)
+                return running, folds(app), plain_screen(app)
+            running, finished, screen = run(box, scenario)
+        self.assertEqual((running, finished), ([], []))
+        self.assertIn("→ Codex", screen)
+        self.assertNotIn(" new", screen.splitlines()[-5])
+
+    def test_a_reopened_chat_shows_everything_in_full(self):
+        with Sandbox(FAKE_DELAY="0.05") as box:
+            async def first(pilot, app):
+                await to(pilot, app, "claude")
+                await send(pilot, app, "explain this function to me")
+                await settle(pilot, app, 1)
+                await to(pilot, app, "codex")
+                await send(pilot, app, "find the bug [fake:slow]")
+                await until(pilot, lambda: app.panes["codex"].replying)
+                await to(pilot, app, "claude")
+                await until(pilot, lambda: not app.panes["codex"].replying, timeout=60)
+                await pilot.pause(0.4)
+                return app.thread.id, folds(app)
+
+            async def again(pilot, app):
+                await app.resume_conversation(conversation)
+                await pilot.pause(0.6)
+                return folds(app), plain_screen(app)
+            conversation, before = run(box, first)
+            after, screen = run(box, again, size=(146, 60))
+        self.assertEqual(len(before), 1)
+        self.assertEqual(after, [])
+        self.assertIn("→ Codex", screen)
+        self.assertIn("find the bug [fake:slow]", screen)
+        self.assertIn("explain this function to me", screen)
+
+
+if __name__ == "__main__":
+    unittest.main()

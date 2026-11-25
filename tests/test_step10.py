@@ -230,7 +230,7 @@ class FastCommandsWithAListOpen(unittest.TestCase):
 
     def ran_help(self):
         self.wait_for("ctrl+t", 10)
-        screen = self.wait_for("environment", 10)
+        screen = self.wait_for("choose the other agent for your next message", 10)
         self.assertNotIn("no match for", screen)
         return screen
 

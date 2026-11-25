@@ -655,9 +655,9 @@ class NextModel(unittest.TestCase):
                 from test_app import agents_row
                 return before, app.shown_model("claude"), flat(app), agents_row(plain_screen(app))
             before, after, screen, bar = run_app(box, scenario)
-            self.assertEqual((before, after), ("", ""))                      # a seen model is history
-            self.assertRegex(bar, r"●  Claude Code( ──| *$)")                   # no model shown for it
-            self.assertNotIn("claude-haiku-5-5", bar)
+            # Never blank: "default" until Claude says which model that is, then its name, kept.
+            self.assertEqual((before, after), ("default", "claude-haiku-5-5"))
+            self.assertIn("●  Claude Code claude-haiku-5-5", bar)
             self.assertNotIn("model unknown", screen)
             self.assertNotIn("last seen", screen)
 

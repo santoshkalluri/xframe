@@ -551,8 +551,8 @@ class Looks(unittest.TestCase):
                 return plain_screen(app)
             screen = run_app(box, (120, 70), scenario)
             starts = set()
-            for label, value in (("/trust", "Show what"), ("NO_COLOR=1", "no colour"), ("ctrl+t", "open the selected"),
-                                 ("XFRAME_NO_ANIMATION=1", "no opening")):
+            for label, value in (("/trust", "Show what"), ("ctrl+t", "open the chosen"),
+                                 ("pgup pgdn", "scroll the chat"), ("//text", "send a message")):
                 line = next(l for l in screen.splitlines() if label in l and value in l)
                 starts.add(line.index(value))
             self.assertEqual(len(starts), 1, starts)
