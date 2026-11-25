@@ -450,7 +450,9 @@ class Migration(unittest.TestCase):
             for table in ("turn_events", "settings"):
                 self.assertEqual(after[table], before[table])
             for table in ("agent_sessions", "turns"):
-                self.assertEqual([r[:-1] for r in after[table]], before[table])      # every old column kept
+                self.assertEqual(len(after[table]), len(before[table]))
+                self.assertEqual([r[:len(b)] for r, b in zip(after[table], before[table])],
+                                 before[table])                                  # every old column kept
             self.assertEqual([r["conversation"] for r in db.execute("SELECT * FROM agent_sessions ORDER BY rowid")],
                              [r[0] for r in before["agent_sessions"]])               # one per old session
             self.assertEqual([r["conversation"] for r in db.execute("SELECT * FROM turns ORDER BY id")],

@@ -301,9 +301,10 @@ class UserMessage(Widget):
     DEFAULT_CSS = "UserMessage { height: auto; width: 1fr; margin-top: 1; }"
     SHOWN_LINES = 6
 
-    def __init__(self, text, glyphs, agent=None, terminal=False, relay=None):
+    def __init__(self, text, glyphs, agent=None, terminal=False, relay=None, label=None):
         super().__init__()
         self.text = text
+        self.label = label              # the entry's name when it is not just the agent's ("Codex gpt-6.2-sol")
         self.relay = relay              # "Codex": "↪ with Codex's reply" after the text, in yellow
         self.glyphs = glyphs
         self.agent = agent              # who it went to: "→ Codex" at the right of the first line
@@ -357,7 +358,8 @@ class UserMessage(Widget):
                 if theme.KNOWN and colour:       # readable on the band's grey, not only on the terminal
                     name_style = Style(color=theme.readable(colour, theme.REPORTED["fg"], self.band_colour()))
                 name_style = name_style + looks[0]
-            tag.append(agents.name(self.agent), style=name_style)
+            label = self.label() if callable(self.label) else self.label     # live: names follow the entries
+            tag.append(label or agents.name(self.agent), style=name_style)
             tag.append(" ", style=looks[0] if looks else PLAIN)
         console = Console(width=width, file=io.StringIO(), legacy_windows=False)
         mark = Text()

@@ -253,9 +253,16 @@ class Actions:
         if value and not all(c.isalnum() or c in "-_.:/[]@" for c in value):
             await self.add(error_line(self.glyphs, f"Not a model name: {value!r}"))
             return
-        self.apply_model(value)
-        name = self.ws.name
-        await self.note(f"Model for {name}: {value or 'default'}, from your next message.")
+        done = self.apply_model(value)
+        name = self.entry_name(self.current)
+        if done == "refused":
+            return
+        if done == "new":
+            await self.note(f"{name}: a new entry; your next message starts its own session.")
+        elif done == "selected":
+            await self.note(f"{name} selected: it already has its own session here.")
+        else:
+            await self.note(f"Model for {name}: {value or 'default'}, from your next message.")
 
     async def set_effort(self, value):
         # The levels the chosen model supports (Codex says so per model), not every level.
@@ -268,7 +275,7 @@ class Actions:
             self.model_changed[self.current] = True     # the running reply keeps its own
         self.reported_model[self.ws.session] = ""
         self.refresh_status()
-        await self.note(f"Effort for {self.ws.name}: {value or 'default'}, from your next message.")
+        await self.note(f"Effort for {self.entry_name(self.current)}: {value or 'default'}, from your next message.")
 
     # -- benchmark ------------------------------------------------------------
     def bench_picker(self):

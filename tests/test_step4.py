@@ -188,14 +188,16 @@ class TurnKeepsItsAgent(unittest.TestCase):
                 said_in_claude = "\n".join(str(w.text) for w in app.transcript.query("Line"))
                 during = (app.current, claude.ws.busy)
                 await until(pilot, lambda: app.busy_since is None, timeout=20)
-                return said_in_claude, during, claude.ws.model(), claude.ws.effort()
-            said, during, model, effort = run_app(box, (140, 40), scenario)
+                return said_in_claude, during, claude.ws.model(), list(app.panes)
+            said, during, model, panes = run_app(box, (140, 40), scenario)
             self.assertEqual(during, ("codex", True))              # selected; Claude's reply ran on
-            self.assertIn("Model for Claude Code: sonnet, from your next message.", said)
-            self.assertIn("Effort for Claude Code: high, from your next message.", said)
+            # Step 26: another model is another entry; left without a message, it goes again.
+            self.assertIn("Claude Code sonnet: a new entry; your next message starts its own session.", said)
+            self.assertIn("Effort for Claude Code sonnet: high, from your next message.", said)
             for command in ("/new", "/sessions"):
                 self.assertIn(f"A reply is running: {command} waits until it ends", said)
-            self.assertEqual((model, effort), ("sonnet", "high"))
+            self.assertIsNone(model)                               # the running entry kept its model
+            self.assertEqual(panes, ["codex", "claude"])
             row = box.db.execute("SELECT agent FROM turns ORDER BY id DESC").fetchone()
             self.assertEqual(row["agent"], "claude")
             first = box.turn_calls()[0]["argv"]
@@ -235,8 +237,9 @@ class CodexModelsAndStreaming(unittest.TestCase):
                 app.ws.finish_native(lock, 0, 0)
                 return status_line, models, efforts, argv, chosen_line, after_turn
             status_line, models, efforts, argv, chosen_line, after_turn = run_app(box, (140, 40), scenario)
-            for line in (chosen_line, after_turn):        # your choice, before any turn; what it really used
-                self.assertIn("●  Codex gpt-6.2-sol xhigh ──", line)
+            # Step 26: the choice is a new entry ("new" until a message makes it real).
+            self.assertIn("●  Codex gpt-6.2-sol xhigh new ──", chosen_line)
+            self.assertIn("●  Codex gpt-6.2-sol xhigh ──", after_turn)
             self.assertIn("●  Codex gpt-6.2-astra high ──", status_line)
             self.assertEqual(models[1:3], ["gpt-6.2-sol", "gpt-6.2-astra"])
             self.assertEqual(efforts[1:], ["low", "medium", "high", "xhigh"])

@@ -62,6 +62,10 @@ class Workspace:
         self._views = {}             # agent -> (folder, what turns there use instead of your setup)
         self.switch_pane = None      # set by the app: set_agent selects that agent instead
         self.thread = Thread()       # the conversation this session belongs to (the app shares one)
+        # An entry of the window (an agent + a model + its own session): its model and effort
+        # ("" = the agent's default). None: not an entry, the agent's chosen model applies.
+        self.entry_model = None
+        self.entry_effort = None
         self.agent = self._initial_agent()
 
     # -- agents ---------------------------------------------------------------
@@ -128,17 +132,30 @@ class Workspace:
         return entry[1] if entry and entry[0] == trust.real(self.run_folder()) else {}
 
     def model(self, key=None):
+        if self.entry_model is not None and (key is None or key == self.agent):
+            return self.entry_model or None
         return sessions.setting(self.db, f"model:{key or self.agent}") or None
 
     def effort(self, key=None):
+        if self.entry_effort is not None and (key is None or key == self.agent):
+            return self.entry_effort or None
         return sessions.setting(self.db, f"effort:{key or self.agent}") or None
 
     def set_model(self, value, key=None):
+        """Also the model a new chat's first entry of this agent starts with (the last chosen)."""
+        if self.entry_model is not None and (key is None or key == self.agent):
+            self.entry_model = value or ""
+            if self.session:
+                sessions.set_entry(self.db, self.session, model=self.entry_model)
         sessions.set_setting(self.db, f"model:{key or self.agent}", value or "")
         # Whatever was seen before this choice no longer says what the next turn uses.
         sessions.set_setting(self.db, f"model-seen-after:{key or self.agent}", str(time.time()))
 
     def set_effort(self, value, key=None):
+        if self.entry_effort is not None and (key is None or key == self.agent):
+            self.entry_effort = value or ""
+            if self.session:
+                sessions.set_entry(self.db, self.session, effort=self.entry_effort)
         sessions.set_setting(self.db, f"effort:{key or self.agent}", value or "")
 
     def set_agent(self, key):
@@ -173,6 +190,9 @@ class Workspace:
         self.fresh = False
         self.task = row["task_id"]
         self.agent = row["agent"]
+        if "model" in row.keys() and row["model"] is not None:
+            self.entry_model = row["model"] or ""            # the entry this session is
+            self.entry_effort = row["effort"] or ""
         sessions.set_setting(self.db, "last_agent", row["agent"])
         return row
 
@@ -410,7 +430,8 @@ class Workspace:
         if self.thread.id is None:
             self.thread.id = str(uuid.uuid4())       # the conversation starts with its first session
         await sessions.save_session(self.db, self.agent, workspace, title, self.task, native_id,
-                                    conversation=self.thread.id)
+                                    conversation=self.thread.id,
+                                    model=self.model() or "", effort=self.effort() or "")
         if task:
             try:
                 with self.db:

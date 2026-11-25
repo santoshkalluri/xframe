@@ -573,6 +573,10 @@ class Codex(AgentAdapter):
     tab_position = 0         # the left tab
     executable = "codex"
 
+    def short_model(self, model):
+        """"gpt-6.2-astra" -> "6.2-astra"."""
+        return model[4:] if model.startswith("gpt-") and len(model) > 4 else model
+
     def probe(self, path, cwd):
         def output(*args):
             return subprocess.check_output([path, *args], stderr=subprocess.STDOUT, cwd=cwd,

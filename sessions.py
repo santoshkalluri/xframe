@@ -30,7 +30,7 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS agent_sessions (
             native_id TEXT PRIMARY KEY, agent TEXT NOT NULL, workspace TEXT NOT NULL,
             title TEXT NOT NULL, task_id INTEGER UNIQUE, updated REAL NOT NULL,
-            last_exit INTEGER, conversation TEXT);
+            last_exit INTEGER, conversation TEXT, model TEXT, effort TEXT);
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS trusted_folders (
             path TEXT PRIMARY KEY, trusted_at REAL NOT NULL, files TEXT NOT NULL);
@@ -94,6 +94,46 @@ def migrate_conversations(db):
     db.execute("CREATE INDEX IF NOT EXISTS sessions_conversation ON agent_sessions(conversation)")
     db.execute("CREATE INDEX IF NOT EXISTS turns_conversation ON turns(conversation, id)")
     db.commit()
+    migrate_entries(db)
+
+
+def migrate_entries(db):
+    """An entry is an agent + a model + its own session: a conversation can hold several
+    sessions of one agent, each with its model and effort. Sessions from before keep what their
+    next turn would have used (the agent's chosen model then, "" for its default). The file is
+    backed up first; no row is removed."""
+    columns = {row[1] for row in db.execute("PRAGMA table_info(agent_sessions)")}
+    if "model" in columns:
+        return
+    if db.execute("SELECT 1 FROM agent_sessions LIMIT 1").fetchone():
+        db.commit()
+        backup(db, "entries")
+    db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("ALTER TABLE agent_sessions ADD COLUMN model TEXT")
+        db.execute("ALTER TABLE agent_sessions ADD COLUMN effort TEXT")
+        for (agent,) in db.execute("SELECT DISTINCT agent FROM agent_sessions").fetchall():
+            chosen = [db.execute("SELECT value FROM settings WHERE key=?", (f"{what}:{agent}",)).fetchone()
+                      for what in ("model", "effort")]
+            db.execute("UPDATE agent_sessions SET model=?, effort=? WHERE agent=?",
+                       (chosen[0][0] if chosen[0] else "", chosen[1][0] if chosen[1] else "", agent))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def set_entry(db, native_id, model=None, effort=None):
+    """A session's model and effort (what its entry uses). Never raises."""
+    try:
+        with db:
+            if model is not None:
+                db.execute("UPDATE agent_sessions SET model=? WHERE native_id=?", (model, native_id))
+            if effort is not None:
+                db.execute("UPDATE agent_sessions SET effort=? WHERE native_id=?", (effort, native_id))
+    except sqlite3.Error:
+        pass
 
 
 def conversation_of(db, native_id):
@@ -102,9 +142,10 @@ def conversation_of(db, native_id):
 
 
 def list_conversations(db, workspace=None, limit=None):
-    """Conversations, latest first: {"id", "title" (its first message), "agents" (in the order
-    they joined), "sessions" {agent: native id}, "updated", "workspace", "task_id",
-    "last_agent" (who spoke last)}."""
+    """Conversations, latest first: {"id", "title" (its first message), "agents" (each once, in
+    the order they joined), "entries" [{"agent", "session", "model", "effort"}] (every session,
+    in the order first used), "sessions" {agent: its first native id}, "updated", "workspace",
+    "task_id", "last_agent" (who spoke last), "last_session"}."""
     query = "SELECT * FROM agent_sessions"
     params = []
     if workspace is not None:
@@ -120,8 +161,15 @@ def list_conversations(db, workspace=None, limit=None):
     for key, members in groups.items():
         members.sort(key=lambda r: firsts.get(r["native_id"], (r["updated"], r["updated"]))[0] or r["updated"])
         last = max(members, key=lambda r: (firsts.get(r["native_id"], (0, 0))[1] or 0, r["updated"]))
-        out.append({"id": key, "title": members[0]["title"], "agents": [r["agent"] for r in members],
-                    "sessions": {r["agent"]: r["native_id"] for r in members},
+        names = list(dict.fromkeys(r["agent"] for r in members))
+        first = {}
+        for r in members:
+            first.setdefault(r["agent"], r["native_id"])
+        out.append({"id": key, "title": members[0]["title"], "agents": names,
+                    "entries": [{"agent": r["agent"], "session": r["native_id"],
+                                 "model": (r["model"] if "model" in r.keys() else "") or "",
+                                 "effort": (r["effort"] if "effort" in r.keys() else "") or ""} for r in members],
+                    "sessions": first, "last_session": last["native_id"],
                     "updated": max(r["updated"] for r in members), "workspace": members[0]["workspace"],
                     "task_id": next((r["task_id"] for r in members if r["task_id"]), None),
                     "last_agent": last["agent"]})
@@ -256,21 +304,23 @@ def title_for(prompt, name):
     return " ".join(redact.text(prompt[:400]).split())[:72] or f"{name} session"
 
 
-def create_session(db, agent, workspace, title, task_id=None, native_id=None, conversation=None):
+def create_session(db, agent, workspace, title, task_id=None, native_id=None, conversation=None,
+                   model=None, effort=None):
     """Save a native ID the agent's adapter reserved (agents.get(agent).start_session), in a
-    conversation (its own when none is named)."""
+    conversation (its own when none is named), with the model and effort of its entry."""
     if native_id is None:
         import agents
         native_id = agents.get(agent).start_session(workspace, title)
     with db:
         db.execute("INSERT INTO agent_sessions(native_id, agent, workspace, title, task_id, updated, last_exit, "
-                   "conversation) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+                   "conversation, model, effort) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
                    stored((native_id, agent, path_key(workspace), title, task_id, time.time(),
-                           conversation or native_id)))
+                           conversation or native_id, model or "", effort or "")))
     return native_id
 
 
-async def save_session(db, agent, workspace, title, task_id, native_id, attempts=20, conversation=None):
+async def save_session(db, agent, workspace, title, task_id, native_id, attempts=20, conversation=None,
+                       model=None, effort=None):
     """create_session, but patient with a database another process holds: short busy waits
     between pauses that let the screen keep working. Raises ProtocolError in plain words."""
     import asyncio
@@ -279,7 +329,7 @@ async def save_session(db, agent, workspace, title, task_id, native_id, attempts
     try:
         for attempt in range(attempts):
             try:
-                return create_session(db, agent, workspace, title, task_id, native_id, conversation)
+                return create_session(db, agent, workspace, title, task_id, native_id, conversation, model, effort)
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) and "busy" not in str(exc):
                     raise ProtocolError(f"The conversation could not be saved: {exc}.") from exc

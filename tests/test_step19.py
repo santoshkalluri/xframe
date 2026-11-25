@@ -251,7 +251,7 @@ def agents_view(app):
     from test_app import agents_row
     console = Console(file=io.StringIO(), color_system="truecolor")
     looks = []
-    for chip in app.query_one(AgentsLine).chips():
+    for _, chip in app.query_one(AgentsLine).chips():
         circle = chip.get_style_at_offset(console, 0)
         looks.append((colour_of(circle) if circle.color else chip.plain[0],
                       bool(chip.get_style_at_offset(console, 2).bold)))
@@ -320,22 +320,24 @@ class AgentsLineTest(unittest.TestCase):
         self.assertIn("●  Codex", seen["closed"][0])
         self.assertTrue(seen["closed"][0].startswith("── ●  Codex"))
 
-    def test_it_wraps_on_a_narrow_screen_and_drops_models_last_of_all_first(self):
+    def test_it_stays_one_line_on_a_narrow_screen(self):
+        # Step 26: never a second line; the effort goes first, then shorter names, then "+N".
         from ui.app import AgentsLine
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await pilot.pause(0.2)
                 line = app.query_one(AgentsLine)
-                return {width: [r.plain for r in line.lines(width)] for width in (146, 80, 40, 30, 18)}
-            shapes = run(box, scenario)
-        self.assertEqual(len(shapes[146]), 1)
-        self.assertEqual(len(shapes[80]), 1)                                 # two agents at 80: one line
-        self.assertEqual(len(shapes[40]), 2)                                 # wraps onto a second rule line
-        self.assertTrue(shapes[40][1].startswith("── ●  Claude Code"))
-        self.assertIn("gpt-6.2-astra", shapes[40][0])
-        self.assertNotIn("gpt-6.2-astra", " ".join(shapes[18]))              # very narrow: models go
+                return {width: [r.plain for r in line.lines(width)] for width in (146, 80, 40, 30, 18)}, app.current
+            shapes, current = run(box, scenario)
+        for rows in shapes.values():
+            self.assertEqual(len(rows), 1)
         self.assertIn("gpt-6.2-astra high", shapes[146][0])
-        self.assertNotIn(" high", " ".join(shapes[30]))                      # the effort goes first
+        self.assertIn("Claude Code", shapes[80][0])                          # two agents at 80: in full
+        self.assertNotIn(" high", " ".join(shapes[40]))                      # the effort goes first
+        self.assertIn("Claude", shapes[40][0])
+        self.assertIn("+1", shapes[30][0])                                   # last: the rest as +N
+        for width in (30, 18):
+            self.assertIn("Codex" if current == "codex" else "Claude", shapes[width][0])   # never the selected one
         for width, rows in shapes.items():
             self.assertTrue(all(len(row) == width for row in rows), (width, rows))   # to the right edge
 

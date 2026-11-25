@@ -62,7 +62,7 @@ class TapThenType(unittest.TestCase):
                     await pilot.pause(0.03)
                 await pilot.press("down")
                 await pilot.pause(0.2)
-                seen["held down"] = (app.current, app.panes["codex"].ws.model())
+                seen["held down"] = (app.agent_of(app.current), app.ws.model())
                 return seen
             seen = run(box, scenario)
         current, claude_model, typed = seen["late up"]
@@ -161,11 +161,11 @@ class Lines(unittest.TestCase):
                 running = list(app.query(RunningLine))[0].render().plain
                 row = agents_row(plain_screen(app))
                 await settle(pilot, app, 1)
-                return running, row, agents_row(plain_screen(app)), app.panes["codex"].ws.model()
+                return running, row, agents_row(plain_screen(app)), app.ws.model()
             running, row, after, chosen = run(box, scenario)
         self.assertIn("gpt-6.2-astra", running)                       # the reply's own model
         self.assertIn("●  Codex gpt-6.2-astra", row)
-        self.assertIn(f"●  Codex {chosen}", after)                    # the new choice once it ended
+        self.assertIn(f"●  Codex {chosen}", after)                    # the new choice: its own entry
         self.assertNotEqual(chosen, "gpt-6.2-astra")
 
 

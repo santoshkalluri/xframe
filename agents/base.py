@@ -409,6 +409,15 @@ class AgentAdapter:
         return None
 
     unknown_model = ""               # what to say when the next turn's model is not known
+
+    @property
+    def short_name(self):
+        """The name on a crowded agents line ("Claude" for "Claude Code")."""
+        return self.name
+
+    def short_model(self, model):
+        """A model's name on a crowded agents line; never cut in the middle."""
+        return model
     usage_note = ""                  # why there is no usage yet (shown instead of nothing)
     # True when a resumed conversation keeps its own model (what it last reported is what
     # its next turn uses, unless you choose another); False when the agent's defaults apply.

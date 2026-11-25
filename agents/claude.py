@@ -217,6 +217,14 @@ class Claude(AgentAdapter):
     colour_slot = 3
     tab_position = 1         # the right tab
     executable = "claude"
+    short_name = "Claude"
+
+    def short_model(self, model):
+        """"claude-haiku-5-5" -> "haiku", "claude-opus-5-5" -> "opus"; aliases stay."""
+        import re
+        short = re.sub(r"^claude-", "", model)
+        short = re.sub(r"(-\d+([.-]\d+)*)+(\[[^\]]*\])?$", "", short)    # a trailing version
+        return short or model
 
     def probe(self, path, cwd):
         def output(*args):

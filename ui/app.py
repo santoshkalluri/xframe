@@ -229,9 +229,10 @@ def window_closed(name, model="", ran=None):
     return f"{who} window closed."
 
 
-def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None):
+def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None, label=None):
     """Transcript items for one logged turn (history replay). seen: the agent notices already
-    shown in this conversation (one repeated word for word is shown once)."""
+    shown in this conversation (one repeated word for word is shown once). label: the entry's
+    name on the band when it is more than the agent's ("Codex gpt-6.2-sol")."""
     seen = set() if seen is None else seen
     name = agents.name(row["agent"])
     if row["outcome"] == "native":
@@ -243,7 +244,7 @@ def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None):
         if kind == "user":
             items.append(UserMessage(data.get("shown", data.get("text", "")) if data.get("relay") else data.get("text", ""),
                                      g, row["agent"] if agents.known(row["agent"]) else None,
-                                     relay=data.get("relay")))
+                                     relay=data.get("relay"), label=label))
         elif kind == "text":
             items.append(reply_from_text(data.get("text", "")))
         elif kind in ("tool_start", "tool_end"):
@@ -311,7 +312,7 @@ class StatusLine(Static):
             state.append(f"{len(running)} replying", style=ACCENT)
         elif busy:
             state.append(g.spin(app.frame) + " ", style=ACCENT)
-            state.append(agents.name(agent), style=agent_style(agent))
+            state.append(app.entry_name(running[0].key), style=agent_style(agent))
             state.append(" ")
             # Slow folder work before the agent starts says so (Esc still stops it).
             pane = running[0]
@@ -441,13 +442,17 @@ def tab_order():
 
 
 class Pane:
-    """One agent's side of the window's conversation: its own workspace, which holds that
-    agent's session (at most one per agent per conversation, made the first time the agent
-    gets a message here). The window has one transcript, one input and one queue."""
+    """One ENTRY of the window's conversation: an agent + a model + its own workspace, which
+    holds the entry's own session (made the first time the entry gets a message here). The
+    first entry of an agent has the agent's id as its key ("codex"); more entries of it get
+    "codex~2", "codex~3"... The window has one transcript, one input and one queue."""
 
-    def __init__(self, key, ws):
+    def __init__(self, key, ws, agent=None):
         self.key = key
+        self.agent = agent or key
         self.ws = ws
+        self.pending = False          # shown on the agents line, not used yet (no message sent)
+        self.last_used = 0.0          # when a message last went to it
         # Its running reply (agents reply at the same time, one reply at a time each).
         self.busy_since = None
         self.activity = ""
@@ -479,19 +484,19 @@ class AgentsLine(Static):
     """The rule above the input, carrying one chip per agent session of this chat: a circle
     (green while its reply runs, red when not, a dim "⧉" while its own window is open), its name
     in its colour (bold for the selected one), its model in violet and, while working, the
-    seconds. Chips that do not fit wrap onto another rule line; on a very narrow screen the
-    models go first, then the word "working"."""
+    seconds. One chip per ENTRY (an agent + a model + its own session); always one line."""
     DEFAULT_CSS = "AgentsLine { height: auto; width: 1fr; }"
 
-    def chips(self, level=0):
-        from rich.style import Style
-        from ui import theme
+    def chips(self, level=0, names=None):
+        """One chip per entry, in line order. level 1: no effort; 2: model names shortened
+        (still told apart); 3: the agents' short names ("Claude"); 4: "working" without the word."""
         app = self.app
         g = app.glyphs
         plain_look = "NO_COLOR" in os.environ
+        names = names or app.short_models() if level >= 2 else {}
         out = []
-        for key in tab_order():                      # one chip per agent session (more: more chips)
-            pane = app.panes[key]
+        for key, pane in app.panes.items():
+            agent = pane.agent
             working = pane.replying
             chip = Text(no_wrap=True)
             if key in app.windows:
@@ -500,65 +505,79 @@ class AgentsLine(Static):
                 chip.append(g.dot_on if working else g.dot_off)
             else:
                 chip.append(g.dot_on, style=meta_style("green" if working else "red"))
-            chip.append("  " + agents.name(key), style=agent_style(key, bold=key == app.current))   # wide circles
-            model, effort = app.next_model(key)
-            if level < 2:
-                if model:
-                    chip.append(" " + model.partition(" · ")[0], style=meta_style("violet"))
-                elif pane.ws.agent_info(key).model:
-                    chip.append(" default", style=DIM)          # until the agent says which model
+            name = agents.get(agent).short_name if level >= 3 else agents.name(agent)
+            chip.append("  " + name, style=agent_style(agent, bold=key == app.current))   # wide circles
+            _, effort = app.next_model(key)
+            shown = names.get(key) if level >= 2 else app.display_model(key)
+            if shown and shown != "default":
+                chip.append(" " + shown, style=meta_style("violet"))
+            elif pane.ws.agent_info(agent).model:
+                chip.append(" default", style=DIM)              # until the agent says which model
             if effort and level < 1:
                 chip.append(" " + effort, style=DIM)            # the first thing to go when short
+            if pane.pending:
+                chip.append(" new", style=DIM)                  # not used yet: a message makes it real
             new = app.unread_count(key)
             if new:
                 chip.append(f"  {new} new", style=PLAIN if plain_look else meta_style("yellow", bold=True))
             if working:
                 seconds = int(time.monotonic() - pane.busy_since)
-                chip.append(f" working {seconds}s" if level < 3 else f" {seconds}s", style=meta_style("green"))
-            out.append(chip)
+                chip.append(f" working {seconds}s" if level < 4 else f" {seconds}s", style=meta_style("green"))
+            out.append((key, chip))
         return out
 
+    def extras(self):
+        """Chips that always stay: terminal mode and the voice chip."""
+        app = self.app
+        g = app.glyphs
+        out = []
+        if app.terminal_mode:
+            out.append(Text("terminal mode", style=meta_style("green", bold=True)))
+        if app.voice_chip:
+            since = int(time.monotonic() - app.voice_since)
+            level = app.voice.meter() if app.voice is not None else ""
+            word = {"listening": f"{g.dot_on} listening {since}s" + (f" {level}" if level else ""),
+                    "transcribing": f"{g.ellipsis} transcribing"}
+            out.append(Text(word.get(app.voice_chip, app.voice_chip), style=meta_style("red", bold=True)))
+        return out
+
+    @staticmethod
+    def needed(chips):
+        return sum(c.cell_len for c in chips) + 4 * len(chips) + 4      # "── " leads and the rule's end
+
     def lines(self, width):
+        """Always one line: when the chips do not fit, the effort words go, then the model names
+        are shortened, then the entries at the end (never the selected one) become "+N". The
+        terminal-mode and voice chips always stay."""
         g = self.app.glyphs
         rule = g.rule
         width = max(10, width)
-        for level in range(4):                       # effort, then models, then the word "working" go
+        extras = self.extras()
+        for level in range(5):                       # never fewer words than the model names
             chips = self.chips(level)
-            if self.app.terminal_mode:
-                chips.append(Text("terminal mode", style=meta_style("green", bold=True)))
-            if self.app.voice_chip:
-                since = int(time.monotonic() - self.app.voice_since)
-                level = self.app.voice.meter() if self.app.voice is not None else ""
-                word = {"listening": f"{g.dot_on} listening {since}s" + (f" {level}" if level else ""),
-                        "transcribing": f"{g.ellipsis} transcribing"}
-                chips.append(Text(word.get(self.app.voice_chip, self.app.voice_chip),
-                                  style=meta_style("red", bold=True)))
-            if max((c.cell_len for c in chips), default=0) + 4 <= width:
+            if self.needed([c for _, c in chips] + extras) <= width:
                 break
-        rows, row = [], None
-        for chip in chips:
-            lead = f"{rule * 2} " if row is None else f" {rule * 2} "
-            if row is not None and row.cell_len + len(lead) + chip.cell_len + 1 > width:
-                rows.append(row)
-                row = None
-                lead = f"{rule * 2} "
-            if row is None:
-                row = Text(no_wrap=True, overflow="crop")
-            row.append(lead, style=DIMMER)
+        hidden = 0
+        while chips and self.needed([c for _, c in chips] + extras + ([Text(f"+{hidden}")] if hidden else [])) > width:
+            drop = next((i for i in range(len(chips) - 1, -1, -1) if chips[i][0] != self.app.current), None)
+            if drop is None:
+                break
+            chips.pop(drop)
+            hidden += 1
+        shown = [c for _, c in chips] + ([Text(f"+{hidden}", style=DIM)] if hidden else []) + extras
+        row = Text(no_wrap=True, overflow="crop")
+        for index, chip in enumerate(shown):
+            row.append(f"{rule * 2} " if index == 0 else f" {rule * 2} ", style=DIMMER)
             row.append_text(chip)
-        if row is None:
-            row = Text(no_wrap=True)
-        rows.append(row)
-        for row in rows:                             # the rule runs on to the right edge
-            row.append(" " + rule * max(0, width - row.cell_len - 1), style=DIMMER)
-            row.truncate(width)
-        return rows
+        row.append(" " + rule * max(0, width - row.cell_len - 1), style=DIMMER)   # the rule runs on
+        row.truncate(width)
+        return [row]
 
     def render(self):
-        return Text("\n", no_wrap=True).join(self.lines(self.size.width or self.app.size.width))
+        return self.lines(self.size.width or self.app.size.width)[0]
 
     def get_content_height(self, container, viewport, width):
-        return len(self.lines(width))
+        return 1
 
 
 class RunningLine(Static):
@@ -575,9 +594,10 @@ class RunningLine(Static):
         app = self.app
         g = app.glyphs
         key = self.pane.key
+        agent = self.pane.agent
         model, _ = app.next_model(key)
         seconds = time.monotonic() - self.pane.busy_since if self.pane.busy_since is not None else 0
-        circle, rest = meta_line(g, key, agents.name(key), "working", model.partition(" · ")[0], seconds,
+        circle, rest = meta_line(g, agent, agents.name(agent), "working", model.partition(" · ")[0], seconds,
                                  context=sessions.context_of(self.pane.ws.db, self.pane.ws.session))
         text = Text(" ", no_wrap=True, overflow="ellipsis")
         text.append_text(circle)
@@ -649,20 +669,21 @@ class Fold(Static):
         look = (lambda name, bold=False: PLAIN) if plain_look else meta_style
         text = Text(no_wrap=True, overflow="crop")
         text.append("▸ " if g.fancy else "> ", style=look("yellow"))
-        name = agents.name(ex.agent)
+        name = app.entry_name(ex.agent)
+        agent = app.agent_of(ex.agent)
         if ex.running:
             pane = ex.pane
             seconds = int(time.monotonic() - pane.busy_since) if pane.busy_since is not None else 0
             text.append(g.dot_on, style=look("green"))
-            text.append("  " + name, style=agent_style(ex.agent, bold=True))
+            text.append("  " + name, style=agent_style(agent, bold=True))
             text.append(f" working {seconds}s", style=look("green"))
             quote, tail = (ex.band.text if ex.band is not None else ""), []
         else:
             failed = ex.state == "failed"
             text.append(g.dot_on if not plain_look or not failed else g.dot_off, style=look("red" if failed else "grey"))
-            text.append("  " + name, style=agent_style(ex.agent, bold=True))
+            text.append("  " + name, style=agent_style(agent, bold=True))
             text.append(" " + ("failed" if failed else ex.state or "replied"),
-                        style=look("red") if failed else agent_style(ex.agent))
+                        style=look("red") if failed else agent_style(agent))
             said = ex.reply_text()
             count = len(said.splitlines())
             said = plain_words(said)                     # the quote without markdown marks
@@ -720,14 +741,11 @@ class XframeApp(Actions, App):
         self.register_theme(THEME)
         self.theme = "xframe"
         first = Workspace(db, path)
+        self.first_ws = first
+        self.entry_db, self.entry_path = db, path
         self.panes = {}
         for key in tab_order():
-            ws = first if key == first.agent else Workspace(db, path)
-            ws.agent = key
-            ws._views = first._views          # what folders change is known once, for every pane
-            ws.switch_pane = self.select
-            ws.thread = first.thread          # one conversation for the whole window
-            self.panes[key] = Pane(key, ws)
+            self.make_pane(key, key, ws=first if key == first.agent else None)
         self.current = first.agent if first.agent in self.panes else tab_order()[0]   # the selected agent
         # The window's one running reply (only one at a time) and its one queue.
         self.last_item = None
@@ -785,6 +803,149 @@ class XframeApp(Actions, App):
     @property
     def ws(self):
         return self.pane.ws
+
+    # -- entries (an agent + a model + its own session) ---------------------------
+    MAX_ENTRIES = 8
+
+    def make_pane(self, key, agent, ws=None, model=None, effort=None, pending=False):
+        """A new entry at the end of the line (its workspace shares the window's conversation)."""
+        first = self.first_ws
+        ws = ws or Workspace(self.entry_db, self.entry_path)
+        ws.agent = agent
+        ws._views = first._views              # what folders change is known once, for every entry
+        ws.switch_pane = self.select
+        ws.thread = first.thread              # one conversation for the whole window
+        ws.entry_model = (sessions.setting(ws.db, f"model:{agent}") or "") if model is None else model
+        ws.entry_effort = (sessions.setting(ws.db, f"effort:{agent}") or "") if effort is None else effort
+        pane = Pane(key, ws, agent)
+        pane.pending = pending
+        self.panes[key] = pane
+        return pane
+
+    def new_entry_key(self, agent):
+        number = 2
+        while f"{agent}~{number}" in self.panes:
+            number += 1
+        return f"{agent}~{number}"
+
+    def agent_of(self, key):
+        pane = self.panes.get(key)
+        return pane.agent if pane is not None else key
+
+    def entries_of(self, agent):
+        return [k for k, p in self.panes.items() if p.agent == agent]
+
+    def entry_model_name(self, key):
+        return self.display_model(key) or "default"
+
+    def entry_name(self, key):
+        """"Codex" while that agent has one entry; "Codex gpt-6.2-sol" when it has several."""
+        agent = self.agent_of(key)
+        name = agents.name(agent)
+        if len(self.entries_of(agent)) > 1:
+            return f"{name} {self.entry_model_name(key)}"
+        return name
+
+    SHORT_MODEL = 10                 # a model name longer than this on a crowded line is shortened
+
+    def display_model(self, key):
+        """The model name an entry shows: what its next turn uses; "default" for an entry that
+        follows the agent's own default when another entry of the agent chose that same model
+        by name (so the two are told apart)."""
+        pane = self.panes.get(key)
+        model = self.next_model(key)[0].partition(" · ")[0]
+        if pane is not None and not (pane.ws.entry_model or "") and model and any(
+                (other.ws.entry_model or "") == model for k, other in self.panes.items()
+                if k != key and other.agent == pane.agent):
+            return "default"
+        return model
+
+    def short_models(self):
+        """Model names for a crowded agents line, never cut in the middle: the agent's own
+        short form ("claude-haiku-5-5" -> "haiku", "gpt-6.2-astra" -> "6.2-astra"); still long:
+        without what all of the agent's entries share at the start. Two entries that would
+        then read the same keep their full names."""
+        import os.path as osp
+        out = {}
+        for agent in dict.fromkeys(p.agent for p in self.panes.values()):
+            adapter = agents.get(agent)
+            keys = self.entries_of(agent)
+            full = {k: self.display_model(k) for k in keys}
+            short = {k: (adapter.short_model(n) if n and n != "default" else n) for k, n in full.items()}
+            known = [n for n in set(short.values()) if n and n != "default"]
+            if len(known) > 1 and any(len(n) > self.SHORT_MODEL for n in known):
+                common = osp.commonprefix(known)
+                head = max(common.rfind("-"), common.rfind("."), common.rfind(" ")) + 1
+                short = {k: (n[head:] if n and n != "default" and len(n) > self.SHORT_MODEL and head < len(n)
+                             else n) for k, n in short.items()}
+            for key in keys:
+                same = [k for k in keys if short[k] == short[key]]
+                out[key] = full[key] if len(same) > 1 else short[key]
+        return out
+
+    def entry_for(self, agent, model):
+        """The used entry of that agent with that model, or None."""
+        for key, pane in self.panes.items():
+            if pane.agent == agent and not pane.pending and pane.ws.session and (pane.ws.entry_model or "") == (model or ""):
+                return key
+        return None
+
+    def latest_entry(self, agent):
+        """That agent's most recently used entry (else its first)."""
+        keys = self.entries_of(agent)
+        return max(keys, key=lambda k: (self.panes[k].last_used, -keys.index(k))) if keys else None
+
+    def reset_entries(self):
+        """One entry per agent again (a new chat): its last chosen model, no session."""
+        for key, pane in list(self.panes.items()):
+            if key != pane.agent:
+                del self.panes[key]
+        self.panes = {key: self.panes[key] for key in tab_order() if key in self.panes}
+        for key, pane in self.panes.items():
+            pane.pending = False
+            pane.last_used = 0.0
+            pane.ws.entry_model = sessions.setting(pane.ws.db, f"model:{key}") or ""
+            pane.ws.entry_effort = sessions.setting(pane.ws.db, f"effort:{key}") or ""
+        if self.current not in self.panes:
+            self.current = next(iter(self.panes))
+
+    def restore_entries(self, entries):
+        """A saved chat's entries, each on its own session (at most MAX_ENTRIES; an agent of the
+        chat XFRAME does not have is left out); agents not in it get one fresh entry. On the
+        line: each agent's first entry in its usual place, then the rest as first used.
+        Returns {session: entry key}."""
+        self.reset_entries()
+        firsts = {key: pane for key, pane in self.panes.items()}
+        for pane in firsts.values():
+            pane.ws.session, pane.ws.fresh, pane.ws.task = None, False, None
+        placed, order = {}, []
+        for entry in entries:
+            agent = entry["agent"]
+            if agent not in firsts or len(order) >= self.MAX_ENTRIES:
+                continue
+            if agent not in order:
+                key = agent
+            else:
+                key = self.new_entry_key(agent)
+                self.make_pane(key, agent, model=entry["model"], effort=entry["effort"])
+            self.panes[key].ws.resume(entry["session"])
+            self.panes[key].last_used = len(order) + 1.0      # the order they were used in
+            placed[entry["session"]] = key
+            order.append(key)
+        # The line (and Tab) always starts with each agent's first entry in its own place (Codex,
+        # then Claude Code: Tab+Left / Tab+Right never flip), then the others as first used.
+        firsts_order = [key for key in tab_order() if key in self.panes]
+        order = firsts_order + [key for key in order if key not in firsts_order]
+        order += [key for key in self.panes if key not in order]
+        self.panes = {key: self.panes[key] for key in order}
+        return placed
+
+    def drop_unused(self, keep=None):
+        """A not-yet-used entry that was left again without a message disappears."""
+        for key, pane in list(self.panes.items()):
+            if pane.pending and key != keep and not pane.replying and not pane.ws.busy \
+                    and key not in self.windows and not any(a == key for a, _ in self.queue):
+                del self.panes[key]
 
     @property
     def welcome(self):
@@ -1137,15 +1298,16 @@ class XframeApp(Actions, App):
         when XFRAME can read it, else the model this agent last reported for its default.
         Never blank: "default" until the agent has said which model that is."""
         model, effort = self.next_model(agent, status)
-        has_models = self.panes[agent or self.ws.agent].ws.agent_info(agent).model if (agent or self.ws.agent) \
-            in self.panes else True
+        key = agent or self.current
+        has_models = self.panes[key].ws.agent_info(self.agent_of(key)).model if key in self.panes else True
         return plain_model(model or ("default" if has_models else ""), effort)
 
     def next_model(self, agent=None, status=None):
         """(model, effort) the next turn uses, each "" when not known. While this agent's reply
         runs: the model that reply started with (or reported), until it ends."""
-        agent = agent or self.ws.agent
-        pane = self.panes.get(agent, self.pane)
+        key = agent or self.current
+        pane = self.panes.get(key, self.pane)
+        agent = pane.agent                       # the key is an entry; models belong to its agent
         ws = pane.ws
         if pane.replying and pane.turn_model is not None:
             return pane.turn_model
@@ -1155,7 +1317,7 @@ class XframeApp(Actions, App):
         chosen_effort = ws.effort(agent) if caps.effort else None
         reported = None
         if (pane.replying and ws.session
-                and not self.model_changed.get(agent)):
+                and not self.model_changed.get(pane.key)):
             reported = self.reported_model.get(ws.session)     # the running turn's own report
         elif adapter.conversation_keeps_model and ws.session:
             if ws.session not in self.reported_model:
@@ -1163,11 +1325,19 @@ class XframeApp(Actions, App):
             reported = self.reported_model.get(ws.session)
         said_model, _, said_effort = (reported or "").partition(" · ")
         status = status or ws.status(agent)
+        # The entry's own choice is `chosen`: the agent-wide choice the status reports is not
+        # what this entry uses.
+        agent_choice = (sessions.setting(ws.db, f"model:{agent}") or "",
+                        sessions.setting(ws.db, f"effort:{agent}") or "")
+        status_model = ("" if ws.entry_model is not None and agent_choice[0] and status.model == agent_choice[0]
+                        else status.model)
+        status_effort = ("" if ws.entry_effort is not None and agent_choice[1] and status.effort == agent_choice[1]
+                         else status.effort)
         # Your default, once the agent has said which model it is (kept per agent).
         remembered = "" if chosen else (sessions.setting(ws.db, f"default-model:{agent}") or "")
-        model = chosen or said_model or status.model or remembered or ""
+        model = chosen or said_model or status_model or remembered or ""
         effort = chosen_effort or (said_effort if said_model and (not chosen or chosen == said_model) else "") \
-            or status.effort or ""
+            or status_effort or ""
         return model, effort
 
     def hints(self):
@@ -1213,7 +1383,7 @@ class XframeApp(Actions, App):
         elif self.welcome.agents and not any(a.installed or a.state == "checking" for a in self.welcome.agents):
             text = "no agent installed"
         else:
-            text = f"Message {self.ws.name}"
+            text = f"Message {self.entry_name(self.current)}"
         self.composer.placeholder = text
         self.update_prompt()
 
@@ -1221,7 +1391,7 @@ class XframeApp(Actions, App):
         """The input's marker in the selected agent's colour."""
         try:
             marker = (Text("$", style=meta_style("green", bold=True)) if self.terminal_mode
-                      else Text(self.glyphs.prompt, style=agent_style(self.current, True)))
+                      else Text(self.glyphs.prompt, style=agent_style(self.agent_of(self.current), True)))
             self.query_one("#prompt", Gutter).update(marker)
         except NoMatches:
             pass
@@ -1244,23 +1414,23 @@ class XframeApp(Actions, App):
             labels = []
             for agent, _ in shown:
                 places[agent] = places.get(agent, 0) + 1
-                labels.append(f"{agents.name(agent)} {places[agent]}")
+                labels.append(f"{self.entry_name(agent)} {places[agent]}")
             wide = max(len(label) for label in labels)
             for number, (agent, message) in enumerate(shown, 1):
                 said = getattr(message, "shown", message)
                 first = said.strip().splitlines()[0] if said.strip() else ""
                 if getattr(message, "relay", None):
                     first = (first + "  " if first else "") + f"{'↪' if self.glyphs.fancy else '->'} with {message.relay}'s reply"
-                tag = f"  {arrow} {agents.name(agent)}"
+                tag = f"  {arrow} {self.entry_name(agent)}"
                 why = ""
                 if agent in self.windows and agent not in told:     # why it waits: once per agent
                     told.add(agent)
-                    why = f"   goes out when {agents.name(agent)}'s own window is closed"
+                    why = f"   goes out when {self.entry_name(agent)}'s own window is closed"
                 text.append("  waiting  " if number == 1 else " " * 11, style=DIMMER)
                 text.append(labels[number - 1].ljust(wide) + "  ", style=DIM)
                 text.append(cut(first, max(4, self.size.width - 15 - wide - len(tag) - len(why)),
                                 self.glyphs.ellipsis), style=DIMMER)
-                text.append(tag, style=agent_style(agent))
+                text.append(tag, style=agent_style(self.agent_of(agent)))
                 text.append(why, style=DIMMER)
                 text.append("\n")
             if len(queue) > len(shown):
@@ -1343,7 +1513,7 @@ class XframeApp(Actions, App):
         if at_bottom:
             transcript.call_after_refresh(lambda: (transcript.scroll_end(animate=False), transcript.follow(True)))
         else:
-            self.unseen_reply = agents.name(pane.key)
+            self.unseen_reply = self.entry_name(pane.key)
             self.refresh_status()
 
     def collapsing(self):
@@ -1755,7 +1925,7 @@ class XframeApp(Actions, App):
         if not self.switch_mode:
             return
         self.switch_tapped = True
-        order = tab_order()
+        order = list(self.panes)                     # every entry, in line order
         if len(order) > 1:
             target = order[(order.index(self.current) + 1) % len(order)]
             if self.refusal(target):
@@ -1766,9 +1936,10 @@ class XframeApp(Actions, App):
 
     def refusal(self, key):
         """Why that agent is not selected (it cannot be used here), or ""."""
-        status = self.panes[key].ws.status(key)
+        agent = self.agent_of(key)
+        status = self.panes[key].ws.status(agent)
         if status.state in ("not installed", "not logged in", "cannot start"):
-            return (f"Not switched: {agents.name(key)} is {status.state}"
+            return (f"Not switched: {agents.name(agent)} is {status.state}"
                     + (f" ({status.reason})" if status.reason else "") + ".")
         return ""
 
@@ -1790,7 +1961,9 @@ class XframeApp(Actions, App):
         self.cancel_tap()
         self.back_to_origin()
         order = tab_order()
-        target = order[0] if key == "left" else order[-1]
+        agent = order[0] if key == "left" else order[-1]
+        # The selected entry when it is that agent's, else that agent's most recently used one.
+        target = self.current if self.pane.agent == agent else self.latest_entry(agent)
         self.end_switch_mode()
         if self.refusal(target):
             self.run_worker(self.note(self.refusal(target).replace("Not switched", "Not opened")))
@@ -1818,7 +1991,7 @@ class XframeApp(Actions, App):
         if self.switch_mode:
             self.switch_mode = False
             self.refold()          # where the Tab left the selection
-            if self.attachment is not None and self.attachment["agent"] == self.current:
+            if self.attachment is not None and self.attachment.get("session") == self.ws.session:
                 self.move_attachment()
             self.refresh_status()
 
@@ -1829,9 +2002,15 @@ class XframeApp(Actions, App):
         if key == self.current or key not in self.panes:
             return
         self.current = key
-        sessions.set_setting(self.ws.db, "last_agent", key)
+        self.drop_unused(keep=key)
+        try:
+            for band in self.query(UserMessage):       # "→ Codex" or "→ Codex gpt-6.2-sol": as now
+                band.refresh(layout=True)
+        except NoMatches:
+            pass
+        sessions.set_setting(self.ws.db, "last_agent", self.agent_of(key))
         self.exit_armed = 0.0
-        if self.attachment is not None and self.attachment["agent"] == key and not self.switch_mode:
+        if self.attachment is not None and self.attachment.get("session") == self.ws.session and not self.switch_mode:
             self.move_attachment()
         if not self.switch_mode:
             self.refold()          # its folded exchanges open; another's running one folds
@@ -1860,9 +2039,10 @@ class XframeApp(Actions, App):
         status = self.ws.status()
         own = getattr(self, "own_default", {})
         self.own_default = own
+        agent = self.pane.agent
         if status.model_source not in ("", "your choice"):
-            own[self.current] = status.model
-        default = (own.get(self.current) or sessions.setting(self.ws.db, f"default-model:{self.current}")
+            own[agent] = status.model
+        default = (own.get(agent) or sessions.setting(self.ws.db, f"default-model:{agent}")
                    or "default")
 
         def shown(value):
@@ -1880,16 +2060,45 @@ class XframeApp(Actions, App):
         # would be drawn inside that reply's block.
 
     def apply_model(self, value):
-        self.ws.set_model(value)
-        if self.running:
-            self.model_changed[self.current] = True     # the running reply keeps its own
-        self.reported_model[self.ws.session] = ""        # your choice, until a turn reports
+        """Tab+Up/Down and /model choose the ENTRY for that model: a used entry of this agent
+        with that model is selected; an entry not used yet takes the model in place; otherwise a
+        new entry (not used yet, "new" on the agents line) is selected, and the one you came
+        from keeps its own session and model."""
+        pane = self.pane
+        agent = pane.agent
+        value = value or ""
+        if (pane.ws.entry_model or "") == value:
+            return "same"
+        existing = self.entry_for(agent, value)
+        if existing is not None and existing != self.current:
+            sessions.set_setting(pane.ws.db, f"model:{agent}", value)      # the last chosen
+            self.select(existing)
+            return "selected"
+        unused = (not pane.ws.session and not pane.replying and not pane.ws.busy
+                  and not any(a == self.current for a, _ in self.queue) and self.current not in self.windows)
+        if unused:
+            pane.ws.set_model(value)                   # nothing said yet: the same entry, another model
+            self.refresh_status()
+            return "changed"
+        if len(self.panes) >= self.MAX_ENTRIES:
+            self.bell()
+            self.run_worker(self.note(f"At most {self.MAX_ENTRIES} models in one chat: no new one is added."))
+            return "refused"
+        key = self.new_entry_key(agent)
+        self.make_pane(key, agent, model=value, effort=pane.ws.entry_effort, pending=True)
+        sessions.set_setting(pane.ws.db, f"model:{agent}", value)      # a new chat starts with it
+        self.select(key)
         self.refresh_status()
+        return "new"
 
     async def switch_agent(self, key):
-        """/claude, /codex: select that agent."""
+        """/claude, /codex: select that agent (its most recently used entry)."""
+        if self.agent_of(self.current) == key:
+            key = self.current
+        else:
+            key = self.latest_entry(key) or key
         if key == self.current:
-            await self.note(f"{agents.name(key)} is already selected.")
+            await self.note(f"{self.entry_name(key)} is already selected.")
             return
         if self.refusal(key):
             await self.note(self.refusal(key))
@@ -1992,18 +2201,17 @@ class XframeApp(Actions, App):
             await self.add(error_line(self.glyphs, "Unknown XFRAME conversation."))
             return
         try:
-            for key, pane in self.panes.items():
-                if key in found["sessions"]:
-                    pane.ws.resume(found["sessions"][key])
-                else:
-                    pane.ws.session, pane.ws.fresh, pane.ws.task = None, False, None
+            placed = self.restore_entries(found["entries"])
         except ProtocolError as exc:
             await self.add(error_line(self.glyphs, str(exc)))
             return
         self.thread.id = conversation
-        self.order = [a for a in found["agents"] if a in self.panes]
-        if found["last_agent"] in self.panes:
-            self.select(found["last_agent"])
+        self.order = list(placed.values())
+        last = placed.get(found.get("last_session"))
+        if last is not None:
+            self.select(last)
+        elif self.current not in self.panes:
+            self.current = next(iter(self.panes))
         self.queue.clear()
         for pane in self.panes.values():
             pane.paused = False
@@ -2040,8 +2248,11 @@ class XframeApp(Actions, App):
             if row["agent"] not in billed:
                 status = self.ws.status(row["agent"]) if agents.known(row["agent"]) else None
                 billed[row["agent"]] = bool(status and (status.account or {}).get("billed") is True)
+            entry = next((k for k, p in self.panes.items() if p.ws.session == row["native_id"]), None)
+            label = (self.entry_name(entry) if entry is not None and len(self.entries_of(row["agent"])) > 1
+                     else None)
             items = render_turn(g, row, logged, sessions.is_locked(row["native_id"]), billed[row["agent"]],
-                                seen=self.seen_notices)
+                                seen=self.seen_notices, label=label)
             for previous, widget in zip(items, items[1:]):
                 if isinstance(widget, ToolRow) and isinstance(previous, ToolRow):
                     widget.add_class("tight")
@@ -2132,6 +2343,7 @@ class XframeApp(Actions, App):
     async def new_conversation(self):
         """/new: the window is cleared and starts a fresh conversation; each agent gets a new
         session the first time it is sent a message."""
+        self.reset_entries()
         for pane in self.panes.values():
             pane.ws.new_conversation()
         self.order = []
@@ -2156,7 +2368,7 @@ class XframeApp(Actions, App):
             await self.leave_now()
             return
         self.leave_armed = time.monotonic()
-        running = [agents.name(p.key) for p in self.panes.values() if p.ws.busy and not p.turn_over]
+        running = [self.entry_name(p.key) for p in self.panes.values() if p.ws.busy and not p.turn_over]
         parts = []
         if running:
             parts.append(f"{' and '.join(running)} {'is' if len(running) == 1 else 'are'} replying")
@@ -2390,9 +2602,11 @@ class XframeApp(Actions, App):
         in typing order. Nothing is cut off or replaced."""
         agent = self.current
         pane = self.panes[agent]
+        pane.pending = False                     # a message makes a not-yet-used entry real
+        pane.last_used = time.monotonic()
         if self.attachment is not None:          # fixed now, at Enter
             item = self.attachment
-            text = Outgoing(relay_prompt(text, item), text, agents.name(item["agent"]), item)
+            text = Outgoing(relay_prompt(text, item), text, self.relay_name(item), item)
             self.set_attachment(None)
         self.action_to_bottom()                 # what you send is never out of sight
         if pane.replying or pane.ws.busy or pane.paused or agent in self.windows \
@@ -2417,8 +2631,9 @@ class XframeApp(Actions, App):
         self.transcript.follow(force=True)
         pane.block = None
         # A new exchange goes at the very bottom, under the ones still running.
-        pane.turn_user = UserMessage(getattr(text, "shown", text), self.glyphs, agent,
-                                     relay=getattr(text, "relay", None))
+        pane.turn_user = UserMessage(getattr(text, "shown", text), self.glyphs, pane.agent,
+                                     relay=getattr(text, "relay", None),
+                                     label=functools.partial(self.entry_name, agent))
         await self.transcript.mount(pane.turn_user)
         self.last_item = pane.turn_user
         # Everything the agent shows for this turn goes in one block with its colour bar.
@@ -2469,7 +2684,7 @@ class XframeApp(Actions, App):
                     said, _, said_effort = turn_model.partition(" · ")
                     pane.turn_model = (said, said_effort or (pane.turn_model or ("", ""))[1])
                     if not ws.model():                     # the default: now we know its name
-                        sessions.set_setting(ws.db, f"default-model:{pane.key}", said)
+                        sessions.set_setting(ws.db, f"default-model:{pane.agent}", said)
                 elif isinstance(event, events.Context):
                     turn_context = (event.used, event.size)
                 elif isinstance(event, events.TextDelta):
@@ -2621,7 +2836,7 @@ class XframeApp(Actions, App):
         if waiting and not clean_end:
             pane.paused = True
             count = len(waiting)
-            await self.note(f"{count} message{'s' if count != 1 else ''} for {agents.name(pane.key)} waiting "
+            await self.note(f"{count} message{'s' if count != 1 else ''} for {self.entry_name(pane.key)} waiting "
                             f"{self.glyphs.dot} enter sends the next {self.glyphs.dot} esc takes them back")
         await self.send_next()
 
@@ -2705,7 +2920,7 @@ class XframeApp(Actions, App):
         if not conversation:
             return []
         return [r for r in history.finished_replies(self.ws.db, conversation, self.RELAY_LIMIT)
-                if r["agent"] != self.current]
+                if r["session"] != self.ws.session]
 
     def action_relay(self):
         """Ctrl+R: attach the newest finished reply of another agent; again: the next older
@@ -2725,6 +2940,14 @@ class XframeApp(Actions, App):
         index = ids.index(self.attachment["id"]) if self.attachment["id"] in ids else -1
         self.set_attachment(found[index + 1] if index + 1 < len(found) else None)
 
+    def relay_name(self, item):
+        """Who wrote an attached reply: "Codex", or "Codex gpt-6.2-sol" when Codex has several
+        entries here."""
+        name = agents.name(item["agent"])
+        if item.get("model") and len(self.entries_of(item["agent"])) > 1:
+            return f"{name} {item['model']}"
+        return name
+
     def move_attachment(self):
         """The receiver became the author of the attached reply: the next older reply of another
         agent instead, else the newest one; none: dropped, said quietly."""
@@ -2734,7 +2957,7 @@ class XframeApp(Actions, App):
         pick = older[0] if older else (found[0] if found else None)
         self.set_attachment(pick)
         if pick is None:
-            self.run_worker(self.note(f"{agents.name(old['agent'])}'s reply is no longer attached: "
+            self.run_worker(self.note(f"{self.relay_name(old)}'s reply is no longer attached: "
                                       "it would go back to its own author."))
 
     def set_attachment(self, item):
@@ -2753,8 +2976,8 @@ class XframeApp(Actions, App):
             return
         from ui.theme import meta_style
         g = self.glyphs
-        name = agents.name(item["agent"])
-        newest = next((r for r in self.relay_candidates() if r["agent"] == item["agent"]), None)
+        name = self.relay_name(item)
+        newest = next((r for r in self.relay_candidates() if r["session"] == item["session"]), None)
         which = f"{name}'s last reply" if newest is None or newest["id"] == item["id"] else f"An older reply of {name}"
         count = len(item["text"].splitlines())
         size = f" ({count} line{'s' if count != 1 else ''})"
@@ -2927,7 +3150,7 @@ class XframeApp(Actions, App):
         import secrets
         import sys
         import terminals
-        name = agents.name(key)
+        name = agents.name(self.agent_of(key))
         shown = self.next_model(key)[0].partition(" · ")[0]     # the model that window starts with
         if key in self.windows:
             said = f"{name} is already open in its own window."
@@ -2940,6 +3163,8 @@ class XframeApp(Actions, App):
             return
         try:
             argv, cwd, lock = await ws.prepare_native()     # the same refusals and trust gate first
+            self.panes[key].pending = False                  # its own window makes the entry real
+            self.panes[key].last_used = time.monotonic()
         except (ProtocolError, OSError) as exc:
             from workspace import NeedsTrust
             if isinstance(exc, NeedsTrust):

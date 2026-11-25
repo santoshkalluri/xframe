@@ -431,10 +431,13 @@ class StateTruth(unittest.TestCase):
                 await pilot.press("enter")                # CLI default
                 await pilot.pause(0.2)
                 after_reset = agents_and_footer(plain_screen(app))
-                return after_bad, after_reset, app.ws.status("claude")
-            after_bad, after_reset, status = run_app(box, (140, 34), scenario)
+                return after_bad, after_reset, app.ws.status("claude"), app.current, app.shown_model("claude")
+            after_bad, after_reset, status, current, shown = run_app(box, (140, 34), scenario)
             self.assertNotIn("bogus-model-x (last seen)", after_bad)
-            self.assertNotIn("bogus", after_reset)
+            # Step 26: the bogus choice is its own entry; Default selects the first entry again,
+            # which never shows the failed turn's model.
+            self.assertEqual(current, "claude")
+            self.assertNotIn("bogus", shown)
             self.assertNotIn("last seen", after_reset)
             self.assertNotEqual(status.model, "bogus-model-x")
 

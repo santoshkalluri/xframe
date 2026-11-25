@@ -905,6 +905,9 @@ def app_server(threads):
             result = json.loads((FIXTURES / "codex_rate_limits_read.json").read_text())["result"]
             limits = result["rateLimits"]
             limits["primary"]["usedPercent"] = float(os.environ.get("FAKE_CODEX_USED", "18"))
+            if (limits["primary"].get("resetsAt") or 0) < time.time():
+                # The recorded week ends at a fixed moment: once that is past, it ends in 5 days.
+                limits["primary"]["resetsAt"] = int(time.time()) + 5 * 86400
             if shape == "limited":
                 limits["primary"]["usedPercent"] = 100.0
                 limits["rateLimitReachedType"] = "rate_limit_reached"

@@ -165,6 +165,7 @@ def finished_replies(db, conversation, limit=20):
         text = "\n\n".join(t for t in whole if t.strip()).strip()
         if text:
             found.append({"id": row["id"], "agent": row["agent"], "finished": row["finished"],
+                          "session": row["native_id"],
                           "model": (row["model"] or "").partition(" · ")[0], "text": text})
     return found
 

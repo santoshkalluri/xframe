@@ -319,9 +319,10 @@ class Truth(unittest.TestCase):
                 await send(pilot, app, "next")
                 return line
             line = run_app(box, (140, 34), scenario)
-            self.assertIn("sonnet", line)
-            self.assertNotIn("claude-haiku-5-5", line)
-            self.assertEqual(box.turn_calls()[-1]["argv"][5:7], ["--model", "sonnet"])
+            # Step 26: the older session is its own entry with its own model (the default it was
+            # started with): the line says so, and its next turn passes no --model.
+            self.assertIn("claude-haiku-5-5", line)
+            self.assertNotIn("--model", box.turn_calls()[-1]["argv"])
 
     def test_a_slow_agent_gets_another_chance_with_a_true_message(self):
         with Sandbox(FAKE_CLAUDE_VERSION_DELAY="20") as box:
