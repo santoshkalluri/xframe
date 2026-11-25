@@ -243,6 +243,11 @@ class Glyphs:
         self.spinner = "◐◓◑◒" if fancy else "|/-\\"
         self.dot_on = "●" if fancy else "*"
         self.dot_off = "○" if fancy else "o"
+        self.half = "◐" if fancy else "~"
+        self.tab_on = "━" if fancy else "="
+        self.tab_off = "─" if fancy else "-"
+        self.left_right = "←→" if fancy else "left/right"
+        self.reply_bar = "▎" if fancy else "|"
         self.bar = "│" if fancy else "|"
         self.dash = "—" if fancy else "-"
         # Usage bars: full and empty cells (welcome, /usage) and the small ones (status line).
@@ -253,3 +258,40 @@ class Glyphs:
     def spin(self, frame):
         """One spinner frame; the app ticks every 80 ms, a frame lasts two ticks."""
         return self.spinner[(frame // 2) % len(self.spinner)]
+
+
+_AGENT_COLOURS = {}
+
+
+def agent_colour(key):
+    """The agent's own accent as a Rich colour, or None without colour (NO_COLOR). From the
+    adapter's starting point, moved toward the text colour only as far as needed for 3:1 on
+    the reported background; with no colours reported, the adapter's ANSI slot (the theme's
+    own cyan or yellow)."""
+    if "NO_COLOR" in os.environ:
+        return None
+    if key not in _AGENT_COLOURS:
+        import agents
+        from rich.color import Color
+        adapter = agents.get(key) if agents.known(key) else None
+        start = adapter.colour if adapter else "#a0a0a0"
+        if KNOWN:
+            _AGENT_COLOURS[key] = Color.parse(readable(start, REPORTED["fg"], REPORTED["bg"]))
+        else:
+            _AGENT_COLOURS[key] = Color.from_ansi(adapter.colour_slot if adapter else 7)
+    return _AGENT_COLOURS[key]
+
+
+def agent_style(key, bold=False):
+    colour = agent_colour(key)
+    return Style(color=colour, bold=bold) if colour is not None else (BOLD if bold else PLAIN)
+
+
+def agent_css(key):
+    """The same colour for Textual CSS (borders)."""
+    colour = agent_colour(key)
+    if colour is None:
+        return "ansi_default"
+    if colour.triplet is not None:
+        return colour.triplet.hex
+    return f"ansi_{['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'][colour.number % 8]}"

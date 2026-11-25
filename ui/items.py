@@ -114,7 +114,8 @@ def footer_pieces(status, g, level):
     1 without reset times, 2 without bars, 3 short ("week 34%")."""
     import time as _time
     import usage as _usage
-    out = Text(status.name, style=PLAIN)
+    from ui.theme import agent_style
+    out = Text(status.name, style=agent_style(status.id))
     rows = sorted(footer_rows(status.usage or []), key=lambda r: (r["window"] != "7d", r["window"]))
     if not rows and status.usage:
         out.append("  other limits in /usage", style=DIMMER)      # only windows the footer leaves out
@@ -257,6 +258,21 @@ class Item(Horizontal):
     Item.tight { margin-top: 0; }
     Item > .body { width: 1fr; height: auto; }
     """
+
+
+class ReplyBlock(Vertical):
+    """Everything one agent turn shows (replies, tools, notes, its footer), with a thin bar in
+    the agent's own colour down its left edge."""
+    DEFAULT_CSS = """
+    ReplyBlock { height: auto; width: 1fr; margin-top: 1; }
+    ReplyBlock > Item:first-child { margin-top: 0; }
+    """
+
+    def __init__(self, agent, glyphs, *children):
+        super().__init__(*children)
+        from ui.theme import agent_css
+        self.agent = agent
+        self.styles.border_left = ("wide" if glyphs.fancy else "ascii", agent_css(agent))
 
 
 class UserMessage(Item):
@@ -613,7 +629,7 @@ class Welcome(Static):
         from ui import opening
         width, height = self.app.size.width, self.app.size.height
         cap = 5 if height >= 20 else 4 if height >= 14 else 0    # logo rows: at most about a quarter of the screen
-        room = height - 7                      # the transcript area (input, rules, footer, padding)
+        room = height - 9                      # the transcript area (tab bar, input, rules, footer, padding)
         sets = [e for e in (opening.sets() if opening.mode(self.glyphs) == "logo" else [])
                 if e[0] + 4 <= width and e[1] <= cap]
         # (tip, recent rows, task rows, compact: no version line, no blank line under the tagline)
@@ -859,6 +875,18 @@ class Transcript(VerticalScroll):
 
     def on_resize(self):
         self.call_after_refresh(self.follow)
+
+    def _on_mouse_scroll_up(self, event):
+        if getattr(self.app, "switch_mode", False):      # Tab held: the wheel steps the model
+            event.stop()
+            event.prevent_default()
+            self.app.switch_step_model(-1)
+
+    def _on_mouse_scroll_down(self, event):
+        if getattr(self.app, "switch_mode", False):
+            event.stop()
+            event.prevent_default()
+            self.app.switch_step_model(1)
 
 
 class Rule(Widget):

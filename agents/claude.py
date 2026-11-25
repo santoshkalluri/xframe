@@ -204,6 +204,9 @@ class Parser:
 class Claude(AgentAdapter):
     id = "claude"
     name = "Claude Code"
+    colour = "#ffa94d"       # orange
+    colour_slot = 3
+    tab_position = 1         # the right tab
     executable = "claude"
 
     def probe(self, path, cwd):

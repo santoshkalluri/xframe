@@ -51,6 +51,7 @@ class Workspace:
         self.phase = ""              # slow work before a turn ("checking this folder's agent config")
         self.too_large = ""          # why the last /trust screen's config could not be bound
         self._views = {}             # agent -> (folder, what turns there use instead of your setup)
+        self.switch_pane = None      # set by the app: set_agent shows that agent's pane instead
         self.agent = self._initial_agent()
 
     # -- agents ---------------------------------------------------------------
@@ -131,6 +132,9 @@ class Workspace:
         sessions.set_setting(self.db, f"effort:{key or self.agent}", value or "")
 
     def set_agent(self, key):
+        if self.switch_pane is not None:
+            self.switch_pane(key)              # in the app each agent has its own pane and workspace
+            return
         if self.busy:
             raise ProtocolError(BUSY)
         if key != self.agent:

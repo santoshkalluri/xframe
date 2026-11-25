@@ -565,6 +565,9 @@ class _Rpc:
 class Codex(AgentAdapter):
     id = "codex"
     name = "Codex"
+    colour = "#3bc9db"       # cyan
+    colour_slot = 6
+    tab_position = 0         # the left tab
     executable = "codex"
 
     def probe(self, path, cwd):

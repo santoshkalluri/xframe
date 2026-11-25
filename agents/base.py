@@ -274,6 +274,12 @@ class AgentAdapter:
     id = ""              # stored in the database (agent_sessions.agent): never change it
     name = ""            # shown to the user
     executable = ""
+    # Its own accent (tab, reply bar, footer name): a dark-theme starting point that ui.theme
+    # passes through the colour rules, and the ANSI slot used when the terminal reports no
+    # colours. tab_position orders the tab bar left to right.
+    colour = "#a0a0a0"
+    colour_slot = 7
+    tab_position = 50
 
     # -- detect / capabilities / status ------------------------------------
     def detect(self):

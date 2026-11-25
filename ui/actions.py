@@ -196,17 +196,19 @@ class Actions:
             await self.open_task(task_id)
 
     async def open_task(self, task_id):
-        if self.ws.busy:
-            await self.note("A reply is running: opening a task waits until it ends. Press esc to stop it first.")
-            return
         task = tasks.get(self.ws.db, task_id)
+        pane = self.panes.get(task["agent"], self.pane)
+        if pane.ws.busy:
+            await self.note(f"A reply is running in {agents.name(pane.key)}'s pane: opening a task waits "
+                            "until it ends. Press esc there to stop it first.")
+            return
         linked = tasks.linked_session(self.ws.db, task_id)
         with self.ws.db:
             tasks.record(self.ws.db, task_id, f"Opened in {agents.name(task['agent'])}")
         if linked:
             await self.resume_session(linked["native_id"])
         else:
-            self.ws.set_agent(task["agent"])
+            self.show_pane(pane.key)                  # the task's agent's own pane
             self.ws.new_conversation()
             self.ws.task = task_id
             await self.chat_header(f"New chat for task #{task_id} with {agents.name(task['agent'])}",
@@ -253,8 +255,7 @@ class Actions:
         if value and not all(c.isalnum() or c in "-_.:/[]@" for c in value):
             await self.add(error_line(self.glyphs, f"Not a model name: {value!r}"))
             return
-        self.ws.set_model(value)
-        self.reported_model[self.ws.session] = ""     # show your choice until a turn reports
+        self.apply_model(value)
         name = self.ws.name
         await self.note(f"Model for {name}: {value or 'default'}, from your next message.")
 
@@ -265,7 +266,10 @@ class Actions:
             await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"))
             return
         self.ws.set_effort(value)
+        if self.busy_since is not None:
+            self.model_changed[self.current] = True     # the running reply keeps its own
         self.reported_model[self.ws.session] = ""
+        self.refresh_status()
         await self.note(f"Effort for {self.ws.name}: {value or 'default'}, from your next message.")
 
     # -- benchmark ------------------------------------------------------------

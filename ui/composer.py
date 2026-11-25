@@ -88,6 +88,18 @@ class Composer(TextArea):
             self.entries.append(text)
         self.position = None
 
+    def snapshot(self):
+        """(what the input shows, the pastes it holds): one pane's draft, kept while another
+        pane is shown."""
+        return self.document.text, dict(self.pastes)
+
+    def restore(self, draft):
+        shown, pastes = draft
+        self.load_text(shown)
+        self.pastes = dict(pastes)
+        last = self.document.line_count - 1
+        self.move_cursor((last, len(self.document.get_line(last))))
+
     def set_value(self, text):
         """Replace the input. A large text (a message given back, one from history) is held
         as one piece again rather than filling the screen."""
