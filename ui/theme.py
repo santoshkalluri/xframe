@@ -97,6 +97,10 @@ else:
     YELLOW, YELLOW_CSS = "yellow", "ansi_yellow"
     RED, RED_CSS = "red", "ansi_red"
 
+SELECTION_BACKGROUND = "#3d5a80"      # the mouse selection (Rich downgrades it on 256 colours)
+SELECTION_FOREGROUND = "#ffffff"
+
+
 THEME = Theme(
     name="xframe",
     primary=GREEN_CSS,
@@ -129,8 +133,9 @@ THEME = Theme(
         "input-cursor-text-style": "reverse",
         "input-selection-background": "ansi_default",
         "input-selection-foreground": "ansi_default",
-        "screen-selection-background": "ansi_default",
-        "screen-selection-foreground": "ansi_default",
+        # What the mouse selects: a clear blue under readable white text, on every background.
+        "screen-selection-background": SELECTION_BACKGROUND,
+        "screen-selection-foreground": SELECTION_FOREGROUND,
         "scrollbar": MUTED_CSS,
         "scrollbar-hover": "ansi_default",
         "scrollbar-active": GREEN_CSS,

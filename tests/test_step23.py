@@ -157,6 +157,67 @@ class SelectionToText(unittest.TestCase):
         self.assertNotIn("copied", later)                               # only for a moment
 
 
+def render(app, colours="truecolor"):
+    """The screen as a terminal with that colour system gets it."""
+    import io
+    from rich.console import Console
+    width, height = app.size
+    out = io.StringIO()
+    console = Console(width=width, height=height, file=out, force_terminal=True, color_system=colours)
+    console.print(app.screen._compositor.render_update(full=True))
+    return out.getvalue().replace("\x1b[", "\n\x1b[", 0)
+
+
+def look_of(screen, text):
+    """The SGR codes in force where `text` is drawn (the last ones before it on its line)."""
+    import re
+    for line in screen.splitlines():
+        at = line.find(text)
+        if at >= 0:
+            codes = re.findall(r"\x1b\[([0-9;]*)m", line[:at])
+            return codes[-1] if codes else ""
+    raise AssertionError(f"{text!r} is not on the screen")
+
+
+class SelectionLooks(unittest.TestCase):
+    def test_a_dragged_selection_has_a_clear_background_on_the_band_and_on_a_reply(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                from ui.items import UserMessage
+                await to(pilot, app, "claude")
+                await send(pilot, app, "copy me please")
+                await settle(pilot, app, 1)
+                band = app.query(UserMessage).last()
+                await pilot.mouse_down(band, offset=(2, 0))
+                await pilot.hover(band, offset=(9, 0))
+                await pilot.mouse_up(band, offset=(9, 0))
+                await pilot.pause(0.3)
+                on_band = render(app), None
+                para = app.query("MarkdownParagraph").last()       # a second drag, on a reply
+                await pilot.mouse_down(para, offset=(0, 0))
+                await pilot.hover(para, offset=(10, 0))
+                await pilot.mouse_up(para, offset=(10, 0))
+                await pilot.pause(0.3)
+                return on_band, render(app), app.screen.get_selected_text()
+            (band, band256), reply, second = run(box, scenario)
+        blue, white = "48;2;61;90;128", "38;2;255;255;255"
+        self.assertIn(blue, look_of(band, "copy me"))                     # selected on the grey band
+        self.assertIn(white, look_of(band, "copy me"))
+        self.assertNotIn(blue, look_of(band, "please"))                   # the rest stays as it was
+        self.assertIn("48;2;58;58;58", look_of(band, "please"))
+        # A 256-colour terminal gets the nearest colours (Rich's own downgrade), still readable.
+        from rich.color import Color, ColorSystem
+        from ui import theme
+        low = [Color.parse(c).downgrade(ColorSystem.EIGHT_BIT)
+               for c in (theme.SELECTION_BACKGROUND, theme.SELECTION_FOREGROUND)]
+        self.assertEqual([c.number for c in low], [60, 231])
+        triplets = [c.get_truecolor() for c in low]
+        self.assertGreaterEqual(theme.contrast(*(f"#{t.red:02x}{t.green:02x}{t.blue:02x}" for t in triplets)), 4.5)
+        self.assertEqual(reply.count(blue), 1)                            # the second drag: only it
+        self.assertNotIn(blue, look_of(reply, "copy me"))                 # the first one is gone
+        self.assertTrue(second.strip())
+
+
 class Pickers(unittest.TestCase):
     def test_up_to_twelve_rows_then_fewer_on_short_screens(self):
         from ui.chooser import Choice, Picker

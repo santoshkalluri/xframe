@@ -59,40 +59,44 @@ def prompts(box, agent=None):
 
 
 class SwitchMode(unittest.TestCase):
-    def test_a_tapped_tab_selects_once_a_quarter_second_later(self):
-        with Sandbox() as box:
-            async def scenario(pilot, app):
-                start = app.current
-                shown = []
-                original = app.select
-                app.select = lambda key: (shown.append((key, time.monotonic())), original(key))
-                pressed = time.monotonic()
-                await pilot.press("tab")
-                await pilot.pause(0.1)
-                early = app.current
-                await pilot.pause(0.4)
-                return start, early, app.current, shown, pressed
-            start, early, later, shown, pressed = run(box, scenario)
-            self.assertEqual(early, start)
-            self.assertNotEqual(later, start)
-            self.assertEqual(len(shown), 1)
-            self.assertGreaterEqual(shown[0][1] - pressed, 0.2)
-
-    def test_a_held_tab_alone_selects_nothing(self):
+    def test_a_tapped_tab_selects_at_once(self):
+        # Since the real-keyboard rules: a tap acts on the Tab event itself (no quarter second).
         with Sandbox() as box:
             async def scenario(pilot, app):
                 start = app.current
                 shown = []
                 original = app.select
                 app.select = lambda key: (shown.append(key), original(key))
-                for _ in range(3):
-                    await pilot.press("tab")
-                    await pilot.pause(0.06)                       # a held key's repeat
-                await pilot.pause(0.6)
-                return shown, start, app.current
-            shown, start, current = run(box, scenario)
-            self.assertEqual(shown, [])                           # held: it waits for an arrow
-            self.assertEqual(current, start)
+                await pilot.press("tab")
+                await pilot.pause(0.05)
+                early = app.current
+                await pilot.pause(0.4)
+                return start, early, app.current, shown
+            start, early, later, shown = run(box, scenario)
+            self.assertNotEqual(early, start)
+            self.assertEqual(later, early)
+            self.assertEqual(len(shown), 1)
+
+    def test_a_held_tab_alone_leaves_the_selection_where_it_was(self):
+        import asyncio
+        from textual import events
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                start = app.current
+
+                def tab():
+                    event = events.Key("tab", "\t")
+                    event.set_sender(app)
+                    app._driver.send_message(event)
+                tab()                                             # the press
+                await asyncio.sleep(0.5)                          # the keyboard's repeat delay
+                for _ in range(10):
+                    tab()                                         # a held key's repeat
+                    await asyncio.sleep(0.03)
+                await pilot.pause(1.6)
+                return start, app.current
+            start, current = run(box, scenario)
+            self.assertEqual(current, start)                      # held: back where it was
 
     def test_a_letter_after_tab_lands_in_the_input_and_the_mode_ends_alone(self):
         with Sandbox() as box:

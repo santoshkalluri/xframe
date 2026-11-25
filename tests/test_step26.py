@@ -162,21 +162,241 @@ class Entries(unittest.TestCase):
     def test_at_most_eight_entries(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
-                app.MAX_ENTRIES = 3
+                # (The fake Codex has two models, and an entry is never made twice for one.)
+                app.MAX_ENTRIES = 2
                 await to(pilot, app, "codex")
                 await send(pilot, app, "one")
                 await settle(pilot, app, 1)
-                await tab_step(pilot, app)
-                await send(pilot, app, "two")
-                await settle(pilot, app, 2)
-                await tab_step(pilot, app)                                # a fourth: refused
+                await tab_step(pilot, app)                                # a third: refused
                 await pilot.pause(0.2)
                 return list(app.panes), plain_screen(app)
             panes, screen = run(box, scenario)
         from ui.app import XframeApp
         self.assertEqual(XframeApp.MAX_ENTRIES, 8)
-        self.assertEqual(panes, ["codex", "claude", "codex~2"])
-        self.assertIn("At most 3 models in one chat: no new one is added.", screen)
+        self.assertEqual(panes, ["codex", "claude"])
+        self.assertIn("At most 2 models in one chat: no new one is added.", screen)
+
+
+def key_event(app, key, char=None):
+    """A key as the terminal delivers it, without waiting for the screen (a real hold)."""
+    from textual import events
+    event = events.Key(key, char)
+    event.set_sender(app)
+    app._driver.send_message(event)
+
+
+async def keyboard(app, steps):
+    """Key events as a real keyboard sends them: steps are (seconds to wait first, key)."""
+    import asyncio
+    for wait, key in steps:
+        if wait:
+            await asyncio.sleep(wait)
+        key_event(app, key, "\t" if key == "tab" else None)
+
+
+def hold_tab(delay=0.5, repeats=8):
+    """Tab down: the press, the keyboard's repeat delay, then a repeat every 30 ms."""
+    return [(0, "tab")] + [(delay, "tab")] + [(0.03, "tab")] * (repeats - 1)
+
+
+async def gesture(pilot, app, steps):
+    """The steps, then what each arrow left selected; waits until the gesture is over."""
+    import asyncio
+    seen = []
+    for wait, key in steps:
+        if wait:
+            await asyncio.sleep(wait)
+        key_event(app, key, "\t" if key == "tab" else None)
+        if key in ("up", "down"):
+            await asyncio.sleep(0.05)
+            seen.append((app.current, app.ws.entry_model, sum(p.pending for p in app.panes.values())))
+    await until(pilot, lambda: not app.switch_mode, timeout=4)
+    await pilot.pause(0.1)
+    return seen
+
+
+async def used_claude(pilot, app):
+    await to(pilot, app, "claude")
+    await send(pilot, app, "hello")                              # a used chat
+    await settle(pilot, app, 1)
+    return app.model_choices()[0]
+
+
+class HeldTabBrowsesTheModels(unittest.TestCase):
+    """What a keyboard sends: Tab, after the repeat delay a Tab every 30 ms, and once an arrow
+    is pressed NO Tab at all any more (the repeat stops for good)."""
+
+    def test_after_one_tab_and_down_more_arrows_keep_scrolling_without_any_tab(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                values = await used_claude(pilot, app)
+                arrows = [(0.05, "down")] + [(gap, "down") for gap in (0.3, 0.8, 0.5, 0.6, 0.4)]
+                down = await gesture(pilot, app, hold_tab() + arrows)
+                up = await gesture(pilot, app, hold_tab() + [(0.05, "up"), (0.5, "up"), (0.7, "up")])
+                return values, down, up, list(app.panes)
+            values, down, up, panes = run(box, scenario, size=(146, 32))
+        # The fake's list; its default reports "claude-haiku-5-5": "haiku" IS that entry's model.
+        self.assertEqual(values, ["", "fable", "opus", "sonnet", "haiku"])
+        models = [m for _, m, _ in down]
+        self.assertEqual(models, ["fable", "opus", "sonnet", "", "fable", "opus"])   # in order, round
+        at_default = models.index("")
+        self.assertEqual(down[at_default][0], "claude")                   # its own entry, no twin "haiku"
+        self.assertEqual(down[at_default][2], 0)
+        self.assertTrue(all(pending <= 1 for _, _, pending in down + up))
+        self.assertEqual([m for _, m, _ in up], ["fable", "", "sonnet"])  # back again
+        self.assertLessEqual(len(panes), 3)
+
+    def test_the_same_model_under_its_alias_selects_the_entry_that_runs_it(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await used_claude(pilot, app)                            # its default: claude-haiku-5-5
+                await tab_step(pilot, app)                               # another entry: fable
+                await send(pilot, app, "on fable")
+                await settle(pilot, app, 2)
+                await send(pilot, app, "/model haiku")                  # the default's own model
+                await pilot.pause(0.3)
+                return app.current, list(app.panes), app.ws.entry_model
+            current, panes, model = run(box, scenario)
+        self.assertEqual(current, "claude")                               # selected, not a twin
+        self.assertEqual(panes, ["codex", "claude", "claude~2"])
+        self.assertEqual(model, "")
+
+    def test_the_input_names_every_step_of_a_browse(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await used_claude(pilot, app)
+                placeholders = []
+                for wait, key in hold_tab() + [(0.05, "down"), (0.5, "down"), (0.5, "down")]:
+                    if wait:
+                        await asyncio.sleep(wait)
+                    key_event(app, key, "\t" if key == "tab" else None)
+                    if key == "down":
+                        await asyncio.sleep(0.05)
+                        placeholders.append((app.composer.placeholder, app.ws.entry_model))
+                return placeholders
+            import asyncio
+            seen = run(box, scenario)
+        for placeholder, model in seen:
+            self.assertEqual(placeholder, f"Message Claude Code {model}")
+
+    def test_an_arrow_long_after_is_input_history_again(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                values = await used_claude(pilot, app)
+                import asyncio
+                values = values
+                seen = []
+                for wait, key in hold_tab() + [(0.05, "down")]:
+                    if wait:
+                        await asyncio.sleep(wait)
+                    key_event(app, key, "\t" if key == "tab" else None)
+                await asyncio.sleep(0.05)
+                first = [(app.current, app.ws.entry_model)]
+                model = app.ws.entry_model
+                await asyncio.sleep(1.3)
+                over = not app.switch_mode                               # ended 1.2 s after the arrow
+                await keyboard(app, [(0.2, "up")])                       # 1.5 s later: not the gesture
+                await pilot.pause(0.2)
+                return values, first, model, app.ws.entry_model, app.composer.text, over
+            values, first, model, after, text, over = run(box, scenario)
+        self.assertTrue(over)
+        self.assertEqual(first[0][1], values[1])
+        self.assertEqual(after, model)                                    # the model did not move
+        self.assertEqual(text, "hello")                                   # Up recalled the last input
+
+    def test_the_fast_combo_tab_then_an_arrow_before_any_repeat(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                values = await used_claude(pilot, app)
+                seen = await gesture(pilot, app, [(0, "tab"), (0.2, "down"), (0.5, "down"), (0.6, "down")])
+                return values, seen
+            values, seen = run(box, scenario)
+        self.assertEqual([m for _, m, _ in seen], values[1:4])            # Claude Code's own list
+        self.assertTrue(all(app_key.startswith("claude") for app_key, _, _ in seen))   # the tap was undone
+
+    def test_a_slow_repeat_delay_still_acts_on_the_entry_selected_before(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                values = await used_claude(pilot, app)
+                seen = await gesture(pilot, app, hold_tab(delay=0.66) + [(0.05, "down"), (0.5, "down")])
+                return values, seen, app.panes["codex"].ws.entry_model
+            values, seen, codex = run(box, scenario)
+        self.assertEqual([m for _, m, _ in seen], values[1:3])
+        self.assertTrue(all(key.startswith("claude") for key, _, _ in seen))   # not the other agent
+        self.assertFalse(codex)                                            # Codex's model untouched
+
+    def test_holding_tab_without_an_arrow_leaves_the_selection_where_it_was(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await used_claude(pilot, app)
+                before = app.current
+                await gesture(pilot, app, hold_tab(repeats=30))              # about a second held
+                return before, app.current
+            before, after = run(box, scenario)
+        self.assertEqual(after, before)                                    # the repeats are no taps
+
+    def test_any_other_key_or_a_click_ends_the_gesture_at_once(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                import asyncio
+                await used_claude(pilot, app)
+                seen = {}
+                for how in ("x", "click"):
+                    await keyboard(app, [(0, "tab")])
+                    await asyncio.sleep(0.05)
+                    tapped = app.current
+                    if how == "click":
+                        await pilot.click("#transcript")
+                    else:
+                        await keyboard(app, [(0, how)])
+                    await asyncio.sleep(0.05)
+                    seen[how] = (app.switch_mode, tapped)
+                    await until(pilot, lambda: not app.switch_mode, timeout=3)
+                return seen, app.composer.text
+            seen, text = run(box, scenario)
+        self.assertEqual(seen["x"][0], False)
+        self.assertEqual(seen["click"][0], False)
+        self.assertEqual(text, "x")                                        # typed for the tapped entry
+
+    def test_taps_step_once_each_however_quick(self):
+        for count in (3, 4):
+            with self.subTest(entries=count), Sandbox() as box:
+                async def scenario(pilot, app):
+                    import asyncio
+                    for n in range(count - 2):
+                        app.make_pane(app.new_entry_key("claude"), "claude", model=f"model-{n}")
+                    await pilot.pause(0.2)
+                    order = list(app.panes)
+                    app.current = order[0]
+                    seen = []
+                    for gap in (0.1, 0.2, 0.3):
+                        await keyboard(app, [(0, "tab")])
+                        await pilot.pause(0.02)
+                        seen.append(app.current)
+                        await asyncio.sleep(gap)
+                    return order, seen
+                order, seen = run(box, scenario)
+                self.assertEqual(seen, [order[i % count] for i in (1, 2, 3)])   # one step per tap
+
+    def test_a_model_with_its_own_entry_selects_it_and_separate_gestures_go_on(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                values = await used_claude(pilot, app)
+                await gesture(pilot, app, hold_tab() + [(0.05, "down"), (0.5, "down")])
+                second = app.ws.entry_model
+                await send(pilot, app, "make it used")
+                await settle(pilot, app, 2)
+                used_key = app.current
+                await to(pilot, app, "claude")
+                one = await gesture(pilot, app, hold_tab() + [(0.05, "down")])
+                two = await gesture(pilot, app, hold_tab() + [(0.05, "down")])
+                return values, second, used_key, one, two, list(app.panes)
+            values, second, used_key, one, two, panes = run(box, scenario, size=(146, 32))
+        self.assertEqual(second, values[2])
+        self.assertEqual(one[0][1], values[1])                            # from the first entry: one on
+        self.assertEqual(two[0][:2], (used_key, values[2]))              # its own entry, selected
+        self.assertEqual(two[0][2], 0)                                    # not a second one
+        self.assertEqual(len(panes), 3)                                   # codex, claude, its entry
 
 
 class ReopenedOrder(unittest.TestCase):

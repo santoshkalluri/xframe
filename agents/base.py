@@ -418,6 +418,10 @@ class AgentAdapter:
     def short_model(self, model):
         """A model's name on a crowded agents line; never cut in the middle."""
         return model
+
+    def same_model(self, chosen, running):
+        """Whether a model chosen by name is the model an entry already runs (its reported id)."""
+        return bool(chosen) and chosen == running
     usage_note = ""                  # why there is no usage yet (shown instead of nothing)
     # True when a resumed conversation keeps its own model (what it last reported is what
     # its next turn uses, unless you choose another); False when the agent's defaults apply.

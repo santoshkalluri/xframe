@@ -794,12 +794,14 @@ class XframeApp(Actions, App):
         self.closing_transcript = []     # sessions this run touched, printed after exit
         self.model_changed = {}          # agent -> True: chosen during a reply, shown for the next one
         self.switch_mode = False         # Tab held or tapped: arrows open a program or change the model
+        self.switch_browsed = False      # an arrow already stepped the model in this hold
         self.switch_timer = None
-        self.switch_tap_timer = None
         self.switch_origin = None
-        self.switch_tapped = False
         self.switch_held = False
         self.switch_last_tab = 0.0
+        self.switch_last_event = 0.0
+        self.switch_last_arrow = 0.0
+        self.switch_previous = ""
 
     # -- layout ---------------------------------------------------------------
     @property
@@ -890,9 +892,16 @@ class XframeApp(Actions, App):
         return out
 
     def entry_for(self, agent, model):
-        """The used entry of that agent with that model, or None."""
+        """The used entry of that agent with that model, or None: the same choice, or the
+        same model under another name (the alias "opus" for an entry that reports
+        "claude-opus-5-5"), so there are never two entries for one model."""
+        adapter = agents.get(agent)
         for key, pane in self.panes.items():
-            if pane.agent == agent and not pane.pending and pane.ws.session and (pane.ws.entry_model or "") == (model or ""):
+            if pane.agent != agent or pane.pending or not pane.ws.session:
+                continue
+            if (pane.ws.entry_model or "") == (model or ""):
+                return key
+            if model and adapter.same_model(model, self.next_model(key)[0].partition(" · ")[0]):
                 return key
         return None
 
@@ -1100,6 +1109,8 @@ class XframeApp(Actions, App):
         into the input right here, in arrival order. Sent on to the transcript (focused first at
         start), it bubbles back to on_key and could land after a later key the input took directly
         (seen in tmux as "abdc" for "abcd")."""
+        if isinstance(event, tevents.MouseDown) and self.switch_mode:
+            self.end_switch_mode()                   # a click ends the Tab gesture at once
         line_break = isinstance(event, tevents.Key) and event.key in ("enter", "ctrl+j")
         if (isinstance(event, tevents.Key) and not event.is_forwarded
                 and (line_break or (event.is_printable and event.character))
@@ -1652,16 +1663,14 @@ class XframeApp(Actions, App):
             if key == "tab":
                 self.switch_tab_again()              # a held Tab's key repeat, or another tap
                 return True
-            combo = time.monotonic() - self.switch_last_tab <= self.SWITCH_MODE_SECONDS
-            if combo and key in ("left", "right"):
-                self.switch_open_program(key)
+            if key in ("left", "right", "up", "down") and self.gesture_arrow():
+                if key in ("left", "right"):
+                    self.switch_open_program(key)
+                else:
+                    self.switch_step_model(-1 if key == "up" else 1)
                 return True
-            if combo and key in ("up", "down"):
-                self.switch_step_model(-1 if key == "up" else 1)
-                return True
-            # Any other key (or an arrow too late for a combo): the Tab was a tap. It selects the
-            # other agent first, then the key is handled as usual (typed for the new agent).
-            self.finish_tap()
+            # Any other key (or an arrow that is not part of the gesture): the gesture is over;
+            # the key is handled as usual (a tap already selected the entry it is typed for).
             self.end_switch_mode()
         if self.dictation is not None:
             if key == "space" and not chooser.is_open and self.ask is None:
@@ -1806,17 +1815,16 @@ class XframeApp(Actions, App):
             self.cancel_ask()
         elif self.terminal_run is not None:
             self.terminal_run.stop()                # a running command stops first
-        elif self.queue and self.composer.document.text:
+        elif self.selected_waiting() is not None and self.composer.document.text:
             # Text in the input: nothing is taken back (it would have nowhere to go); said once.
             if not self.takeback_hinted:
                 self.takeback_hinted = True
                 self.run_worker(self.note("Clear the input to take back a waiting message."))
-        elif self.queue:
-            # The newest waiting message comes back into the empty input, with its agent selected
-            # again; nothing is interrupted.
-            agent, text = self.queue.pop()
+        elif self.selected_waiting() is not None:
+            # The selected entry's newest waiting message comes back into the empty input;
+            # nothing is interrupted, and no other entry's line is touched.
+            agent, text = self.queue.pop(self.selected_waiting())
             self.composer.set_value(getattr(text, "shown", text))
-            self.select(agent)
             if getattr(text, "item", None):
                 self.set_attachment(text.item)       # it comes back attached, as it was
             if not any(a == agent for a, _ in self.queue):
@@ -1829,6 +1837,11 @@ class XframeApp(Actions, App):
             target = chosen[0] if chosen else (running[0] if len(running) == 1 else None)
             if target is not None:
                 target.ws.interrupt()
+
+    def selected_waiting(self):
+        """Where the selected entry's newest waiting message is in the line, or None."""
+        found = [i for i, (agent, _) in enumerate(self.queue) if agent == self.current]
+        return found[-1] if found else None
 
     def action_ctrl_c(self):
         self.finish_intro()
@@ -1904,60 +1917,73 @@ class XframeApp(Actions, App):
         return rows
 
     # -- switch mode: Tab held (its key repeat) or tapped, then arrows -----------
-    SWITCH_MODE_SECONDS = 0.55    # an arrow counts as a Tab combo only this soon after the last Tab
-
-    TAP_SECONDS = 0.25
-    REPEAT_SECONDS = 0.15         # Tabs closer than this are a held Tab's key repeat
+    # A terminal sees no key-up, only key events, so the gesture is read from their timing
+    # (measured with real key events in Tilix: repeat after 500-660 ms, then every 30 ms; a held
+    # key stops repeating for good once another key is pressed).
+    REPEAT_GAP = 0.08             # a Tab this soon after the previous Tab: key repeat (Tab is held)
+    COMBO_SECONDS = 0.55          # no hold yet: an arrow this soon after the last Tab is a combo
+    ARROW_KEEP = 1.2              # a hold or a gesture arrow keeps arrows in the gesture this long
+    GESTURE_SECONDS = 1.2         # the gesture ends this long after its last event
 
     def start_switch_mode(self):
-        """Tab: the mode is on at once. No arrow within a quarter second: it was a tap, and the
-        next agent is selected. A terminal cannot see a key held or released, so a held Tab is
-        its key repeat (Tabs closer than REPEAT_SECONDS). Tab + an arrow always acts on the agent
-        that was selected before the first Tab went down (switch_origin), however long Tab was
-        held, and leaves that agent selected."""
+        """Tab: a tap at once (the next entry is selected), and the gesture begins. Tab + an
+        arrow acts on the entry selected before the gesture (switch_origin)."""
+        now = time.monotonic()
         self.switch_mode = True
+        self.switch_browsed = False          # no arrow yet in this gesture
         self.switch_origin = self.current
-        self.switch_tapped = False
         self.switch_held = False
-        self.switch_last_tab = time.monotonic()
-        self.switch_tap_timer = self.set_timer(self.TAP_SECONDS, self.switch_tap)
+        self.switch_last_tab = now
+        self.switch_last_event = now
+        self.switch_last_arrow = 0.0
+        self.switch_previous = "tab"
+        self.switch_tap()
         self.keep_switch_mode()
 
     def switch_tab_again(self):
-        """Another Tab while the mode is on: a held Tab's key repeat (put the selection back where
-        it was and wait for an arrow), or a separate tap (it selects the other agent again: two
-        taps are back where you were)."""
+        """Another Tab in the gesture. Close to the previous one: key repeat, the hold is
+        confirmed and the selection goes back to the origin. Otherwise another tap (one more
+        entry); after a hold, it is a new press: a new gesture."""
         now = time.monotonic()
         gap, self.switch_last_tab = now - self.switch_last_tab, now
-        if gap <= self.REPEAT_SECONDS:
-            self.cancel_tap()
+        self.switch_last_event = now
+        if gap < self.REPEAT_GAP:
             if not self.switch_held:
                 self.switch_held = True
-                self.back_to_origin()
-        elif self.switch_held:
-            # A new press after a hold: a new start.
+                if not self.switch_browsed:
+                    self.back_to_origin()    # a tap's step is undone (an arrow's stays)
+        elif self.switch_held or self.switch_previous == "arrow":
+            # Pressed again after a hold or an arrow (Tab was released in between): a new start.
             self.switch_held = False
+            self.switch_browsed = False
             self.switch_origin = self.current
-            self.cancel_tap()
-            self.switch_tap_timer = self.set_timer(self.TAP_SECONDS, self.switch_tap)
+            self.switch_tap()
         else:
-            # A second tap, or the first key repeat of a Tab held since the first one (its next
-            # repeat, a moment later, says which).
-            self.cancel_tap()
-            self.switch_tap_timer = self.set_timer(self.TAP_SECONDS, self.switch_tap)
+            self.switch_tap()                # another tap: one more entry
+        self.switch_previous = "tab"
         self.keep_switch_mode()
 
+    def gesture_arrow(self):
+        """Whether an arrow now belongs to the Tab gesture: while Tab is held (its last event at
+        most ARROW_KEEP ago), right after a Tab before any repeat (COMBO_SECONDS), or right after
+        another gesture arrow (ARROW_KEEP; a held Tab sends no repeat after an arrow)."""
+        now = time.monotonic()
+        if self.switch_held and now - self.switch_last_event <= self.ARROW_KEEP:
+            return True
+        if not self.switch_held and now - self.switch_last_tab <= self.COMBO_SECONDS:
+            return True
+        return self.switch_previous == "arrow" and now - self.switch_last_arrow <= self.ARROW_KEEP
+
     def back_to_origin(self):
-        """The selection as it was before the first Tab of this mode (a tap may have moved it)."""
+        """The selection as it was before this gesture (a tap may have moved it)."""
         if self.switch_origin and self.current != self.switch_origin:
             self.select(self.switch_origin)
-        self.switch_tapped = False
+
+    OPEN_AFTER_TAP = 0.7          # a tap's folded replies open this soon when no key repeat came
 
     def switch_tap(self):
-        self.switch_tap_timer = None
-        if not self.switch_mode:
-            return
-        self.switch_tapped = True
+        """A tap: the next entry on the line is selected at once; its folded replies open
+        OPEN_AFTER_TAP later unless a key repeat (a hold) took the tap back by then."""
         order = list(self.panes)                     # every entry, in line order
         if len(order) > 1:
             target = order[(order.index(self.current) + 1) % len(order)]
@@ -1965,7 +1991,18 @@ class XframeApp(Actions, App):
                 self.run_worker(self.note(self.refusal(target)))
             else:
                 self.select(target)
+                self.set_timer(self.OPEN_AFTER_TAP, functools.partial(self.open_after_tap, target))
         self.refresh_status()
+
+    def open_after_tap(self, target):
+        if self.switch_mode and not self.switch_held and self.current == target:
+            self.refold()                            # (the gesture's end opens them anyway)
+
+    def finish_tap(self):
+        """(Taps act at once now; kept for callers.)"""
+
+    def cancel_tap(self):
+        """(Taps act at once now; kept for callers.)"""
 
     def refusal(self, key):
         """Why that agent is not selected (it cannot be used here), or ""."""
@@ -1976,23 +2013,12 @@ class XframeApp(Actions, App):
                     + (f" ({status.reason})" if status.reason else "") + ".")
         return ""
 
-    def finish_tap(self):
-        """A pending tap (no arrow came, the Tab was not held) completes now."""
-        if self.switch_tap_timer is not None and not self.switch_held:
-            self.cancel_tap()
-            self.switch_tap()
-
-    def cancel_tap(self):
-        if self.switch_tap_timer is not None:
-            self.switch_tap_timer.stop()
-            self.switch_tap_timer = None
-
     def switch_open_program(self, key):
         """Tab + Left/Right: the own program of the leftmost / rightmost agent on the bar (Codex /
         Claude Code) on its session of this conversation, in a NEW terminal window; this window
         stays as it is. The selection does not change."""
-        self.cancel_tap()
-        self.back_to_origin()
+        if not self.switch_browsed:
+            self.back_to_origin()
         order = tab_order()
         agent = order[0] if key == "left" else order[-1]
         # The selected entry when it is that agent's, else that agent's most recently used one.
@@ -2004,25 +2030,32 @@ class XframeApp(Actions, App):
         self.open_window(target)
 
     def switch_step_model(self, step):
-        """Tab + Up/Down (or the wheel): the model of the agent selected before Tab went down."""
-        self.cancel_tap()
-        self.back_to_origin()
+        """Tab + Up/Down (or the wheel): one step through the model list of the agent selected
+        before the gesture. The first arrow starts from that entry (a tap's step is undone);
+        each further arrow goes on from where the previous one landed, so Down again and again
+        visits every model in turn."""
+        if not self.switch_browsed:
+            self.back_to_origin()
+        self.switch_browsed = True
+        now = time.monotonic()
+        self.switch_last_event = self.switch_last_arrow = now
+        self.switch_previous = "arrow"
         self.step_model(step)
         self.keep_switch_mode()
 
     def keep_switch_mode(self, seconds=None):
         if self.switch_timer is not None:
             self.switch_timer.stop()
-        self.switch_timer = self.set_timer(seconds or self.SWITCH_MODE_SECONDS, self.end_switch_mode)
+        self.switch_timer = self.set_timer(seconds or self.GESTURE_SECONDS, self.end_switch_mode)
         self.refresh_status()
 
     def end_switch_mode(self):
-        self.cancel_tap()
         if self.switch_timer is not None:
             self.switch_timer.stop()
             self.switch_timer = None
         if self.switch_mode:
             self.switch_mode = False
+            self.drop_unused(keep=self.current)
             self.refold()          # where the Tab left the selection
             if self.attachment is not None and self.attachment.get("session") == self.ws.session:
                 self.move_attachment()
@@ -2035,7 +2068,8 @@ class XframeApp(Actions, App):
         if key == self.current or key not in self.panes:
             return
         self.current = key
-        self.drop_unused(keep=key)
+        if not self.switch_mode:
+            self.drop_unused(keep=key)       # (while Tab is down a tap may still be taken back)
         try:
             for band in self.query(UserMessage):       # "→ Codex" or "→ Codex gpt-6.2-sol": as now
                 band.refresh(layout=True)
@@ -2080,10 +2114,15 @@ class XframeApp(Actions, App):
 
         def shown(value):
             return value or default
+        adapter = agents.get(agent)
+        running = self.next_model(self.current)[0].partition(" · ")[0]
         index = values.index(current) if current in values else 0
         for _ in range(len(values)):
             index = (index + step) % len(values)
-            if shown(values[index]) != shown(current):
+            value = values[index]
+            # A step always changes the model: the same name, or the same model under another
+            # name ("opus" for an entry running "claude-opus-5-5"), is passed over.
+            if shown(value) != shown(current) and not adapter.same_model(value, running):
                 break
         else:
             self.bell()                      # only one model to choose from
@@ -2103,14 +2142,18 @@ class XframeApp(Actions, App):
         if (pane.ws.entry_model or "") == value:
             return "same"
         existing = self.entry_for(agent, value)
-        if existing is not None and existing != self.current:
+        if existing == self.current:
+            return "same"                            # this entry already runs that model
+        if existing is not None:
             sessions.set_setting(pane.ws.db, f"model:{agent}", value)      # the last chosen
             self.select(existing)
+            self.drop_unused(keep=existing)          # an unused one made while browsing goes
             return "selected"
         unused = (not pane.ws.session and not pane.replying and not pane.ws.busy
                   and not any(a == self.current for a, _ in self.queue) and self.current not in self.windows)
         if unused:
             pane.ws.set_model(value)                   # nothing said yet: the same entry, another model
+            self.update_placeholder()                  # "Message Claude Code opus": every step
             self.refresh_status()
             return "changed"
         if len(self.panes) >= self.MAX_ENTRIES:
@@ -2624,6 +2667,12 @@ class XframeApp(Actions, App):
     async def start_turn(self, text, agent=None):
         agent = agent or self.current
         pane = self.panes[agent]
+        if pane.replying or pane.ws.busy:
+            # Never over a running reply (that would cancel it): first in its line instead.
+            self.queue.insert(next((i for i, (a, _) in enumerate(self.queue) if a == agent), len(self.queue)),
+                              (agent, text))
+            self.show_queue()
+            return
         if agent not in self.order:
             self.order.append(agent)
         self.finish_intro()                          # the welcome stays; it scrolls up as the chat grows
@@ -2846,18 +2895,29 @@ class XframeApp(Actions, App):
     async def send_next(self):
         """Every free agent (not replying, not paused, its own window not open) starts its
         oldest waiting message; the others keep their place in the line."""
-        for key, pane in list(self.panes.items()):
-            if pane.replying or pane.ws.busy or pane.paused or key in self.windows or pane.needs \
-                    or pane.closing is not None:
-                continue
-            index = next((i for i, (agent, _) in enumerate(self.queue) if agent == key), None)
-            if index is None:
-                continue
-            if await self.check_needs(key):
-                continue                             # still needs the owner: it keeps waiting
-            agent, text = self.queue.pop(index)
-            self.show_queue()
-            await self.start_turn(text, agent)
+        # One at a time: two runs at once (a reply ending while a message is queued) must never
+        # both take the same entry's next message across the await below.
+        lock = self.__dict__.setdefault("send_lock", asyncio.Lock())
+        async with lock:
+            for key, pane in list(self.panes.items()):
+                if not self.free_for_next(key):
+                    continue
+                if not any(agent == key for agent, _ in self.queue):
+                    continue
+                if await self.check_needs(key):
+                    continue                         # still needs the owner: it keeps waiting
+                # Looked up again after the await: the line may have changed meanwhile.
+                index = next((i for i, (agent, _) in enumerate(self.queue) if agent == key), None)
+                if index is None or not self.free_for_next(key):
+                    continue
+                agent, text = self.queue.pop(index)
+                self.show_queue()
+                await self.start_turn(text, agent)
+
+    def free_for_next(self, key):
+        pane = self.panes.get(key)
+        return pane is not None and not (pane.replying or pane.ws.busy or pane.paused or key in self.windows
+                                         or pane.needs or pane.closing is not None)
 
     async def drop_running_line(self, pane):
         line, pane.running_line = pane.running_line, None

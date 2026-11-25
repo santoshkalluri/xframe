@@ -34,13 +34,13 @@ def run(box, scenario, size=SIZE):
 
 
 async def to(pilot, app, key):
-    """Tapped Tabs until that agent is selected (a tap acts a quarter second later); Esc ends
-    the mode."""
+    """Tapped Tabs until that entry is selected (a tap acts at once); then the Tab gesture is
+    ended directly (as the next key would), never by an Esc that could mean something else."""
     while app.current != key:
         before = app.current
         await pilot.press("tab")
         await until(pilot, lambda: app.current != before, timeout=3)
-        await pilot.press("escape")
+        app.end_switch_mode()
         await pilot.pause(0.05)
 
 

@@ -162,6 +162,80 @@ def exchanges(app):
     return [(w.agent, w.text) for w in app.transcript.children if isinstance(w, UserMessage)]
 
 
+class NoMessageIsLost(unittest.TestCase):
+    def test_two_overlapping_starts_of_the_waiting_line_never_drop_or_cut_a_message(self):
+        # The cause of the lost "a2": two send_next runs at once (a reply ending while another
+        # message is queued) both found the same waiting message while the quick folder check
+        # was awaited, then each took one: the second started over the first and cancelled it.
+        import asyncio
+        with Sandbox(FAKE_DELAY="0.02") as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                pane = app.panes["codex"]
+                real = pane.ws.trusted_by_agent
+
+                async def slow(*args, **kwargs):              # the quick check, on a busy machine
+                    await asyncio.sleep(0.2)
+                    return await real(*args, **kwargs)
+                pane.ws.trusted_by_agent = slow
+                app.queue.extend([("codex", "first"), ("codex", "second")])
+                await asyncio.gather(app.send_next(), app.send_next())
+                await until(pilot, lambda: not app.running and not app.queue, timeout=60)
+                await pilot.pause(0.5)
+                return list(app.queue)
+            queue = run(box, scenario)
+            sent = [r[1] for r in logged(box) if r[0] == "codex"]
+        self.assertEqual(queue, [])
+        self.assertEqual(sent, ["first", "second"])                      # both, once each, in order
+
+
+    def test_a_start_while_its_reply_runs_waits_first_in_line_and_never_cuts_the_reply(self):
+        with Sandbox(FAKE_DELAY="0.03") as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await send(pilot, app, "running [fake:slow]")
+                await until(pilot, lambda: app.panes["codex"].replying)
+                await app.start_turn("came too early", "codex")          # what an overlap did
+                queued = list(app.queue)
+                await until(pilot, lambda: not app.running and not app.queue, timeout=60)
+                await pilot.pause(0.5)
+                return queued
+            queued = run(box, scenario)
+            rows = [(r[1], r[4]) for r in logged(box) if r[0] == "codex"]
+        self.assertEqual(queued, [("codex", "came too early")])
+        self.assertEqual(rows, [("running [fake:slow]", "completed"), ("came too early", "completed")])
+
+    def test_esc_takes_back_only_the_selected_entrys_message_and_never_after_a_tab(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "claude")
+                await send(pilot, app, "busy [fake:hang]")
+                await until(pilot, lambda: app.panes["claude"].ws.turn is not None, timeout=20)
+                await send(pilot, app, "claude waits")
+                await to(pilot, app, "codex")
+                await send(pilot, app, "codex busy [fake:hang]")
+                await until(pilot, lambda: app.panes["codex"].ws.turn is not None, timeout=20)
+                await send(pilot, app, "codex waits")
+                await pilot.press("tab")                                   # a tap: to Claude Code
+                await until(pilot, lambda: app.current == "claude", timeout=3)
+                await pilot.press("escape")                                # only ends the gesture
+                await pilot.pause(0.3)
+                after_gesture = (list(app.queue), app.composer.text, app.panes["claude"].ws.turn is not None)
+                await pilot.press("escape")                                # now: take back
+                await pilot.pause(0.3)
+                taken = (list(app.queue), app.composer.text, app.current)
+                await pilot.press("ctrl+c", "ctrl+c")
+                await pilot.pause(0.5)
+                return after_gesture, taken
+            (queue, text, running), (left, back, current) = run(box, scenario)
+        self.assertEqual(queue, [("claude", "claude waits"), ("codex", "codex waits")])   # nothing taken
+        self.assertEqual(text, "")
+        self.assertTrue(running)                                           # and nothing stopped
+        self.assertEqual(left, [("codex", "codex waits")])                 # the other entry's stays
+        self.assertEqual(back, "claude waits")
+        self.assertEqual(current, "claude")
+
+
 class FinishedGoesToTheBottom(unittest.TestCase):
     def test_a_finished_answer_moves_below_what_came_meanwhile(self):
         with Sandbox(FAKE_DELAY="0.05") as box:
@@ -291,7 +365,8 @@ class OtherAgentsFold(unittest.TestCase):
                 await pilot.pause(0.3)
                 await pilot.press("tab")                                  # a lone Tab: to Codex
                 await until(pilot, lambda: app.current == "codex", timeout=3)
-                await pilot.pause(1.0)
+                await until(pilot, lambda: not app.switch_mode, timeout=3)  # the Tab gesture is over
+                await pilot.pause(0.5)
                 opened = screen_rows(app)
                 bottom = (app.transcript.scroll_y, app.transcript.max_scroll_y)
                 return before, running, after, folded, opened, bottom, folds(app)
@@ -319,6 +394,29 @@ class OtherAgentsFold(unittest.TestCase):
         self.assertNotIn("1 new", opened[-5])
         self.assertRegex(text, r"●  Codex  [^\n]*done|●  Codex  [^\n]*\d+(\.\d)?s")
         self.assertGreaterEqual(bottom[0], bottom[1] - 1)
+
+    def test_a_lone_tab_opens_the_folded_replies_soon_after_the_tap(self):
+        with Sandbox(FAKE_DELAY="0.05") as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "claude")
+                await send(pilot, app, "explain this function to me")
+                await settle(pilot, app, 1)
+                await to(pilot, app, "codex")
+                await send(pilot, app, "find the bug [fake:slow]")
+                await until(pilot, lambda: app.panes["codex"].replying)
+                await to(pilot, app, "claude")
+                await send(pilot, app, "and what does the second part do")
+                await until(pilot, lambda: not app.panes["codex"].replying, timeout=60)
+                await pilot.pause(0.4)
+                before = folds(app)
+                await pilot.press("tab")                                  # a lone Tab: to Codex
+                await asyncio.sleep(0.85)
+                return before, folds(app), app.switch_mode
+            import asyncio
+            before, after, still = run(box, scenario, size=(146, 32))
+        self.assertEqual(len(before), 1)
+        self.assertTrue(still)                                            # the gesture has not ended
+        self.assertEqual(after, [])                                       # but its replies are open
 
     def test_a_running_reply_of_the_other_agent_is_one_live_line_and_opens_running(self):
         with Sandbox(FAKE_DELAY="0.15") as box:

@@ -219,6 +219,20 @@ class Claude(AgentAdapter):
     executable = "claude"
     short_name = "Claude"
 
+    def same_model(self, chosen, running):
+        """The alias "opus" is the model Claude Code reports as "claude-opus-5-5" (and the same
+        name is the same model); two versions are not."""
+        import re
+        if not chosen or not running:
+            return False
+        if chosen == running:
+            return True
+        for alias, full in ((chosen, running), (running, chosen)):
+            if not alias.startswith("claude-") and re.fullmatch(
+                    rf"claude-{re.escape(alias)}-\d+([.-]\d+)*(\[[^\]]*\])?", full):
+                return True
+        return False
+
     def short_model(self, model):
         """"claude-haiku-5-5" -> "haiku", "claude-opus-5-5" -> "opus"; aliases stay."""
         import re
