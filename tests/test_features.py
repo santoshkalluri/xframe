@@ -208,7 +208,7 @@ class ModelTest(unittest.TestCase):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await send(pilot, app, "default")
-                default_status = plain_screen(app).splitlines()[0]             # the tab bar
+                default_status = plain_screen(app).splitlines()[-2]            # the footer: the selected agent first
                 app.composer.set_value("/models")                          # the document's name
                 await pilot.press("enter")
                 await pilot.pause(0.1)
@@ -226,7 +226,7 @@ class ModelTest(unittest.TestCase):
                 app.composer.set_value("/model gpt-6.2-astra")
                 await pilot.press("enter")
                 await send(pilot, app, "codex with model")
-                codex_status = plain_screen(app).splitlines()[0]
+                codex_status = plain_screen(app).splitlines()[-2]
                 self.assertEqual(app.current, "codex")
                 return labels, default_status, codex_effort, codex_status
             labels, default_status, codex_effort, codex_status = run_app(box, (130, 40), scenario)

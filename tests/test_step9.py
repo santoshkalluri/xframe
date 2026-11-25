@@ -652,10 +652,10 @@ class NextModel(unittest.TestCase):
                 from test_app import plain_screen, send
                 before = app.shown_model("claude")
                 await send(pilot, app, "hello")                   # the stream reports claude-haiku-5-5
-                return before, app.shown_model("claude"), flat(app), plain_screen(app).splitlines()[0]
+                return before, app.shown_model("claude"), flat(app), plain_screen(app).splitlines()[-2]
             before, after, screen, bar = run_app(box, scenario)
             self.assertEqual((before, after), ("", ""))                      # a seen model is history
-            self.assertEqual(bar.split("▸")[1].strip(), "● Claude Code")     # the selector: no model shown
+            self.assertEqual(bar.split(" · ")[0].strip(), "Claude Code")     # the footer: no model shown
             self.assertNotIn("claude-haiku-5-5", bar)
             self.assertNotIn("model unknown", screen)
             self.assertNotIn("last seen", screen)

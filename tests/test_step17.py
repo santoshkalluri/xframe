@@ -44,7 +44,8 @@ class Window:
 
 
 def bar(app):
-    return plain_screen(app).splitlines()[0]
+    """The footer's first line: the selected agent and its state come first."""
+    return plain_screen(app).splitlines()[-2]
 
 
 def notes(app):
@@ -90,7 +91,7 @@ class OwnWindow(unittest.TestCase):
                 codex, claude, opened, waiting, second, after, right, footer = run(box, scenario)
                 seen = turns(box)
             entry, current, calls = opened
-            self.assertIn("⧉ in its own window Codex", entry)
+            self.assertTrue(entry.startswith("  Claude Code · "), entry)   # the selected one is shown
             self.assertEqual(current, "claude")                       # the selection did not change
             self.assertEqual(len(calls), 1)
             argv = calls[0]["argv"]
@@ -102,14 +103,14 @@ class OwnWindow(unittest.TestCase):
             self.assertEqual(queue, [("codex", "for codex")])
             self.assertEqual(codex_turns, 1)                          # nothing went to Codex meanwhile
             self.assertIn("This message waits until Codex's own window is closed.", said)
-            self.assertIn("Codex is in its own window", footer)
+            self.assertTrue(footer.startswith("  Codex ⧉ in its own window · "), footer)
             self.assertNotIn("enter sends the next", footer)           # Enter cannot send it now
             self.assertEqual(second[0], 1)
             self.assertIn("Codex's own window is already open", second[1])
             self.assertIn("Codex's own window was closed; what was said there is not shown here.", after[1])
-            self.assertIn("● Codex", after[0])
-            self.assertNotIn("own window", after[0])
-            self.assertIn("⧉ in its own window Claude Code", right)
+            self.assertTrue(after[0].startswith("  Codex gpt-6.2-astra · high effort · "), after[0])
+            self.assertNotIn("⧉", after[0])
+            self.assertTrue(right.startswith("  Codex gpt-6.2-astra"), right)
             self.assertEqual([(a, p) for a, _, p in seen], [("codex", "hi"), ("claude", "hello"), ("codex", "for codex")])
             self.assertEqual(seen[2][1], codex)                       # its own session, after the window
             self.assertEqual(seen[1][1], claude)
@@ -191,7 +192,7 @@ class OwnWindow(unittest.TestCase):
                 self.assertIn("XFRAME_TERMINAL", lines[0])
                 self.assertIn("ctrl+t opens Codex here instead", lines[0])
                 self.assertEqual(windows, {})
-                self.assertNotIn("own window", top)
+                self.assertNotIn("⧉", top)
                 self.assertEqual(sessions_made, 0)                      # nothing left behind
 
 

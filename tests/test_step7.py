@@ -315,7 +315,7 @@ class Truth(unittest.TestCase):
                 await pilot.press("enter")
                 await app.resume_session(old)                             # an older session
                 await pilot.pause(0.2)
-                line = plain_screen(app).splitlines()[0]                # the selector bar
+                line = plain_screen(app).splitlines()[-2]               # the footer: the selected agent first
                 await send(pilot, app, "next")
                 return line
             line = run_app(box, (140, 34), scenario)
@@ -538,9 +538,9 @@ class Looks(unittest.TestCase):
             async def scenario(pilot, app):
                 app.ws.set_agent("codex")
                 await send(pilot, app, "hello")
-                return plain_screen(app).splitlines()[0]         # the selector bar
+                return plain_screen(app).splitlines()[-2]        # the footer: the selected agent first
             line = run_app(box, (80, 34), scenario)
-            self.assertIn("▸ ● Codex  gpt-6.2-astra", line)
+            self.assertTrue(line.startswith("  Codex gpt-6.2-astra · high effort · "), line)   # never cut
 
     def test_help_keeps_one_value_column(self):
         with Sandbox() as box:

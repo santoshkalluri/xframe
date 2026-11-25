@@ -212,6 +212,12 @@ class Chooser(Widget):
                     cell = cell.rstrip()
                 if not choice.enabled:
                     style = DIMMER
+                elif isinstance(style, tuple):
+                    from ui.items import append_cell
+                    append_cell(out, cell, style)            # one style per character (agent dots)
+                    if not last:
+                        out.append("  ")
+                    continue
                 elif selected and column == choice.name_column:
                     style = ACCENT_BOLD
                 elif selected:

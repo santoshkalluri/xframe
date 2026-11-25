@@ -49,9 +49,9 @@ async def send(pilot, app, text):
 
 
 def chat_rows(app):
-    """The transcript region exactly as drawn (colours included): under the tab bar, above
+    """The transcript region exactly as drawn (colours included): at the top of the screen, above
     the input."""
-    return screen_text(app).splitlines()[2:-5]
+    return screen_text(app).splitlines()[:-5]
 
 
 def prompts(box, agent=None):
@@ -78,9 +78,10 @@ class SwitchMode(unittest.TestCase):
             self.assertEqual(len(shown), 1)
             self.assertGreaterEqual(shown[0][1] - pressed, 0.2)
 
-    def test_a_held_tab_selects_once(self):
+    def test_a_held_tab_alone_selects_nothing(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
+                start = app.current
                 shown = []
                 original = app.select
                 app.select = lambda key: (shown.append(key), original(key))
@@ -88,8 +89,10 @@ class SwitchMode(unittest.TestCase):
                     await pilot.press("tab")
                     await pilot.pause(0.06)                       # a held key's repeat
                 await pilot.pause(0.6)
-                return shown
-            self.assertEqual(len(run(box, scenario)), 1)
+                return shown, start, app.current
+            shown, start, current = run(box, scenario)
+            self.assertEqual(shown, [])                           # held: it waits for an arrow
+            self.assertEqual(current, start)
 
     def test_a_letter_after_tab_lands_in_the_input_and_the_mode_ends_alone(self):
         with Sandbox() as box:

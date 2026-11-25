@@ -60,9 +60,9 @@ def rows(app):
 
 
 def chat_rows(app):
-    """The transcript region exactly as drawn (colours included): under the selector bar,
-    above the input (rule, input, rule and the two footer lines are the last five rows)."""
-    return rows(app)[2:-5]
+    """The transcript region exactly as drawn (colours included): from the top of the screen
+    to above the input (rule, input, rule and the two footer lines are the last five rows)."""
+    return rows(app)[:-5]
 
 
 def plain(text):
@@ -115,7 +115,7 @@ def recorded_native(app, started):
 
 
 class OneWindow(unittest.TestCase):
-    def test_a_tapped_tab_changes_only_the_selector_the_marker_and_the_placeholder(self):
+    def test_a_tapped_tab_changes_only_the_footer_agent_the_marker_and_the_placeholder(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "codex")
@@ -128,14 +128,17 @@ class OneWindow(unittest.TestCase):
                 await pilot.pause(0.3)
                 return before, rows(app)
             before, after = run(box, scenario)
-            self.assertEqual(before[2:-5], after[2:-5])          # the transcript: the very same cells
-            self.assertNotEqual(before[0], after[0])             # the selector bar
-            self.assertIn("▸ ● Codex", plain(before[0]))
-            self.assertIn("▸ ● Claude Code", plain(after[0]))
+            self.assertEqual(before[:-5], after[:-5])            # the transcript: the very same cells
+            self.assertTrue(plain(before[-2]).startswith("  Codex gpt-6.2-astra · high effort · hi · ready"))
+            self.assertTrue(plain(after[-2]).startswith("  Claude Code · hi · ready"))
+            self.assertIn(sgr("codex") + "Codex", before[-2])                  # the name in its colour
+            self.assertIn(sgr("claude") + "Claude Code", after[-2])
             self.assertIn("Message Codex", plain(before[-4]))
             self.assertIn("Message Claude Code", plain(after[-4]))
             self.assertNotEqual(before[-4].split("Message")[0], after[-4].split("Message")[0])   # marker colour
-            self.assertEqual(before[-5:-4] + before[-3:], after[-5:-4] + after[-3:])    # rules and footer
+            self.assertEqual(before[-5:-4] + before[-3:-2] + before[-1:],
+                             after[-5:-4] + after[-3:-2] + after[-1:])         # rules and usage line
+            self.assertIn("hi  → Codex", plain(before[0] + before[1]))         # the chat starts at the top
 
     def test_codex_then_claude_in_one_stream_each_on_its_own_session(self):
         with Sandbox() as box:
@@ -303,7 +306,7 @@ class Conversations(unittest.TestCase):
             self.assertEqual(reconnected, ids)
             self.assertNotIn("Chat:", screen)
             self.assertNotIn("earlier messages follow", screen)
-            self.assertRegex(listed, r"❯ ●  ●  hi  just now")             # both dots, the first message, age
+            self.assertRegex(listed, r"❯ ●●  hi  just now")               # both dots packed, the first message, age
             for session in ids.values():
                 self.assertNotIn(session[:8], listed)                  # no ids on screen
             self.assertEqual([(a, s, p) for a, s, p in turns(box)][2:],
@@ -442,43 +445,41 @@ class Migration(unittest.TestCase):
 
 
 class Forms(unittest.TestCase):
-    """The selector bar, the tags and the queue on narrow screens, in ASCII and without colour."""
+    """No bar at the top; the footer's agent and model, the tags and the queue on narrow
+    screens, in ASCII and without colour."""
 
-    def scene(self, box, size):
+    def scene(self, box, size, last="claude"):
         async def scenario(pilot, app):
             await to(pilot, app, "codex")
             await send(pilot, app, "hi")
             await settle(pilot, app, 1)
-            await to(pilot, app, "claude")
+            await to(pilot, app, last)
             return plain_screen(app), screen_text(app)
         return run(box, scenario, size=size)
 
-    def test_narrow_screens_shorten_the_entries_and_never_cut_the_selected_name(self):
-        for width in (36, 50, 60, 80):
+    def test_narrow_screens_drop_the_hints_never_the_agent_and_its_model(self):
+        for width in (40, 50, 60, 80, 146):
             with self.subTest(width=width), Sandbox() as box:
-                screen, _ = self.scene(box, (width, 24))
-                bar = screen.splitlines()[0].rstrip()
-                self.assertLessEqual(len(bar), width)
-                self.assertIn("▸", bar)
-                self.assertRegex(bar, r"▸ ● Claude( Code)?\b")       # the selected name, whole or short
-                self.assertIn("Codex", bar)
-                self.assertNotIn("…", bar)
-                if width >= 80:
-                    self.assertIn("gpt-6.2-astra", bar)                # room: the model too
+                screen, _ = self.scene(box, (width, 24), last="codex")
+                footer = screen.splitlines()[-2].rstrip()
+                self.assertLessEqual(len(footer), width)
+                self.assertTrue(footer.startswith("  Codex gpt-6.2-astra · high effort"), footer)
+                self.assertFalse(set(screen) & set("▸━"), "nothing tab-like on screen")
+                if width >= 146:
+                    self.assertIn("tab agent", footer)
 
     def test_ascii_form(self):
         with Sandbox(XFRAME_ASCII="1") as box:
             screen, _ = self.scene(box, (146, 32))
             lines = screen.splitlines()
-            self.assertIn("> * Claude Code", lines[0])
-            self.assertTrue(set(lines[1].strip()) <= {"=", "-"} and "=" in lines[1])
+            self.assertTrue(lines[-2].startswith("  Claude Code - hi - ready"), lines[-2])
             self.assertIn("hi  -> Codex", screen)
             self.assertFalse(set(screen) & set("▸→❯━▎●"))
 
     def test_no_color_form(self):
         with Sandbox(NO_COLOR="1") as box:
             screen, coloured = self.scene(box, (146, 32))
-            self.assertIn("▸ ● Claude Code", screen.splitlines()[0])
+            self.assertTrue(screen.splitlines()[-2].startswith("  Claude Code · hi · ready"))
             self.assertIn("hi  → Codex", screen)
             codes = {code for sgr in re.findall(r"\x1b\[([0-9;]*)m", coloured) for code in sgr.split(";")}
             self.assertFalse(codes & {str(n) for n in range(30, 39)})            # no foreground colour

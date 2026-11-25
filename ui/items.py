@@ -632,13 +632,25 @@ RAINBOW = ("#ff4d4d", "#ff8c3d", "#ffd23d", "#5fd75f", "#3dd7d7", "#5f8fff", "#b
 
 
 def agent_dots(glyphs, took_part):
-    """One cell per agent, in the bar's order: a dot in its colour when it took part in the
-    conversation, a blank when not. [(text, style)]"""
+    """One cell for a list row: a dot in each agent's colour for every agent that took part in
+    the conversation, packed to the left (Codex first), padded to one fixed width so the
+    titles after it line up. (text, per-character styles)."""
     import agents
     from ui.theme import agent_style
     ids = agents.ids()
     order = sorted(ids, key=lambda key: (agents.get(key).tab_position, ids.index(key)))
-    return [(glyphs.dot_on if key in took_part else " ", agent_style(key)) for key in order]
+    present = [key for key in order if key in took_part]
+    text = glyphs.dot_on * len(present) + " " * (len(order) - len(present))
+    return text, tuple(agent_style(key) for key in present) + (PLAIN,) * (len(order) - len(present))
+
+
+def append_cell(out, cell, style):
+    """A table cell; style may be one style or one per character (agent_dots)."""
+    if isinstance(style, tuple):
+        for char, char_style in zip(cell, style + (PLAIN,) * len(cell)):
+            out.append(char, style=char_style)
+    else:
+        out.append(cell, style=style)
 
 
 def one_line_mark(glyphs):
@@ -690,14 +702,14 @@ class Welcome(Static):
         self.refresh(layout=True)
 
     def layout(self):
-        """(logo frames or None, tip shown, recent rows, task rows): the logo (34 x 4) where it fits
-        the screen's width and height (from 14 screen rows), with the whole welcome fitting
+        """(logo frames or None, tip shown, recent rows, task rows): the largest logo set that fits
+        the screen's width and height (5 rows from 20 screen rows, 4 from 14), with the whole welcome fitting
         above the input (the tip goes first, then the lists get shorter, before a smaller
         logo; with no set at all the one-line "[X] FRAME")."""
         from ui import opening
         width, height = self.app.size.width, self.app.size.height
-        cap = 4 if height >= 14 else 0         # the logo's 4 rows from 14 screen rows up, else one line
-        room = height - 9                      # the transcript area (tab bar, input, rules, footer, padding)
+        cap = 5 if height >= 20 else 4 if height >= 14 else 0    # logo rows: at most about a quarter of the screen
+        room = height - 7                      # the transcript area (input, its two rules, footer, padding)
         sets = [e for e in (opening.sets() if opening.mode(self.glyphs) == "logo" else [])
                 if e[0] + 4 <= width and e[1] <= cap]
         # (tip, recent rows, task rows, compact: no version line, no blank line under the tagline)
@@ -792,7 +804,7 @@ class Welcome(Static):
                     if room <= 0:
                         break
                     cell = cut(text, room, g.ellipsis) if last else pad(text, room, g.ellipsis)
-                    out.append(cell, style=style)
+                    append_cell(out, cell, style)
                     used += cells(cell)
                     if not last and used + 2 <= avail:
                         out.append("  ")
@@ -826,10 +838,12 @@ class Welcome(Static):
                     piece.append(words, style=DIMMER if quiet else (ERROR if agent.state == "limit reached"
                                                                     else WARN))
                 broken = agent.state in ("cannot start", "did not answer", "not installed")
-                if agent.installed and not broken and (agent.model or agent.effort):
+                # The model the next message uses: the same words as the footer, at once.
+                shown = self.app.shown_model(agent.id) if hasattr(self.app, "shown_model") else " · ".join(
+                    [*([agent.model] if agent.model else []), *([f"{agent.effort} effort"] if agent.effort else [])])
+                if agent.installed and not broken and shown:
                     piece.append(f" {g.dot} ", style=DIMMER)
-                    piece.append(f" {g.dot} ".join([*([agent.model] if agent.model else []),
-                                             *([f"{agent.effort} effort"] if agent.effort else [])]), style=DIM)
+                    piece.append(shown.replace(" · ", f" {g.dot} "), style=DIM)
                 if agent.installed and agent.folder_login:
                     piece.append(f" {g.dot} ", style=DIMMER)
                     piece.append(agent.folder_login, style=WARN)
@@ -886,7 +900,7 @@ class Welcome(Static):
         if recent:
             rows = []
             for item in recent:
-                row = [*agent_dots(g, item["agents"]), (one_line(item["title"], 200), PLAIN)]
+                row = [agent_dots(g, item["agents"]), (one_line(item["title"], 200), PLAIN)]
                 if avail >= 60:
                     row.append((relative_time(item["updated"]), DIMMER))
                 rows.append(row)

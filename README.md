@@ -1,8 +1,8 @@
 # xframe
 
 Run `xframe` in a project directory. It opens one full-screen window for the
-Claude Code and Codex CLIs you already have installed. Four zones, top to
-bottom: the agent selector, the chat, the input, and a two-line footer.
+Claude Code and Codex CLIs you already have installed. Three zones, top to
+bottom: the chat, the input, and a two-line footer. Nothing sits above the chat.
 
 One window, one chat. Everything said in it is one stream in time order: your
 messages, Codex's replies and Claude Code's replies. Each of your messages ends with
@@ -12,13 +12,12 @@ agent's name in its footer. The agents do not see each other's messages: behind 
 window each keeps its own session (at most one per agent per chat, made the first
 time that agent gets a message here).
 
-The selector on the first row says who gets your next message: "▸", the name bold in
-its colour and a heavy rule under it; the other agent is quiet. Each entry has its
-state (● ready, a spinner with the seconds while replying, ! with the state word when
-the agent cannot be used) and "model · effort". The input's "❯" and its placeholder
-("Message Codex") say the same. On a narrow screen the entries drop the model and
-seconds, then shorten the names. With `NO_COLOR` there are no colours; ASCII mode
-draws `>`, `=` and `-` and a `|` bar.
+The selected agent gets your next message. Tab selects the other one. The footer's first
+line starts with it: its name in its colour and what the next message uses ("Codex
+gpt-6.2-astra · high effort · new chat · ready"), or "⧉ in its own window" while its own
+window is open. The input's "❯" and its placeholder ("Message Codex") say the same. When
+the footer is short of room the key hints go first; the agent and its model stay. With
+`NO_COLOR` there are no colours; ASCII mode draws `>` and `-` and a `|` bar.
 
 A chat with no message yet shows the wordmark and an overview of the workspace:
 the path, each agent with its detected version (or "not installed"), task
@@ -43,7 +42,7 @@ real CLI on the same session; exit it (`/exit` there) to come back.
 
 The footer has two lines. The first: the chat's title (or "new chat") · task ·
 state, and on the right only the keys that matter now (the agent and its model are
-on the selector). The
+in the footer). The
 second: plan usage of every agent, each with its name (see Plan usage). The model
 is the one the next turn really uses, in plain words ("fable · high effort"): your
 choice when you set one; for Codex, a resumed chat's own model, else its config;
@@ -117,12 +116,13 @@ hint and stay in the input. XFRAME never clears text it did not act on.
     ctrl+d         exit when the input is empty
 
 A terminal cannot see a key held down or let go, so Tab works as a switch mode:
-Tab turns it on (the selector shows "← Codex program   → Claude Code program   ↑↓
-model"); an arrow within a quarter second acts at once and the selection does not
-change; with no arrow, the other agent is selected. The mode stays on about a second
-after the last key, so "Tab, Up, Up" works in one go; further Tabs while it is on (a
-held Tab's key repeat) are ignored; Esc, Enter or any other key ends it, and that key
-is handled as usual.
+Tab turns it on (the footer shows "← Codex window · → Claude Code window · ↑↓ model").
+Tab and an arrow always act on the agent that was selected before Tab went down, and
+leave it selected, however long Tab was held (a held Tab is its key repeat: Tabs less
+than 0.15 s apart). A lone tap selects the other agent a quarter second later; a second
+separate tap selects back. Up and Down go round the model list, and every press shows a
+different name in the footer at once. The mode stays on about a second after the last
+key; Esc, Enter or any other key ends it, and that key is handled as usual.
 
 ### An agent in its own window
 
@@ -140,8 +140,8 @@ The placeholders are filled in after the template is split, so a folder name can
 an argument or a command. The window runs `cli.py native-run` (XFRAME's own small wrapper):
 it holds the session's lock while the program runs (the same lock and trust rules as ctrl+t)
 and releases it when the program exits; the command line names only a private file that
-holds what to run, read once and removed. While the window is open its entry on the bar
-says "⧉ in its own window", and a message to that agent waits (one line says so) while
+holds what to run, read once and removed. While the window is open the footer
+says "⧉ in its own window" next to its name, and a message to that agent waits (one line says so) while
 messages to the other agent go on. When it closes, one quiet line says so ("what was said
 there is not shown here") and the waiting messages go out. Opening it again while it is
 open only says so. When no window can be opened (no display, plain SSH, an unknown
@@ -492,10 +492,11 @@ recognised and dropped. Keys are never dropped: a kitty-encoded key has no marke
 The opening plays the "[X]FRAME" logo: pre-rendered rainbow frames
 (`ui/data/opening.bin`, made at build time by `tools/opening/` with PIL and numpy;
 the app itself only reads the file) at 24 frames a second, laid over your
-terminal's background. Its last frame stays as the banner. It is 34 x 4 cells,
-shown from 14 screen rows up where its columns fit, with the whole welcome fitting
-above the input (the tip goes first, then the lists get shorter, before the logo
-gives way). Where it does not fit, one line: "[X] FRAME" in the same rainbow. In
+terminal's background. Its last frame stays as the banner. The size is chosen by
+width AND height: 46 x 5 cells or 40 x 4, the larger whose columns fit and whose rows
+fit the screen (5 rows from 20 screen rows up, 4 from 14), with the whole welcome
+fitting above the input (the tip goes first, then the lists get shorter, before a
+smaller logo). Where no size fits, one line: "[X] FRAME" in the same rainbow. In
 truecolor the colours are exact; in 256 colours each is the nearest of the 256
 and the soft glow is left out. With `NO_COLOR` or ASCII glyphs the line is plain
 bold; on a light background or a 16-colour terminal the coloured line is shown.

@@ -58,10 +58,8 @@ def items(app, kind):
 
 
 def shown_tab(screen):
-    """The name on the tab bar's current tab: the one over the heavy rule."""
-    top, rule = screen.splitlines()[:2]
-    start = rule.find("━") if "━" in rule else rule.find("=")
-    return top[start:start + max(1, len(rule) - len(rule[start:].lstrip("━=")))]
+    """The selected agent: it leads the footer's first line (there is no bar at the top)."""
+    return screen.splitlines()[-2].strip().split(" · ")[0]
 
 
 class WelcomeTest(unittest.TestCase):

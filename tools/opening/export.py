@@ -19,7 +19,7 @@ import proto
 
 HERE = Path(__file__).parent
 FPS, LENGTH = 24, 1.55
-SIZES = [(34, 8)]                         # half-block pixel size -> 34x4 terminal cells (one set)
+SIZES = [(46, 10), (40, 8)]               # half-block pixel sizes -> 46x5 and 40x4 terminal cells
 
 
 def rgba_frames(W, H):

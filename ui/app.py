@@ -250,7 +250,7 @@ def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None):
 
 
 class StatusLine(Static):
-    """Two lines at the bottom. First: agent · model · effort · chat title · state on the left,
+    """Two lines at the bottom. First: the selected agent · model · effort · chat title · state on the left,
     the keys that matter on the right (when space is short whole items are dropped by
     priority; a word is never cut). Second: plan usage of every agent, each with its name
     (items.footer_usage)."""
@@ -274,7 +274,7 @@ class StatusLine(Static):
         elif ws.phase:
             state.append(g.spin(app.frame) + " " + ws.phase, style=ACCENT)
         elif agent in app.windows:
-            state.append(f"{agents.name(agent)} is in its own window", style=DIM)
+            pass                                         # said next to its name
         elif ws.session and sessions.is_locked(ws.session):
             state.append("in use in another window", style=WARN)      # not ready: it is running there
         else:
@@ -284,13 +284,23 @@ class StatusLine(Static):
                 state.append(f" {g.dot} " + status.reason.split(", ", 1)[-1], style=DIMMER)
         title = app.conversation_title()
         chat = (Text(cut(title, 32, g.ellipsis), style=DIM) if title else Text("new chat", style=DIMMER))
-        items = [  # in display order; (priority: lower is kept longer, text). The agent and its
-            # model are on the tab bar.
+        # The selected agent (who gets the next message): its name in its colour, then what the
+        # next message uses, or that it is open in its own window. Never dropped or cut.
+        selected = app.current
+        who = Text(agents.name(selected), style=agent_style(selected))
+        if selected in app.windows:
+            who.append(" " + ("⧉" if g.fancy else "#") + " in its own window", style=DIM)
+        else:
+            model = app.shown_model(selected)
+            if model:
+                who.append(" " + model.replace(" · ", f" {g.dot} "), style=DIM)
+        items = [  # in display order; (priority: lower is kept longer, text)
+            (0, who),
             (5, chat),                                              # the chat's title, never its id
             (4, Text(f"task #{ws.task}", style=DIM) if ws.task else None),
             (1, state),
         ]
-        return [(p, t) for p, t in items if t is not None]
+        return [(p, t) for p, t in items if t is not None and t.plain]
 
     def render(self):
         g = self.app.glyphs
@@ -353,7 +363,7 @@ QUEUE_CAP = 20
 
 
 def tab_order():
-    """The agents left to right on the selector bar (each adapter's tab_position)."""
+    """The agents in order (each adapter's tab_position): Codex first, then Claude Code."""
     ids = agents.ids()
     return sorted(ids, key=lambda key: (agents.get(key).tab_position, ids.index(key)))
 
@@ -366,87 +376,6 @@ class Pane:
     def __init__(self, key, ws):
         self.key = key
         self.ws = ws
-
-
-class TabBar(Static):
-    """The first two rows: the agent selector. One entry per agent (state glyph, name,
-    model · effort); the selected one, who gets the next message, has "▸", its name bold in
-    its colour and a heavy rule under it; the others are quiet."""
-    DEFAULT_CSS = "TabBar { height: 2; width: 1fr; }"
-
-    def tab(self, key, level=0):
-        """One entry. level 0: everything; 1: no model and no seconds; 2: the short name; 3 (the
-        ones not selected): the state glyph only."""
-        app = self.app
-        g = app.glyphs
-        pane = app.panes[key]
-        current = key == app.current
-        status = pane.ws.status(key)
-        piece = Text(" ")
-        piece.append(("▸" if g.fancy else ">") if current else " ", style=agent_style(key, bold=True))
-        piece.append(" ")
-        words = level == 0
-        if key in app.windows:
-            piece.append(("⧉" if g.fancy else "#") + (" in its own window" if words else ""), style=ACCENT)
-        elif app.turn_pane is pane and app.busy_since is not None:
-            piece.append(g.spin(app.frame), style=WARN)
-            if words:
-                piece.append(" " + duration(time.monotonic() - app.busy_since), style=DIM)
-        elif status.state == "ready":
-            piece.append(g.dot_on, style=ACCENT)
-        elif status.state == "checking":
-            piece.append(g.dot_off + (" checking" + g.ellipsis if words else ""), style=DIMMER)
-        else:
-            piece.append(g.warn + (" " + status.state if words else ""), style=WARN)
-        if level >= 3 and not current:
-            return piece.append(" ")
-        name = agents.name(key) if level < 2 else agents.name(key).split()[0]
-        piece.append(" " + name, style=agent_style(key, bold=True) if current else DIM)
-        model = app.shown_model(key) if words else ""
-        if model:
-            piece.append("  " + model.replace(" · ", f" {g.dot} "), style=DIMMER)
-        piece.append(" ")
-        return piece
-
-    def render(self):
-        app = self.app
-        g = app.glyphs
-        width = max(1, self.size.width)
-        top, rule = Text(no_wrap=True, overflow="ellipsis"), Text(no_wrap=True)
-        quiet = LINE
-        order = tab_order()
-        for level in range(4):              # narrow screens: shorter entries before anything is cut
-            pieces = [self.tab(key, level) for key in order]
-            if sum(p.cell_len for p in pieces) + 2 * (len(pieces) - 1) <= width:
-                break
-        for index, key in enumerate(order):
-            piece = pieces[index]
-            if index:
-                top.append("  ")
-                rule.append(g.tab_off * 2, style=quiet)
-            top.append_text(piece)
-            current = key == app.current
-            rule.append((g.tab_on if current else g.tab_off) * piece.cell_len,
-                        style=agent_style(key) if current else (DIM if app.switch_mode else quiet))
-        if app.switch_mode:
-            left, right = order[0], order[-1]
-            keys = Text()
-            keys.append(("←" if g.fancy else "left") + " ", style=BOLD)
-            keys.append(agents.name(left) + " window   ", style=agent_style(left, True))
-            keys.append(("→" if g.fancy else "right") + " ", style=BOLD)
-            keys.append(agents.name(right) + " window   ", style=agent_style(right, True))
-            keys.append(g.up_down + " model ", style=BOLD)
-            gap = width - top.cell_len - keys.cell_len
-            if gap >= 2:                      # only where it fits whole; the footer says it too
-                top.append(" " * gap)
-                top.append_text(keys)
-        top.truncate(width, overflow="ellipsis")
-        if rule.cell_len < width:
-            rule.append(g.tab_off * (width - rule.cell_len), style=quiet)
-        rule.truncate(width)
-        top.append("\n")
-        top.append_text(rule)
-        return top
 
 
 class XframeApp(Actions, App):
@@ -529,6 +458,8 @@ class XframeApp(Actions, App):
         self.switch_tap_timer = None
         self.switch_origin = None
         self.switch_tapped = False
+        self.switch_held = False
+        self.switch_last_tab = 0.0
 
     # -- layout ---------------------------------------------------------------
     @property
@@ -569,7 +500,6 @@ class XframeApp(Actions, App):
         from ui import banners
         self.tip = banners.tip()
         facts = self.facts(probe=False)
-        yield TabBar(id="tabs")
         self._welcome = Welcome(self.glyphs, self.ws.path, facts, tip=self.tip)
         with Transcript(id="transcript", classes="transcript"):
             yield self._welcome
@@ -835,7 +765,8 @@ class XframeApp(Actions, App):
     def refresh_status(self):
         try:
             self.query_one(StatusLine).refresh()
-            self.query_one(TabBar).refresh()
+            if self.welcome is not None and self.welcome.is_attached:
+                self.welcome.refresh()           # its agents line names the next message's model too
         except NoMatches:
             pass            # the screen is gone (leaving while a late check finished): nothing to draw
 
@@ -883,7 +814,10 @@ class XframeApp(Actions, App):
         if self.ask is not None:
             return [f"{g.enter} save", "esc cancel"]
         if self.switch_mode:
-            return [f"{g.left_right} open in its own window", f"{g.up_down} model", "esc done"]
+            order = tab_order()
+            left, right = ("←", "→") if g.fancy else ("left", "right")
+            return [f"{left} {agents.name(order[0])} window", f"{right} {agents.name(order[-1])} window",
+                    f"{g.up_down} model", "esc done"]
         switch = (["tab agent", f"tab+{g.left_right} open in its own window"] if len(agents.ids()) > 1
                   else [f"tab+{g.left_right} open in its own window"])
         esc = "esc take back last waiting" if self.queue else "esc interrupt"
@@ -994,7 +928,7 @@ class XframeApp(Actions, App):
         chooser = self.chooser
         if self.switch_mode:
             if key == "tab":
-                self.keep_switch_mode()              # the key repeat of a held Tab: ignored
+                self.switch_tab_again()              # a held Tab's key repeat, or another tap
                 return True
             if key in ("left", "right"):
                 self.switch_open_program(key)
@@ -1224,16 +1158,51 @@ class XframeApp(Actions, App):
     SWITCH_MODE_SECONDS = 1.2
 
     TAP_SECONDS = 0.25
+    REPEAT_SECONDS = 0.15         # Tabs closer than this are a held Tab's key repeat
 
     def start_switch_mode(self):
         """Tab: the mode is on at once. No arrow within a quarter second: it was a tap, and the
-        next agent is selected. A terminal cannot see a key held or released, so a
-        held Tab is its key repeat, ignored while the mode is on."""
+        next agent is selected. A terminal cannot see a key held or released, so a held Tab is
+        its key repeat (Tabs closer than REPEAT_SECONDS). Tab + an arrow always acts on the agent
+        that was selected before the first Tab went down (switch_origin), however long Tab was
+        held, and leaves that agent selected."""
         self.switch_mode = True
         self.switch_origin = self.current
         self.switch_tapped = False
+        self.switch_held = False
+        self.switch_last_tab = time.monotonic()
         self.switch_tap_timer = self.set_timer(self.TAP_SECONDS, self.switch_tap)
         self.keep_switch_mode()
+
+    def switch_tab_again(self):
+        """Another Tab while the mode is on: a held Tab's key repeat (put the selection back where
+        it was and wait for an arrow), or a separate tap (it selects the other agent again: two
+        taps are back where you were)."""
+        now = time.monotonic()
+        gap, self.switch_last_tab = now - self.switch_last_tab, now
+        if gap <= self.REPEAT_SECONDS:
+            self.cancel_tap()
+            if not self.switch_held:
+                self.switch_held = True
+                self.back_to_origin()
+        elif self.switch_held:
+            # A new press after a hold: a new start.
+            self.switch_held = False
+            self.switch_origin = self.current
+            self.cancel_tap()
+            self.switch_tap_timer = self.set_timer(self.TAP_SECONDS, self.switch_tap)
+        else:
+            # A second tap, or the first key repeat of a Tab held since the first one (its next
+            # repeat, a moment later, says which).
+            self.cancel_tap()
+            self.switch_tap_timer = self.set_timer(self.TAP_SECONDS, self.switch_tap)
+        self.keep_switch_mode()
+
+    def back_to_origin(self):
+        """The selection as it was before the first Tab of this mode (a tap may have moved it)."""
+        if self.switch_origin and self.current != self.switch_origin:
+            self.select(self.switch_origin)
+        self.switch_tapped = False
 
     def switch_tap(self):
         self.switch_tap_timer = None
@@ -1267,6 +1236,7 @@ class XframeApp(Actions, App):
         Claude Code) on its session of this conversation, in a NEW terminal window; this window
         stays as it is. The selection does not change."""
         self.cancel_tap()
+        self.back_to_origin()
         order = tab_order()
         target = order[0] if key == "left" else order[-1]
         self.end_switch_mode()
@@ -1276,8 +1246,9 @@ class XframeApp(Actions, App):
         self.open_window(target)
 
     def switch_step_model(self, step):
-        """Tab + Up/Down (or the wheel): the model of the selected agent."""
+        """Tab + Up/Down (or the wheel): the model of the agent selected before Tab went down."""
         self.cancel_tap()
+        self.back_to_origin()
         self.step_model(step)
         self.keep_switch_mode()
 
@@ -1297,7 +1268,7 @@ class XframeApp(Actions, App):
             self.refresh_status()
 
     def select(self, key):
-        """Select who gets the next message. Only the selector bar, the input's marker and its
+        """Select who gets the next message. Only the footer's first line, the input's marker and its
         placeholder change; the transcript is not touched. Allowed any time, also while a
         reply runs (it only decides what is sent next)."""
         if key == self.current or key not in self.panes:
@@ -1319,14 +1290,30 @@ class XframeApp(Actions, App):
 
     def step_model(self, step):
         """Tab + Up/Down (or the mouse wheel in switch mode): the previous or next model of the
-        shown agent, no wrap; shown on its tab at once, it applies from the next message."""
+        selected agent, round the list; an entry that would show the same name as now is
+        skipped, so every press visibly changes it (in the footer at once). It applies from the
+        next message."""
         if not self.ws.agent_info().model:
             self.bell()
             return
         values, current = self.model_choices()
-        index = values.index(current) + step if current in values else 0
-        if not 0 <= index < len(values):
-            self.bell()
+        # "Default" shows the agent's own model: known while nothing is chosen, kept for later.
+        status = self.ws.status()
+        own = getattr(self, "own_default", {})
+        self.own_default = own
+        if status.model_source not in ("", "your choice"):
+            own[self.current] = status.model
+        default = own.get(self.current) or "default"
+
+        def shown(value):
+            return value or default
+        index = values.index(current) if current in values else 0
+        for _ in range(len(values)):
+            index = (index + step) % len(values)
+            if shown(values[index]) != shown(current):
+                break
+        else:
+            self.bell()                      # only one model to choose from
             return
         self.apply_model(values[index])
         if self.running:
@@ -1383,11 +1370,11 @@ class XframeApp(Actions, App):
             names = " ".join(agents.name(a) for a in row["agents"] if agents.known(a))
             ids = " ".join(row["sessions"].values())     # findable by a session id, never shown
             choices.append(Choice(row["id"], [
-                *agent_dots(self.glyphs, row["agents"]),
+                agent_dots(self.glyphs, row["agents"]),
                 (one_line(row["title"], 200), PLAIN),
                 (relative_time(row["updated"]), DIMMER),
                 (task, DIMMER),
-                (where, DIMMER)], search=f"{names} {ids} {row['workspace']}", name_column=len(agents.ids()),
+                (where, DIMMER)], search=f"{names} {ids} {row['workspace']}", name_column=1,
                 enabled=known))
         return Picker("sessions", "saved chats", choices,
                       empty="No saved chats yet. Send a message to start one.")

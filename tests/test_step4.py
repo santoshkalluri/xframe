@@ -208,7 +208,7 @@ class CodexModelsAndStreaming(unittest.TestCase):
                 app.ws.set_agent("codex")
                 app.refresh_status()
                 await pilot.pause(0.1)
-                status_line = plain_screen(app).splitlines()[0]          # the tab bar
+                status_line = plain_screen(app).splitlines()[-2]         # the footer: the selected agent first
                 await send(pilot, app, "first")             # the stream now reports astra · high
                 app.composer.set_value("/model")
                 await pilot.press("enter")
@@ -225,9 +225,9 @@ class CodexModelsAndStreaming(unittest.TestCase):
                 app.composer.set_value("/effort xhigh")
                 await pilot.press("enter")
                 await pilot.pause(0.1)
-                chosen_line = plain_screen(app).splitlines()[0]
+                chosen_line = plain_screen(app).splitlines()[-2]
                 await send(pilot, app, "hi")
-                after_turn = plain_screen(app).splitlines()[0]
+                after_turn = plain_screen(app).splitlines()[-2]
                 argv, _, lock = await app.ws.prepare_native()
                 app.ws.finish_native(lock, 0, 0)
                 return status_line, models, efforts, argv, chosen_line, after_turn
