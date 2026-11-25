@@ -7,7 +7,7 @@ import subprocess
 import unittest
 
 from helpers import ROOT, Sandbox
-from test_app import items, plain_screen, ready, send, until
+from test_app import agents_and_footer, items, plain_screen, ready, send, until
 
 import bench  # noqa: E402
 import history  # noqa: E402
@@ -86,7 +86,7 @@ class HistoryTest(unittest.TestCase):
             self.assertIn("remember the word MAPLE", screen)
             self.assertIn("continued in Claude Code's terminal", screen)
             self.assertIn("never finished", screen)
-            self.assertIn("Claude Code · ", screen)      # footer rebuilt from the logged result
+            self.assertIn("●  Claude Code  ", screen)    # the last line rebuilt from the logged result
             self.assertEqual(len(users), 3)
             self.assertIn("error", [r.state for r in rows])
             # cap: only the last turns load, and the screen says so
@@ -208,7 +208,7 @@ class ModelTest(unittest.TestCase):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await send(pilot, app, "default")
-                default_status = plain_screen(app).splitlines()[-2]            # the footer: the selected agent first
+                default_status = agents_and_footer(plain_screen(app))
                 app.composer.set_value("/models")                          # the document's name
                 await pilot.press("enter")
                 await pilot.pause(0.1)
@@ -226,11 +226,11 @@ class ModelTest(unittest.TestCase):
                 app.composer.set_value("/model gpt-6.2-astra")
                 await pilot.press("enter")
                 await send(pilot, app, "codex with model")
-                codex_status = plain_screen(app).splitlines()[-2]
+                codex_status = agents_and_footer(plain_screen(app))
                 self.assertEqual(app.current, "codex")
                 return labels, default_status, codex_effort, codex_status
             labels, default_status, codex_effort, codex_status = run_app(box, (130, 40), scenario)
-            self.assertEqual(labels, ["Default", "fable", "opus", "sonnet", "other…"])
+            self.assertEqual(labels, ["Default", "fable", "opus", "sonnet", "haiku", "other…"])
             # What an earlier turn reported is history, not the next turn's model (step 9, D2).
             self.assertNotIn("claude-haiku-5-5", default_status)
             self.assertNotIn("last seen", default_status)
@@ -274,7 +274,7 @@ class MarkdownTest(unittest.TestCase):
             plan = next(i for i, line in enumerate(lines) if "Plan for the parser fix" in line)
             steps = next(i for i, line in enumerate(lines) if "The bug is in how" in line)
             listing = next(i for i, line in enumerate(lines) if "1. Keep the unfinished" in line)
-            footer = next(i for i, line in enumerate(lines) if line.strip().startswith("Claude Code ·"))
+            footer = next(i for i, line in enumerate(lines) if line.strip().startswith("●  Claude Code  "))
             final = next(i for i, line in enumerate(lines) if "must stay visible" in line)
             self.assertEqual(lines[user + 1].strip(), "")          # one gap, then the tool rows
             self.assertTrue(lines[user + 2].strip())

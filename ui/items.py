@@ -5,6 +5,7 @@ always wrapped in rich Text objects, so markup in it is never interpreted.
 Each item can describe itself as a history record and be rebuilt from one.
 """
 
+import io
 import os
 import re
 
@@ -71,6 +72,9 @@ def usage_bar(g, percent, level, cells, small=False):
     full, empty = (("#", "-") if plain else (g.meter_full, g.meter_empty) if small else (g.bar_full, g.bar_empty))
     filled = 0 if percent is None else bar_cells(percent, cells, level == "limit" and percent >= 100)
     tone = {"limit": ERROR, "warn": WARN}.get(level, PLAIN)
+    if not plain and percent is not None:
+        from ui.theme import fill_style
+        tone = fill_style(100 if level == "limit" else percent, 100)    # green, yellow from 50%, red from 80%
     out = Text()
     if plain:
         out.append("[", style=DIMMER)
@@ -117,7 +121,7 @@ def footer_pieces(status, g, level):
     import usage as _usage
     from ui.theme import agent_style
     out = Text()
-    out.append(status.name, style=agent_style(status.id))     # only the name in the agent's colour
+    out.append(status.name, style=agent_style(status.id, bold=True))    # the name bold, in the agent's colour
     rows = sorted(footer_rows(status.usage or []), key=lambda r: (r["window"] != "7d", r["window"]))
     if not rows and status.usage:
         out.append("  other limits in /usage", style=DIMMER)      # only windows the footer leaves out
@@ -145,7 +149,16 @@ def footer_pieces(status, g, level):
         if level <= 1:
             out.append_text(usage_bar(g, percent, level_name, 10, small=True))
             out.append(" ")
-        out.append(words, style=tone)
+        if percent is not None and not row.get("reset") and words.endswith(" used") and "NO_COLOR" not in os.environ:
+            from ui.theme import fill_style
+            out.append(words.removesuffix(" used"), style=fill_style(percent, 100))   # the number coloured
+            out.append(" used", style=DIM)
+        elif percent is not None and not row.get("reset") and "NO_COLOR" not in os.environ \
+                and words.endswith("%"):
+            from ui.theme import fill_style
+            out.append(words, style=fill_style(percent, 100))
+        else:
+            out.append(words, style=tone)
         if level == 0 and not row.get("reset") and row["resets_at"] and row["resets_at"] > _time.time():
             out.append(f" {g.dot} resets {_usage.when_text(row['resets_at'])}", style=DIMMER)
     return out
@@ -277,39 +290,114 @@ class ReplyBlock(Vertical):
         self.styles.border_left = ("wide" if glyphs.fancy else "ascii", agent_css(agent))
 
 
-class UserMessage(Item):
-    """What you sent. A very long message (a large paste) is shown as its start and its
-    size: it was sent in full, the screen only keeps it short."""
+class UserMessage(Widget):
+    """What you sent, as a full-width band: "❯ " in mid grey, the text in the normal text colour,
+    and on the band's first line, at its right end, "→ Codex" (the arrow grey, the name in the
+    agent's colour). A long or multi-line message wraps inside the band, continuation lines
+    under the text; the text never runs under the tag. Without colour: today's plain line. A
+    very long message (a large paste) is shown as its start and its size: it was sent in full.
+    Selecting it gives the plain message."""
+    DEFAULT_CSS = "UserMessage { height: auto; width: 1fr; margin-top: 1; }"
     SHOWN_LINES = 6
 
     def __init__(self, text, glyphs, agent=None):
         super().__init__()
         self.text = text
         self.glyphs = glyphs
-        self.agent = agent              # who it went to: a quiet "→ Codex" after its first line
+        self.agent = agent              # who it went to: "→ Codex" at the right of the first line
 
-    def compose(self):
+    def shown_text(self):
+        """The message as drawn (cleaned: nothing in it reaches the terminal as a control)."""
         from ui.composer import is_large, size_words
-        yield Gutter(Text(self.glyphs.prompt, style=ACCENT_BOLD))
         if is_large(self.text):
             head = "\n".join(self.text[:4000].splitlines()[:self.SHOWN_LINES])
-            body = self.tagged(head)
-            body.append(f"\n{self.glyphs.ellipsis} {size_words(self.text)} in all, sent in full", style=DIMMER)
-            yield Static(body, classes="body")
-        else:
-            yield Static(self.tagged(self.text), classes="body")
+            return clean(head), f"{self.glyphs.ellipsis} {size_words(self.text)} in all, sent in full"
+        return clean(self.text), ""
 
-    def tagged(self, text):
-        if not self.agent:
-            return plain(text)
+    def styles_of_band(self):
+        """(band, prompt, text) styles, or None for the plain line (no colour allowed)."""
+        if "NO_COLOR" in os.environ:
+            return None
+        band = self.band_colour()
+        light = band == "#e4e4e4"
+        mid, text = ("#6a6a6a", "#1c1c1c") if light else ("#8a8a8a", "#f0f0f0")   # the band sets its own text colour
+        return Style(bgcolor=band), Style(color=mid, bgcolor=band), Style(color=text, bgcolor=band)
+
+    @staticmethod
+    def band_colour():
+        from ui import theme
+        return "#e4e4e4" if theme.LIGHT else "#3a3a3a"
+
+    def lines(self, width):
         import agents
+        from rich.console import Console
         from ui.theme import agent_style
-        first, newline, rest = text.partition("\n")
-        out = plain(first)
-        out.append(f"  {'→' if self.glyphs.fancy else '->'} {agents.name(self.agent)}", style=agent_style(self.agent))
-        if newline:
-            out.append_text(plain("\n" + rest))
+        g = self.glyphs
+        width = max(12, width)
+        text, extra = self.shown_text()
+        looks = self.styles_of_band()
+        arrow = "→" if g.fancy else "->"
+        tag = Text()
+        if self.agent:
+            tag.append(arrow + " ", style=looks[1] if looks else DIMMER)
+            name_style = agent_style(self.agent)
+            if looks:
+                from ui import theme
+                colour = name_style.color.triplet.hex if name_style.color and name_style.color.triplet else None
+                if theme.KNOWN and colour:       # readable on the band's grey, not only on the terminal
+                    name_style = Style(color=theme.readable(colour, theme.REPORTED["fg"], self.band_colour()))
+                name_style = name_style + looks[0]
+            tag.append(agents.name(self.agent), style=name_style)
+            tag.append(" ", style=looks[0] if looks else PLAIN)
+        console = Console(width=width, file=io.StringIO(), legacy_windows=False)
+        first_room = max(4, width - 2 - tag.cell_len - 2)
+        rest_room = max(4, width - 2)
+        rows = []                       # plain text of each visual line
+        for paragraph in text.split("\n"):
+            remaining = paragraph
+            while True:
+                room = first_room if not rows else rest_room
+                if not remaining:
+                    if remaining == paragraph:
+                        rows.append("")         # an empty line of the message
+                    break
+                piece = Text(remaining).wrap(console, room, overflow="fold")[0].plain
+                rows.append(piece.rstrip())
+                remaining = remaining[len(piece):].lstrip(" ") if len(piece) else ""
+        out = []
+        for index, row in enumerate(rows):
+            line = Text(no_wrap=True)
+            if looks is None:
+                line.append((g.prompt + " ") if index == 0 else "  ", style=ACCENT_BOLD)
+                line.append(row)
+                if index == 0 and self.agent:
+                    line.append("  ")
+                    line.append_text(tag)
+            else:
+                band, prompt_style, text_style = looks
+                line.append((g.prompt + " ") if index == 0 else "  ", style=prompt_style)
+                line.append(row, style=text_style)
+                fill = width - line.cell_len - (tag.cell_len if index == 0 else 0)
+                line.append(" " * max(0, fill), style=band)
+                if index == 0:
+                    line.append_text(tag)
+            out.append(line)
+        if extra:
+            line = Text(no_wrap=True)
+            line.append("  " + extra, style=(looks[1] if looks else DIMMER))
+            if looks:
+                line.append(" " * max(0, width - line.cell_len), style=looks[0])
+            out.append(line)
         return out
+
+    def render(self):
+        return Text("\n", no_wrap=True).join(self.lines(self.size.width or self.app.size.width))
+
+    def get_content_height(self, container, viewport, width):
+        return len(self.lines(width))
+
+    def get_selection(self, selection):
+        return selection.extract(self.text), "\n"      # the plain message, not the band
 
 
 class MonoCode(HighlightTheme):
@@ -609,7 +697,9 @@ def config_line(glyphs, text):
 
 
 def info_line(glyphs, text, tight=False):
-    return Line("", text, style=DIM, tight=tight)
+    line = Line("", text, style=DIM, tight=tight)
+    line.note = True                     # a quiet note: notes in a row are drawn without a gap
+    return line
 
 
 def footer_line(glyphs, parts):
@@ -682,7 +772,7 @@ class Welcome(Static):
             "tasks": (open, done, running), "recent_tasks": [task rows]}
     Empty sections are left out.
     """
-    DEFAULT_CSS = "Welcome { width: 1fr; height: auto; padding: 1 0 0 0; }"
+    DEFAULT_CSS = "Welcome { width: 1fr; height: auto; padding: 1 0 0 0; margin-bottom: 1; }"
 
     def __init__(self, glyphs, workspace_path, facts, tip=""):
         super().__init__()
@@ -715,7 +805,7 @@ class Welcome(Static):
         # (tip, recent rows, task rows, compact: no version line, no blank line under the tagline)
         trims = [(True, None, None, False), (False, None, None, False), (False, 2, 2, False),
                  (False, 1, 1, False), (False, 0, 0, False), (False, 0, 0, True)]
-        lines = {trim: self.body(max(10, self.size.width or width), *trim).plain.count("\n") + 1 for trim in trims}
+        lines = {trim: self.body(self.body_width(), *trim).plain.count("\n") + 1 for trim in trims}
         for entry in sorted(sets, key=lambda e: -e[0]):
             for trim in trims:
                 if entry[1] + (1 if trim[3] else 2) + lines[trim] <= room:
@@ -753,8 +843,12 @@ class Welcome(Static):
         out = [Text("  ").append_text(line) if index is not None else line for line in shown] + lines[rows:]
         return Text("\n", no_wrap=True, overflow="ellipsis").join(out)
 
+    def body_width(self):
+        """The width the facts may use: they never run under the status box at the top right."""
+        return max(10, self.size.width or self.app.size.width)
+
     def full(self):
-        width = max(10, self.size.width or self.app.size.width)
+        width = self.body_width()
         logo, tip, recent_limit, task_limit, compact = self.layout()
         out = Text(no_wrap=True, overflow="ellipsis")
         gutter = "  "
@@ -825,7 +919,7 @@ class Welcome(Static):
                 piece = Text()
                 piece.append(g.dot_on if ready else g.dot_off,
                              style=ACCENT if ready else (DIMMER if quiet else WARN))
-                piece.append(" " + agent.name, style=PLAIN if agent.installed else DIMMER)
+                piece.append("  " + agent.name, style=PLAIN if agent.installed else DIMMER)   # wide circles
                 if agent.version:
                     piece.append(" " + agent.version, style=DIM)
                 if not ready:

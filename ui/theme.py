@@ -295,3 +295,28 @@ def agent_css(key):
     if colour.triplet is not None:
         return colour.triplet.hex
     return f"ansi_{['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'][colour.number % 8]}"
+
+
+META_COLOURS = {"green": "#51cf66", "grey": "#8a8a8a", "red": "#ff6b6b", "violet": "#b197fc",
+                "yellow": "#ffd43b"}
+
+
+def meta_style(name, bold=False):
+    """A colour of a reply's last line, made readable on the terminal's background (the same
+    rule as the other colours); with NO_COLOR none at all."""
+    if "NO_COLOR" in os.environ:
+        return Style(bold=bold) if bold else PLAIN
+    if not KNOWN:
+        # The terminal said nothing about its colours: its own palette slots (which its theme
+        # keeps readable) rather than fixed values that may vanish on a light background.
+        slot = {"green": "green", "yellow": "yellow", "red": "red", "violet": "magenta"}.get(name)
+        return Style(color=slot, bold=bold) if slot else (Style(bold=bold) if bold else PLAIN)
+    colour = readable(META_COLOURS[name], REPORTED["fg"], REPORTED["bg"])
+    return Style(color=colour, bold=bold)
+
+
+def fill_style(used, size):
+    """How full something is (a context window, a plan's usage): green under half, yellow from
+    50%, red from 80%."""
+    share = used / size if size else 0
+    return meta_style("green" if share < 0.5 else "yellow" if share < 0.8 else "red")

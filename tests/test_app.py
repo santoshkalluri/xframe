@@ -57,9 +57,19 @@ def items(app, kind):
     return list(app.query(kind))
 
 
+def agents_row(screen):
+    """The agents line above the input (the rule with one chip per agent)."""
+    return next((line for line in reversed(screen.splitlines()) if line.startswith(("── ", "-- "))), "")
+
+
+def agents_and_footer(screen):
+    """The agents line (each agent and its model) and the footer's first line (effort, chat, state)."""
+    return agents_row(screen) + "  |" + screen.splitlines()[-2]
+
+
 def shown_tab(screen):
-    """The selected agent: it leads the footer's first line (there is no bar at the top)."""
-    return screen.splitlines()[-2].strip().split(" · ")[0]
+    """The agents line (the selected agent's name is bold there)."""
+    return agents_row(screen)
 
 
 class WelcomeTest(unittest.TestCase):
@@ -106,9 +116,9 @@ class ChatTest(unittest.TestCase):
                     await ready(pilot, app)
                     await send(pilot, app, "explain [fake:showcase]")
                     await send(pilot, app, "and again [fake:normal]")
-                    # The welcome is removed with the first message and never reprinted.
-                    self.assertEqual(len(items(app, Welcome)), 0)
-                    self.assertNotIn("AGENT ORCHESTRATION FRAMEWORK", plain_screen(app))
+                    # The welcome stays at the top of the chat (it scrolls up) and is never reprinted.
+                    self.assertEqual(len(items(app, Welcome)), 1)
+                    self.assertIsInstance(app.transcript.children[0], Welcome)
                     self.assertEqual(len(items(app, UserMessage)), 2)
                     rows = items(app, ToolRow)
                     self.assertEqual([r.state for r in rows], ["ok", "error", "ok", "error"])
@@ -119,7 +129,7 @@ class ChatTest(unittest.TestCase):
                     text = plain_screen(app)
                     # A subscription account (the fake's default): tokens, never dollars.
                     self.assertNotIn("$0.0053", text)
-                    self.assertIn("69.7k tokens in", text)
+                    self.assertIn("context 35k / 1M", text)          # that reply's own context reading
                     self.assertIn("2 tools", text)
                     self.assertIn("File does not exist", text)   # failed tool shows its output
                     self.assertNotIn("new chat", text.splitlines()[-2])   # the status line names this chat
@@ -251,7 +261,8 @@ class PaletteTest(unittest.TestCase):
                     self.assertEqual(app.ws.agent, "codex")
                     text = plain_screen(app)
                     self.assertNotIn("Chat: ", text)                  # the top of an opened chat is the chat
-                    self.assertIn("kept no history, so there is nothing to show here", text)   # made before history
+                    said = " ".join(w.text.plain for w in app.query(Line))      # (the box may cover the top line)
+                    self.assertIn("kept no history, so there is nothing to show here", said)   # made before history
                     self.assertEqual(app.current, "codex")             # the agent that spoke last
                     self.assertIn("Codex", shown_tab(text))
                     # Esc closes a list without running anything.

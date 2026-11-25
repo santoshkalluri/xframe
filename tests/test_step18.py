@@ -17,7 +17,9 @@ from test_step17 import Window  # noqa: E402
 
 
 def footer(app):
-    return plain_screen(app).splitlines()[-2]
+    """The agents line and the footer's first line."""
+    from test_app import agents_and_footer
+    return agents_and_footer(plain_screen(app))
 
 
 async def hold_tab(pilot, first_wait, repeat_for=0.0, every=0.03):
@@ -54,7 +56,7 @@ class TabAndArrow(unittest.TestCase):
                 self.assertEqual(before, (None, None))
                 self.assertTrue(after[0])                              # Codex's model changed
                 self.assertIsNone(after[1])                            # Claude Code's did not
-                self.assertTrue(shown.startswith(f"  Codex {after[0]}"), shown)   # in the footer at once
+                self.assertIn(f"●  Codex {after[0]}", shown)                    # on the agents line at once
 
     def test_a_lone_tab_selects_the_other_agent_and_two_taps_come_back(self):
         with Sandbox() as box:
@@ -71,7 +73,7 @@ class TabAndArrow(unittest.TestCase):
             one, two, shown = run(box, scenario)
             self.assertEqual(one, "claude")
             self.assertEqual(two, "claude")                            # tap, tap: back to Claude Code
-            self.assertTrue(shown.startswith("  Claude Code"), shown)
+            self.assertIn("●  Claude Code", shown)
 
     def test_two_separate_taps_from_codex_are_back_at_codex(self):
         with Sandbox() as box:
@@ -107,13 +109,14 @@ class ModelRound(unittest.TestCase):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "codex")
-                names = [footer(app).split(" · ")[0]]
+                import re as _re
+                names = [_re.search(r"●  Codex (\S+)", footer(app)).group(1)]
                 for arrow in ["down"] * 6 + ["up"] * 2:
                     await pilot.press("tab")
                     await pilot.pause(0.05)
                     await pilot.press(arrow)
                     await pilot.pause(0.1)
-                    names.append(footer(app).split(" · ")[0])
+                    names.append(_re.search(r"●  Codex (\S+)", footer(app)).group(1))
                     await pilot.press("escape")
                 values = app.model_choices()[0]
                 return names, values
@@ -138,11 +141,11 @@ class WelcomeModel(unittest.TestCase):
             start, after, model = run(box, scenario)
             agents_line = next(line for line in start.splitlines() if line.strip().startswith("agents"))
             self.assertIn("Codex 0.167.0 · gpt-6.2-astra · high effort", agents_line)
-            self.assertTrue(start.splitlines()[-2].startswith("  Codex gpt-6.2-astra · high effort"))
+            self.assertIn("●  Codex gpt-6.2-astra", start.splitlines()[-5])
             agents_line = next(line for line in after.splitlines() if line.strip().startswith("agents"))
             self.assertEqual(model, "gpt-6.2-sol · high effort")
             self.assertIn(f"Codex 0.167.0 · {model}", agents_line)            # the welcome, at once
-            self.assertTrue(after.splitlines()[-2].startswith(f"  Codex {model}"))   # the footer, the same
+            self.assertIn(f"●  Codex {model.split(' · ')[0]}", after.splitlines()[-5])   # the agents line, the same
 
     def test_recent_dots_are_packed_left_and_titles_line_up(self):
         import sessions
@@ -183,9 +186,11 @@ class NoBar(unittest.TestCase):
                 return plain_screen(app)
             screen = run(box, scenario, size=(146, 32))
             lines = screen.splitlines()
-            self.assertFalse(set(screen) & set("▸━"))
+            from test_step16 import outside_box
+            self.assertFalse(set("\n".join(outside_box(lines))) & set("▸━"))   # (the context box marks its own)
             self.assertNotIn("Claude Code", lines[0])                  # no entry per agent at the top
-            self.assertTrue(lines[-2].startswith("  Codex gpt-6.2-astra · high effort · new chat · ready"), lines[-2])
+            self.assertTrue(lines[-2].startswith("  new chat · ready"), lines[-2])
+            self.assertTrue(lines[-5].startswith("── ●  Codex gpt-6.2-astra high ── ●  Claude Code ──"), lines[-5])
             self.assertEqual(sum("Claude Code" in line for line in lines[-2:-1]), 0)   # only the selected one
 
 

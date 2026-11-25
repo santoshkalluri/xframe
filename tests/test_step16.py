@@ -69,16 +69,32 @@ def plain(text):
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text).replace(" ", " ")
 
 
-def sgr(key):
+def sgr(key, bold=False):
     """The escape sequence that starts text in that agent's colour, as screen_text writes it."""
     import io
     from rich.console import Console
     from rich.text import Text
     from ui.theme import agent_style
     console = Console(width=20, file=io.StringIO(), record=True, force_terminal=True, color_system="truecolor")
-    console.print(Text("x", style=agent_style(key)))
+    console.print(Text("x", style=agent_style(key, bold=bold)))
     codes = console.export_text(styles=True).split("x")[0].removeprefix("\x1b[").removesuffix("m")
     return f"\x1b[{codes};49m"          # the screen also sets the default background
+
+
+def outside_box(rows, width=146):
+    """The rows without the context box's column (the right 32 columns: the box and its gap),
+    as plain text."""
+    return [plain(row)[:width - 32] for row in rows]
+
+
+def band_sgr(key):
+    """The same colour on the user message band's grey."""
+    return sgr(key).replace(";49m", ";48;2;58;58;58m")
+
+
+def at(screen, text, agent):
+    """Where the user line "❯ text ... → agent" is (the band pads between them)."""
+    return re.search(re.escape(text) + r" +→ " + re.escape(agent), screen).start()
 
 
 def key_name(key):
@@ -128,17 +144,21 @@ class OneWindow(unittest.TestCase):
                 await pilot.pause(0.3)
                 return before, rows(app)
             before, after = run(box, scenario)
-            self.assertEqual(before[:-5], after[:-5])            # the transcript: the very same cells
-            self.assertTrue(plain(before[-2]).startswith("  Codex gpt-6.2-astra · high effort · hi · ready"))
-            self.assertTrue(plain(after[-2]).startswith("  Claude Code · hi · ready"))
-            self.assertIn(sgr("codex") + "Codex", before[-2])                  # the name in its colour
-            self.assertIn(sgr("claude") + "Claude Code", after[-2])
+            # The transcript: the very same cells (the status box at the top right shows the selection too).
+            self.assertEqual(outside_box(before[:-5]), outside_box(after[:-5]))
+            self.assertTrue(plain(before[-2]).startswith("  hi · ready"))       # the chat name first
+            self.assertTrue(plain(after[-2]).startswith("  hi · ready"))
+            # The agents line: the selected agent's name is bold (in its colour), the other's is not.
+            self.assertIn(sgr("codex", bold=True) + "  Codex", before[-5])
+            self.assertIn(sgr("claude") + "  Claude Code", before[-5])
+            self.assertIn(sgr("claude", bold=True) + "  Claude Code", after[-5])
+            self.assertIn(sgr("codex") + "  Codex", after[-5])
             self.assertIn("Message Codex", plain(before[-4]))
             self.assertIn("Message Claude Code", plain(after[-4]))
             self.assertNotEqual(before[-4].split("Message")[0], after[-4].split("Message")[0])   # marker colour
-            self.assertEqual(before[-5:-4] + before[-3:-2] + before[-1:],
-                             after[-5:-4] + after[-3:-2] + after[-1:])         # rules and usage line
-            self.assertIn("hi  → Codex", plain(before[0] + before[1]))         # the chat starts at the top
+            self.assertEqual(plain(before[-5]), plain(after[-5]))              # the same words: only bold moved
+            self.assertEqual(before[-3:-2] + before[-1:], after[-3:-2] + after[-1:])   # rule and usage line
+            self.assertRegex(plain("\n".join(before[:-5])), r"❯ hi +→ Codex")  # the chat, nothing above it
 
     def test_codex_then_claude_in_one_stream_each_on_its_own_session(self):
         with Sandbox() as box:
@@ -157,15 +177,15 @@ class OneWindow(unittest.TestCase):
                 top = screen_text(app)
                 return (plain(top), blocks, said, {k: p.ws.session for k, p in app.panes.items()},
                         top + screen_text(app))
-            screen, blocks, said, sessions_now, coloured = run(box, scenario)
+            screen, blocks, said, sessions_now, coloured = run(box, scenario, size=(146, 70))   # all on one screen
             self.assertEqual(said, [("hi", "codex"), ("hello", "claude")])
             self.assertEqual(blocks, ["codex", "claude"])               # one stream, in time order
-            self.assertLess(screen.index("hi  → Codex"), screen.index("hello  → Claude Code"))
-            self.assertLess(screen.index("hi  → Codex"), screen.index("Codex · "))      # its reply footer
-            self.assertLess(screen.index("Codex · "), screen.index("hello  → Claude Code"))
-            for key, tag in (("codex", "→ Codex"), ("claude", "→ Claude Code")):
-                self.assertIn(sgr(key) + "  " + tag, coloured)          # the tag in its agent's colour
-                self.assertIn(sgr(key) + key_name(key), coloured)          # and its name in the reply footer
+            self.assertLess(at(screen, "hi", "Codex"), at(screen, "hello", "Claude Code"))
+            self.assertLess(at(screen, "hi", "Codex"), screen.index("●  Codex  "))      # its reply footer
+            self.assertLess(screen.index("●  Codex  "), at(screen, "hello", "Claude Code"))
+            for key in ("codex", "claude"):
+                self.assertIn(band_sgr(key) + key_name(key) + "\x1b[0m", coloured)   # the tag's name in its colour
+                self.assertIn(sgr(key, bold=True) + "  " + key_name(key), coloured)   # and its name (bold) on the last line
             seen = turns(box)
             self.assertEqual([(a, p) for a, _, p in seen], [("codex", "hi"), ("claude", "hello")])
             self.assertEqual(seen[0][1], sessions_now["codex"])
@@ -209,26 +229,32 @@ class OneWindow(unittest.TestCase):
 
 
 class Welcome(unittest.TestCase):
-    def test_the_welcome_is_gone_with_the_first_message(self):
+    def test_the_welcome_stays_and_scrolls_up_with_messages_and_agent_switches(self):
         with Sandbox(COLORTERM="truecolor") as box:
             async def scenario(pilot, app):
+                from ui.items import Welcome as Banner
                 await pilot.pause(0.3)
-                empty = plain_screen(app)
-                welcome = [line.strip() for line in app.welcome.full().plain.splitlines() if len(line.strip()) > 3]
+                await to(pilot, app, "codex")
                 await send(pilot, app, "hi")
                 await settle(pilot, app, 1)
-                from ui.items import Welcome as Banner
-                return empty, welcome, [plain(r) for r in chat_rows(app)], len(app.query(Banner))
-            empty, welcome, chat, banners = run(box, scenario)
-            self.assertTrue(QUADRANTS & set(empty))                    # the logo was drawn before
-            self.assertIn("AGENT ORCHESTRATION FRAMEWORK", empty)
-            self.assertTrue(welcome)
-            region = "\n".join(chat)
-            self.assertFalse(QUADRANTS & set(region), "a cell of the logo is still in the transcript")
-            for line in welcome:
-                self.assertNotIn(line, region)
-            self.assertEqual(banners, 0)
-            self.assertIn("hi  → ", region)
+                first = (plain_screen(app), list(app.transcript.children))
+                await to(pilot, app, "claude")                       # an agent switch
+                await send(pilot, app, "hello")
+                await settle(pilot, app, 2)
+                after = (plain_screen(app), list(app.transcript.children), len(app.query(Banner)))
+                app.transcript.scroll_home(animate=False)            # scrolled up, it is all there
+                await pilot.pause(0.3)
+                return first, after, plain_screen(app)
+            (screen1, children1), (screen2, children2, banners), top = run(box, scenario)
+            from ui.items import Welcome as Banner
+            self.assertIsInstance(children1[0], Banner)                # first in the chat, not removed
+            self.assertIsInstance(children2[0], Banner)
+            self.assertEqual(banners, 1)                               # one welcome, never reprinted
+            self.assertRegex(screen1, r"❯ hi +→ Codex")
+            self.assertRegex(screen2, r"❯ hello +→ Claude Code")
+            self.assertTrue(QUADRANTS & set(top))                      # the logo, scrolled up, still there
+            self.assertIn("AGENT ORCHESTRATION FRAMEWORK", top)
+            self.assertLess(top.index("AGENT ORCHESTRATION FRAMEWORK"), at(top, "hi", "Codex"))
 
     def test_new_brings_the_welcome_back_and_fresh_sessions(self):
         with Sandbox() as box:
@@ -243,7 +269,7 @@ class Welcome(unittest.TestCase):
                 await settle(pilot, app, 2)
                 return first, cleared, app.ws.session
             first, (screen, ids), second = run(box, scenario)
-            self.assertNotIn("hi  → ", screen)
+            self.assertNotRegex(screen, r"❯ hi +→ ")
             self.assertIn("AGENT ORCHESTRATION FRAMEWORK", screen)
             self.assertIn("· 1 chat", screen)                          # the welcome's facts are of now
             self.assertEqual(set(ids.values()), {None})
@@ -302,6 +328,7 @@ class Conversations(unittest.TestCase):
                 return before, ids, listed, opened
             before, ids, listed, (after, selected, screen, reconnected) = run(box, scenario)
             self.assertEqual(after, before)                             # the same stream, in time order
+            self.assertNotIn("AGENT ORCHESTRATION FRAMEWORK", screen)   # an opened chat: just the chat
             self.assertEqual(selected, "claude")
             self.assertEqual(reconnected, ids)
             self.assertNotIn("Chat:", screen)
@@ -463,8 +490,12 @@ class Forms(unittest.TestCase):
                 screen, _ = self.scene(box, (width, 24), last="codex")
                 footer = screen.splitlines()[-2].rstrip()
                 self.assertLessEqual(len(footer), width)
-                self.assertTrue(footer.startswith("  Codex gpt-6.2-astra · high effort"), footer)
-                self.assertFalse(set(screen) & set("▸━"), "nothing tab-like on screen")
+                agents_line = "\n".join(line for line in screen.splitlines() if line.startswith("── "))
+                self.assertIn("●  Codex", agents_line)                           # never dropped
+                if width >= 80:
+                    self.assertIn("●  Codex gpt-6.2-astra", agents_line)
+                self.assertFalse(set("\n".join(outside_box(screen.splitlines(), width))) & set("▸━"),
+                                 "nothing tab-like on screen")
                 if width >= 146:
                     self.assertIn("tab agent", footer)
 
@@ -472,14 +503,16 @@ class Forms(unittest.TestCase):
         with Sandbox(XFRAME_ASCII="1") as box:
             screen, _ = self.scene(box, (146, 32))
             lines = screen.splitlines()
-            self.assertTrue(lines[-2].startswith("  Claude Code - hi - ready"), lines[-2])
-            self.assertIn("hi  -> Codex", screen)
+            self.assertTrue(lines[-2].startswith("  hi - ready"), lines[-2])
+            self.assertTrue(lines[-5].startswith("-- *  Codex gpt-6.2-astra high -- *  Claude Code"), lines[-5])
+            self.assertRegex(screen, r"> hi +-> Codex")
             self.assertFalse(set(screen) & set("▸→❯━▎●"))
 
     def test_no_color_form(self):
         with Sandbox(NO_COLOR="1") as box:
             screen, coloured = self.scene(box, (146, 32))
-            self.assertTrue(screen.splitlines()[-2].startswith("  Claude Code · hi · ready"))
+            self.assertTrue(screen.splitlines()[-2].startswith("  hi · ready"))
+            self.assertTrue(screen.splitlines()[-5].startswith("── ○  Codex gpt-6.2-astra high ── ○  Claude Code"))   # ○: not working
             self.assertIn("hi  → Codex", screen)
             codes = {code for sgr in re.findall(r"\x1b\[([0-9;]*)m", coloured) for code in sgr.split(";")}
             self.assertFalse(codes & {str(n) for n in range(30, 39)})            # no foreground colour

@@ -474,6 +474,7 @@ class Workspace:
         error_texts = []
         limited_now = False
         not_sent = False
+        context_seen = False
         try:
             adapter = self.adapter
             self.turn_agent = self.agent
@@ -506,6 +507,15 @@ class Workspace:
                     if notice:
                         recorder.add(notice)
                         yield notice
+                if isinstance(event, events.Context):
+                    context_seen = True
+                    sessions.store_context(self.db, native_id, self.agent, event.used, event.size)
+                if isinstance(event, events.Exit) and not context_seen and hasattr(adapter, "read_context"):
+                    # Not in the stream (codex exec): the session's own record says it.
+                    reading = await asyncio.to_thread(adapter.read_context, native_id)
+                    if reading:
+                        sessions.store_context(self.db, native_id, self.agent, *reading)
+                        yield events.Context(*reading)
                 if isinstance(event, events.Usage):
                     usage.store(self.db, self.agent, event.observations, "stream")
                     limited_now = limited_now or any(o["status"] in usage.LIMITED for o in event.observations)
@@ -719,6 +729,8 @@ class Recorder:
             log.event("error", text=event.text, detail=event.detail, **({"raw": event.raw} if event.raw else {}))
         elif isinstance(event, events.Usage):
             log.event("usage", windows=event.observations)
+        elif isinstance(event, events.Context):
+            log.event("context", used=event.used, size=event.size)     # that reply's own reading
         elif isinstance(event, events.Model):
             log.model(event.name)
             log.event("model", name=event.name)

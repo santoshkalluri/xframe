@@ -28,7 +28,7 @@ import asyncio
 from pathlib import Path
 
 from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Done, Error, Exit, Model, Notice,
-                         ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, die_with_parent,
+                         ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, Context, die_with_parent,
                          first_error_line, model_options, neutral_folder, no, short_path, yes)
 from textsafe import clean, one_line
 import redact
@@ -374,9 +374,12 @@ class AppServerTurn(Turn):
                             tools.add(tool.id)
                             yield tool
                 elif method == "thread/tokenUsage/updated":
-                    last = (params.get("tokenUsage") or {}).get("last") or {}
+                    usage_now = params.get("tokenUsage") or {}
+                    last = usage_now.get("last") or {}
                     tokens_in += last.get("inputTokens") or 0
                     tokens_out += last.get("outputTokens") or 0
+                    if isinstance(usage_now.get("modelContextWindow"), int) and last.get("inputTokens"):
+                        yield Context(last["inputTokens"], usage_now["modelContextWindow"])
                 elif method == "account/rateLimits/updated":
                     observations = usage_from(params.get("rateLimits"))
                     if observations:
@@ -701,6 +704,40 @@ class Codex(AgentAdapter):
     turns_via = "app-server (streamed)"
     models_from = "model/list"
     conversation_keeps_model = True   # thread/resume reports the thread's own model
+
+    def read_context(self, native_id):
+        """(used, size) from the session's own rollout file (read only, its tail): the last
+        token_count event's last_token_usage.input_tokens and model_context_window. None when
+        the file is missing or says nothing usable."""
+        path = self._rollout(native_id) if hasattr(self, "_rollout") else None
+        if path is None:
+            try:
+                sessions_dir = self._home() / "sessions"
+                path = next(sessions_dir.rglob(f"rollout-*{uuid.UUID(native_id)}.jsonl"), None)
+            except (OSError, ValueError):
+                path = None
+        if path is None:
+            return None
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, handle.tell() - 262144))
+                tail = handle.read().decode("utf-8", "replace").splitlines()
+        except OSError:
+            return None
+        for line in reversed(tail):
+            if '"token_count"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+                info = (event.get("payload") or {}).get("info") or {}
+                used = (info.get("last_token_usage") or {}).get("input_tokens")
+                size = info.get("model_context_window")
+            except (ValueError, AttributeError):
+                continue
+            if event.get("type") == "event_msg" and isinstance(used, int) and isinstance(size, int) and size > 0:
+                return used, size
+        return None
 
     def session_progress(self, native_id):
         # Resuming appends settings records even when nothing is sent (seen with the real

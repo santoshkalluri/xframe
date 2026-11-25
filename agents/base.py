@@ -104,6 +104,14 @@ class Notice:
 
 
 @dataclass
+class Context:
+    """How full the session's context window is, as the agent reported it: tokens in the last
+    request's context and the window's size."""
+    used: int
+    size: int
+
+
+@dataclass
 class Usage:
     """Plan usage the stream reported: [{window, percent, resets_at, status, plan}]."""
     observations: list

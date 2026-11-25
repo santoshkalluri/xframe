@@ -58,7 +58,8 @@ class RenderingAttacks(unittest.TestCase):
                 return welcome, lines_of(app)
             before, screen = run_app(box, (120, 40), scenario)
             welcome = [line for line in before if any(t[:6] in line for t in titles)]
-            picker = [line for line in screen if any(t[:6] in line for t in titles)]
+            listed = screen[next(i for i, line in enumerate(screen) if "saved chats" in line):]
+            picker = [line for line in listed if any(t[:6] in line for t in titles)]
             self.assertEqual((len(welcome), len(picker)), (3, 3), (welcome, picker))
             for block in (welcome, picker):
                 # the age column starts at the same display column on every row
@@ -442,7 +443,8 @@ class StorageAttacks(unittest.TestCase):
                 await pilot.press("enter")
                 await pilot.press("enter")
                 await pilot.pause(0.3)
-                return text, plain_screen(app)
+                # (the context box may cover the top line of the chat: read what was said)
+                return text, plain_screen(app) + " ".join(str(w.text) for w in app.query("Line"))
             welcome, resumed = run_app(box, (120, 34), scenario)
             self.assertIn("an old conversation", welcome)
             self.assertIn("1 open", welcome)

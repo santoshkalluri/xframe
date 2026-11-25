@@ -175,6 +175,14 @@ def codex_turn_record(record, text=""):
                                  "content": [{"type": "input_text", "text": text}]}}, separators=(",", ":"),
                                 ensure_ascii=False) + "\n")
         handle.write('{"type":"turn_context","payload":{}}\n')
+        # As codex 0.167.0 writes it after each model request (shape read from real rollouts).
+        handle.write(json.dumps({"timestamp": "2026-11-23T00:00:01.000Z", "type": "event_msg", "payload": {
+            "type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 27104, "cached_input_tokens": 26880, "output_tokens": 93,
+                                      "reasoning_output_tokens": 0, "total_tokens": 27197},
+                "last_token_usage": {"input_tokens": 27104, "cached_input_tokens": 26880, "output_tokens": 93,
+                                     "reasoning_output_tokens": 0, "total_tokens": 27197},
+                "model_context_window": 258400}, "rate_limits": None}}, separators=(",", ":")) + "\n")
 
 
 def interactive(agent, native_id, record=None):

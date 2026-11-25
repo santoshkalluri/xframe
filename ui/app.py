@@ -109,33 +109,57 @@ def guarded(handler):
     return wrapper
 
 
+from ui.theme import META_COLOURS, fill_style, meta_style  # noqa: E402  (the colours of the meta line)
+
+
+def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, context=None, extra="", cost=""):
+    """The parts of a reply's last line, two spaces apart: (circle Text, the rest as Text).
+    state: working (green circle, "working Ns" green), ok (grey circle, the time dim), failed
+    (red circle, "failed Ns" red), stopped (grey circle, "interrupted Ns" dim)."""
+    from rich.style import Style
+    from ui import theme
+    # The time, tools and "context" are quiet (where the terminal reported no colours the quiet
+    # colour is not known: then, as everywhere, the normal text colour).
+    quiet = DIM
+    circle = Text(g.dot_on, style=meta_style({"working": "green", "failed": "red"}.get(state, "grey")))
+    text = Text()
+    text.append("  " + name, style=agent_style(agent, bold=True) if agent else BOLD)   # two: wide circles
+    if model:
+        text.append("  " + model, style=meta_style("violet"))
+    if state == "working":
+        text.append(f"  working {int(seconds)}s", style=meta_style("green"))
+    elif state == "failed":
+        text.append(f"  failed {duration(seconds)}", style=meta_style("red"))
+    elif state == "stopped":
+        text.append(f"  interrupted {duration(seconds)}{extra}", style=quiet)
+    else:
+        text.append("  " + duration(seconds), style=quiet)
+    if tool_count:
+        text.append(f"  {tool_count} tool{'s' if tool_count != 1 else ''}", style=quiet)
+    if cost:
+        text.append("  " + cost, style=quiet)
+    if context:
+        text.append("  context ", style=quiet)
+        text.append(f"{tokens_short(context[0])} / {tokens_short(context[1])}", style=fill_style(*context))
+    return circle, text
+
+
 def turn_end(g, name, seconds, tool_count, interrupted, done, show_cost=False, partial_dropped=False,
-             agent=None):
-    """The line that closes a turn: who spoke (in the agent's colour), how long, tools, and
-    cost/tokens when reported."""
+             agent=None, model="", context=None, failed=False):
+    """The line under a reply, on its bar: "● Claude Code  opus  8.4s  2 tools  context 57k / 1M"
+    (see meta_line): the model that answered, the time, tools, cost when the account pays per
+    token, and that reply's own context reading (left out when there is none)."""
     if interrupted:
-        dropped = f" {g.dot} the partial reply above was not kept by {name}" if partial_dropped else ""
-        text = Text()
-        text.append(name, style=agent_style(agent) if agent else DIM)
-        text.append(f" {g.dot} interrupted {g.dot} {duration(seconds)}{dropped}", style=DIM)
-        return Line(g.stop, text, glyph_style=WARN)
+        dropped = f"  the partial reply above was not kept by {name}" if partial_dropped else ""
+        circle, text = meta_line(g, agent, name, "stopped", model, seconds or 0, 0, context, extra=dropped)
+        return Line(" " + circle.plain, text, glyph_style=circle.style)
     if done is None and not tool_count:
         return None     # the error line already ends this turn; a bare "0.0s" says nothing
-    parts = [name, duration(seconds)]
-    if tool_count:
-        parts.append(f"{tool_count} tool{'s' if tool_count != 1 else ''}")
-    if show_cost and done is not None and done.cost:    # only when the account pays per token
-        parts.append(f"${done.cost:.4f}")
-    if done is not None and done.tokens_in:
-        parts.append(f"{tokens(done.tokens_in)} tokens in")
-    if done is not None and done.tokens_out:
-        parts.append(f"{tokens(done.tokens_out)} out")
-    if agent is None:
-        return footer_line(g, parts)
-    text = Text()
-    text.append(parts[0], style=agent_style(agent))
-    text.append(f" {g.dot} " + f" {g.dot} ".join(parts[1:]), style=DIMMER)
-    return Line("", text)
+    cost = f"${done.cost:.4f}" if show_cost and done is not None and done.cost else ""
+    failed = failed or (done is not None and not done.ok)
+    circle, text = meta_line(g, agent, name, "failed" if failed else "ok", model, seconds or 0, tool_count,
+                             context, cost=cost)
+    return Line(" " + circle.plain, text, glyph_style=circle.style)
 
 
 @dataclass
@@ -203,7 +227,7 @@ def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None):
         if visit.get("grew"):
             return [info_line(g, f"continued in {name}'s terminal {g.dash} not shown here")]
         return [info_line(g, f"opened {name}'s terminal {g.dash} what happened there is not shown")]
-    items, tools, done, end = [], {}, None, None
+    items, tools, done, end, reading = [], {}, None, None, None
     for kind, data in logged:
         if kind == "user":
             items.append(UserMessage(data.get("text", ""), g, row["agent"] if agents.known(row["agent"]) else None))
@@ -235,13 +259,17 @@ def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None):
                                  data.get("tokens_in"), data.get("tokens_out"))
         elif kind == "exit":
             end = data
+        elif kind == "context" and data.get("used") and data.get("size"):
+            reading = (data["used"], data["size"])            # that reply's own reading
     for widget in tools.values():
         if widget.state == "running":
             widget.state = "stopped"
     seconds = (row["finished"] or row["started"]) - row["started"]
     if end is not None:
         line = turn_end(g, name, seconds, len(tools), end.get("interrupted"), done, show_cost,
-                        agent=row["agent"] if agents.known(row["agent"]) else None)
+                        agent=row["agent"] if agents.known(row["agent"]) else None,
+                        model=one_line(row["model"] or "", 60).partition(" · ")[0], context=reading,
+                        failed=end.get("code") not in (0, None))
         if line is not None:
             items.append(line)
     elif row["outcome"] == "running" and not locked_now:
@@ -284,18 +312,8 @@ class StatusLine(Static):
                 state.append(f" {g.dot} " + status.reason.split(", ", 1)[-1], style=DIMMER)
         title = app.conversation_title()
         chat = (Text(cut(title, 32, g.ellipsis), style=DIM) if title else Text("new chat", style=DIMMER))
-        # The selected agent (who gets the next message): its name in its colour, then what the
-        # next message uses, or that it is open in its own window. Never dropped or cut.
-        selected = app.current
-        who = Text(agents.name(selected), style=agent_style(selected))
-        if selected in app.windows:
-            who.append(" " + ("⧉" if g.fancy else "#") + " in its own window", style=DIM)
-        else:
-            model = app.shown_model(selected)
-            if model:
-                who.append(" " + model.replace(" · ", f" {g.dot} "), style=DIM)
+        # The agents, their models and efforts are on the agents line above the input.
         items = [  # in display order; (priority: lower is kept longer, text)
-            (0, who),
             (5, chat),                                              # the chat's title, never its id
             (4, Text(f"task #{ws.task}", style=DIM) if ws.task else None),
             (1, state),
@@ -378,6 +396,111 @@ class Pane:
         self.ws = ws
 
 
+def tokens_short(count):
+    """27k, 258k, 1M, 1.2M: no decimals under a million."""
+    if count >= 1_000_000:
+        value = count / 1_000_000
+        return f"{value:.0f}M" if abs(value - round(value)) < 0.05 else f"{value:.1f}M"
+    if count >= 1000:
+        return f"{round(count / 1000)}k"
+    return str(count)
+
+
+class AgentsLine(Static):
+    """The rule above the input, carrying one chip per agent session of this chat: a circle
+    (green while its reply runs, red when not, a dim "⧉" while its own window is open), its name
+    in its colour (bold for the selected one), its model in violet and, while working, the
+    seconds. Chips that do not fit wrap onto another rule line; on a very narrow screen the
+    models go first, then the word "working"."""
+    DEFAULT_CSS = "AgentsLine { height: auto; width: 1fr; }"
+
+    def chips(self, level=0):
+        from rich.style import Style
+        from ui import theme
+        app = self.app
+        g = app.glyphs
+        plain_look = "NO_COLOR" in os.environ
+        out = []
+        for key in tab_order():                      # one chip per agent session (more: more chips)
+            pane = app.panes[key]
+            working = app.turn_pane is pane and app.busy_since is not None
+            chip = Text(no_wrap=True)
+            if key in app.windows:
+                chip.append("⧉" if g.fancy else "#", style=DIM)
+            elif plain_look:
+                chip.append(g.dot_on if working else g.dot_off)
+            else:
+                chip.append(g.dot_on, style=meta_style("green" if working else "red"))
+            chip.append("  " + agents.name(key), style=agent_style(key, bold=key == app.current))   # wide circles
+            model, effort = app.next_model(key)
+            if model and level < 2:
+                chip.append(" " + model.partition(" · ")[0], style=meta_style("violet"))
+            if effort and level < 1:
+                chip.append(" " + effort, style=DIM)            # the first thing to go when short
+            if working:
+                seconds = int(time.monotonic() - app.busy_since)
+                chip.append(f" working {seconds}s" if level < 3 else f" {seconds}s", style=meta_style("green"))
+            out.append(chip)
+        return out
+
+    def lines(self, width):
+        g = self.app.glyphs
+        rule = g.rule
+        width = max(10, width)
+        for level in range(4):                       # effort, then models, then the word "working" go
+            chips = self.chips(level)
+            if max((c.cell_len for c in chips), default=0) + 4 <= width:
+                break
+        rows, row = [], None
+        for chip in chips:
+            lead = f"{rule * 2} " if row is None else f" {rule * 2} "
+            if row is not None and row.cell_len + len(lead) + chip.cell_len + 1 > width:
+                rows.append(row)
+                row = None
+                lead = f"{rule * 2} "
+            if row is None:
+                row = Text(no_wrap=True, overflow="crop")
+            row.append(lead, style=DIMMER)
+            row.append_text(chip)
+        if row is None:
+            row = Text(no_wrap=True)
+        rows.append(row)
+        for row in rows:                             # the rule runs on to the right edge
+            row.append(" " + rule * max(0, width - row.cell_len - 1), style=DIMMER)
+            row.truncate(width)
+        return rows
+
+    def render(self):
+        return Text("\n", no_wrap=True).join(self.lines(self.size.width or self.app.size.width))
+
+    def get_content_height(self, container, viewport, width):
+        return len(self.lines(width))
+
+
+class RunningLine(Static):
+    """The last line of a reply while it runs, on its bar: "● Codex  gpt-6.2-astra  working 12s
+    context 27k / 258k" (the circle and "working" green, seconds live; the session's last known
+    context, left out when there is none yet). It becomes the reply's last line when it ends."""
+    DEFAULT_CSS = "RunningLine { height: 1; width: 1fr; margin-top: 1; }"
+
+    def __init__(self, pane):
+        super().__init__()
+        self.pane = pane
+
+    def render(self):
+        app = self.app
+        g = app.glyphs
+        key = self.pane.key
+        model, _ = app.next_model(key)
+        seconds = time.monotonic() - app.busy_since if app.busy_since is not None else 0
+        circle, rest = meta_line(g, key, agents.name(key), "working", model.partition(" · ")[0], seconds,
+                                 context=sessions.context_of(self.pane.ws.db, self.pane.ws.session))
+        text = Text(" ", no_wrap=True, overflow="ellipsis")
+        text.append_text(circle)
+        text.append_text(rest)
+        return text
+
+
 class XframeApp(Actions, App):
     ENABLE_COMMAND_PALETTE = False
     TITLE = "XFRAME"
@@ -429,6 +552,7 @@ class XframeApp(Actions, App):
         self.tool_rows = {}
         self.last_item = None
         self.block = None                # the ReplyBlock of the running turn
+        self.running_line = None         # its last line while it runs (RunningLine)
         self.idle_state = "ready"
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
         self.paused = False              # a turn did not end cleanly: the queue waits for Enter
@@ -505,7 +629,7 @@ class XframeApp(Actions, App):
             yield self._welcome
         yield Chooser(self.glyphs, id="chooser")
         yield QueuedLine(id="queued")
-        yield Rule(self.glyphs.rule, id="rule-top")
+        yield AgentsLine(id="agents-line")
         with Horizontal(id="input-row"):
             yield Gutter(Text(self.glyphs.prompt, style=ACCENT_BOLD), id="prompt")
             yield Composer(id="composer")
@@ -751,6 +875,8 @@ class XframeApp(Actions, App):
             if self.frame % 2 == 0:
                 for row in self.tool_rows.values():
                     row.tick(self.frame)
+                if self.running_line is not None and self.running_line.is_attached:
+                    self.running_line.refresh()
             # A streaming reply grows without new widgets: start following once it overflows.
             # (If the user scrolled up, Textual has released the anchor and this leaves it alone.)
             self.transcript.follow()
@@ -765,6 +891,7 @@ class XframeApp(Actions, App):
     def refresh_status(self):
         try:
             self.query_one(StatusLine).refresh()
+            self.query_one(AgentsLine).refresh(layout=True)
             if self.welcome is not None and self.welcome.is_attached:
                 self.welcome.refresh()           # its agents line names the next message's model too
         except NoMatches:
@@ -862,12 +989,19 @@ class XframeApp(Actions, App):
             shown = queue if len(queue) <= 4 else queue[:3]
             text = Text()
             arrow = "→" if self.glyphs.fancy else "->"
+            told = set()
             for number, (agent, message) in enumerate(shown, 1):
                 first = message.strip().splitlines()[0] if message.strip() else ""
                 tag = f"  {arrow} {agents.name(agent)}"
+                why = ""
+                if agent in self.windows and agent not in told:     # why it waits: once per agent
+                    told.add(agent)
+                    why = f"   goes out when {agents.name(agent)}'s own window is closed"
                 text.append(f"  {number} waiting  ", style=DIM)
-                text.append(cut(first, max(4, self.size.width - 16 - len(tag)), self.glyphs.ellipsis), style=DIMMER)
+                text.append(cut(first, max(4, self.size.width - 16 - len(tag) - len(why)), self.glyphs.ellipsis),
+                            style=DIMMER)
                 text.append(tag, style=agent_style(agent))
+                text.append(why, style=DIMMER)
                 text.append("\n")
             if len(queue) > len(shown):
                 text.append(f"  +{len(queue) - len(shown)} more waiting\n", style=DIM)
@@ -883,8 +1017,16 @@ class XframeApp(Actions, App):
         if self.leaving:
             raise asyncio.CancelledError()        # leaving: the turn's last events are not drawn
         transcript = self.transcript
+        if getattr(widget, "note", False) and getattr(self.last_item, "note", False) \
+                and self.last_item.parent is (self.block if self.block is not None and self.block.is_attached
+                                              else transcript):
+            widget.add_class("tight")             # notes in a row sit on consecutive lines
         if self.block is not None and self.block.is_attached:
-            await self.block.mount(widget)
+            line = self.running_line
+            if line is not None and line.parent is self.block:
+                await self.block.mount(widget, before=line)     # the running line stays last
+            else:
+                await self.block.mount(widget)
         else:
             await transcript.mount(widget)
         self.last_item = widget
@@ -906,7 +1048,7 @@ class XframeApp(Actions, App):
         """Empty the window (another conversation). welcome=True: a new, empty conversation,
         so the welcome comes back; otherwise it is gone too."""
         await self.drop_welcome()
-        await self.transcript.query("ReplyBlock, Item").remove()
+        await self.transcript.query("ReplyBlock, Item, UserMessage").remove()
         self.last_item = None
         self.block = None
         if welcome:
@@ -915,8 +1057,7 @@ class XframeApp(Actions, App):
             await self.transcript.mount(self._welcome)
 
     async def drop_welcome(self):
-        """The welcome is there only while the conversation has no message: with the first one
-        it is removed from the screen, not scrolled away."""
+        """The welcome leaves the window only when another, saved chat is opened in it."""
         self.finish_intro()
         if self.welcome is not None and self.welcome.is_attached:
             await self.welcome.remove()
@@ -1316,9 +1457,8 @@ class XframeApp(Actions, App):
             self.bell()                      # only one model to choose from
             return
         self.apply_model(values[index])
-        if self.running:
-            self.run_worker(self.note("Model for " + self.ws.name + ": " + (values[index] or "default")
-                                      + ", from your next message."))
+        # No note: the agents line shows the new model at once, and a note while a reply runs
+        # would be drawn inside that reply's block.
 
     def apply_model(self, value):
         self.ws.set_model(value)
@@ -1812,11 +1952,8 @@ class XframeApp(Actions, App):
                 self.bell()
                 await self.note(f"{QUEUE_CAP} messages are already waiting: this one stays in the input.")
                 return
-            self.queue.append((agent, text))
-            self.show_queue()
-            if agent in self.windows:
-                # Never two programs on one session: it goes out when that window is closed.
-                await self.note(f"This message waits until {agents.name(agent)}'s own window is closed.")
+            self.queue.append((agent, text))     # never two programs on one session: the waiting
+            self.show_queue()                    # row says it goes out when that window is closed
             if not self.running:
                 await self.send_next()               # paused: Enter sends the next one
             return
@@ -1827,13 +1964,15 @@ class XframeApp(Actions, App):
         pane = self.panes[agent]
         if agent not in self.order:
             self.order.append(agent)
-        await self.drop_welcome()                    # the first message: the welcome goes
+        self.finish_intro()                          # the welcome stays; it scrolls up as the chat grows
         self.transcript.follow(force=True)
         self.block = None
         await self.add(UserMessage(text, self.glyphs, agent))
         # Everything the agent shows for this turn goes in one block with its colour bar.
         self.block = ReplyBlock(agent, self.glyphs)
         await self.transcript.mount(self.block)
+        self.running_line = RunningLine(pane)
+        await self.block.mount(self.running_line)
         self.run_turn(text, pane)
 
     def run_turn(self, prompt, pane):
@@ -1857,6 +1996,7 @@ class XframeApp(Actions, App):
         reply = None
         done = None
         clean_end = False
+        turn_model, turn_context = "", None      # what this reply's own stream said
         add = self.add
 
         try:
@@ -1868,6 +2008,9 @@ class XframeApp(Actions, App):
                         self.closing_transcript.append(ws.session)
                 elif isinstance(event, events.Model):
                     self.reported_model[ws.session] = one_line(event.name, 80)
+                    turn_model = one_line(event.name, 60)
+                elif isinstance(event, events.Context):
+                    turn_context = (event.used, event.size)
                 elif isinstance(event, events.TextDelta):
                     if reply is None or not reply.streaming:
                         reply = await add(Reply(streaming=True))
@@ -1919,7 +2062,9 @@ class XframeApp(Actions, App):
                         await reply.finish()
                     for row in self.tool_rows.values():
                         row.stop()
-                    await self.turn_footer(event, done, partial=reply is not None and done is None, pane=pane)
+                    await self.drop_running_line()
+                    await self.turn_footer(event, done, partial=reply is not None and done is None, pane=pane,
+                                           model=turn_model.partition(" · ")[0], context=turn_context)
                     clean_end = (event.code == 0 and not event.interrupted
                                  and done is not None and done.ok)
                     if event.delivered is False:
@@ -1950,6 +2095,7 @@ class XframeApp(Actions, App):
             if not self.turn_over:
                 self.give_back(prompt, pane.key)   # it may never have reached the agent: keep the text
         finally:
+            await self.drop_running_line()
             block, self.block = self.block, None
             if block is not None and block.is_attached and not block.children:
                 block.remove()                     # nothing was shown for this turn
@@ -2013,7 +2159,12 @@ class XframeApp(Actions, App):
         self.show_queue()
         await self.start_turn(text, agent)
 
-    async def turn_footer(self, exit_event, done, partial=False, pane=None):
+    async def drop_running_line(self):
+        line, self.running_line = self.running_line, None
+        if line is not None and line.is_attached:
+            await line.remove()
+
+    async def turn_footer(self, exit_event, done, partial=False, pane=None, model="", context=None):
         pane = pane or self.pane
         agent = pane.ws.turn_agent or pane.ws.agent
         shown = pane.ws.status(agent)
@@ -2023,7 +2174,8 @@ class XframeApp(Actions, App):
         dropped = partial and exit_event.interrupted and agents.get(agent).keeps_partial_reply is False
         line = turn_end(self.glyphs, agents.name(agent), exit_event.seconds, exit_event.tools,
                         exit_event.interrupted, done, show_cost=account.get("billed") is True,
-                        partial_dropped=dropped, agent=agent)
+                        partial_dropped=dropped, agent=agent, model=model, context=context,
+                        failed=exit_event.code not in (0, None))
         if line is not None:
             await self.add(line)
 
@@ -2042,7 +2194,9 @@ class XframeApp(Actions, App):
         import terminals
         name = agents.name(key)
         if key in self.windows:
-            await self.note(f"{name}'s own window is already open; close it there first.")
+            said = f"{name} is already open in its own window."
+            if not (isinstance(self.last_item, Line) and self.last_item.text.plain == said):
+                await self.note(said)                     # once in a row, never stacked
             return
         ws = self.panes[key].ws
         if ws.busy:
@@ -2083,12 +2237,13 @@ class XframeApp(Actions, App):
             json.dump({"argv": argv, "cwd": cwd, "env": dict(os.environ), "db": database, "session": session,
                        "name": name, "status": str(status)}, handle)
         self.windows[key] = {"session": session, "status": status, "started": time.monotonic()}
-        self.refresh_status()
+        self.show_queue()
         wrapper = [sys.executable, str(Path(__file__).resolve().parent.parent / "cli.py"), "native-run", str(job)]
         try:
             await asyncio.to_thread(terminals.launch, terminal[1], wrapper, cwd)
         except terminals.NoTerminal as exc:
             self.windows.pop(key, None)
+            self.show_queue()
             job.unlink(missing_ok=True)
             ws.finish_native(lock, None, 0)
             await self.add(warn_line(self.glyphs, f"No terminal window could be opened: {exc}. "
@@ -2097,6 +2252,7 @@ class XframeApp(Actions, App):
             return
         code, reason = await self.watch_window(key)
         seconds = time.monotonic() - self.windows.pop(key)["started"]
+        self.show_queue()
         job.unlink(missing_ok=True)
         status.unlink(missing_ok=True)
         grew, error = ws.finish_native(lock, code, seconds)

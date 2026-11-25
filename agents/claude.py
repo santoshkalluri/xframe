@@ -17,7 +17,7 @@ import stat
 import subprocess
 import uuid
 
-from agents.base import (AgentAdapter, Capabilities, Done, Error, Model, Notice, ProtocolMismatch, Text,
+from agents.base import (AgentAdapter, Capabilities, Context, Done, Error, Model, Notice, ProtocolMismatch, Text,
                          TextDelta, Tool, Usage, first_error_line, model_options, neutral_folder, no, short_path,
                          yes)
 from textsafe import clean, one_line
@@ -142,6 +142,11 @@ class Parser:
     def _assistant(self, event):
         message = event.get("message") or {}
         out = []
+        counts = message.get("usage") or {}
+        if isinstance(counts, dict) and "input_tokens" in counts:
+            # One request's context: the last assistant event of the turn is the one that counts.
+            self.context_used = sum(counts.get(key) or 0 for key in
+                                    ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
         failed = event.get("error") or message.get("isApiErrorMessage") or event.get("isApiErrorMessage")
         for block in message.get("content") or []:
             if not isinstance(block, dict):
@@ -189,6 +194,10 @@ class Parser:
             message = one_line(event.get("result") or text or "The turn failed.", 8000)
             if message not in self.shown_errors:
                 out.append(Error(message))
+        windows = [entry.get("contextWindow") for entry in (event.get("modelUsage") or {}).values()
+                   if isinstance(entry, dict) and isinstance(entry.get("contextWindow"), int)]
+        if windows and getattr(self, "context_used", None):
+            out.append(Context(self.context_used, max(windows)))
         counts = event.get("usage") or {}
         tokens_in = sum(counts.get(key) or 0 for key in
                         ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
@@ -221,6 +230,15 @@ class Claude(AgentAdapter):
                                                              "--print")),
                 **model_options(help_text)}
 
+    @staticmethod
+    def aliases(facts):
+        """The aliases its --help quotes (fable, opus, sonnet), and haiku, which Claude Code
+        accepts too but the help text does not name."""
+        found = list(facts.get("model_aliases") or ())
+        if facts.get("model_flag") and found and "haiku" not in found:
+            found.append("haiku")
+        return tuple(found)
+
     def report(self, facts):
         return Capabilities(
             self.id, self.name, yes(), facts.get("version", ""),
@@ -232,7 +250,7 @@ class Claude(AgentAdapter):
                     else no("its --help lists no --effort levels")),
             usage=yes(),        # reported in the stream of each turn
             interrupt=yes(),
-            model_aliases=tuple(facts.get("model_aliases") or ()),
+            model_aliases=self.aliases(facts),
             effort_levels=tuple(facts.get("effort_levels") or ()) if facts.get("effort_flag") else ())
 
     def start_session(self, workspace, title):

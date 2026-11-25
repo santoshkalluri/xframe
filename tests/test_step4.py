@@ -10,7 +10,7 @@ import time
 import unittest
 
 from helpers import ROOT, Sandbox, alive
-from test_app import items, plain_screen, ready, send, until
+from test_app import agents_and_footer, items, plain_screen, ready, send, until
 
 import agents  # noqa: E402
 from agents import base as ev  # noqa: E402
@@ -151,7 +151,7 @@ class StatusTruth(unittest.TestCase):
                     return plain_screen(app)
                 screen = run_app(box, (130, 34), scenario)
                 self.assertEqual("$0.0053" in screen, shown)
-                self.assertIn("69.7k tokens in", screen)
+                self.assertIn("context 35k / 1M", screen)
 
     def test_versions_are_probed_again_on_every_launch(self):
         """5: same binary, same mtime, different answer: the new version shows."""
@@ -208,7 +208,7 @@ class CodexModelsAndStreaming(unittest.TestCase):
                 app.ws.set_agent("codex")
                 app.refresh_status()
                 await pilot.pause(0.1)
-                status_line = plain_screen(app).splitlines()[-2]         # the footer: the selected agent first
+                status_line = agents_and_footer(plain_screen(app))
                 await send(pilot, app, "first")             # the stream now reports astra · high
                 app.composer.set_value("/model")
                 await pilot.press("enter")
@@ -225,16 +225,16 @@ class CodexModelsAndStreaming(unittest.TestCase):
                 app.composer.set_value("/effort xhigh")
                 await pilot.press("enter")
                 await pilot.pause(0.1)
-                chosen_line = plain_screen(app).splitlines()[-2]
+                chosen_line = agents_and_footer(plain_screen(app))
                 await send(pilot, app, "hi")
-                after_turn = plain_screen(app).splitlines()[-2]
+                after_turn = agents_and_footer(plain_screen(app))
                 argv, _, lock = await app.ws.prepare_native()
                 app.ws.finish_native(lock, 0, 0)
                 return status_line, models, efforts, argv, chosen_line, after_turn
             status_line, models, efforts, argv, chosen_line, after_turn = run_app(box, (140, 40), scenario)
-            self.assertIn("gpt-6.2-sol · xhigh effort", chosen_line)        # your choice, before any turn
-            self.assertIn("gpt-6.2-sol · xhigh", after_turn)       # what the turn really used
-            self.assertIn("gpt-6.2-astra · high effort", status_line)
+            for line in (chosen_line, after_turn):        # your choice, before any turn; what it really used
+                self.assertIn("●  Codex gpt-6.2-sol xhigh ──", line)
+            self.assertIn("●  Codex gpt-6.2-astra high ──", status_line)
             self.assertEqual(models[1:3], ["gpt-6.2-sol", "gpt-6.2-astra"])
             self.assertEqual(efforts[1:], ["low", "medium", "high", "xhigh"])
             turn = [c for c in box.calls() if c["argv"][:1] == ["app-server:turn/start"]][-1]["argv"]

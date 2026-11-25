@@ -19,7 +19,10 @@ import unittest
 from helpers import ROOT, Sandbox, alive
 
 TMUX = shutil.which("tmux")
-INSTALLED = shutil.which("xframe") or str(ROOT / "xframe")
+# Always THIS tree's launcher, never the `xframe` on PATH (that one is the owner's installed copy
+# with his real chats). It is started through a symlink in the test's own folder, which still
+# proves the launcher works through a symlink.
+LAUNCHER = ROOT / "xframe"
 
 
 @unittest.skipUnless(TMUX, "tmux is not installed")
@@ -68,7 +71,12 @@ class RealTerminalTest(unittest.TestCase):
                                capture_output=True, text=True).stdout.split()
         self.assertEqual(found, [str(box.bin / a) for a in ("claude", "codex") if a in box.agents],
                          "only the fakes may be found as agents")
-        command = f"{pinned} {INSTALLED} --db {box.db_path}; echo XFRAME-EXITED-$?; {after}"
+        link = box.dir / "xframe"
+        if not link.is_symlink():
+            link.symlink_to(LAUNCHER)
+        assert box.db_path.parent == box.dir and str(box.dir) in os.environ["XFRAME_STATE_DIR"]   # never his data
+        command = f"{pinned} {shlex.quote(str(link))} --db {shlex.quote(str(box.db_path))}; " \
+                  f"echo XFRAME-EXITED-$?; {after}"
         args = ["-u", "-f", "/dev/null", "new-session", "-d", "-s", "main", "-x", str(size[0]),
                 "-y", str(size[1]), "-c", str(box.workspace)]
         self.tmux(*args, command)
@@ -151,7 +159,7 @@ class RealTerminalTest(unittest.TestCase):
             self.assertIn("Claude Code was stopped by SIGKILL right away", back)
             self.keys("-l", "still works [fake:normal]")
             self.keys("Enter")
-            self.wait_for(re.compile(r"[\d.]+k? out"))
+            self.wait_for(re.compile(r"[●*]  (Claude Code|Codex)  [^\n]*  \d[\d.ms]*s(  | *[│|]? *$)", re.M))    # the reply's last line: it is over
             self.keys("C-c")
             self.keys("C-c")
             self.wait_for("XFRAME-EXITED-0")
@@ -307,7 +315,7 @@ class RealTerminalTest(unittest.TestCase):
             self.keys("-l", "hi [fake:toolfail]")
             self.keys("Enter")
             screen = self.wait_for("last line is lost")
-            self.wait_for(re.compile(r"[\d.]+k? out"))         # the turn is over before ctrl+c
+            self.wait_for(re.compile(r"[●*]  (Claude Code|Codex)  [^\n]*  \d[\d.ms]*s(  | *[│|]? *$)", re.M))   # the turn is over before ctrl+c
             self.keep("tmux-lang-c-xterm-120x34")
             self.assertNotIn("█", screen)
             self.assertNotIn("❯", screen)
@@ -328,7 +336,7 @@ class RealTerminalTest(unittest.TestCase):
         # A message streams in; the banner is not printed again.
         self.keys("-l", "Why does the parser drop the last line? [fake:showcase]")
         self.keys("Enter")
-        screen = self.wait_for(re.compile(r"\d+ tools · [\d.]+k? tokens in"))
+        screen = self.wait_for(re.compile(r"●  Claude Code  [^\n]*\d+ tools"))
         self.assertNotIn("$0.0042", screen)                 # a subscription: no dollar figure
         self.wait_for("must stay visible")
         self.keep("tmux-chat-120x34")
@@ -358,7 +366,7 @@ class RealTerminalTest(unittest.TestCase):
         # The next interactive message resumes the same session.
         self.keys("-l", "one more [fake:normal]")
         self.keys("Enter")
-        self.wait_for(re.compile(r"one more.*\n(?:.*\n)*.*[\d.]+k? out"))
+        self.wait_for(re.compile(r"one more.*\n(?:.*\n)*.*context [\d.]+k / 1M"))
         resumed = box.turn_calls()[-1]["argv"]
         self.assertEqual(resumed[5:7], ["--resume", session])
 

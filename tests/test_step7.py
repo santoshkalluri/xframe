@@ -284,7 +284,7 @@ if __name__ == "__main__":
 
 
 # -- B: truth ------------------------------------------------------------------
-from test_app import items, plain_screen, ready, send, until  # noqa: E402
+from test_app import agents_and_footer, items, plain_screen, ready, send, until  # noqa: E402
 from ui.app import XframeApp  # noqa: E402
 from ui.items import Line  # noqa: E402
 
@@ -315,7 +315,7 @@ class Truth(unittest.TestCase):
                 await pilot.press("enter")
                 await app.resume_session(old)                             # an older session
                 await pilot.pause(0.2)
-                line = plain_screen(app).splitlines()[-2]               # the footer: the selected agent first
+                line = agents_and_footer(plain_screen(app))
                 await send(pilot, app, "next")
                 return line
             line = run_app(box, (140, 34), scenario)
@@ -538,9 +538,9 @@ class Looks(unittest.TestCase):
             async def scenario(pilot, app):
                 app.ws.set_agent("codex")
                 await send(pilot, app, "hello")
-                return plain_screen(app).splitlines()[-2]        # the footer: the selected agent first
+                return agents_and_footer(plain_screen(app))
             line = run_app(box, (80, 34), scenario)
-            self.assertTrue(line.startswith("  Codex gpt-6.2-astra · high effort · "), line)   # never cut
+            self.assertIn("●  Codex gpt-6.2-astra high ──", line)             # never cut at 80 columns
 
     def test_help_keeps_one_value_column(self):
         with Sandbox() as box:

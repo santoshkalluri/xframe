@@ -34,6 +34,9 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS trusted_folders (
             path TEXT PRIMARY KEY, trusted_at REAL NOT NULL, files TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS context (
+            native_id TEXT PRIMARY KEY, agent TEXT NOT NULL, used INTEGER NOT NULL,
+            size INTEGER NOT NULL, observed REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS input_history (
             id INTEGER PRIMARY KEY, workspace TEXT NOT NULL, text TEXT NOT NULL,
             stamp REAL NOT NULL);
@@ -119,6 +122,28 @@ def list_conversations(db, workspace=None, limit=None):
                     "last_agent": last["agent"]})
     out.sort(key=lambda c: -c["updated"])
     return out[:limit] if limit is not None else out
+
+
+def store_context(db, native_id, agent, used, size):
+    """The last context reading of a session (how full its window is). Never raises."""
+    try:
+        with db:
+            db.execute("INSERT INTO context(native_id, agent, used, size, observed) VALUES (?, ?, ?, ?, ?) "
+                       "ON CONFLICT(native_id) DO UPDATE SET used=excluded.used, size=excluded.size, "
+                       "observed=excluded.observed", (native_id, agent, int(used), int(size), time.time()))
+    except (sqlite3.Error, TypeError, ValueError):
+        pass
+
+
+def context_of(db, native_id):
+    """(used, size) last seen for this session, or None."""
+    if not native_id:
+        return None
+    try:
+        row = db.execute("SELECT used, size FROM context WHERE native_id=?", (native_id,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return (row[0], row[1]) if row and row[1] else None
 
 
 def setting(db, key, default=None):

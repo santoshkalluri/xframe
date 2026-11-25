@@ -239,7 +239,7 @@ class FastCommandsWithAListOpen(unittest.TestCase):
         with Sandbox(trusted=False) as box, self.started(box, size=(130, 45)):
             self.wait_for(re.compile(r"new chat .*ready"))
             self.fast("hello", "Enter")                               # a saved chat for /sessions
-            self.wait_for("tokens in")
+            self.wait_for(re.compile(r"[●*]  (Claude Code|Codex)  [^\n]*  \d[\d.ms]*s(  | *[│|]? *$)", re.M))     # the reply's last line: it is over
             for opener, marker in (("/sessions", "saved chats"), ("/model", "Default"), ("/effort", "Default"),
                                    ("/tasks", "+ new task")):
                 self.fast(opener, "Enter")
@@ -314,8 +314,8 @@ class TabSwitchesAgent(unittest.TestCase):
             self.assertIn("hello from claude", on_codex[0])               # the one chat stays
             self.assertEqual(on_codex[1], "my draft")                     # one input: the draft stays
             self.assertEqual(back[0], first)                              # the same Claude session
-            self.assertIn("hello from claude  → Claude Code", back[1])
-            self.assertIn("hello from codex  → Codex", back[1])
+            self.assertRegex(back[1], r"❯ hello from claude +→ Claude Code")
+            self.assertRegex(back[1], r"❯ hello from codex +→ Codex")
             self.assertNotIn("Chat:", back[1])                            # not replayed
             self.assertEqual(back[2], "second draft")
             self.assertNotEqual(codex_chat, first)

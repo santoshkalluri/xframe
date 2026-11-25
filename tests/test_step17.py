@@ -44,8 +44,9 @@ class Window:
 
 
 def bar(app):
-    """The footer's first line: the selected agent and its state come first."""
-    return plain_screen(app).splitlines()[-2]
+    """The agents line above the input (each agent, ⧉ while its own window is open)."""
+    from test_app import agents_row
+    return agents_row(plain_screen(app))
 
 
 def notes(app):
@@ -72,10 +73,14 @@ class OwnWindow(unittest.TestCase):
                     await to(pilot, app, "codex")
                     await send(pilot, app, "for codex")             # waits: its window is open
                     await pilot.pause(1.0)
-                    waiting = (list(app.queue), len([t for t in turns(box) if t[0] == "codex"]), notes(app))
-                    footer = plain_screen(app).splitlines()[-2]
-                    await pilot.press("tab", "left")                 # a second time: no second window
-                    await pilot.pause(1.0)
+                    await send(pilot, app, "again for codex")
+                    await pilot.pause(0.3)
+                    waiting = (list(app.queue), len([t for t in turns(box) if t[0] == "codex"]), notes(app),
+                               plain_screen(app))
+                    footer = bar(app) + "  |" + plain_screen(app).splitlines()[-2]
+                    for _ in range(2):                               # again, twice: no second window
+                        await pilot.press("tab", "left")
+                        await pilot.pause(1.0)
                     second = (len(window.calls()), notes(app))
                     window.close()
                     await until(pilot, lambda: "codex" not in app.windows, timeout=20)
@@ -91,7 +96,7 @@ class OwnWindow(unittest.TestCase):
                 codex, claude, opened, waiting, second, after, right, footer = run(box, scenario)
                 seen = turns(box)
             entry, current, calls = opened
-            self.assertTrue(entry.startswith("  Claude Code · "), entry)   # the selected one is shown
+            self.assertIn("⧉  Codex", entry)                                # its own window is open
             self.assertEqual(current, "claude")                       # the selection did not change
             self.assertEqual(len(calls), 1)
             argv = calls[0]["argv"]
@@ -99,19 +104,23 @@ class OwnWindow(unittest.TestCase):
             wrapper = shlex.split(argv[3])                            # {command}: one quoted string
             self.assertEqual(wrapper[1:3], [str(Path(__file__).resolve().parent.parent / "cli.py"), "native-run"])
             self.assertNotIn(codex, argv[3])                          # only a private job file is named
-            queue, codex_turns, said = waiting
-            self.assertEqual(queue, [("codex", "for codex")])
+            queue, codex_turns, said, screen = waiting
+            self.assertEqual(queue, [("codex", "for codex"), ("codex", "again for codex")])
             self.assertEqual(codex_turns, 1)                          # nothing went to Codex meanwhile
-            self.assertIn("This message waits until Codex's own window is closed.", said)
-            self.assertTrue(footer.startswith("  Codex ⧉ in its own window · "), footer)
+            self.assertNotIn("waits until", said)                     # no note per message in the chat
+            self.assertRegex(screen, r"1 waiting  for codex +→ Codex   goes out when Codex's own window is closed")
+            self.assertRegex(screen, r"2 waiting  again for codex +→ Codex *\n")   # the reason once
+            self.assertIn("⧉  Codex", footer)
             self.assertNotIn("enter sends the next", footer)           # Enter cannot send it now
             self.assertEqual(second[0], 1)
-            self.assertIn("Codex's own window is already open", second[1])
+            self.assertEqual(second[1].count("Codex is already open in its own window."), 1)   # not stacked
             self.assertIn("Codex's own window was closed; what was said there is not shown here.", after[1])
-            self.assertTrue(after[0].startswith("  Codex gpt-6.2-astra · high effort · "), after[0])
+            self.assertIn("●  Codex gpt-6.2-astra", after[0])
             self.assertNotIn("⧉", after[0])
-            self.assertTrue(right.startswith("  Codex gpt-6.2-astra"), right)
-            self.assertEqual([(a, p) for a, _, p in seen], [("codex", "hi"), ("claude", "hello"), ("codex", "for codex")])
+            self.assertIn("⧉  Claude Code", right)
+            self.assertIn("●  Codex gpt-6.2-astra", right)
+            self.assertEqual([(a, p) for a, _, p in seen],
+                             [("codex", "hi"), ("claude", "hello"), ("codex", "for codex"), ("codex", "again for codex")])
             self.assertEqual(seen[2][1], codex)                       # its own session, after the window
             self.assertEqual(seen[1][1], claude)
 

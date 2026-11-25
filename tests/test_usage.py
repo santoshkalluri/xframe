@@ -92,7 +92,9 @@ class ShowTest(unittest.TestCase):
             self.assertEqual(box.turn_calls(), [])                 # no turn was spent to learn it
 
     def test_thresholds(self):
-        for util, expected in (("0.5", None), ("0.83", "33"), ("0.96", "31")):
+        # The level colours: green under 50%, yellow from 50%, red from 80% (ui.theme.fill_style).
+        # (no colours reported here: the terminal's own green, yellow and red slots)
+        for util, expected in (("0.3", "32"), ("0.5", "33"), ("0.83", "31"), ("0.96", "31")):
             with self.subTest(util=util), Sandbox(FAKE_CODEX_RATE="error", FAKE_CLAUDE_UTIL=util) as box:
                 async def scenario(pilot, app):
                     await send(pilot, app, "hello")
@@ -100,11 +102,7 @@ class ShowTest(unittest.TestCase):
                 raw = run_app(box, (130, 34), scenario)
                 percent = f"{float(util) * 100:.0f}%"
                 codes = colour_of(raw, percent)
-                if expected:
-                    self.assertIn(expected, codes.split(";"), codes)
-                else:
-                    self.assertNotIn("31", codes.split(";"))
-                    self.assertNotIn("33", codes.split(";"))
+                self.assertIn(expected, codes.split(";"), codes)
 
     def test_limit_reached_is_said_plainly_with_the_reset_time(self):
         with Sandbox(FAKE_CODEX_RATE="limited") as box:
