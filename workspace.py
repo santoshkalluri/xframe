@@ -4,6 +4,7 @@ Shared by the full-screen app and the plain line mode. No printing here.
 """
 
 import asyncio
+import uuid
 import sqlite3
 import dataclasses
 from dataclasses import dataclass
@@ -27,6 +28,13 @@ class SessionStarted:
     native_id: str
 
 
+class Thread:
+    """The id of the conversation a window is in, shared by its agents' workspaces (None until
+    the first session of a new conversation is made)."""
+    def __init__(self):
+        self.id = None
+
+
 class Workspace:
     def __init__(self, db, path=None):
         self.db = db
@@ -39,6 +47,7 @@ class Workspace:
         sessions.initialize(db)
         tasks.initialize(db)
         history.initialize(db)
+        sessions.migrate_conversations(db)
         usage.initialize(db)
         self.task = None             # id of the task the conversation works on
         self.session = None          # native id of the active conversation
@@ -51,7 +60,8 @@ class Workspace:
         self.phase = ""              # slow work before a turn ("checking this folder's agent config")
         self.too_large = ""          # why the last /trust screen's config could not be bound
         self._views = {}             # agent -> (folder, what turns there use instead of your setup)
-        self.switch_pane = None      # set by the app: set_agent shows that agent's pane instead
+        self.switch_pane = None      # set by the app: set_agent selects that agent instead
+        self.thread = Thread()       # the conversation this session belongs to (the app shares one)
         self.agent = self._initial_agent()
 
     # -- agents ---------------------------------------------------------------
@@ -139,6 +149,7 @@ class Workspace:
             raise ProtocolError(BUSY)
         if key != self.agent:
             self.session, self.fresh, self.task = None, False, None
+            self.thread.id = None
         self.agent = key
         sessions.set_setting(self.db, "last_agent", key)
 
@@ -147,6 +158,7 @@ class Workspace:
         if self.busy:
             raise ProtocolError(BUSY)
         self.session, self.fresh, self.task = None, False, None
+        self.thread.id = None
 
     def resume(self, native_id):
         if self.busy:
@@ -157,6 +169,7 @@ class Workspace:
         if not agents.known(row["agent"]):
             raise ProtocolError(f"No agent adapter for {row['agent']!r} is registered.")
         self.session = agents.get(row["agent"]).resume_session(native_id)
+        self.thread.id = row["conversation"] or native_id
         self.fresh = False
         self.task = row["task_id"]
         self.agent = row["agent"]
@@ -166,8 +179,8 @@ class Workspace:
     def recent(self, limit=3):
         """This folder's latest conversations with an agent this XFRAME has (an old database
         may hold others: /sessions lists them, not offered)."""
-        rows = sessions.list_sessions(self.db, self.path)
-        return [row for row in rows if agents.known(row["agent"])][:limit]
+        rows = sessions.list_conversations(self.db, self.path)
+        return [row for row in rows if any(agents.known(a) for a in row["agents"])][:limit]
 
     def all_sessions(self):
         return sessions.list_sessions(self.db)
@@ -394,7 +407,10 @@ class Workspace:
         workspace = textsafe.path_from_key(task["workspace"]) if task else self.path
         native_id = await asyncio.to_thread(self.adapter.start_session, workspace, title)
         self._stopped_before_start()     # Esc while the session was being created: keep nothing
-        await sessions.save_session(self.db, self.agent, workspace, title, self.task, native_id)
+        if self.thread.id is None:
+            self.thread.id = str(uuid.uuid4())       # the conversation starts with its first session
+        await sessions.save_session(self.db, self.agent, workspace, title, self.task, native_id,
+                                    conversation=self.thread.id)
         if task:
             try:
                 with self.db:
@@ -480,11 +496,11 @@ class Workspace:
                     if not delivered:
                         not_sent = True
                         notice = events.Notice(f"Stopped before {self.name} had your message: nothing was sent. "
-                                               f"Your message is back in the input.", "info")
+                                               f"Your message is back in the input.", "xframe")
                     elif not answered:
                         notice = events.Notice(f"It reached {self.name} before the stop: {self.name} has your "
                                                f"message (it is in the conversation), so it is not put back in "
-                                               f"the input.", "info")
+                                               f"the input.", "xframe")
                     else:
                         notice = None
                     if notice:

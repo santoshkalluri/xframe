@@ -108,9 +108,9 @@ class ChatTest(unittest.TestCase):
                     await ready(pilot, app)
                     await send(pilot, app, "explain [fake:showcase]")
                     await send(pilot, app, "and again [fake:normal]")
-                    # One welcome per agent pane, at the top of its own chat: never reprinted.
-                    self.assertEqual(len(items(app, Welcome)), len(app.panes))
-                    self.assertEqual(len(list(app.transcript.query(Welcome))), 1)
+                    # The welcome is removed with the first message and never reprinted.
+                    self.assertEqual(len(items(app, Welcome)), 0)
+                    self.assertNotIn("AGENT ORCHESTRATION FRAMEWORK", plain_screen(app))
                     self.assertEqual(len(items(app, UserMessage)), 2)
                     rows = items(app, ToolRow)
                     self.assertEqual([r.state for r in rows], ["ok", "error", "ok", "error"])
@@ -252,8 +252,9 @@ class PaletteTest(unittest.TestCase):
                     self.assertEqual(row["title"], "Write the docs")
                     self.assertEqual(app.ws.agent, "codex")
                     text = plain_screen(app)
-                    self.assertIn("Chat: ", text)
-                    self.assertEqual(app.current, "codex")             # opened in Codex's own pane
+                    self.assertNotIn("Chat: ", text)                  # the top of an opened chat is the chat
+                    self.assertIn("kept no history, so there is nothing to show here", text)   # made before history
+                    self.assertEqual(app.current, "codex")             # the agent that spoke last
                     self.assertIn("Codex", shown_tab(text))
                     # Esc closes a list without running anything.
                     await pilot.press("/")

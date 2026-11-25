@@ -98,8 +98,9 @@ def seed(box, workspace):
     now = time.time()
     session = str(uuid.uuid4())
     path = str(workspace.resolve())
-    db.execute("INSERT INTO agent_sessions VALUES (?, ?, ?, ?, NULL, ?, NULL)",
-               (session, "claude", path, "SRC-TITLE" + PAYLOAD, now - 60))
+    db.execute("INSERT INTO agent_sessions(native_id, agent, workspace, title, task_id, updated, last_exit, "
+               "conversation) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?)",
+               (session, "claude", path, "SRC-TITLE" + PAYLOAD, now - 60, session))
     task = db.execute("INSERT INTO tasks(objective, workspace, agent) VALUES (?, ?, ?)",
                       ("SRC-TASK" + PAYLOAD, path, "claude")).lastrowid
     db.execute("INSERT INTO task_events(task_id, stamp, message) VALUES (?, ?, ?)",

@@ -1,28 +1,30 @@
 # xframe
 
-Run `xframe` in a project directory. It opens a full-screen workspace for the
+Run `xframe` in a project directory. It opens one full-screen window for the
 Claude Code and Codex CLIs you already have installed. Four zones, top to
-bottom: the tab bar, the chat, the input, and a two-line footer.
+bottom: the agent selector, the chat, the input, and a two-line footer.
 
-Each agent has its own chat pane, kept alive in the window: its own chat, scroll
-position, running reply, draft and waiting messages. Switching only shows the other
-pane, exactly as you left it; nothing is redrawn or replayed. The tab bar on the
-first row has one tab per agent, Codex on the left and Claude Code on the right: a
-state glyph (● ready, a spinner with the seconds while replying, ✓ "new reply" for a
-reply that finished while you were elsewhere, ! with the state word when the agent
-cannot be used), the name, "model · effort", and "+N" for waiting messages. The
-shown tab is bold in its agent's colour over a heavy rule. Each agent has its own
-colour (Codex cyan, Claude Code orange; declared on the adapter, checked for
-contrast on your terminal's colours): its tab, a thin bar down the left of each of
-its replies, its name in the reply footer and the usage line, and the input's
-marker. Your own messages stay neutral. On a narrow screen the tabs drop the model
-and seconds, then shorten the names. With `NO_COLOR` there are no colours (the
-bar stays plain); ASCII mode draws `=` and `-` rules and a `|` bar.
+One window, one chat. Everything said in it is one stream in time order: your
+messages, Codex's replies and Claude Code's replies. Each of your messages ends with
+a quiet tag in the colour of the agent it went to ("❯ hi  → Codex"); each reply has a
+thin bar down its left in its agent's colour (Codex cyan, Claude Code orange) and the
+agent's name in its footer. The agents do not see each other's messages: behind the
+window each keeps its own session (at most one per agent per chat, made the first
+time that agent gets a message here).
 
-The transcript starts with the wordmark and an overview of the workspace:
+The selector on the first row says who gets your next message: "▸", the name bold in
+its colour and a heavy rule under it; the other agent is quiet. Each entry has its
+state (● ready, a spinner with the seconds while replying, ! with the state word when
+the agent cannot be used) and "model · effort". The input's "❯" and its placeholder
+("Message Codex") say the same. On a narrow screen the entries drop the model and
+seconds, then shorten the names. With `NO_COLOR` there are no colours; ASCII mode
+draws `>`, `=` and `-` and a `|` bar.
+
+A chat with no message yet shows the wordmark and an overview of the workspace:
 the path, each agent with its detected version (or "not installed"), task
-counts and recent tasks, and recent conversations here. Empty sections are
-left out. The overview scrolls away as you talk; it is never printed again.
+counts and recent tasks, and recent chats here (a dot per agent that took part,
+the first message, its age). Empty sections are left out. With the first message
+the overview is removed from the window (not scrolled away); `/new` brings it back.
 
 ## Talking to an agent
 
@@ -41,7 +43,7 @@ real CLI on the same session; exit it (`/exit` there) to come back.
 
 The footer has two lines. The first: the chat's title (or "new chat") · task ·
 state, and on the right only the keys that matter now (the agent and its model are
-on the tab bar). The
+on the selector). The
 second: plan usage of every agent, each with its name (see Plan usage). The model
 is the one the next turn really uses, in plain words ("fable · high effort"): your
 choice when you set one; for Codex, a resumed chat's own model, else its config;
@@ -50,7 +52,7 @@ for Claude, `ANTHROPIC_MODEL`, else your own Claude settings ("model",
 folder's config sets. Where it comes from is shown in `/help`, not on the main
 screens. When it is not known, nothing is shown. A model only seen in earlier
 turns is history (turn footers), never shown as the next turn's. While a turn
-runs, its pane, tab and history belong to that turn's agent. On a narrow terminal whole items drop out; words
+runs, the footer names the replying agent in its colour. On a narrow terminal whole items drop out; words
 are never cut.
 
 Where the checks run, and what they mean: everything XFRAME starts on its own
@@ -98,65 +100,89 @@ hint and stay in the input. XFRAME never clears text it did not act on.
 
 ### Keys
 
-    enter          send; while this pane's reply runs, the message waits its turn (see Waiting messages)
+    enter          send to the selected agent; while a reply runs, the message waits (see below)
     ctrl+j         new line (also alt+enter, or \ then enter)
     up / down      previous / next input (kept per workspace)
     /              command list: type to filter, up/down, enter runs, tab completes
     esc            close a list; take back the newest waiting message; else interrupt the reply
-    tab            the other agent's pane (a tap; it switches a quarter second later)
-    tab + left     open Codex's own program on the Codex pane's chat (what ctrl+t does there)
-    tab + right    open Claude Code's own program on the Claude Code pane's chat
-    tab + up/down  the previous / next model of the pane Tab was pressed on (also the wheel);
-                   from the next message, also while a reply runs
-    ctrl+t         native: open this conversation in the agent's own terminal
+    tab            select the other agent (a tap; it acts a quarter second later). Nothing else moves
+    tab + left     open Codex's own program in its own terminal window, on this chat's Codex
+                   session (a new one if it has none); this window stays as it is
+    tab + right    the same for Claude Code
+    tab + up/down  the previous / next model of the selected agent (also the wheel); from the
+                   next message, also while a reply runs
+    ctrl+t         open the selected agent's own program on this chat, here (in this terminal)
     pgup / pgdn    scroll; the transcript follows new output unless you scrolled up
     ctrl+c         interrupt, else clear the input, else twice to exit
     ctrl+d         exit when the input is empty
 
 A terminal cannot see a key held down or let go, so Tab works as a switch mode:
-Tab turns it on (the tab bar lights up with "← Codex program   → Claude Code
-program   ↑↓ model"); an arrow within a quarter second acts at once and no pane
-switch happens; with no arrow, the pane switches. The mode stays on about a second
-after the last key, so "Tab, Up, Up" works in one go; further Tabs while it is on
-(a held Tab's key repeat) are ignored; Esc, Enter or any other key ends it, and that
-key is handled as usual.
+Tab turns it on (the selector shows "← Codex program   → Claude Code program   ↑↓
+model"); an arrow within a quarter second acts at once and the selection does not
+change; with no arrow, the other agent is selected. The mode stays on about a second
+after the last key, so "Tab, Up, Up" works in one go; further Tabs while it is on (a
+held Tab's key repeat) are ignored; Esc, Enter or any other key ends it, and that key
+is handled as usual.
 
-Switching panes is allowed any time, also while replies run: a reply keeps
-streaming into its own pane, and two agents may reply at the same time. Esc and
-waiting messages act on the pane you see. `/exit`, ctrl+c and ctrl+d say once which
-agents are replying and how many messages still wait; the same key again within a
-few seconds stops them and leaves. `/model` and `/effort` work during a reply (for
-the next message). `/new`, `/sessions`, `/native`, `/trust` and opening a task are
-refused with one line while that pane's reply runs. `/sessions` opens a chat in its
-own agent's pane.
+### An agent in its own window
+
+Tab+Left / Tab+Right open the agent's own program in a NEW window of the terminal XFRAME
+runs in, while this window stays on screen and usable. Found from the environment:
+tmux (a new tmux window), Tilix, kitty, WezTerm, Alacritty, Konsole, GNOME Terminal,
+xterm, else `x-terminal-emulator`. `XFRAME_TERMINAL` overrides it with a template of your
+own: `{command}` is the whole command as one quoted string, `{argv}` the same as separate
+arguments, `{cwd}` the folder, for example
+
+    XFRAME_TERMINAL='tilix -w {cwd} -e {command}'
+    XFRAME_TERMINAL='gnome-terminal --window --working-directory={cwd} -- {argv}'
+
+The placeholders are filled in after the template is split, so a folder name can never add
+an argument or a command. The window runs `cli.py native-run` (XFRAME's own small wrapper):
+it holds the session's lock while the program runs (the same lock and trust rules as ctrl+t)
+and releases it when the program exits; the command line names only a private file that
+holds what to run, read once and removed. While the window is open its entry on the bar
+says "⧉ in its own window", and a message to that agent waits (one line says so) while
+messages to the other agent go on. When it closes, one quiet line says so ("what was said
+there is not shown here") and the waiting messages go out. Opening it again while it is
+open only says so. When no window can be opened (no display, plain SSH, an unknown
+terminal, the terminal failed), one line says why and how to set `XFRAME_TERMINAL`;
+ctrl+t still opens the program in this terminal. Leaving XFRAME leaves the window open.
+
+Only one reply runs at a time in the window. Selecting the other agent while a reply
+runs is fine: it only decides what is sent next. `/exit`, ctrl+c and ctrl+d say once
+whether a reply runs and how many messages wait; the same key again within a few
+seconds stops them and leaves. `/model` and `/effort` work during a reply (for the
+next message). `/new`, `/sessions`, `/native`, `/trust`, opening a program and
+opening a task are refused with one line while a reply runs; `/new` and `/sessions`
+also while messages wait.
 
 ### Waiting messages
 
-While a pane's reply runs, Enter adds your message to that pane's queue: nothing is
-cut off or replaced (at most 20; one line says so when full). The waiting messages
-are listed right above the input, oldest first ("1 waiting  …"; more than four: the
-first three, then "+N more waiting"). When the reply ends cleanly the oldest one is
-sent by itself, and so on. Esc takes back the newest waiting one (into the input if
-it is empty); with none waiting, Esc interrupts. A reply that fails, is interrupted
-or needs the trust question leaves the queue paused: "N messages waiting · enter
-sends the next · esc takes them back". Queues are per pane: a message typed in the
-Codex pane only ever goes to Codex. Waiting messages are not stored before they are
-sent: a crash loses them.
+Enter stamps a message with the agent selected at that moment. While a reply runs,
+it joins the window's one queue: nothing is cut off or replaced (at most 20; one line
+says so when full). The waiting messages are listed right above the input, oldest
+first, each with its "→ Agent" tag ("1 waiting  …  → Claude Code"; more than four: the
+first three, then "+N more waiting"), so the queue can hold messages for both agents.
+When the reply ends cleanly the oldest one is sent to ITS agent, and so on, one at a
+time. Esc takes back the newest waiting one (into the input if it is empty, with its
+agent selected again); with none waiting, Esc interrupts. A reply that fails, is
+interrupted or needs the trust question leaves the queue paused: "N messages waiting
+· enter sends the next · esc takes them back". Waiting messages are not stored before
+they are sent: a crash loses them.
     //text         send a message that starts with /
 
 ### Commands
 
-    /new                start a new chat: the chat area is cleared and headed "New chat with …";
-                        the previous chat is in /sessions
-    /sessions           open a saved chat (also /resume): a clean area headed "Chat: <title> ·
-                        agent · last used …", then its history. A list with nothing in it does
-                        not open; one line says what to do
-    tab (no list open)  the other agent's pane, as you left it (see Keys); in the command
-                        list Tab still completes
-    /claude, /codex     show that agent's pane: one command per registered agent, built from the
+    /new                a new chat: the window is cleared and shows the overview again; each
+                        agent gets a new session when it is next sent a message
+    /sessions           open a saved chat (also /resume): a dot per agent that took part, the
+                        first message, its age. Opening one shows its whole stream in time
+                        order, each agent continues its own session of it, and the agent that
+                        spoke last is selected. A list with nothing in it does not open
+    /claude, /codex     select that agent: one command per registered agent, built from the
                         adapter registry; the palette shows each with its state ("switch to Codex ·
                         ready"); an agent that is not installed, not logged in or cannot start is
-                        not switched to, and the reason is said. An adapter whose id would clash
+                        not selected, and the reason is said. An adapter whose id would clash
                         with a command (an agent called "help" or "new") gets "-agent" added
                         (/help-agent). /agents and /agent are gone; typed, they name these.
     /model              which model the agent uses (also /models): "Default · fable", then the
@@ -237,6 +263,12 @@ session record) is logged as "opened … nothing was sent", and a brand-new
 conversation that never got a message is not kept in `/sessions`. If the
 native program fails at once, its last error lines are shown after the
 screen comes back.
+
+Errors an agent reports are shown short: the first sentence in red and at most two
+quiet lines; the full text stays in the turn's log. A model's safety refusal (Claude:
+"…safeguards flagged this message…") says so in plain words, how to pick another
+model, and the request id. An agent notice repeated word for word (Codex's warning
+about your own hooks config) is shown once per chat, in the quiet colour.
 
 ## Trust
 
@@ -382,7 +414,10 @@ cleaner. Nothing is read as markup.
 
 SQLite (`database/state.db`, or `--db PATH`):
 
-- `agent_sessions`: native session id, agent, directory, title, task link, last exit.
+- `agent_sessions`: native session id, agent, directory, title, task link, last exit, and
+  the conversation (the window's chat) it belongs to. A database from before
+  conversations is copied first (`state.db.before-conversations-<time>`, yours only),
+  then each old session becomes a conversation of its own; no row is lost.
 - `turns` and `turn_events`: every interactive turn as an event log (user text,
   final reply text, tool start/end with status and output, notices, errors,
   model and usage as reported, exit), with how it ended: completed, failed,
@@ -457,11 +492,10 @@ recognised and dropped. Keys are never dropped: a kitty-encoded key has no marke
 The opening plays the "[X]FRAME" logo: pre-rendered rainbow frames
 (`ui/data/opening.bin`, made at build time by `tools/opening/` with PIL and numpy;
 the app itself only reads the file) at 24 frames a second, laid over your
-terminal's background. Its last frame stays as the banner. The size is chosen by
-width AND height: 46 x 5 cells or 40 x 4, the larger whose columns fit
-and whose rows fit the screen (5 rows from 20 screen rows up, 4 from 14), with the whole welcome
-fitting above the input (the tip goes first, then the lists get shorter, before a
-smaller logo). Where no size fits, one line: "[X] FRAME" in the same rainbow. In
+terminal's background. Its last frame stays as the banner. It is 34 x 4 cells,
+shown from 14 screen rows up where its columns fit, with the whole welcome fitting
+above the input (the tip goes first, then the lists get shorter, before the logo
+gives way). Where it does not fit, one line: "[X] FRAME" in the same rainbow. In
 truecolor the colours are exact; in 256 colours each is the nearest of the 256
 and the soft glow is left out. With `NO_COLOR` or ASCII glyphs the line is plain
 bold; on a light background or a 16-colour terminal the coloured line is shown.
@@ -497,7 +531,7 @@ printout is a record to scroll back to, not a way to continue.
 
 Limits: no history for native turns; replay shows at most the last 40 turns;
 one reply is shown up to 200,000 characters (the log keeps up to 1,000,000);
-at most 20 waiting messages per pane, kept only in memory. XFRAME sets no execution or resource limits of
+at most 20 waiting messages per window, kept only in memory. XFRAME sets no execution or resource limits of
 its own (time, tokens, cost, processes) on what an agent does in a turn: those
 belong to the controller planned for roadmap phase 2; today the agent's own
 settings and Esc are the only limits.

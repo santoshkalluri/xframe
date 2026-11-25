@@ -1,6 +1,8 @@
 """The XFRAME workspace: transcript / input / status line, top to bottom."""
 
 import asyncio
+import os
+from pathlib import Path
 from dataclasses import dataclass
 import functools
 import signal
@@ -31,7 +33,7 @@ from ui.chooser import Choice, Chooser, Picker
 from ui.composer import Composer
 from ui.actions import Actions
 from ui.items import (columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
-                      ReplyBlock, UserMessage, Welcome, config_line, cut, error_line, footer_line, reply_from_text,
+                      ReplyBlock, UserMessage, Welcome, agent_error, config_line, cut, error_line, footer_line, reply_from_text,
                       info_line, warn_line)
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, LINE, PLAIN, THEME, WARN, Glyphs, agent_style,
                       unicode_ok)
@@ -189,8 +191,10 @@ def _flat(sections):
     return text
 
 
-def render_turn(g, row, logged, locked_now=False, show_cost=False):
-    """Transcript items for one logged turn (history replay)."""
+def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None):
+    """Transcript items for one logged turn (history replay). seen: the agent notices already
+    shown in this conversation (one repeated word for word is shown once)."""
+    seen = set() if seen is None else seen
     name = agents.name(row["agent"])
     if row["outcome"] == "native":
         visit = next((data for kind, data in logged if kind == "native"), {})
@@ -219,10 +223,13 @@ def render_turn(g, row, logged, locked_now=False, show_cost=False):
                 row_widget.state = tool.state
         elif kind == "notice":
             level = data.get("level")
+            if level != "xframe" and data.get("text", "") in seen:
+                continue
+            seen.add(data.get("text", ""))
             make = config_line if level == "config" else warn_line if level == "warn" else info_line
             items.append(make(g, data.get("text", "")))
         elif kind == "error":
-            items.append(error_line(g, data.get("text", ""), data.get("detail", "")))
+            items.append(agent_error(g, data.get("text", ""), data.get("detail", ""), row["agent"]))
         elif kind == "result":
             done = events.Done(bool(data.get("ok")), data.get("seconds"), data.get("cost"),
                                  data.get("tokens_in"), data.get("tokens_out"))
@@ -266,6 +273,8 @@ class StatusLine(Static):
             state.append(" " + duration(time.monotonic() - app.busy_since), style=DIM)
         elif ws.phase:
             state.append(g.spin(app.frame) + " " + ws.phase, style=ACCENT)
+        elif agent in app.windows:
+            state.append(f"{agents.name(agent)} is in its own window", style=DIM)
         elif ws.session and sessions.is_locked(ws.session):
             state.append("in use in another window", style=WARN)      # not ready: it is running there
         else:
@@ -377,7 +386,9 @@ class TabBar(Static):
         piece.append(("▸" if g.fancy else ">") if current else " ", style=agent_style(key, bold=True))
         piece.append(" ")
         words = level == 0
-        if app.turn_pane is pane and app.busy_since is not None:
+        if key in app.windows:
+            piece.append(("⧉" if g.fancy else "#") + (" in its own window" if words else ""), style=ACCENT)
+        elif app.turn_pane is pane and app.busy_since is not None:
             piece.append(g.spin(app.frame), style=WARN)
             if words:
                 piece.append(" " + duration(time.monotonic() - app.busy_since), style=DIM)
@@ -421,9 +432,9 @@ class TabBar(Static):
             left, right = order[0], order[-1]
             keys = Text()
             keys.append(("←" if g.fancy else "left") + " ", style=BOLD)
-            keys.append(agents.name(left) + " program   ", style=agent_style(left, True))
+            keys.append(agents.name(left) + " window   ", style=agent_style(left, True))
             keys.append(("→" if g.fancy else "right") + " ", style=BOLD)
-            keys.append(agents.name(right) + " program   ", style=agent_style(right, True))
+            keys.append(agents.name(right) + " window   ", style=agent_style(right, True))
             keys.append(g.up_down + " model ", style=BOLD)
             gap = width - top.cell_len - keys.cell_len
             if gap >= 2:                      # only where it fits whole; the footer says it too
@@ -478,6 +489,7 @@ class XframeApp(Actions, App):
             ws.agent = key
             ws._views = first._views          # what folders change is known once, for every pane
             ws.switch_pane = self.select
+            ws.thread = first.thread          # one conversation for the whole window
             self.panes[key] = Pane(key, ws)
         self.current = first.agent if first.agent in self.panes else tab_order()[0]   # the selected agent
         # The window's one running reply (only one at a time) and its one queue.
@@ -492,6 +504,7 @@ class XframeApp(Actions, App):
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
         self.paused = False              # a turn did not end cleanly: the queue waits for Enter
         self.order = []                  # agents in the order they joined this conversation
+        self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
         self._welcome = None
         self.glyphs = Glyphs(unicode_ok())
         self.frame = 0
@@ -739,8 +752,8 @@ class XframeApp(Actions, App):
         return {"agents": [self.ws.status(key) for key in agents.ids()], "recent": self.ws.recent(),
                 "usage": {key: self.ws.usage(key) for key in agents.ids()},
                 "tasks": tasks.summary(self.ws.db, self.ws.path), "recent_tasks": recent_tasks,
-                "chats": len([r for r in sessions.list_sessions(self.ws.db, self.ws.path)
-                              if agents.known(r["agent"])])}
+                "chats": len([c for c in sessions.list_conversations(self.ws.db, self.ws.path)
+                              if any(agents.known(a) for a in c["agents"])])}
 
     @work(group="probe")
     async def check_agents(self, keys=None, again=False):
@@ -870,16 +883,17 @@ class XframeApp(Actions, App):
         if self.ask is not None:
             return [f"{g.enter} save", "esc cancel"]
         if self.switch_mode:
-            return [f"{g.left_right} open its program", f"{g.up_down} model", "esc done"]
-        switch = (["tab agent", f"tab+{g.left_right} open its program"] if len(agents.ids()) > 1
-                  else [f"tab+{g.left_right} open its program"])
+            return [f"{g.left_right} open in its own window", f"{g.up_down} model", "esc done"]
+        switch = (["tab agent", f"tab+{g.left_right} open in its own window"] if len(agents.ids()) > 1
+                  else [f"tab+{g.left_right} open in its own window"])
         esc = "esc take back last waiting" if self.queue else "esc interrupt"
         if self.running:
             if self.composer.text.strip():
                 return [f"{g.enter} queues", esc]
             return [esc, *switch, f"tab+{g.up_down} model"]
         if self.queue:
-            return [f"{g.enter} sends the next", "esc take back last waiting", *switch]
+            sendable = any(agent not in self.windows for agent, _ in self.queue)   # not held by a window
+            return [*([f"{g.enter} sends the next"] if sendable else []), "esc take back last waiting", *switch]
         if self.composer.text.strip():
             return [f"{g.enter} send", *switch, "ctrl+j newline"]
         return [*switch, f"tab+{g.up_down} model", "/ commands"]
@@ -962,7 +976,8 @@ class XframeApp(Actions, App):
         self.last_item = None
         self.block = None
         if welcome:
-            self._welcome = Welcome(self.glyphs, self.ws.path, dict(self.welcome.facts), tip=self.tip)
+            facts = self.facts(probe=False)               # now: chats and tasks may have changed
+            self._welcome = Welcome(self.glyphs, self.ws.path, facts, tip=self.tip)
             await self.transcript.mount(self._welcome)
 
     async def drop_welcome(self):
@@ -1248,9 +1263,9 @@ class XframeApp(Actions, App):
             self.switch_tap_timer = None
 
     def switch_open_program(self, key):
-        """Tab + Left/Right: the own program (what ctrl+t does) of the leftmost / rightmost agent
-        on the bar (Codex / Claude Code) on its session of this conversation. The selection
-        does not change."""
+        """Tab + Left/Right: the own program of the leftmost / rightmost agent on the bar (Codex /
+        Claude Code) on its session of this conversation, in a NEW terminal window; this window
+        stays as it is. The selection does not change."""
         self.cancel_tap()
         order = tab_order()
         target = order[0] if key == "left" else order[-1]
@@ -1258,7 +1273,7 @@ class XframeApp(Actions, App):
         if self.refusal(target):
             self.run_worker(self.note(self.refusal(target).replace("Not switched", "Not opened")))
             return
-        self.action_native(target)
+        self.open_window(target)
 
     def switch_step_model(self, step):
         """Tab + Up/Down (or the wheel): the model of the selected agent."""
@@ -1353,22 +1368,26 @@ class XframeApp(Actions, App):
         return Picker("agents", "agents", choices)
 
     def sessions_picker(self):
+        """/sessions: conversations, latest first: a dot per agent that took part, the first
+        message, how long ago, and the folder or task when it is not here."""
+        from ui.items import agent_dots
         choices = []
-        for row in self.ws.all_sessions():
+        for row in sessions.list_conversations(self.ws.db):
             folder = textsafe.path_from_key(row["workspace"])
             where = "" if folder == self.ws.path else left_cut(tilde(folder), 40, self.glyphs.ellipsis)
             task = f"task #{row['task_id']}" if row["task_id"] else ""
-            known = agents.known(row["agent"])
+            known = any(agents.known(a) for a in row["agents"])
             if not known:
                 # From another XFRAME with an agent this one does not have: listed, not offered.
-                task = f"{one_line(row['agent'], 30)} is not an agent of this XFRAME"
-            choices.append(Choice(row["native_id"], [
-                (agents.name(row["agent"]), DIM),
+                task = f"{one_line(row['agents'][0], 30)} is not an agent of this XFRAME"
+            names = " ".join(agents.name(a) for a in row["agents"] if agents.known(a))
+            ids = " ".join(row["sessions"].values())     # findable by a session id, never shown
+            choices.append(Choice(row["id"], [
+                *agent_dots(self.glyphs, row["agents"]),
                 (one_line(row["title"], 200), PLAIN),
-                (row["native_id"][:8], DIMMER),
                 (relative_time(row["updated"]), DIMMER),
                 (task, DIMMER),
-                (where, DIMMER)], search=row["native_id"] + " " + row["workspace"], name_column=1,
+                (where, DIMMER)], search=f"{names} {ids} {row['workspace']}", name_column=len(agents.ids()),
                 enabled=known))
         return Picker("sessions", "saved chats", choices,
                       empty="No saved chats yet. Send a message to start one.")
@@ -1380,7 +1399,7 @@ class XframeApp(Actions, App):
         elif kind == "agents":
             self.select(value)
         elif kind == "sessions":
-            await self.resume_session(value)
+            await self.resume_conversation(value)
         elif kind == "didyoumean":
             action, command, argument = value
             if action == "run":
@@ -1408,47 +1427,58 @@ class XframeApp(Actions, App):
         self.refresh_status()
 
     async def resume_session(self, native_id, announce=True):
-        """Open a saved chat in this window: it becomes the window's conversation, with its
-        agent selected (the other agents start fresh when next used)."""
-        row = sessions.get_session(self.ws.db, native_id)
-        pane = self.panes.get(row["agent"]) if row is not None else None
+        """Open the conversation a saved session belongs to."""
+        conversation = sessions.conversation_of(self.ws.db, native_id)
+        if conversation is None:
+            await self.add(error_line(self.glyphs, "Unknown XFRAME session."))
+            return
+        await self.resume_conversation(conversation)
+
+    async def resume_conversation(self, conversation):
+        """Open a saved conversation in this window: its stream in time order, each agent back
+        on its own session of it (an agent that was not in it starts fresh when used), and the
+        agent that spoke last selected. The top of the window is just the chat."""
         if self.running:
             await self.note("A reply is running. Press esc to stop it first.")
             return
+        found = next((c for c in sessions.list_conversations(self.ws.db) if c["id"] == conversation), None)
+        if found is None:
+            await self.add(error_line(self.glyphs, "Unknown XFRAME conversation."))
+            return
         try:
-            row = (pane.ws if pane is not None else self.ws).resume(native_id)
+            for key, pane in self.panes.items():
+                if key in found["sessions"]:
+                    pane.ws.resume(found["sessions"][key])
+                else:
+                    pane.ws.session, pane.ws.fresh, pane.ws.task = None, False, None
         except ProtocolError as exc:
             await self.add(error_line(self.glyphs, str(exc)))
             return
-        if pane is not None:
-            for other in self.panes.values():
-                if other is not pane:
-                    other.ws.new_conversation()
-            self.order = [pane.key]
-            self.select(pane.key)
+        self.thread.id = conversation
+        self.order = [a for a in found["agents"] if a in self.panes]
+        if found["last_agent"] in self.panes:
+            self.select(found["last_agent"])
         self.queue.clear()
         self.paused = False
         self.show_queue()
-        if announce:
-            where = (f" {self.glyphs.dot} in {tilde(textsafe.path_from_key(row['workspace']))}"
-                     if textsafe.path_from_key(row["workspace"]) != self.ws.path else "")
-            await self.chat_header(f"Chat: {one_line(row['title'], 80)} {self.glyphs.dot} {agents.name(row['agent'])}"
-                                   f" {self.glyphs.dot} last used {relative_time(row['updated'])}{where}",
-                                   "its earlier messages follow")
-        else:
-            await self.clear_transcript()
-        await self.replay(native_id)
+        self.seen_notices = set()
+        await self.clear_transcript()
+        await self.replay(conversation)
         self.update_placeholder()
         self.refresh_status()                     # the line must show this conversation now
         self.update_view()                        # its folder may be another one
 
-    async def replay(self, native_id):
-        turns, hidden = history.load(self.ws.db, native_id, HISTORY_TURNS)
+    @property
+    def thread(self):
+        return self.ws.thread
+
+    async def replay(self, conversation):
+        turns, hidden = history.load_conversation(self.ws.db, conversation, HISTORY_TURNS)
         g = self.glyphs
         if hidden:
             await self.note(f"{hidden} earlier turn{'s' if hidden != 1 else ''} not shown")
         if not turns:
-            row = sessions.get_session(self.ws.db, native_id)
+            row = next((c for c in sessions.list_conversations(self.ws.db) if c["id"] == conversation), None)
             since = float(sessions.setting(self.ws.db, "history-since") or 0)
             if row is not None and row["updated"] < since:
                 await self.note("This conversation is from an older XFRAME that kept no history, so "
@@ -1462,7 +1492,8 @@ class XframeApp(Actions, App):
             if row["agent"] not in billed:
                 status = self.ws.status(row["agent"]) if agents.known(row["agent"]) else None
                 billed[row["agent"]] = bool(status and (status.account or {}).get("billed") is True)
-            items = render_turn(g, row, logged, sessions.is_locked(native_id), billed[row["agent"]])
+            items = render_turn(g, row, logged, sessions.is_locked(row["native_id"]), billed[row["agent"]],
+                                seen=self.seen_notices)
             for previous, widget in zip(items, items[1:]):
                 if isinstance(widget, ToolRow) and isinstance(previous, ToolRow):
                     widget.add_class("tight")
@@ -1548,6 +1579,7 @@ class XframeApp(Actions, App):
         for pane in self.panes.values():
             pane.ws.new_conversation()
         self.order = []
+        self.seen_notices = set()
         self.queue.clear()
         self.paused = False
         self.show_queue()
@@ -1574,7 +1606,8 @@ class XframeApp(Actions, App):
         if self.queue:
             count = len(self.queue)
             parts.append(f"{count} message{'s' if count != 1 else ''} still waiting")
-        await self.note(f"{'; '.join(parts).capitalize()}. {how} again within 3 seconds stops "
+        said = '; '.join(parts)
+        await self.note(f"{said[:1].upper() + said[1:]}. {how} again within 3 seconds stops "
                         f"{'them' if len(parts) > 1 or len(running) > 1 else 'it'} and leaves.")
 
     def ask_new_conversation(self):
@@ -1702,9 +1735,9 @@ class XframeApp(Actions, App):
             ("esc", "close a list; take back the newest waiting message; interrupt the reply"),
             ("tab", "select the other agent: it gets your next message (the chat stays as it is)"),
             ("", f"hold Tab (or tap it) and press {'←' if g.fancy else 'left'} (Codex) or "
-                 f"{'→' if g.fancy else 'right'} (Claude Code) to open that agent's own program,"),
+                 f"{'→' if g.fancy else 'right'} (Claude Code) to open that agent in its own window,"),
             ("", f"{'↑' if g.fancy else 'up'} or {'↓' if g.fancy else 'down'} to change the selected agent's model"),
-            ("ctrl+t", "open the selected agent's own program on this chat (native)"),
+            ("ctrl+t", "open the selected agent's own program on this chat, in this terminal"),
             ("pgup pgdn", "scroll the transcript"),
             ("ctrl+c", "interrupt, clear the input, twice to exit"),
             ("ctrl+d", "exit when the input is empty (twice while a turn runs)"),
@@ -1720,12 +1753,15 @@ class XframeApp(Actions, App):
                              + (f" (from {status.model_source})" if status.model_source else ""), style=DIMMER)
             if status.turns_via:
                 value.append(f"  turns via {status.turns_via}", style=DIMMER)
+            if status.folder_login:
+                value.append(f"  {status.folder_login}", style=DIMMER)
             rows.append((status.name, value))
         sections.append((Text("\nagents", style=BOLD), rows))
         sections.append((Text("\nenvironment", style=BOLD), [
             (Text(name), Text(about, style=DIM)) for name, about in (
                 ("XFRAME_NO_ANIMATION=1", "no opening animation"), ("NO_COLOR=1", "no colour"),
-                ("XFRAME_ASCII=1", "ASCII glyphs only"))]))
+                ("XFRAME_ASCII=1", "ASCII glyphs only"),
+                ("XFRAME_TERMINAL", "the terminal for an agent's own window: 'tilix -e {command}'"))]))
         return _flat(sections), columns(sections, label_width=12)
 
     # -- sending --------------------------------------------------------------
@@ -1783,7 +1819,7 @@ class XframeApp(Actions, App):
         time in the window; while one runs (or messages wait after one that did not end
         cleanly) it joins the window's queue. Nothing is cut off or replaced."""
         agent = self.current
-        if self.running or self.queue:
+        if self.running or self.queue or agent in self.windows:
             if len(self.queue) >= QUEUE_CAP:
                 self.composer.set_value(text)
                 self.bell()
@@ -1791,6 +1827,9 @@ class XframeApp(Actions, App):
                 return
             self.queue.append((agent, text))
             self.show_queue()
+            if agent in self.windows:
+                # Never two programs on one session: it goes out when that window is closed.
+                await self.note(f"This message waits until {agents.name(agent)}'s own window is closed.")
             if not self.running:
                 await self.send_next()               # paused: Enter sends the next one
             return
@@ -1870,8 +1909,9 @@ class XframeApp(Actions, App):
                     running = [r.tool_name for r in self.tool_rows.values() if r.state == "running"]
                     self.activity = running[-1] if running else "working"
                 elif isinstance(event, events.Notice):
-                    # Config warnings repeat every turn; show each once per run.
-                    if event.level in ("warn", "config") and event.text in self.seen_notices:
+                    # An agent notice repeated word for word is shown once per conversation
+                    # (XFRAME's own notes about this turn are always shown).
+                    if event.level != "xframe" and event.text in self.seen_notices:
                         continue
                     self.seen_notices.add(event.text)
                     if event.level == "config":
@@ -1881,7 +1921,7 @@ class XframeApp(Actions, App):
                     else:
                         await self.note(event.text)
                 elif isinstance(event, events.Error):
-                    await add(error_line(self.glyphs, event.text, event.detail))
+                    await add(agent_error(self.glyphs, event.text, event.detail, turn_agent))
                 elif isinstance(event, events.Done):
                     done = event
                 elif isinstance(event, events.Exit):
@@ -1977,8 +2017,12 @@ class XframeApp(Actions, App):
         """The oldest waiting message, sent to the agent it was stamped with."""
         if not self.queue or self.running:
             return
+        # The oldest one whose agent is not open in its own window; the others keep their place.
+        index = next((i for i, (agent, _) in enumerate(self.queue) if agent not in self.windows), None)
+        if index is None:
+            return
         self.paused = False
-        agent, text = self.queue.pop(0)
+        agent, text = self.queue.pop(index)
         self.show_queue()
         await self.start_turn(text, agent)
 
@@ -1997,6 +2041,115 @@ class XframeApp(Actions, App):
             await self.add(line)
 
     # -- native handoff -------------------------------------------------------
+    WINDOW_START_SECONDS = 30
+
+    @work(group="window")
+    async def open_window(self, key):
+        """Tab+Left/Right: the agent's own program in a new terminal window, on this
+        conversation's session of it (a new one if it has none yet). This window stays usable;
+        the program runs under `cli.py native-run`, which holds the session's lock while it
+        runs, and this window watches that lock. Messages for that agent wait meanwhile."""
+        import json
+        import secrets
+        import sys
+        import terminals
+        name = agents.name(key)
+        if key in self.windows:
+            await self.note(f"{name}'s own window is already open; close it there first.")
+            return
+        ws = self.panes[key].ws
+        if ws.busy:
+            await self.note(f"A reply from {name} is running. Press esc to stop it before opening its window.")
+            return
+        try:
+            terminal = await asyncio.to_thread(terminals.detect)
+        except terminals.NoTerminal as exc:
+            await self.add(warn_line(self.glyphs, f"No terminal window could be opened: {exc}. "
+                                                  f"ctrl+t opens {name} here instead."))
+            return
+        try:
+            argv, cwd, lock = await ws.prepare_native()
+        except (ProtocolError, OSError) as exc:
+            from workspace import NeedsTrust
+            if isinstance(exc, NeedsTrust):
+                await self.add(warn_line(self.glyphs, str(exc)))
+                await self.show_trust(exc.folder)
+            else:
+                await self.add(error_line(self.glyphs, str(exc)))
+            return
+        for handle in lock.handles:               # the program's window takes the lock from here
+            handle.close()
+        lock.handles = []
+        session = ws.session
+        if key not in self.order:
+            self.order.append(key)
+        if session not in self.closing_transcript:
+            self.closing_transcript.append(session)
+        folder = sessions.state_dir() / "windows"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        token = secrets.token_hex(8)
+        status = folder / f"{token}.status"
+        job = folder / f"{token}.job"
+        database = ws.db.execute("PRAGMA database_list").fetchone()[2]
+        descriptor = os.open(job, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)     # holds the environment
+        with os.fdopen(descriptor, "w") as handle:
+            json.dump({"argv": argv, "cwd": cwd, "env": dict(os.environ), "db": database, "session": session,
+                       "name": name, "status": str(status)}, handle)
+        self.windows[key] = {"session": session, "status": status, "started": time.monotonic()}
+        self.refresh_status()
+        wrapper = [sys.executable, str(Path(__file__).resolve().parent.parent / "cli.py"), "native-run", str(job)]
+        try:
+            await asyncio.to_thread(terminals.launch, terminal[1], wrapper, cwd)
+        except terminals.NoTerminal as exc:
+            self.windows.pop(key, None)
+            job.unlink(missing_ok=True)
+            ws.finish_native(lock, None, 0)
+            await self.add(warn_line(self.glyphs, f"No terminal window could be opened: {exc}. "
+                                                  f"ctrl+t opens {name} here instead."))
+            self.refresh_status()
+            return
+        code, reason = await self.watch_window(key)
+        seconds = time.monotonic() - self.windows.pop(key)["started"]
+        job.unlink(missing_ok=True)
+        status.unlink(missing_ok=True)
+        grew, error = ws.finish_native(lock, code, seconds)
+        if self.leaving or self._closing or self._closed:
+            return
+        if reason:
+            await self.add(warn_line(self.glyphs, f"{name}'s own window: {reason}"))
+        else:
+            await self.note(f"{name}'s own window was closed; what was said there is not shown here.")
+        if error:
+            await self.add(warn_line(self.glyphs, f"Could not save to history: {one_line(error, 120)}"))
+        self.refresh_status()
+        self.check_agents([key], again=True)       # it may have logged in or out there
+        if self.queue and not self.running and not self.paused:
+            await self.send_next()
+
+    async def watch_window(self, key):
+        """Until the agent's own window is done: (exit code or None, a reason when it never ran)."""
+        import json
+        window = self.windows[key]
+        seen_running = False
+        while not (self.leaving or self._closing or self._closed):
+            try:
+                state = json.loads(window["status"].read_text())
+            except (OSError, ValueError):
+                state = {}
+            if state.get("state") == "failed":
+                return None, f"it did not start ({one_line(state.get('reason', ''), 160)})"
+            if state.get("state") == "done":
+                return state.get("code"), ""
+            if state.get("state") == "running":
+                seen_running = True
+                if not sessions.is_locked(window["session"]):
+                    return None, ""                  # the window was closed with the program in it
+            elif not seen_running and time.monotonic() - window["started"] > self.WINDOW_START_SECONDS:
+                return None, (f"no window started within {self.WINDOW_START_SECONDS} s; set XFRAME_TERMINAL, "
+                              f"for example XFRAME_TERMINAL='tilix -e {{command}}'")
+            await asyncio.sleep(0.4)
+        return None, ""
+
     def action_native(self, key=None):
         """ctrl+t, /native: the selected agent's own program; Tab+Left/Right name the agent.
         It opens on that agent's session of this conversation (a new one if it has none yet).

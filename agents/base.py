@@ -99,7 +99,8 @@ class Tool:
 @dataclass
 class Notice:
     text: str
-    level: str = "warn"      # warn, info, config (an agent's own configuration warning)
+    level: str = "warn"      # warn, info, config (an agent's own configuration warning), xframe (XFRAME's
+                             # own note about this turn: never folded as a repeat)
 
 
 @dataclass

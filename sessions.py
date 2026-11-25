@@ -30,7 +30,7 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS agent_sessions (
             native_id TEXT PRIMARY KEY, agent TEXT NOT NULL, workspace TEXT NOT NULL,
             title TEXT NOT NULL, task_id INTEGER UNIQUE, updated REAL NOT NULL,
-            last_exit INTEGER);
+            last_exit INTEGER, conversation TEXT);
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS trusted_folders (
             path TEXT PRIMARY KEY, trusted_at REAL NOT NULL, files TEXT NOT NULL);
@@ -42,6 +42,83 @@ def initialize(db):
     for column in ("identity", "fingerprint"):
         if column not in columns:      # a decision from before these existed is re-asked
             db.execute(f"ALTER TABLE trusted_folders ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+
+
+def backup(db, why):
+    """A copy of the database file before a migration changes it: <file>.before-<why>-<time>,
+    readable by you only. Returns its path (None for a database without a file)."""
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    if not path:
+        return None
+    target = f"{path}.before-{why}-{time.strftime('%Y%m%d-%H%M%S')}"
+    copy = sqlite3.connect(target)
+    try:
+        os.chmod(target, 0o600)
+        db.backup(copy)
+    finally:
+        copy.close()
+    return target
+
+
+def migrate_conversations(db):
+    """A conversation is what was said in one window: at most one session per agent. Sessions
+    and turns get its id. Rows from before it existed: one conversation per old session (its
+    id is the session's own). The file is backed up first; no row is removed or changed
+    other than the new column. Needs sessions.initialize and history.initialize first."""
+    def columns(table):
+        return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+    missing = [t for t in ("agent_sessions", "turns") if "conversation" not in columns(t)]
+    if missing:
+        if any(db.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in missing):
+            db.commit()
+            backup(db, "conversations")
+        db.commit()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for table in missing:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN conversation TEXT")
+            db.execute("UPDATE agent_sessions SET conversation=native_id WHERE conversation IS NULL")
+            db.execute("UPDATE turns SET conversation=native_id WHERE conversation IS NULL")
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    db.execute("CREATE INDEX IF NOT EXISTS sessions_conversation ON agent_sessions(conversation)")
+    db.execute("CREATE INDEX IF NOT EXISTS turns_conversation ON turns(conversation, id)")
+    db.commit()
+
+
+def conversation_of(db, native_id):
+    row = db.execute("SELECT conversation FROM agent_sessions WHERE native_id=?", (native_id,)).fetchone()
+    return (row[0] or native_id) if row else None
+
+
+def list_conversations(db, workspace=None, limit=None):
+    """Conversations, latest first: {"id", "title" (its first message), "agents" (in the order
+    they joined), "sessions" {agent: native id}, "updated", "workspace", "task_id",
+    "last_agent" (who spoke last)}."""
+    query = "SELECT * FROM agent_sessions"
+    params = []
+    if workspace is not None:
+        query += " WHERE workspace=?"
+        params.append(path_key(workspace))
+    rows = db.execute(query, params).fetchall()
+    firsts = {r[0]: (r[1], r[2]) for r in db.execute(
+        "SELECT native_id, MIN(started), MAX(started) FROM turns GROUP BY native_id")}
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["conversation"] or row["native_id"], []).append(row)
+    out = []
+    for key, members in groups.items():
+        members.sort(key=lambda r: firsts.get(r["native_id"], (r["updated"], r["updated"]))[0] or r["updated"])
+        last = max(members, key=lambda r: (firsts.get(r["native_id"], (0, 0))[1] or 0, r["updated"]))
+        out.append({"id": key, "title": members[0]["title"], "agents": [r["agent"] for r in members],
+                    "sessions": {r["agent"]: r["native_id"] for r in members},
+                    "updated": max(r["updated"] for r in members), "workspace": members[0]["workspace"],
+                    "task_id": next((r["task_id"] for r in members if r["task_id"]), None),
+                    "last_agent": last["agent"]})
+    out.sort(key=lambda c: -c["updated"])
+    return out[:limit] if limit is not None else out
 
 
 def setting(db, key, default=None):
@@ -126,18 +203,21 @@ def title_for(prompt, name):
     return " ".join(redact.text(prompt[:400]).split())[:72] or f"{name} session"
 
 
-def create_session(db, agent, workspace, title, task_id=None, native_id=None):
-    """Save a native ID the agent's adapter reserved (agents.get(agent).start_session)."""
+def create_session(db, agent, workspace, title, task_id=None, native_id=None, conversation=None):
+    """Save a native ID the agent's adapter reserved (agents.get(agent).start_session), in a
+    conversation (its own when none is named)."""
     if native_id is None:
         import agents
         native_id = agents.get(agent).start_session(workspace, title)
     with db:
-        db.execute("INSERT INTO agent_sessions VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                   stored((native_id, agent, path_key(workspace), title, task_id, time.time())))
+        db.execute("INSERT INTO agent_sessions(native_id, agent, workspace, title, task_id, updated, last_exit, "
+                   "conversation) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+                   stored((native_id, agent, path_key(workspace), title, task_id, time.time(),
+                           conversation or native_id)))
     return native_id
 
 
-async def save_session(db, agent, workspace, title, task_id, native_id, attempts=20):
+async def save_session(db, agent, workspace, title, task_id, native_id, attempts=20, conversation=None):
     """create_session, but patient with a database another process holds: short busy waits
     between pauses that let the screen keep working. Raises ProtocolError in plain words."""
     import asyncio
@@ -146,7 +226,7 @@ async def save_session(db, agent, workspace, title, task_id, native_id, attempts
     try:
         for attempt in range(attempts):
             try:
-                return create_session(db, agent, workspace, title, task_id, native_id)
+                return create_session(db, agent, workspace, title, task_id, native_id, conversation)
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) and "busy" not in str(exc):
                     raise ProtocolError(f"The conversation could not be saved: {exc}.") from exc

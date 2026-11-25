@@ -46,6 +46,12 @@ class Sandbox:
             (self.codex_home / "config.toml").write_text(
                 f'[projects."{self.workspace.resolve()}"]\ntrust_level = "trusted"\n')
         self.saved = dict(os.environ)
+        # Never a real terminal window on the owner's screen: no display, no known terminal,
+        # no tmux. A test that wants a window sets XFRAME_TERMINAL to the fake terminal.
+        for name in ("DISPLAY", "WAYLAND_DISPLAY", "TMUX", "TILIX_ID", "KITTY_WINDOW_ID", "WEZTERM_PANE",
+                     "TERM_PROGRAM", "ALACRITTY_WINDOW_ID", "ALACRITTY_SOCKET", "KONSOLE_VERSION",
+                     "GNOME_TERMINAL_SERVICE", "GNOME_TERMINAL_SCREEN", "XTERM_VERSION", "XFRAME_TERMINAL"):
+            os.environ.pop(name, None)
         os.environ.update({
             "PATH": f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
             "FAKE_STATE": str(self.dir / "fake-state"),

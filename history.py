@@ -27,7 +27,7 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS turns (
             id INTEGER PRIMARY KEY, native_id TEXT NOT NULL, agent TEXT NOT NULL,
             task_id INTEGER, model TEXT, started REAL NOT NULL, finished REAL,
-            exit_code INTEGER, outcome TEXT NOT NULL DEFAULT 'running');
+            exit_code INTEGER, outcome TEXT NOT NULL DEFAULT 'running', conversation TEXT);
         CREATE INDEX IF NOT EXISTS turns_session ON turns(native_id, id);
         CREATE TABLE IF NOT EXISTS turn_events (
             id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id),
@@ -69,9 +69,12 @@ class TurnLog:
 
     def _open(self, native_id, agent, task_id, kind):
         with self.db:
+            # The turn belongs to its session's conversation.
             self.turn_id = self.db.execute(
-                "INSERT INTO turns(native_id, agent, task_id, started, outcome) VALUES (?, ?, ?, ?, ?)",
-                (native_id, agent, task_id, time.time(), "native" if kind == "native" else "running"),
+                "INSERT INTO turns(native_id, agent, task_id, started, outcome, conversation) VALUES "
+                "(?, ?, ?, ?, ?, COALESCE((SELECT conversation FROM agent_sessions WHERE native_id=?), ?))",
+                (native_id, agent, task_id, time.time(), "native" if kind == "native" else "running",
+                 native_id, native_id),
             ).lastrowid
 
     def _try(self, action):
@@ -117,6 +120,23 @@ def load(db, native_id, max_turns=40):
     result = []
     for row in rows:
         # Cleaned again on the way out: a database from before storage cleaning may hold escapes.
+        events = [(kind, textsafe.stored(json.loads(payload))) for kind, payload in db.execute(
+            "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (row["id"],))]
+        result.append((row, events))
+    return result, max(0, total - len(rows))
+
+
+def load_conversation(db, conversation, max_turns=40):
+    """As load, for every session of a conversation, merged in time order."""
+    # A turn written without a conversation (by an older XFRAME on the same file) still belongs
+    # to its session's conversation.
+    where = ("(conversation=? OR (conversation IS NULL AND native_id IN "
+             "(SELECT native_id FROM agent_sessions WHERE conversation=?)))")
+    total = db.execute(f"SELECT count(*) FROM turns WHERE {where}", (conversation, conversation)).fetchone()[0]
+    rows = db.execute(f"SELECT * FROM turns WHERE {where} ORDER BY started DESC, id DESC LIMIT ?",
+                      (conversation, conversation, max_turns)).fetchall()[::-1]
+    result = []
+    for row in rows:
         events = [(kind, textsafe.stored(json.loads(payload))) for kind, payload in db.execute(
             "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (row["id"],))]
         result.append((row, events))

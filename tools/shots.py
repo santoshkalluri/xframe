@@ -98,13 +98,21 @@ class Shooter:
         db.row_factory = sqlite3.Row
         sessions.initialize(db)
         tasks.initialize(db)
+        import history
+        history.initialize(db)
+        sessions.migrate_conversations(db)
         now = time.time()
         rows = [(a, t, m, None) for a, t, m in UNICODE] if unicode else (SEED if seed else [])
+        natives = []
         for number, (agent, title, minutes, where) in enumerate(rows):
             workspace = str(ROOT) if where is None else where.replace("~", str(Path.home()), 1)
             native = f"{number:02x}{'a3f9c1e7'[number % 8]}5d2c1-7b40-4e8a-9c1d-{number:012x}"
-            db.execute("INSERT INTO agent_sessions VALUES (?, ?, ?, ?, NULL, ?, 0)",
-                       (native, agent, workspace, title, now - minutes * 60))
+            natives.append(native)
+            # The second chat of the seed is Claude Code joining the first one: a two-agent chat.
+            conversation = natives[0] if (number == 1 and not unicode) else native
+            db.execute("INSERT INTO agent_sessions(native_id, agent, workspace, title, task_id, updated, last_exit, "
+                       "conversation) VALUES (?, ?, ?, ?, NULL, ?, 0, ?)",
+                       (native, agent, workspace, title, now - minutes * 60, conversation))
         db.commit()
         if seed and not unicode:
             for objective, agent, closed, notes in TASKS:

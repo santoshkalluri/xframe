@@ -80,6 +80,7 @@ def open_workspace_db(path):
         tasks.initialize(db)
         sessions.initialize(db)
         history.initialize(db)
+        sessions.migrate_conversations(db)      # backs the file up first when it changes it
         import usage
         usage.initialize(db)
         db.execute("PRAGMA journal_mode=WAL")
@@ -292,5 +293,71 @@ def main():
         print_result(args.action, result, args.db)
 
 
+def write_status(path, **state):
+    """The window's state for the XFRAME window that opened it (written whole, then renamed)."""
+    temporary = Path(f"{path}.tmp")
+    temporary.write_text(json.dumps(state))
+    os.replace(temporary, path)
+
+
+def native_run(job_path):
+    """`cli.py native-run JOB`: runs in an agent's own terminal window that XFRAME opened. JOB
+    (a private file XFRAME wrote, read once and removed) holds the agent's command line, its
+    folder, the environment, the database and the session. This takes the session's lock,
+    runs the program, and releases the lock when it exits; the XFRAME window watches the lock
+    and the status file. When the program cannot start, the reason stays in the window until
+    a key is pressed."""
+    import time
+
+    def hold():
+        try:
+            input("\nPress Enter to close this window.")
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+    try:
+        job = json.loads(Path(job_path).read_text())
+    except (OSError, ValueError) as exc:
+        print(f"xframe: cannot read what to run ({exc}).")
+        hold()
+        return 1
+    finally:
+        try:
+            os.unlink(job_path)              # it holds the environment: never left behind
+        except OSError:
+            pass
+    os.environ.clear()
+    os.environ.update(job["env"])
+    status, name = job["status"], job["name"]
+    print(f"\x1b]0;{name} (from XFRAME)\x07", end="", flush=True)
+    try:
+        db = sqlite3.connect(job["db"])
+        lock = sessions.SessionLock(db, job["session"])
+        lock.acquire()
+    except (sessions.ProtocolError, sqlite3.Error, OSError) as exc:
+        write_status(status, state="failed", reason=str(exc))
+        print(f"xframe: {name} was not started: {exc}")
+        hold()
+        return 1
+    write_status(status, state="running", pid=os.getpid())
+    started = time.monotonic()
+    code = None
+    try:
+        code, tail = sessions.run_native(job["argv"], job["cwd"], tuple(h.fileno() for h in lock.handles))
+        if code and time.monotonic() - started < 10:
+            # It failed at once: keep its words on screen instead of closing the window.
+            print(f"\nxframe: {name} ended with exit {code} right away.")
+            hold()
+    except OSError as exc:
+        print(f"xframe: could not start {name}: {exc.strerror or exc}")
+        hold()
+    finally:
+        write_status(status, state="done", code=code)
+        lock.release()
+    return code or 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "native-run":     # private: see native_run
+        sys.exit(native_run(sys.argv[2]))
     main()

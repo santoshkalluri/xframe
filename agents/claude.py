@@ -148,9 +148,9 @@ class Parser:
                 continue
             if block.get("type") == "text" and block.get("text"):
                 text = clean(block["text"])
-                if failed:
-                    self.shown_errors.add(one_line(text, 600))
-                    out.append(Error(one_line(text, 600)))
+                if failed:                  # kept whole: the screen shortens it, the log keeps it
+                    self.shown_errors.add(one_line(text, 8000))
+                    out.append(Error(one_line(text, 8000)))
                 else:
                     out.append(Text(text))
             elif block.get("type") == "tool_use" and block.get("id"):
@@ -186,7 +186,7 @@ class Parser:
             out.append(Notice("Interactive turns cannot ask for permission. "
                               "Open the agent natively (ctrl+t) to approve tools."))
         if event.get("is_error"):
-            message = one_line(event.get("result") or text or "The turn failed.", 600)
+            message = one_line(event.get("result") or text or "The turn failed.", 8000)
             if message not in self.shown_errors:
                 out.append(Error(message))
         counts = event.get("usage") or {}

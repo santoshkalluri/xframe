@@ -247,7 +247,12 @@ class FastCommandsWithAListOpen(unittest.TestCase):
                 self.fast("/help", "Enter")
                 self.ran_help()
                 self.fast("/new", "Enter")
-                self.wait_for("New chat with")
+                deadline = time.monotonic() + 15      # a clean window: the overview, no /help left
+                while time.monotonic() < deadline and not (
+                        "AGENT ORCHESTRATION FRAMEWORK" in self.screen() and "XFRAME_ASCII=1" not in self.screen()):
+                    time.sleep(0.15)
+                self.assertIn("AGENT ORCHESTRATION FRAMEWORK", self.screen())
+                self.assertNotIn("XFRAME_ASCII=1", self.screen())
             # a task card, then "/tasks" fast: the task list, not "no match"
             self.fast("/task write the README", "Enter")
             self.wait_for("open in Claude Code")
@@ -277,8 +282,9 @@ class FastCommandsWithAListOpen(unittest.TestCase):
 
 
 class TabSwitchesAgent(unittest.TestCase):
-    """Step 15: a tapped Tab (no list open) shows the other agent's own pane, exactly as it was:
-    its chat, its draft; nothing is replayed or re-headed. Allowed while a reply runs."""
+    """A tapped Tab (no list open) selects the other agent for the next message. The window's
+    one chat, its draft and the sessions stay as they are; nothing is replayed or re-headed.
+    Allowed while a reply runs."""
 
     def test_flip_and_back_keeps_the_chat_and_the_draft(self):
         with Sandbox() as box:
@@ -291,7 +297,10 @@ class TabSwitchesAgent(unittest.TestCase):
                 await pilot.press("escape")
                 await pilot.pause(0.2)
                 on_codex = (plain_screen(app), app.composer.text)
-                await send(pilot, app, "hello from codex")
+                app.composer.set_value("hello from codex")
+                await pilot.press("enter")
+                await until(pilot, lambda: app.turns_finished >= 2 and not app.running, timeout=15)
+                await pilot.pause(0.2)
                 codex_chat = app.ws.session
                 app.composer.set_value("second draft")
                 await pilot.press("tab")
@@ -299,21 +308,18 @@ class TabSwitchesAgent(unittest.TestCase):
                 await pilot.press("escape")
                 await pilot.pause(0.3)
                 back = (app.ws.session, plain_screen(app), app.composer.text)
-                await pilot.press("tab")
-                await until(pilot, lambda: app.current == "codex", timeout=10)
-                await pilot.press("escape")
-                await pilot.pause(0.3)
-                return first, on_codex, back, codex_chat, app.ws.session, app.composer.text
-            first, on_codex, back, codex_chat, again, codex_draft = run_app(box, scenario)
+                return first, on_codex, back, codex_chat, app.panes["codex"].ws.session
+            first, on_codex, back, codex_chat, codex_after = run_app(box, scenario)
             self.assertNotIn("New chat with", on_codex[0])                # no header on a switch
-            self.assertNotIn("hello from claude", on_codex[0])            # Codex's own pane
-            self.assertEqual(on_codex[1], "")                             # each pane its own draft
-            self.assertEqual(back[0], first)                              # the same Claude chat
-            self.assertIn("hello from claude", back[1])                   # still on screen
+            self.assertIn("hello from claude", on_codex[0])               # the one chat stays
+            self.assertEqual(on_codex[1], "my draft")                     # one input: the draft stays
+            self.assertEqual(back[0], first)                              # the same Claude session
+            self.assertIn("hello from claude  → Claude Code", back[1])
+            self.assertIn("hello from codex  → Codex", back[1])
             self.assertNotIn("Chat:", back[1])                            # not replayed
-            self.assertEqual(back[2], "my draft")                         # Claude's draft came back
-            self.assertEqual(again, codex_chat)                           # and back to Codex's chat
-            self.assertEqual(codex_draft, "second draft")
+            self.assertEqual(back[2], "second draft")
+            self.assertNotEqual(codex_chat, first)
+            self.assertEqual(codex_after, codex_chat)                     # Codex keeps its session
             self.assertIn("tab agent", "".join(on_codex[0].splitlines()[-2:]))
 
     def test_allowed_while_a_reply_runs(self):
@@ -324,15 +330,17 @@ class TabSwitchesAgent(unittest.TestCase):
                 await until(pilot, lambda: app.ws.turn is not None, timeout=10)
                 await pilot.press("tab")
                 await until(pilot, lambda: app.current == "codex", timeout=10)
-                await pilot.press("escape", "escape")         # the mode, then Esc in Codex's pane
+                await pilot.press("escape")                    # ends the mode only
                 await pilot.pause(0.3)
                 running = app.panes["claude"].ws.busy
-                app.panes["claude"].ws.interrupt()
+                footer = plain_screen(app).splitlines()[-2]
+                await pilot.press("escape")                    # nothing waits: interrupts the reply
                 await until(pilot, lambda: not app.panes["claude"].ws.busy, timeout=10)
-                return running, app.current
-            running, current = run_app(box, scenario)
+                return running, app.current, footer
+            running, current, footer = run_app(box, scenario)
             self.assertTrue(running)                                      # the reply ran on
             self.assertEqual(current, "codex")
+            self.assertIn("Claude Code", footer)                          # the replying agent named
 
 
 class AgentCommands(unittest.TestCase):
@@ -353,7 +361,7 @@ class AgentCommands(unittest.TestCase):
             self.assertEqual(rows["/codex"], "switch to Codex · not logged in")
             self.assertNotIn("/agents", rows)
             self.assertIn("Not switched: Codex is not logged in", said)
-            self.assertIn("Claude Code is already the agent here.", said)
+            self.assertIn("Claude Code is already selected.", said)
             self.assertIn("/agents is gone: switch agents with /claude or /codex", said)
             self.assertIn("/agent is gone: switch agents with /claude or /codex", said)
             self.assertEqual(agent, "claude")

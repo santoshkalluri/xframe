@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import threading
 import time
 import unittest
@@ -104,14 +105,14 @@ class NativeReturnRechecks(unittest.TestCase):
         with Sandbox() as box:
             login = box.dir / "login-state"
             with self.started(box, f"FAKE_LOGIN_FILE={login}"):
-                self.wait_for("Claude Code · new chat · ready")
+                self.wait_for(re.compile(r"▸ ● Claude Code[\s\S]*new chat · ready"))
                 self.keys("C-t")
                 self.wait_for("FAKE CLAUDE INTERACTIVE")
                 login.write_text("out")                     # the user logs out in there
                 self.keys("q")
                 self.wait_for("opened Claude Code's terminal")
                 screen = self.wait_for("not logged in", 15)
-                self.assertNotIn("Claude Code · new chat · ready", screen.splitlines()[-2])
+                self.assertNotIn("new chat · ready", screen.splitlines()[-2])
 
 
 class EarlyLineBreaks(unittest.TestCase):
@@ -139,7 +140,7 @@ class RefusalKeepsTheDraft(unittest.TestCase):
         with Sandbox(trusted=False) as box, self.started(box):
             (box.workspace / ".claude").mkdir(exist_ok=True)            # it carries config
             (box.workspace / ".claude" / "settings.json").write_text("{}")
-            self.wait_for("Claude Code · new chat · ready")
+            self.wait_for(re.compile(r"▸ ● Claude Code[\s\S]*new chat · ready"))
             self.keys("-l", "first line of the draft")
             self.keys("C-j")
             self.keys("-l", "second line [fake:lines]")
@@ -163,7 +164,7 @@ class RefusalKeepsTheDraft(unittest.TestCase):
         with Sandbox(trusted=False) as box, self.started(box):
             (box.workspace / ".claude").mkdir(exist_ok=True)            # it carries config
             (box.workspace / ".claude" / "settings.json").write_text("{}")
-            self.wait_for("Claude Code · new chat · ready")
+            self.wait_for(re.compile(r"▸ ● Claude Code[\s\S]*new chat · ready"))
             self.keys("-l", "line one")
             self.keys("C-j")
             self.keys("-l", "line two")

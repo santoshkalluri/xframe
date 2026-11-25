@@ -202,68 +202,7 @@ class OneWindow(unittest.TestCase):
             for previous, following in zip(logged, logged[1:]):
                 self.assertGreaterEqual(following["started"], previous["finished"])   # one after another
 
-    def test_tab_left_and_right_open_each_program_on_its_own_session_and_come_back(self):
-        with Sandbox() as box:
-            async def scenario(pilot, app):
-                await to(pilot, app, "codex")
-                await send(pilot, app, "hi")
-                await settle(pilot, app, 1)
-                await to(pilot, app, "claude")
-                await send(pilot, app, "hello")
-                await settle(pilot, app, 2)
-                ids = {k: p.ws.session for k, p in app.panes.items()}
-                before = chat_rows(app)
-                started = []
-                restore = recorded_native(app, started)
-                try:
-                    await pilot.press("tab", "left")                # Claude Code is selected
-                    await until(pilot, lambda: len(started) == 1, timeout=10)
-                    await pilot.pause(0.5)
-                    after_left = (app.current, chat_rows(app))
-                    await pilot.press("tab", "right")
-                    await until(pilot, lambda: len(started) == 2, timeout=10)
-                    await pilot.pause(0.5)
-                finally:
-                    restore()
-                return ids, before, started, after_left, app.current, plain_screen(app), app.switch_tapped
-            ids, before, started, (current_left, rows_left), current, screen, tapped = run(box, scenario)
-            self.assertFalse(tapped)                                   # no selection change happened
-            (left_argv, _), (right_argv, _) = started
-            self.assertEqual(Path(left_argv[0]).name, "codex")
-            self.assertIn(ids["codex"], left_argv)
-            self.assertEqual(Path(right_argv[0]).name, "claude")
-            self.assertIn(ids["claude"], right_argv)
-            self.assertEqual((current_left, current), ("claude", "claude"))      # selection unchanged
-            # The same chat, moved up only by the one quiet line the handoff adds at the end.
-            strip = [plain(r)[:-2] for r in before]                    # without the scrollbar column
-            after = [plain(r)[:-2] for r in rows_left]
-            self.assertTrue(any(strip[shift:len(strip) - 3] == after[:len(after) - 3 - shift] for shift in range(4)))
-            self.assertIn("opened Codex's terminal", screen)
-            self.assertIn("opened Claude Code's terminal", screen)
-            self.assertIn("hello  → Claude Code", screen)              # the same chat (the top scrolled up)
-
-    def test_tab_left_with_no_codex_session_starts_one_for_this_conversation(self):
-        with Sandbox() as box:
-            async def scenario(pilot, app):
-                await to(pilot, app, "claude")
-                await send(pilot, app, "hello")
-                await settle(pilot, app, 1)
-                started = []
-                restore = recorded_native(app, started)
-                try:
-                    await pilot.press("tab", "left")
-                    await until(pilot, lambda: started, timeout=10)
-                    await pilot.pause(0.5)
-                finally:
-                    restore()
-                return started, app.panes["claude"].ws.session
-            started, claude = run(box, scenario)
-            argv, during = started[0]
-            self.assertEqual(Path(argv[0]).name, "codex")
-            self.assertTrue(during["codex"])                           # a new one, reserved for the visit
-            self.assertNotEqual(during["codex"], claude)
-            self.assertIn(during["codex"], " ".join(argv))
-            self.assertEqual(during["claude"], claude)                 # Claude Code's session untouched
+    # Tab+Left / Tab+Right open the agent's own window: tests/test_step17.py.
 
 
 class Welcome(unittest.TestCase):
@@ -303,8 +242,246 @@ class Welcome(unittest.TestCase):
             first, (screen, ids), second = run(box, scenario)
             self.assertNotIn("hi  → ", screen)
             self.assertIn("AGENT ORCHESTRATION FRAMEWORK", screen)
+            self.assertIn("· 1 chat", screen)                          # the welcome's facts are of now
             self.assertEqual(set(ids.values()), {None})
             self.assertTrue(second and second != first)
+
+
+# -- part 2: conversations, plain refusals, a repeated notice once ---------------------------
+FABLE_RAW = ("API Error: Fable 5.2's safeguards flagged this message (https://www.anthropic.com/legal/aup). "
+             "Our intentionally broad safeguards allow us to deliver more capabilities faster, but can "
+             "sometimes flag legitimate coding and cybersecurity tasks. Claude Code can't respond to this "
+             "message with Fable 5.2. Try rephrasing the request in a new session or change your model. "
+             "Learn more: https://support.claude.com/en/articles/15363606 Details: `[cyber]` Request ID: "
+             "req_000000000000000000000071 Message ID: msg_000000000000000000000072")
+
+
+def stream(app):
+    """What the transcript holds, in order: ("user", text, agent) and ("reply", agent)."""
+    from ui.items import ReplyBlock, UserMessage
+    out = []
+    for widget in app.transcript.children:
+        if isinstance(widget, UserMessage):
+            out.append(("user", widget.text, widget.agent))
+        elif isinstance(widget, ReplyBlock):
+            out.append(("reply", widget.agent))
+    return out
+
+
+class Conversations(unittest.TestCase):
+    def test_an_old_two_agent_conversation_comes_back_whole_and_each_agent_continues_its_session(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await send(pilot, app, "hi")
+                await settle(pilot, app, 1)
+                await to(pilot, app, "claude")
+                await send(pilot, app, "hello")
+                await settle(pilot, app, 2)
+                before = stream(app)
+                ids = {k: p.ws.session for k, p in app.panes.items()}
+                await to(pilot, app, "codex")
+                await send(pilot, app, "/new")
+                await pilot.pause(0.4)
+                await send(pilot, app, "/sessions")
+                await pilot.pause(0.4)
+                listed = plain_screen(app)
+                await pilot.press("enter")                      # the newest: the two-agent one
+                await until(pilot, lambda: len(stream(app)) == 4, timeout=10)
+                await pilot.pause(0.4)
+                opened = (stream(app), app.current, plain_screen(app),
+                          {k: p.ws.session for k, p in app.panes.items()})
+                await send(pilot, app, "more")                  # Claude Code spoke last: selected
+                await settle(pilot, app, 3)
+                await to(pilot, app, "codex")
+                await send(pilot, app, "again")
+                await settle(pilot, app, 4)
+                return before, ids, listed, opened
+            before, ids, listed, (after, selected, screen, reconnected) = run(box, scenario)
+            self.assertEqual(after, before)                             # the same stream, in time order
+            self.assertEqual(selected, "claude")
+            self.assertEqual(reconnected, ids)
+            self.assertNotIn("Chat:", screen)
+            self.assertNotIn("earlier messages follow", screen)
+            self.assertRegex(listed, r"❯ ●  ●  hi  just now")             # both dots, the first message, age
+            for session in ids.values():
+                self.assertNotIn(session[:8], listed)                  # no ids on screen
+            self.assertEqual([(a, s, p) for a, s, p in turns(box)][2:],
+                             [("claude", ids["claude"], "more"), ("codex", ids["codex"], "again")])
+            conversations = {r[0] for r in box.db.execute("SELECT conversation FROM agent_sessions")}
+            self.assertEqual(len(conversations), 1)
+            self.assertEqual({r[0] for r in box.db.execute("SELECT conversation FROM turns")}, conversations)
+
+    def test_the_fable_refusal_is_three_plain_lines_and_the_raw_text_is_kept(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                from ui.items import Line
+                await to(pilot, app, "claude")
+                await send(pilot, app, "scan this [fake:fable]")
+                await settle(pilot, app, 1)
+                lines = [w for w in app.query(Line) if "refused" in w.text.plain]
+                return [w.text.plain for w in lines], plain_screen(app), screen_text(app)
+            texts, screen, coloured = run(box, scenario)
+            # Only the first line is red (no colours are reported in tests: quiet is plain here).
+            red = {row.split("refused")[0].count("31;") > 0 for row in coloured.splitlines() if "refused" in row}
+            self.assertEqual(red, {True})
+            for marker in ("Hold Tab", "request id"):
+                row = next(r for r in coloured.splitlines() if marker in r)
+                self.assertNotIn("31;", row.split("▎")[-1].split(marker)[0][-30:] + row.split(marker)[1][:5], row)
+            self.assertEqual(texts, ["Claude's fable model refused this message (its safety filter, not a fault in "
+                                     "XFRAME).\nHold Tab and press ↓ to pick another model, then send again.\n"
+                                     "request id req_000000000000000000000071"])
+            self.assertNotIn("safeguards", screen)
+            self.assertNotIn("anthropic.com", screen)
+            stored = [r[0] for r in box.db.execute("SELECT payload FROM turn_events WHERE kind='error'")]
+            self.assertTrue(any("msg_000000000000000000000072" in p and "safeguards flagged" in p for p in stored))
+
+    def test_any_other_long_agent_error_is_one_sentence_and_at_most_two_quiet_lines(self):
+        from ui.items import agent_error
+        from ui.theme import Glyphs
+        long = "The upstream service failed. " + "It said many things about why, at length. " * 20
+        line = agent_error(Glyphs(True), long)
+        self.assertLessEqual(line.text.plain.count("\n"), 2)
+        self.assertTrue(line.text.plain.startswith("The upstream service failed.\n"))
+        self.assertEqual(agent_error(Glyphs(True), FABLE_RAW).text.plain.count("\n"), 2)
+
+    def test_a_repeated_agent_notice_is_shown_once_per_conversation_and_quiet(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                from ui.items import Line
+                await to(pilot, app, "codex")
+                await send(pilot, app, "one")
+                await settle(pilot, app, 1)
+                await send(pilot, app, "two")
+                await settle(pilot, app, 2)
+                live = [w for w in app.query(Line) if "loading hooks from both" in w.text.plain]
+                styles = [(str(w.text.style), str(w.glyph.style)) for w in live]
+                await send(pilot, app, "/sessions")
+                await pilot.pause(0.4)
+                await pilot.press("enter")
+                await until(pilot, lambda: len(stream(app)) == 4, timeout=10)
+                replayed = [w for w in app.query(Line) if "loading hooks from both" in w.text.plain]
+                await send(pilot, app, "three")
+                await settle(pilot, app, 3)
+                after = [w for w in app.query(Line) if "loading hooks from both" in w.text.plain]
+                await send(pilot, app, "/new")
+                await pilot.pause(0.3)
+                await send(pilot, app, "four")
+                await settle(pilot, app, 4)
+                fresh = [w for w in app.query(Line) if "loading hooks from both" in w.text.plain]
+                return len(live), styles, len(replayed), len(after), len(fresh)
+            live, styles, replayed, after, fresh = run(box, scenario)
+            from ui.theme import DIMMER
+            self.assertEqual((live, replayed, after, fresh), (1, 1, 1, 1))
+            self.assertEqual(styles, [(str(DIMMER), str(DIMMER))])      # quiet, not yellow
+            calls = [c for c in turns(box) if c[0] == "codex"]
+            self.assertEqual(len(calls), 4)                            # the notice came with every reply
+
+
+class Migration(unittest.TestCase):
+    def test_a_database_from_05bb1e1_keeps_every_row_and_is_backed_up_first(self):
+        import importlib.util
+        import sqlite3
+        import subprocess
+        import tempfile
+        root = Path(__file__).resolve().parent.parent
+        with Sandbox() as box, tempfile.TemporaryDirectory() as folder:
+            old = {}
+            for name in ("sessions", "history"):
+                path = Path(folder, f"old_{name}.py")
+                path.write_text(subprocess.run(["git", "show", f"05bb1e1:{name}.py"], cwd=root, check=True,
+                                               capture_output=True, text=True).stdout)
+                spec = importlib.util.spec_from_file_location(f"old_{name}", path)
+                old[name] = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(old[name])
+            made = Path(folder, "old.db")
+            db = sqlite3.connect(made)
+            db.row_factory = sqlite3.Row
+            old["sessions"].initialize(db)
+            old["history"].initialize(db)
+            for number, agent in enumerate(("claude", "codex", "claude")):
+                native = f"00000000-0000-4000-8000-00000000000{number}"
+                old["sessions"].create_session(db, agent, str(box.workspace), f"chat {number}", native_id=native)
+                log = old["history"].TurnLog(db, native, agent)
+                log.event("user", text=f"question {number}")
+                log.event("text", text=f"answer {number}")
+                log.finish(0, "completed")
+            db.commit()
+            tables = ("agent_sessions", "turns", "turn_events", "settings")
+            before = {t: [tuple(r) for r in db.execute(f"SELECT * FROM {t} ORDER BY rowid")] for t in tables}
+            db.close()
+
+            import sessions
+            import history
+            db = sqlite3.connect(made)
+            db.row_factory = sqlite3.Row
+            sessions.initialize(db)
+            history.initialize(db)
+            sessions.migrate_conversations(db)
+            sessions.migrate_conversations(db)                    # twice: nothing more happens
+            after = {t: [tuple(r) for r in db.execute(f"SELECT * FROM {t} ORDER BY rowid")] for t in tables}
+            for table in ("turn_events", "settings"):
+                self.assertEqual(after[table], before[table])
+            for table in ("agent_sessions", "turns"):
+                self.assertEqual([r[:-1] for r in after[table]], before[table])      # every old column kept
+            self.assertEqual([r["conversation"] for r in db.execute("SELECT * FROM agent_sessions ORDER BY rowid")],
+                             [r[0] for r in before["agent_sessions"]])               # one per old session
+            self.assertEqual([r["conversation"] for r in db.execute("SELECT * FROM turns ORDER BY id")],
+                             [r[1] for r in before["turns"]])
+            listed = sessions.list_conversations(db)
+            self.assertEqual(sorted(c["title"] for c in listed), ["chat 0", "chat 1", "chat 2"])
+            backups = list(Path(folder).glob("old.db.before-conversations-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(oct(backups[0].stat().st_mode & 0o777), "0o600")
+            copy = sqlite3.connect(backups[0])
+            self.assertEqual([tuple(r) for r in copy.execute("SELECT * FROM turn_events ORDER BY rowid")],
+                             before["turn_events"])
+            self.assertNotIn("conversation", {r[1] for r in copy.execute("PRAGMA table_info(turns)")})
+            copy.close()
+            db.close()
+
+
+class Forms(unittest.TestCase):
+    """The selector bar, the tags and the queue on narrow screens, in ASCII and without colour."""
+
+    def scene(self, box, size):
+        async def scenario(pilot, app):
+            await to(pilot, app, "codex")
+            await send(pilot, app, "hi")
+            await settle(pilot, app, 1)
+            await to(pilot, app, "claude")
+            return plain_screen(app), screen_text(app)
+        return run(box, scenario, size=size)
+
+    def test_narrow_screens_shorten_the_entries_and_never_cut_the_selected_name(self):
+        for width in (36, 50, 60, 80):
+            with self.subTest(width=width), Sandbox() as box:
+                screen, _ = self.scene(box, (width, 24))
+                bar = screen.splitlines()[0].rstrip()
+                self.assertLessEqual(len(bar), width)
+                self.assertIn("▸", bar)
+                self.assertRegex(bar, r"▸ ● Claude( Code)?\b")       # the selected name, whole or short
+                self.assertIn("Codex", bar)
+                self.assertNotIn("…", bar)
+                if width >= 80:
+                    self.assertIn("gpt-6.2-astra", bar)                # room: the model too
+
+    def test_ascii_form(self):
+        with Sandbox(XFRAME_ASCII="1") as box:
+            screen, _ = self.scene(box, (146, 32))
+            lines = screen.splitlines()
+            self.assertIn("> * Claude Code", lines[0])
+            self.assertTrue(set(lines[1].strip()) <= {"=", "-"} and "=" in lines[1])
+            self.assertIn("hi  -> Codex", screen)
+            self.assertFalse(set(screen) & set("▸→❯━▎●"))
+
+    def test_no_color_form(self):
+        with Sandbox(NO_COLOR="1") as box:
+            screen, coloured = self.scene(box, (146, 32))
+            self.assertIn("▸ ● Claude Code", screen.splitlines()[0])
+            self.assertIn("hi  → Codex", screen)
+            codes = {code for sgr in re.findall(r"\x1b\[([0-9;]*)m", coloured) for code in sgr.split(";")}
+            self.assertFalse(codes & {str(n) for n in range(30, 39)})            # no foreground colour
 
 
 if __name__ == "__main__":

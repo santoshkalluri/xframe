@@ -9,6 +9,7 @@ import contextlib
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -54,14 +55,22 @@ class RealTerminalTest(unittest.TestCase):
     def started(self, box, *extra, size=(120, 34), after="sleep 30"):
         """The installed xframe in a private tmux server; the pane shell reports how it ended."""
         self.server = f"xframe-test-{os.getpid()}-{self._testMethodName[-20:]}"
-        env = [f"{key}={os.environ[key]}" for key in
-               ("PATH", "FAKE_STATE", "FAKE_LOG", "FAKE_DELAY", "XFRAME_STATE_DIR")]
-        env += ["FAKE_NATIVE_SECONDS=30", "LANG=" + os.environ.get("LANG", "C.UTF-8"), *extra]
-        command = f"{INSTALLED} --db {box.db_path}; echo XFRAME-EXITED-$?; {after}"
+        # The whole environment is pinned inside the command: the owner's shell start-up files
+        # rewrite PATH inside tmux, and the REAL claude and codex would be found instead of the
+        # fakes. Only TERM comes from tmux itself.
+        home = box.dir / "home"
+        home.mkdir(exist_ok=True)
+        env = [f"{key}={value}" for key, value in os.environ.items()
+               if key.startswith(("FAKE_", "XFRAME_")) or key in ("PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME")]
+        env += [f"HOME={home}", "FAKE_NATIVE_SECONDS=30", "LANG=" + os.environ.get("LANG", "C.UTF-8"), *extra]
+        pinned = "env -i TERM=\"$TERM\" " + " ".join(shlex.quote(item) for item in env)
+        found = subprocess.run(["sh", "-c", f"{pinned} sh -c 'command -v claude; command -v codex'"],
+                               capture_output=True, text=True).stdout.split()
+        self.assertEqual(found, [str(box.bin / a) for a in ("claude", "codex") if a in box.agents],
+                         "only the fakes may be found as agents")
+        command = f"{pinned} {INSTALLED} --db {box.db_path}; echo XFRAME-EXITED-$?; {after}"
         args = ["-u", "-f", "/dev/null", "new-session", "-d", "-s", "main", "-x", str(size[0]),
                 "-y", str(size[1]), "-c", str(box.workspace)]
-        for item in env:
-            args += ["-e", item]
         self.tmux(*args, command)
         try:
             yield
@@ -259,7 +268,7 @@ class RealTerminalTest(unittest.TestCase):
                         press = (lambda: (self.keys("-l", "/exit"), self.keys("Enter"))) if how == "/exit" \
                             else (lambda: self.keys(how))
                         press()
-                        first = self.wait_for(re.compile(r"reply is running|ctrl\+c again to exit"))
+                        first = self.wait_for(re.compile(r"(Claude Code|Codex) is replying|ctrl\+c again to exit"))
                         self.assertNotIn("XFRAME-EXITED", first)
                         press()
                         code = "0"

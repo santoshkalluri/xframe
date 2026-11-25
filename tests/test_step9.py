@@ -649,13 +649,14 @@ class NextModel(unittest.TestCase):
                              "opus-x")
         with Sandbox() as box:
             async def scenario(pilot, app):
-                from test_app import send
+                from test_app import plain_screen, send
                 before = app.shown_model("claude")
                 await send(pilot, app, "hello")                   # the stream reports claude-haiku-5-5
-                return before, app.shown_model("claude"), flat(app)
-            before, after, screen = run_app(box, scenario)
+                return before, app.shown_model("claude"), flat(app), plain_screen(app).splitlines()[0]
+            before, after, screen, bar = run_app(box, scenario)
             self.assertEqual((before, after), ("", ""))                      # a seen model is history
-            self.assertIn("Claude Code 2.1.331", screen)
+            self.assertEqual(bar.split("▸")[1].strip(), "● Claude Code")     # the selector: no model shown
+            self.assertNotIn("claude-haiku-5-5", bar)
             self.assertNotIn("model unknown", screen)
             self.assertNotIn("last seen", screen)
 

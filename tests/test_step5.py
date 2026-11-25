@@ -623,5 +623,5 @@ class NarrowScreens(unittest.TestCase):
                         out = [l for l in lines if "lost last line" in l or "1 failed, 4 passed" in l
                                or "exit status 1" in l or "AssertionError" in l]
                         self.assertTrue(out)
-                        for line in out:
-                            self.assertTrue(line.lstrip().startswith("│"), (width, line))
+                        for line in out:          # inside the reply's bar, under the tool row
+                            self.assertTrue(line.lstrip().startswith(("▎  │", "▎ │")), (width, line))

@@ -12,7 +12,7 @@ R + G + B < 10 means "leave the terminal's own background". The last frame is th
 Shown where it looks right: colour allowed, fancy glyphs, a dark background (the one the
 terminal reported; unknown counts as dark), truecolor or 256 colours (then each colour is the
 nearest of the 256). Elsewhere one line, "[X] FRAME". The set is chosen by the screen's
-width and height (Welcome.layout): 46 x 5 (from 20 screen rows) or 40 x 4 (from 14).
+width and height (Welcome.layout): one set, 34 x 4 cells, from 14 screen rows up.
 """
 
 import json

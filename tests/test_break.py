@@ -50,23 +50,19 @@ class RenderingAttacks(unittest.TestCase):
                 sessions.create_session(box.db, "claude", str(box.workspace), title)
 
             async def scenario(pilot, app):
+                welcome = lines_of(app)                        # before the first message
                 await send(pilot, app, "naïve 🐛 修复 [fake:unicode]")
                 app.composer.set_value("/sessions")
                 await pilot.press("enter")
                 await pilot.pause(0.2)
-                return lines_of(app)
-            screen = run_app(box, (120, 40), scenario)
-            rows = [line for line in screen if any(t[:6] in line for t in titles)]
-            welcome = [line for line in rows if "recent" in line or line.startswith("             ")]
-            picker = [line for line in rows if line not in welcome]
-            self.assertEqual((len(welcome), len(picker)), (3, 3), rows)
+                return welcome, lines_of(app)
+            before, screen = run_app(box, (120, 40), scenario)
+            welcome = [line for line in before if any(t[:6] in line for t in titles)]
+            picker = [line for line in screen if any(t[:6] in line for t in titles)]
+            self.assertEqual((len(welcome), len(picker)), (3, 3), (welcome, picker))
             for block in (welcome, picker):
-                # the short id column starts at the same display column on every row
-                starts = set()
-                for line in block:
-                    for token in line.split():
-                        if len(token) == 8 and all(c in "0123456789abcdef" for c in token):
-                            starts.add(cells(line[:line.index(token)]))
+                # the age column starts at the same display column on every row
+                starts = {cells(line[:line.index("just now")]) for line in block}
                 self.assertEqual(len(starts), 1, block)
             self.assertTrue(any("最后一行" in line for line in screen))
 
@@ -225,13 +221,13 @@ class InputAttacks(unittest.TestCase):
                 await pilot.press("enter")
                 await until(pilot, lambda: any(r.state == "running" for r in items(app, ToolRow)))
                 await pilot.press(*"next one", "enter")      # waits its turn
-                states["queued"] = list(app.pane.queue)
+                states["queued"] = [text for _, text in app.queue]
                 await pilot.press("ctrl+d")                   # running, empty input: nothing
                 states["ctrl+d running"] = app.is_running
                 await pilot.press("ctrl+c")                   # running: interrupts
                 await until(pilot, lambda: app.busy_since is None)
                 await pilot.pause(0.2)
-                states["paused after interrupt"] = (list(app.pane.queue), app.composer.text)
+                states["paused after interrupt"] = ([text for _, text in app.queue], app.composer.text)
                 await pilot.press("escape")                   # takes the waiting one back
                 states["draft after interrupt"] = app.composer.text
                 await pilot.press("ctrl+c")                   # typing: clears

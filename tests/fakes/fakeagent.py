@@ -51,6 +51,14 @@ def fail(message, code=64):
     sys.exit(code)
 
 
+FABLE_REFUSAL = ("API Error: Fable 5.2's safeguards flagged this message (https://www.anthropic.com/legal/aup). "
+                 "Our intentionally broad safeguards allow us to deliver more capabilities faster, but can "
+                 "sometimes flag legitimate coding and cybersecurity tasks. Claude Code can't respond to this "
+                 "message with Fable 5.2. Try rephrasing the request in a new session or change your model. "
+                 "Learn more: https://support.claude.com/en/articles/15363606 Details: `[cyber]` Request ID: "
+                 "req_000000000000000000000071 Message ID: msg_000000000000000000000072")
+
+
 def mode_for(prompt):
     match = re.search(r"\[fake:([a-z]+)\]", prompt or "")
     return match.group(1) if match else os.environ.get("FAKE_MODE", "normal")
@@ -494,6 +502,14 @@ def claude_turn(native_id, mode):
               "message": {"id": "msg_fake_limit", "role": "assistant",
                           "content": [{"type": "text", "text": message}]}})
         result(message, is_error=True, cost=0)
+        sys.exit(1)
+    elif mode == "fable":
+        # The refusal text Claude Code prints for Fable 5.2.
+        emit({"type": "assistant", "session_id": native_id, "error": "invalid_request",
+              "isApiErrorMessage": True,
+              "message": {"id": "msg_fake_refusal", "role": "assistant",
+                          "content": [{"type": "text", "text": FABLE_REFUSAL}]}})
+        result(FABLE_REFUSAL, is_error=True, cost=0)
         sys.exit(1)
     elif mode == "inject":
         stream_text(INJECT, size=9)

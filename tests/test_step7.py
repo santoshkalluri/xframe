@@ -315,7 +315,7 @@ class Truth(unittest.TestCase):
                 await pilot.press("enter")
                 await app.resume_session(old)                             # an older session
                 await pilot.pause(0.2)
-                line = plain_screen(app).splitlines()[-2]
+                line = plain_screen(app).splitlines()[0]                # the selector bar
                 await send(pilot, app, "next")
                 return line
             line = run_app(box, (140, 34), scenario)
@@ -493,12 +493,12 @@ class Flow(unittest.TestCase):
                 app.composer.set_value("long [fake:longtext]")
                 await pilot.press("enter")
                 await until(pilot, lambda: app.busy_since is not None)
-                app.composer.set_value("/model")
+                app.composer.set_value("/new")              # refused while a reply runs: kept
                 await pilot.press("enter")
                 await pilot.pause(0.1)
                 await pilot.press(*"follow")
                 return app.composer.text
-            self.assertEqual(run_app(box, (130, 34), scenario), "/model follow")
+            self.assertEqual(run_app(box, (130, 34), scenario), "/new follow")
 
     def test_typo_suggests_the_command_and_never_sends_it_silently(self):
         with Sandbox() as box:
@@ -526,7 +526,7 @@ class Flow(unittest.TestCase):
 
 
 class Looks(unittest.TestCase):
-    def test_status_line_keeps_the_model_at_80_columns_and_usage_never_splits(self):
+    def test_the_selector_keeps_the_model_at_80_columns_and_usage_never_splits(self):
         from ui.items import usage_text, left_cut
         from ui.theme import Glyphs
         import time as _time
@@ -538,9 +538,9 @@ class Looks(unittest.TestCase):
             async def scenario(pilot, app):
                 app.ws.set_agent("codex")
                 await send(pilot, app, "hello")
-                return plain_screen(app).splitlines()[-2]
+                return plain_screen(app).splitlines()[0]         # the selector bar
             line = run_app(box, (80, 34), scenario)
-            self.assertIn("gpt-6.2-astra", line)
+            self.assertIn("▸ ● Codex  gpt-6.2-astra", line)
 
     def test_help_keeps_one_value_column(self):
         with Sandbox() as box:
@@ -551,7 +551,7 @@ class Looks(unittest.TestCase):
                 return plain_screen(app)
             screen = run_app(box, (120, 70), scenario)
             starts = set()
-            for label, value in (("/trust", "Show what"), ("NO_COLOR=1", "no colour"), ("ctrl+t", "open this"),
+            for label, value in (("/trust", "Show what"), ("NO_COLOR=1", "no colour"), ("ctrl+t", "open the selected"),
                                  ("XFRAME_NO_ANIMATION=1", "no opening")):
                 line = next(l for l in screen.splitlines() if label in l and value in l)
                 starts.add(line.index(value))

@@ -169,8 +169,8 @@ class TurnKeepsItsAgent(unittest.TestCase):
     """3: switching mid-turn is refused; status, footer and history keep the turn's agent."""
 
     def test_switch_during_a_turn(self):
-        """Step 15: while a reply runs, /model and /effort are for the next message, /new and
-        /sessions wait, and /codex shows Codex's own pane: the running turn stays Claude's."""
+        """While a reply runs, /model and /effort are for the next message, /new and /sessions
+        wait, and /codex selects Codex for the next message: the running turn stays Claude's."""
         with Sandbox(FAKE_DELAY="0.03") as box:
             async def scenario(pilot, app):
                 app.composer.set_value("long one [fake:slow]")
@@ -182,12 +182,12 @@ class TurnKeepsItsAgent(unittest.TestCase):
                     await pilot.press("enter")
                     await pilot.pause(0.05)
                 claude = app.panes["claude"]
-                said_in_claude = "\n".join(str(w.text) for w in claude.transcript.query("Line"))
+                said_in_claude = "\n".join(str(w.text) for w in app.transcript.query("Line"))
                 during = (app.current, claude.ws.busy)
-                await until(pilot, lambda: claude.busy_since is None, timeout=20)
+                await until(pilot, lambda: app.busy_since is None, timeout=20)
                 return said_in_claude, during, claude.ws.model(), claude.ws.effort()
             said, during, model, effort = run_app(box, (140, 40), scenario)
-            self.assertEqual(during, ("codex", True))              # switched; Claude's reply ran on
+            self.assertEqual(during, ("codex", True))              # selected; Claude's reply ran on
             self.assertIn("Model for Claude Code: sonnet, from your next message.", said)
             self.assertIn("Effort for Claude Code: high, from your next message.", said)
             for command in ("/new", "/sessions"):

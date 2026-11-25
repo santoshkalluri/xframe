@@ -6,6 +6,7 @@ Each item can describe itself as a history record and be rebuilt from one.
 """
 
 import os
+import re
 
 from pygments.token import Token
 from rich.segment import Segment, Segments
@@ -555,13 +556,56 @@ def error_line(glyphs, text, detail=""):
     return Line(glyphs.fail, text, glyph_style=ERROR_BOLD, style=ERROR, detail=detail)
 
 
+REFUSAL = re.compile(r"safeguards flagged.*?can't respond to this message with (.+?)\.(?:\s|$)", re.S)
+REQUEST_ID = re.compile(r"Request ID:\s*(\S+)")
+
+
+def first_sentence(text):
+    """Up to the first full stop that ends a sentence (not one inside a version or a URL)."""
+    match = re.search(r"[.!?](?=\s+[A-Z(`\[]|\s*$)", text)
+    return text[:match.end()].strip() if match else text.strip()
+
+
+def agent_error(glyphs, text, detail="", agent=None):
+    """An error an agent reported, in plain words, never a wall: the first sentence in the error
+    colour and at most two quiet lines. A model's safety refusal (Claude: "... safeguards flagged
+    this message ... can't respond to this message with Fable 5.2 ...") says what it is and
+    what to do. The full text stays in the database (the turn's event log)."""
+    whole = " ".join(f"{text} {detail}".split())
+    refusal = REFUSAL.search(whole)
+    if refusal:
+        model = refusal.group(1).strip().split()[0].lower()
+        request = REQUEST_ID.search(whole)
+        main = Text()                # no base style: each line keeps its own colour
+        main.append(f"Claude's {model} model refused this message (its safety filter, not a fault in XFRAME).",
+                    style=ERROR)
+        down = "↓" if glyphs.fancy else "down"
+        main.append(f"\nHold Tab and press {down} to pick another model, then send again.", style=PLAIN)
+        if request:
+            main.append(f"\nrequest id {request.group(1)}", style=DIMMER)
+        return Line(glyphs.fail, main, glyph_style=ERROR_BOLD)
+    if len(whole) <= 160:
+        return error_line(glyphs, text, detail)
+    head = first_sentence(whole)
+    if len(head) > 160:
+        head = cut(head, 160, glyphs.ellipsis)
+    main = Text()
+    main.append(head, style=ERROR)
+    rest = whole[len(head):].strip() if whole.startswith(head) else ""
+    if rest:
+        main.append("\n" + cut(rest, 120, glyphs.ellipsis), style=DIMMER)
+        main.append("\nthe full text is kept in this chat's history", style=DIMMER)
+    return Line(glyphs.fail, main, glyph_style=ERROR_BOLD)
+
+
 def warn_line(glyphs, text):
     return Line(glyphs.warn, text, glyph_style=WARN_BOLD, style=WARN)
 
 
 def config_line(glyphs, text):
-    """An agent's own configuration warning: one dim amber line."""
-    return Line(glyphs.warn, text, glyph_style=WARN_DIM, style=WARN_DIM, single=True)
+    """An agent's own configuration warning: one quiet line (it is your own setup, shown once
+    per conversation)."""
+    return Line(glyphs.warn, text, glyph_style=DIMMER, style=DIMMER, single=True)
 
 
 def info_line(glyphs, text, tight=False):
@@ -585,6 +629,16 @@ def reply_from_text(text):
 
 
 RAINBOW = ("#ff4d4d", "#ff8c3d", "#ffd23d", "#5fd75f", "#3dd7d7", "#5f8fff", "#b46bff")
+
+
+def agent_dots(glyphs, took_part):
+    """One cell per agent, in the bar's order: a dot in its colour when it took part in the
+    conversation, a blank when not. [(text, style)]"""
+    import agents
+    from ui.theme import agent_style
+    ids = agents.ids()
+    order = sorted(ids, key=lambda key: (agents.get(key).tab_position, ids.index(key)))
+    return [(glyphs.dot_on if key in took_part else " ", agent_style(key)) for key in order]
 
 
 def one_line_mark(glyphs):
@@ -636,30 +690,28 @@ class Welcome(Static):
         self.refresh(layout=True)
 
     def layout(self):
-        """(logo frames or None, tip shown, recent rows, task rows): the largest logo set that fits
-        the screen's width and height (5 rows from 20 screen rows, 4 from 14), with the whole welcome fitting
+        """(logo frames or None, tip shown, recent rows, task rows): the logo (34 x 4) where it fits
+        the screen's width and height (from 14 screen rows), with the whole welcome fitting
         above the input (the tip goes first, then the lists get shorter, before a smaller
         logo; with no set at all the one-line "[X] FRAME")."""
         from ui import opening
         width, height = self.app.size.width, self.app.size.height
-        cap = 5 if height >= 20 else 4 if height >= 14 else 0    # logo rows: at most about a quarter of the screen
+        cap = 4 if height >= 14 else 0         # the logo's 4 rows from 14 screen rows up, else one line
         room = height - 9                      # the transcript area (tab bar, input, rules, footer, padding)
         sets = [e for e in (opening.sets() if opening.mode(self.glyphs) == "logo" else [])
                 if e[0] + 4 <= width and e[1] <= cap]
         # (tip, recent rows, task rows, compact: no version line, no blank line under the tagline)
         trims = [(True, None, None, False), (False, None, None, False), (False, 2, 2, False),
-                 (False, 1, 1, False), (False, 0, 0, False), (False, 0, 0, True),
-                 (False, 0, 0, "bare")]         # bare: the mark only (the tab bar names the agents)
-        lines = {trim: 0 if trim[3] == "bare" else
-                 self.body(max(10, self.size.width or width), *trim).plain.count("\n") + 1 for trim in trims}
+                 (False, 1, 1, False), (False, 0, 0, False), (False, 0, 0, True)]
+        lines = {trim: self.body(max(10, self.size.width or width), *trim).plain.count("\n") + 1 for trim in trims}
         for entry in sorted(sets, key=lambda e: -e[0]):
             for trim in trims:
                 if entry[1] + (1 if trim[3] else 2) + lines[trim] <= room:
                     return (self.frames_for(entry), *trim)
         for trim in trims:                     # no logo fits: the one-line mark
-            if (1 if trim[3] else 2) + lines[trim] <= room:
+            if 2 + lines[trim] <= room:
                 return (None, *trim)
-        return (None, *trims[-1])
+        return (None, False, 0, 0, "bare")     # a very small window: the one-line mark only
 
     def frames_for(self, entry):
         from ui import opening
@@ -834,9 +886,9 @@ class Welcome(Static):
         if recent:
             rows = []
             for item in recent:
-                row = [(agent_name(item["agent"]), DIM), (one_line(item["title"], 200), PLAIN)]
+                row = [*agent_dots(g, item["agents"]), (one_line(item["title"], 200), PLAIN)]
                 if avail >= 60:
-                    row += [(item["native_id"][:8], DIMMER), (relative_time(item["updated"]), DIMMER)]
+                    row.append((relative_time(item["updated"]), DIMMER))
                 rows.append(row)
             table("recent", rows)
         if self.tip and tip:

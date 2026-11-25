@@ -106,10 +106,10 @@ class NothingRunsInsideAnUnapprovedFolder(unittest.TestCase):
                 await until(pilot, lambda: app.ws.status("claude").folder_login, timeout=30)
                 seen["claude after"] = app.ws.status("claude")
                 seen["codex after"] = app.ws.status("codex")
-                app.transcript.scroll_home(animate=False)       # the agents row at the top
+                app.composer.set_value("/help")                  # the welcome is gone: /help says it
+                await pilot.press("enter")
                 await pilot.pause(0.3)
-                seen["screen"] = " ".join(plain_screen(app).split())
-                app.transcript.scroll_end(animate=False)
+                seen["screen"] = " ".join(" ".join(str(w.text) for w in app.query("Line")).split())
                 app.composer.set_value("hello")
                 await pilot.press("enter")
                 await until(pilot, lambda: app.turns_finished, timeout=30)
