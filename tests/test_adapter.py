@@ -57,11 +57,11 @@ class EchoSeamTest(unittest.TestCase):
 
             welcome, picker, palette_names, chat, notes, last, session = asyncio.run(self._run(box, scenario))
             # it shows up like the others
-            self.assertIn("● Echo 1.0", welcome)
+            self.assertIn("●  Echo 1.0", welcome)
             self.assertIn("switch to Echo", picker)
             # a streamed turn end to end, with the common footer
             self.assertIn("echo: hello seam", chat)
-            self.assertIn("Echo · ", chat)
+            self.assertIn("●  Echo", chat)
             # history saved through the same event log
             turns, _ = history.load(box.db, session)
             row, logged = turns[0]
