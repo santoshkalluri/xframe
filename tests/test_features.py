@@ -84,7 +84,7 @@ class HistoryTest(unittest.TestCase):
                 return plain_screen(app) + notes, items(app, UserMessage), items(app, ToolRow)
             screen, users, rows = run_app(box, (120, 60), second)
             self.assertIn("remember the word MAPLE", screen)
-            self.assertIn("continued in Claude Code's terminal", screen)
+            self.assertRegex(screen, r"Claude Code( \(\S+\))? window closed\.")   # a visit, in short
             self.assertIn("never finished", screen)
             self.assertIn("●  Claude Code  ", screen)    # the last line rebuilt from the logged result
             self.assertEqual(len(users), 3)

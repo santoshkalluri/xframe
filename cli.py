@@ -300,6 +300,9 @@ def write_status(path, **state):
     os.replace(temporary, path)
 
 
+SHORT_RUN_SECONDS = 10       # an agent's own program that ends sooner keeps its window open
+
+
 def native_run(job_path):
     """`cli.py native-run JOB`: runs in an agent's own terminal window that XFRAME opened. JOB
     (a private file XFRAME wrote, read once and removed) holds the agent's command line, its
@@ -309,9 +312,9 @@ def native_run(job_path):
     a key is pressed."""
     import time
 
-    def hold():
+    def hold(prompt="\nPress Enter to close this window."):
         try:
-            input("\nPress Enter to close this window.")
+            input(prompt)
         except (EOFError, KeyboardInterrupt):
             pass
 
@@ -341,18 +344,22 @@ def native_run(job_path):
         return 1
     write_status(status, state="running", pid=os.getpid())
     started = time.monotonic()
-    code = None
+    code = ran = None
     try:
         code, tail = sessions.run_native(job["argv"], job["cwd"], tuple(h.fileno() for h in lock.handles))
-        if code and time.monotonic() - started < 10:
-            # It failed at once: keep its words on screen instead of closing the window.
-            print(f"\nxframe: {name} ended with exit {code} right away.")
-            hold()
+        ran = time.monotonic() - started
+        if ran < SHORT_RUN_SECONDS:
+            write_status(status, state="ended", code=code, seconds=ran)   # known even if the window is shut
+            # It ended soon after it started, whatever its exit code: keep its own words on
+            # screen and say why, instead of the window just vanishing.
+            print(f"\n{name} ended after {max(0, round(ran))} s (exit {code}). Press Enter to close this window.",
+                  flush=True)
+            hold(prompt="")
     except OSError as exc:
         print(f"xframe: could not start {name}: {exc.strerror or exc}")
         hold()
     finally:
-        write_status(status, state="done", code=code)
+        write_status(status, state="done", code=code, seconds=ran)
         lock.release()
     return code or 0
 

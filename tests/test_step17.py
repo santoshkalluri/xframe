@@ -114,7 +114,8 @@ class OwnWindow(unittest.TestCase):
             self.assertNotIn("enter sends the next", footer)           # Enter cannot send it now
             self.assertEqual(second[0], 1)
             self.assertEqual(second[1].count("Codex is already open in its own window."), 1)   # not stacked
-            self.assertIn("Codex's own window was closed; what was said there is not shown here.", after[1])
+            self.assertRegex(after[1], r"Codex \(gpt-6\.2-astra\) window closed( after \d+ s)?\.")
+            self.assertNotIn("what was said there", after[1])
             self.assertIn("●  Codex gpt-6.2-astra", after[0])
             self.assertNotIn("⧉", after[0])
             self.assertIn("⧉  Claude Code", right)
@@ -181,7 +182,7 @@ class OwnWindow(unittest.TestCase):
             self.assertEqual(window.screen().count("FAKE CODEX INTERACTIVE"), 1)   # one program, once
             self.assertEqual([p.name for p in Path(folder).rglob("INJECTED*")], [])
             self.assertEqual([p.name for p in Path.cwd().rglob("INJECTED*")], [])
-            self.assertIn("Codex's own window was closed", said)
+            self.assertRegex(said, r"Codex( \(\S+\))? window closed")
 
     def test_no_terminal_says_why_in_one_line_and_does_nothing_else(self):
         for env, reason in (({}, "there is no graphical display here (DISPLAY and WAYLAND_DISPLAY are not set)"),

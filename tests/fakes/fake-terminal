@@ -13,6 +13,7 @@ import os
 import pty
 import select
 import sys
+import time
 
 log = os.environ["FAKE_TERM_LOG"]
 args = sys.argv[1:]
@@ -31,6 +32,7 @@ if pid == 0:
     os.chdir(cwd)
     os.execvp("sh", ["sh", "-c", command])
 closer = log + ".close"
+enter_at = 0.0
 with open(log + ".screen", "ab") as screen:
     while True:
         ready, _, _ = select.select([fd], [], [], 0.1)
@@ -45,6 +47,13 @@ with open(log + ".screen", "ab") as screen:
         if os.path.exists(closer):
             os.unlink(closer)
             os.write(fd, b"q")      # a key: the fake agent program exits
+            enter_at = time.monotonic() + 0.5
+        if enter_at and time.monotonic() > enter_at:
+            enter_at = time.monotonic() + 0.5
+            try:
+                os.write(fd, b"\r")    # Enter: a window held open after a short visit closes
+            except OSError:
+                pass
         done, _ = os.waitpid(pid, os.WNOHANG)
         if done:
             break

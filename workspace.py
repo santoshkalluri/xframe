@@ -466,7 +466,8 @@ class Workspace:
             raise
         self._once = None                # a one-turn yes is used up
         log = history.TurnLog(self.db, native_id, self.agent, self.task)
-        log.event("user", text=prompt)
+        relay = getattr(prompt, "relay", None)        # a message with another agent's reply attached
+        log.event("user", text=str(prompt), **({"shown": prompt.shown, "relay": relay} if relay else {}))
         recorder = Recorder(log)
         code, interrupted, done = None, False, None
         warned = False
@@ -641,7 +642,7 @@ class Workspace:
             raise
         return argv, self._session_workspace(), lock
 
-    def finish_native(self, lock, code, seconds):
+    def finish_native(self, lock, code, seconds, ran=None, model=""):
         """After the agent's own terminal exits. Returns (grew, history error):
         grew is True/False when the agent's session record says whether anything was added,
         None when it cannot tell. A brand-new session that got nothing is forgotten."""
@@ -653,7 +654,8 @@ class Workspace:
             grew = False
         else:
             grew = None
-        lock.log.event("native", grew=grew, exit_code=code)
+        extra = {k: v for k, v in (("ran", ran), ("model", model or None)) if v is not None}
+        lock.log.event("native", grew=grew, exit_code=code, **extra)
         lock.log.finish(code, "native")
         try:
             sessions.finish_session(self.db, self.session, code)

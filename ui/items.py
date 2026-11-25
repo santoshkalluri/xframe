@@ -264,6 +264,7 @@ def middle(text, width, ellipsis="…"):
 
 class Gutter(Static):
     DEFAULT_CSS = "Gutter { width: 2; height: 1; }"
+    ALLOW_SELECT = False          # a selection copies the words, not the glyph in front
 
 
 class Item(Horizontal):
@@ -300,9 +301,10 @@ class UserMessage(Widget):
     DEFAULT_CSS = "UserMessage { height: auto; width: 1fr; margin-top: 1; }"
     SHOWN_LINES = 6
 
-    def __init__(self, text, glyphs, agent=None, terminal=False):
+    def __init__(self, text, glyphs, agent=None, terminal=False, relay=None):
         super().__init__()
         self.text = text
+        self.relay = relay              # "Codex": "↪ with Codex's reply" after the text, in yellow
         self.glyphs = glyphs
         self.agent = agent              # who it went to: "→ Codex" at the right of the first line
         self.terminal = terminal        # a terminal-mode command: "$ " and "terminal", in green
@@ -358,7 +360,13 @@ class UserMessage(Widget):
             tag.append(agents.name(self.agent), style=name_style)
             tag.append(" ", style=looks[0] if looks else PLAIN)
         console = Console(width=width, file=io.StringIO(), legacy_windows=False)
-        first_room = max(4, width - 2 - tag.cell_len - 2)
+        mark = Text()
+        if self.relay:
+            from ui.theme import meta_style
+            mark.append("   ")
+            mark.append(f"{'↪' if g.fancy else '->'} with {self.relay}'s reply",
+                        style=meta_style("yellow") + (looks[0] if looks else PLAIN))
+        first_room = max(4, width - 2 - tag.cell_len - 2 - mark.cell_len)
         rest_room = max(4, width - 2)
         rows = []                       # plain text of each visual line
         for paragraph in text.split("\n"):
@@ -378,6 +386,8 @@ class UserMessage(Widget):
             if looks is None:
                 line.append((prompt + " ") if index == 0 else "  ", style=prompt_look or ACCENT_BOLD)
                 line.append(row)
+                if index == 0 and mark.plain:
+                    line.append_text(mark)
                 if index == 0 and tag.plain:
                     line.append("  ")
                     line.append_text(tag)
@@ -385,6 +395,10 @@ class UserMessage(Widget):
                 band, prompt_style, text_style = looks
                 line.append((prompt + " ") if index == 0 else "  ", style=prompt_look or prompt_style)
                 line.append(row, style=text_style)
+                if index == 0 and mark.plain:
+                    if looks:
+                        mark.stylize(looks[0], 0, 3)
+                    line.append_text(mark)
                 fill = width - line.cell_len - (tag.cell_len if index == 0 else 0)
                 line.append(" " * max(0, fill), style=band)
                 if index == 0:
@@ -405,7 +419,13 @@ class UserMessage(Widget):
         return len(self.lines(width))
 
     def get_selection(self, selection):
-        return selection.extract(self.text), "\n"      # the plain message, not the band
+        """The plain message, not the band: all of it when the whole band is selected, else
+        the selected part of the drawn lines without "❯ ", the indent and the "→ Codex" tag."""
+        from ui.clipboard import plain_selection
+        if selection.start is None and selection.end is None:
+            return self.text, "\n"
+        drawn = "\n".join(line.plain for line in self.lines(self.size.width or 80))
+        return plain_selection(selection.extract(drawn), band=True), "\n"
 
 
 class MonoCode(HighlightTheme):

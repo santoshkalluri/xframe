@@ -59,13 +59,28 @@ class RealTerminalTest(unittest.TestCase):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             done = self.tmux("capture-pane", "-p", "-t", "main:1", check=False)
-            if done.returncode == 0 and text in done.stdout:
+            if done.returncode == 0 and (re.search(text, done.stdout) if isinstance(text, re.Pattern)
+                                         else text in done.stdout):
                 return done.stdout
             time.sleep(0.15)
         self.fail(f"the own window never showed {text!r}")
 
     def window_keys(self, *keys):
         self.tmux("send-keys", "-t", "main:1", *keys)
+
+    def close_window(self, *keys):
+        """Keys that end the program in its own window; a visit shorter than 10 s then keeps
+        the window open with "Press Enter to close this window.": Enter closes it."""
+        self.window_keys(*keys)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            done = self.tmux("capture-pane", "-p", "-t", "main:1", check=False)
+            if done.returncode != 0:
+                return                                   # the window is gone already
+            if "Press Enter to close this window." in done.stdout:
+                self.window_keys("Enter")
+                return
+            time.sleep(0.15)
 
     @contextlib.contextmanager
     def started(self, box, *extra, size=(120, 34), after="sleep 30"):
@@ -168,11 +183,11 @@ class RealTerminalTest(unittest.TestCase):
         with Sandbox() as box, self.started(box, "FAKE_NATIVE_CRASH=1", after="stty -a; sleep 30"):
             self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
             self.keys("C-t")                              # its own window: this one stays as it is
-            crashed = self.wait_window("ended with exit -9 right away")
+            crashed = self.wait_window(re.compile(r"Claude Code ended after \d+ s \(exit -9\)\. Press Enter to close this window\."))
             self.assertIn("Press Enter to close this window.", crashed)
             self.assertIn("⧉", self.screen())             # the agents line: its own window is open
             self.window_keys("Enter")
-            back = self.wait_for("Claude Code's own window was closed")
+            back = self.wait_for(re.compile(r"Claude Code( \(\S+\))? window closed"))
             self.assertIn("AGENT ORCHESTRATION FRAMEWORK", back)
             self.keys("-l", "still works [fake:normal]")
             self.keys("Enter")
@@ -307,11 +322,11 @@ class RealTerminalTest(unittest.TestCase):
         with Sandbox() as box, self.started(box, "FAKE_NATIVE_FAIL=1"):
             self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
             self.keys("C-t")
-            failed = self.wait_window("right away")           # its words stay in its own window
-            self.assertIn("ended with exit 1 right away", failed)
+            failed = self.wait_window("Press Enter to close")     # its words stay in its own window
+            self.assertRegex(failed, r"Claude Code ended after \d+ s \(exit 1\)\. Press Enter to close this window\.")
             self.assertIn("Error: No conversation found with session ID", failed)
             self.window_keys("Enter")
-            self.wait_for("Claude Code's own window was closed")
+            self.wait_for(re.compile(r"Claude Code( \(\S+\))? window closed"))
 
     def test_normal_exit_leaves_the_conversation_in_scrollback(self):
         with Sandbox() as box, self.started(box, "NO_COLOR=1", after="sleep 30"):
@@ -373,8 +388,8 @@ class RealTerminalTest(unittest.TestCase):
         native = self.wait_window("FAKE CLAUDE INTERACTIVE")   # in its own window
         session = re.search(r"session ([0-9a-f-]{36})", native).group(1)
         self.keep("tmux-native-120x34")
-        self.window_keys("m")                           # "m": a message is sent in there
-        back = self.wait_for("Claude Code's own window was closed")
+        self.close_window("m")                           # "m": a message is sent in there
+        back = self.wait_for(re.compile(r"Claude Code( \(\S+\))? window closed"))
         self.assertIn("must stay visible", back)        # this window was never taken over
         native_calls = [c for c in box.calls() if c["argv"][:1] == ["--resume"]]
         self.assertEqual(native_calls[-1]["argv"], ["--resume", session])

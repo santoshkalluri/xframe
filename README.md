@@ -142,8 +142,11 @@ it holds the session's lock while the program runs (the session lock and the tru
 and releases it when the program exits; the command line names only a private file that
 holds what to run, read once and removed. While the window is open the footer
 says "⧉ in its own window" next to its name, and a message to that agent waits (one line says so) while
-messages to the other agent go on. When it closes, one quiet line says so ("what was said
-there is not shown here") and the waiting messages go out. Opening it again while it is
+messages to the other agent go on. When it closes, one quiet line says so ("Claude Code
+(opus) window closed.") and the waiting messages go out. When the program ends within 10 s
+of starting, whatever its exit code, its window stays open with "Claude Code ended after N s
+(exit CODE). Press Enter to close this window." so its own words can be read, and the line
+here says "window closed after N s.". Opening it again while it is
 open only says so. When no window can be opened (no display, plain SSH, an unknown
 terminal, the terminal failed), one line says why and how to set `XFRAME_TERMINAL`;
 ctrl+t and `/native` do the same as Tab+arrow for the chosen agent. Leaving XFRAME leaves

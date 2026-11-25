@@ -72,7 +72,7 @@ def cell_pad(text, width, ellipsis):
 class Chooser(Widget):
     """Line 0: a full-width hairline. Line 1: title. Then the rows."""
     DEFAULT_CSS = "Chooser { height: auto; width: 1fr; }"
-    MAX_ROWS = 8
+    MAX_ROWS = 12
     HEAD = 2
 
     class Picked(Message):

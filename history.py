@@ -145,6 +145,30 @@ def load_conversation(db, conversation, max_turns=40):
     return result, max(0, total - len(rows))
 
 
+def finished_replies(db, conversation, limit=20):
+    """The last `limit` finished (completed) replies of a conversation, newest first:
+    [{"id", "agent", "model", "text", "finished"}], the text being only the agent's words (no
+    tools, no meta line)."""
+    where = ("(conversation=? OR (conversation IS NULL AND native_id IN "
+             "(SELECT native_id FROM agent_sessions WHERE conversation=?)))")
+    try:
+        rows = db.execute(f"SELECT * FROM turns WHERE {where} AND outcome='completed' "
+                          "ORDER BY COALESCE(finished, started) DESC, id DESC LIMIT ?",
+                          (conversation, conversation, limit)).fetchall()
+    except sqlite3.Error:
+        return []
+    found = []
+    for row in rows:
+        said = [textsafe.stored(json.loads(payload)) for (payload,) in db.execute(
+            "SELECT payload FROM turn_events WHERE turn_id=? AND kind='text' ORDER BY seq", (row["id"],))]
+        whole = [s.get("text", "") for s in said if not s.get("partial")] or [s.get("text", "") for s in said]
+        text = "\n\n".join(t for t in whole if t.strip()).strip()
+        if text:
+            found.append({"id": row["id"], "agent": row["agent"], "finished": row["finished"],
+                          "model": (row["model"] or "").partition(" · ")[0], "text": text})
+    return found
+
+
 def last_model(db, native_id=None, agent=None, since=0.0):
     """The model the stream last reported on a turn that completed: for this session, or
     for this agent (any session) since a moment. None when there is none. A model named

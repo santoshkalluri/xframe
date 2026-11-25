@@ -9,18 +9,23 @@ import subprocess
 
 
 def commands(env=None):
-    """The clipboard programs to run for this environment: [argv, ...] (empty: none found)."""
+    """The clipboard programs to run for this environment: [argv, ...] with full paths (empty:
+    none found)."""
     env = os.environ if env is None else env
     path = env.get("PATH")
-    if env.get("WAYLAND_DISPLAY") and shutil.which("wl-copy", path=path):
-        return [["wl-copy"]]
+
+    def found(name):
+        return shutil.which(name, path=path)
+
+    if env.get("WAYLAND_DISPLAY") and found("wl-copy"):
+        return [[found("wl-copy")]]
     if env.get("DISPLAY"):
-        if shutil.which("xclip", path=path):
-            return [["xclip", "-selection", "clipboard"], ["xclip", "-selection", "primary"]]
-        if shutil.which("xsel", path=path):
-            return [["xsel", "--clipboard", "--input"], ["xsel", "--primary", "--input"]]
-    if shutil.which("pbcopy", path=path):
-        return [["pbcopy"]]
+        if found("xclip"):
+            return [[found("xclip"), "-selection", "clipboard"], [found("xclip"), "-selection", "primary"]]
+        if found("xsel"):
+            return [[found("xsel"), "--clipboard", "--input"], [found("xsel"), "--primary", "--input"]]
+    if found("pbcopy"):
+        return [[found("pbcopy")]]
     return []
 
 
@@ -35,12 +40,13 @@ def copy(text, env=None):
             process.communicate(text.encode("utf-8"), timeout=3)
         except (OSError, subprocess.TimeoutExpired):
             continue
-        done.append(argv[0])
+        done.append(os.path.basename(argv[0]))
     return done
 
 
+_BULLET = re.compile(r"^(\s*[•◦▪‣])\s{2,}")      # a list bullet: one space after it, as drawn
 _PROMPT = re.compile(r"^(❯|\$|>) ")
-_TAG = re.compile(r"\s{2,}(→|->) \S.*$|\s{2,}terminal\s*$")
+_TAG = re.compile(r"\s{2,}(↪|->) with \S.*$|\s{2,}(→|->) \S.*$|\s{2,}terminal\s*$")
 
 
 def plain_selection(text, band=False):
@@ -55,5 +61,5 @@ def plain_selection(text, band=False):
                 line = _PROMPT.sub("", line, count=1)
             elif line.startswith("  "):
                 line = line[2:]
-        out.append(line)
+        out.append(_BULLET.sub(r"\1 ", line))
     return "\n".join(out).strip("\n")

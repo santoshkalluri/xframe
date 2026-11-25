@@ -14,6 +14,7 @@ Environment:
   FAKE_DELAY   seconds between replayed lines (default 0.02)
   FAKE_EXIT    exit code of the interactive form (default 0)
   FAKE_NATIVE_SECONDS  how long the interactive form waits for a key (default 30)
+  FAKE_NATIVE_QUICK    the interactive form ends at once with exit 0
 """
 
 import json
@@ -192,6 +193,11 @@ def interactive(agent, native_id, record=None):
     import tty
     if not sys.stdin.isatty():
         fail("interactive mode needs a terminal")
+    if os.environ.get("FAKE_NATIVE_QUICK"):
+        # Starts and ends at once with exit 0, as the owner's real window once did.
+        sys.stdout.write(f"  FAKE {agent.upper()} INTERACTIVE: started and ended\n")
+        sys.stdout.flush()
+        sys.exit(0)
     if os.environ.get("FAKE_NATIVE_FAIL"):
         # Dies at once with its reason on stderr, as a CLI refusing its arguments does.
         sys.stderr.write("warming up\nError: No conversation found with session ID: "
@@ -229,6 +235,133 @@ def interactive(agent, native_id, record=None):
         out.write("\x1b[?25h\x1b[?1049l")
         out.flush()
     sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
+
+
+# ------------------------------------------------------------ voice ----
+
+VOICE_ARGV = ["--model", "haiku", "--tools", "", "--strict-mcp-config", "--settings"]
+
+
+def voice_session(argv):
+    """A stand-in for Claude Code's interactive screen with voice in hold mode (what the real
+    2.1.332 showed in tools/voice_trial.py): a box between two rule lines, "❯ " and a grey
+    suggestion when empty, "keep holding…" under the box while Space repeats, "listening…"
+    above it, the words written into the box live, "Transcribing…" after the release, then the
+    final words. Ctrl+U empties the box, Backspace removes a character, Enter is refused by the
+    settings' hook. Every byte received is appended to FAKE_LOG + ".voice".
+    FAKE_VOICE_TEXT: the sentence; FAKE_VOICE_NOT_READY=1: a login screen, never a box;
+    FAKE_VOICE_LIVE=1: the words appear while it listens (the real one may show only its level
+    meter, one of U+2581..U+2588, until the end)."""
+    import termios
+    import tty
+    import select
+    if argv[:6] != VOICE_ARGV or len(argv) != 7:
+        fail(f"bad voice arguments: {argv!r}")
+    settings = json.load(open(argv[6]))
+    hook = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    voice_on = settings.get("voice", {}).get("enabled") and settings["voice"].get("mode") == "hold"
+    keys_log = (os.environ.get("FAKE_LOG") or "/dev/null") + ".voice"
+    try:                                      # a full-screen program wants a controlling terminal
+        os.close(os.open("/dev/tty", os.O_RDWR))
+        ctty = True
+    except OSError:
+        ctty = False
+    if os.environ.get("FAKE_LOG"):
+        with open(os.environ["FAKE_LOG"] + ".voice-tty", "w") as handle:
+            json.dump({"ctty": ctty, "pid": os.getpid(), "sid": os.getsid(0), "pgid": os.getpgid(0),
+                       "foreground": os.tcgetpgrp(0) if ctty else None}, handle)
+    out = sys.stdout
+    if not sys.stdin.isatty():
+        fail("voice needs a terminal")
+    saved = termios.tcgetattr(sys.stdin)
+    tty.setraw(sys.stdin)
+    sentence = os.environ.get("FAKE_VOICE_TEXT", "find the bug in the parser")
+    state = {"box": "", "mode": "", "said": "", "blocked": False, "spaces": [], "last": 0.0,
+             "listen_from": 0.0, "release": 0.0}
+
+    def draw():
+        out.write("\x1b[2J\x1b[H")
+        if os.environ.get("FAKE_VOICE_NOT_READY"):
+            out.write("  Welcome to Claude Code\r\n\r\n  Select login method:\r\n  1. Claude account\r\n")
+            out.flush()
+            return
+        out.write("  FAKE CLAUDE (voice)\r\n\r\n")
+        if state["blocked"]:
+            out.write(f"  UserPromptSubmit operation blocked by hook: {hook[:30]}\r\n")
+        above = {"listening": "  listening…", "transcribing": "  Transcribing…"}.get(state["mode"], "")
+        out.write(above + "\r\n")
+        out.write("─" * 100 + "\r\n")
+        out.write("❯ " + (state["box"] if state["box"] else '\x1b[2mTry "fix lint errors"\x1b[0m') + "\r\n")
+        out.write("─" * 100 + "\r\n")
+        out.write("  keep holding…\r\n" if state["mode"] == "holding" else "  ? for shortcuts\r\n")
+        out.flush()
+
+    try:
+        out.write("\x1b[?1049h")
+        draw()
+        while True:
+            ready, _, _ = select.select([sys.stdin], [], [], 0.02)
+            now = time.monotonic()
+            changed = False
+            if ready:
+                data = os.read(sys.stdin.fileno(), 1024)
+                if not data:
+                    break
+                with open(keys_log, "ab") as handle:
+                    handle.write(data)
+                for byte in data:
+                    char = bytes([byte])
+                    if char == b" ":
+                        state["spaces"] = [t for t in state["spaces"] if now - t < 0.7] + [now]
+                        state["last"] = now
+                        if voice_on and state["mode"] in ("", "holding"):
+                            quick = [t for t in state["spaces"] if now - t < 0.12]
+                            if state["mode"] == "" and len(quick) >= 2:
+                                state["mode"] = "holding"
+                            elif state["mode"] == "holding" and len(quick) >= 3:
+                                state["mode"] = "listening"
+                                state["box"] = state["box"].rstrip(" ")      # its own spaces go
+                                state["listen_from"] = now
+                            elif state["mode"] == "":
+                                state["box"] += " "
+                        elif state["mode"] == "":
+                            state["box"] += " "
+                    elif char == b"\x15":
+                        state["box"] = ""
+                    elif char == b"\x7f":
+                        state["box"] = state["box"][:-1]
+                    elif char in (b"\r", b"\n"):
+                        state["blocked"] = True                 # the hook refuses it
+                    elif char.isalnum() or char in b".,-":
+                        state["box"] += char.decode()
+                    changed = True
+            if state["mode"] == "listening":
+                if now - state["last"] > 0.2:
+                    state["mode"], state["release"] = "transcribing", now
+                    changed = True
+                else:
+                    # As the real one: a level meter (one of U+2581..U+2588) in the box while it
+                    # listens; FAKE_VOICE_LIVE=1: the words so far before it, live.
+                    level = "▁▃▆█▅▂"[int((now - state["listen_from"]) / 0.1) % 6]
+                    words = sentence.split()
+                    count = min(len(words) - 1, int((now - state["listen_from"]) / 0.15))
+                    live = " ".join(words[:max(0, count)]) if os.environ.get("FAKE_VOICE_LIVE") else ""
+                    shown = (live + " " + level).strip()
+                    if shown != state["box"]:
+                        state["box"] = shown
+                        changed = True
+                if state["mode"] == "transcribing":
+                    state["box"] = ""                        # the grey hint, then the words
+            elif state["mode"] == "transcribing" and now - state["release"] > 0.3:
+                state["mode"], state["box"] = "", sentence
+                changed = True
+            elif state["mode"] == "holding" and now - state["last"] > 0.2:
+                state["mode"] = ""
+                changed = True
+            if changed:
+                draw()
+    finally:
+        termios.tcsetattr(sys.stdin, termios.TCSANOW, saved)
 
 
 # ---------------------------------------------------------------- claude ----
@@ -323,6 +456,9 @@ def claude(argv):
         with open(record, "a") as handle:                     # Claude appends a "user" line per message
             handle.write(json.dumps({"type": "user", "message": {"content": prompt}}, separators=(",", ":")) + "\n")
         claude_turn(native_id, mode_for(prompt))
+        return
+    if "--settings" in argv:
+        voice_session(argv)
         return
     # interactive form: [--model M] [--effort E] (--session-id|--resume) ID
     rest = list(argv)

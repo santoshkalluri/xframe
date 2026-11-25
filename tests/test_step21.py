@@ -300,6 +300,8 @@ class OtherAgentsFold(unittest.TestCase):
         self.assertRegex(running[0], r'^▸ ●  Codex working \d+s  "find the bug in the tests \[fake:slow\]"$')
         self.assertEqual(len(folded), 1)
         self.assertRegex(folded[0], r'^▸ ●  Codex replied  ".+"  \d+ lines?   tab to read$')
+        self.assertNotIn("`", folded[0])                                 # no markdown marks in the quote
+        self.assertNotIn(" - ", folded[0])
         chat_after = "\n".join(after)
         self.assertEqual(chat_after.count("▸ ●  Codex replied"), 1)       # exactly one line
         self.assertNotIn("→ Codex", chat_after)                          # its band is not shown
