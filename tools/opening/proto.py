@@ -77,7 +77,8 @@ def build(W, H):
     u = SS                                # one logical pixel
     small = H < 20                        # the short logos: less margin, thinner 3D edge, no haze
     mode = S("brackets", "corners")       # corners | glyph | none | block
-    t = int((1.0 if small else 1.5) * u)  # bracket thickness
+    tiny = H <= 8
+    t = int((0.7 if tiny else 1.0 if small else 1.5) * u)  # bracket thickness
     inner = int((0.8 if small else 1.4) * u)   # air between the X and its brackets
     gap = int(S("gap", 1.0) * u)          # between letters, and between the bracket and F
     left = int(1.0 * u)
@@ -130,16 +131,16 @@ def build(W, H):
             size = (H - (3 if small else 6)) * u
             x0 = y0 = (1 if small else 3) * u
             y1 = y0 + size
-            x1 = x0 + (int(size * 1.34) if full else size)
+            x1 = x0 + (int(size * (1.60 if tiny else 1.34)) if full else size)
             box = Image.new("L", (w, h), 0)
             d = ImageDraw.Draw(box)
             if full:
-                arm = int(max(2.6 * u, size * 0.28))
+                arm = int(1.8 * u) if tiny else int(max(2.6 * u, size * 0.28))
                 for cx, sx in ((x0, 1), (x1, -1)):
                     d.rectangle(sorted_box(cx, y0, cx + sx * t, y1), fill=255)            # the upright
                     d.rectangle(sorted_box(cx, y0, cx + sx * arm, y0 + t), fill=255)      # top arm
                     d.rectangle(sorted_box(cx, y1, cx + sx * arm, y1 - t), fill=255)      # bottom arm
-                pad_x, pad_y = t + int(1.7 * u), int(size * 0.17)
+                pad_x, pad_y = (t + int(1.5 * u), int(size * 0.14)) if tiny else (t + int(1.7 * u), int(size * 0.17))
             else:
                 arm = int(size * 0.30)
                 for cx, cy, sx, sy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
@@ -147,7 +148,7 @@ def build(W, H):
                     d.rectangle(sorted_box(cx, cy, cx + sx * t, cy + sy * arm), fill=255)
                 pad_x = pad_y = int(size * 0.22)
             L["brackets"] = np.asarray(box, float) / 255
-            thick = int(size * (0.19 if full else 0.20))
+            thick = int(1.25 * u) if tiny else int(size * (0.19 if full else 0.20))
             im = Image.new("L", (w, h), 0)
             d = ImageDraw.Draw(im)
             d.line((x0 + pad_x, y0 + pad_y, x1 - pad_x, y1 - pad_y), fill=255, width=thick)
