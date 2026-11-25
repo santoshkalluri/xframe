@@ -87,7 +87,7 @@ class Opening(unittest.TestCase):
 class Sizes(unittest.TestCase):
     """Step 13: the set is chosen by width and height, the whole welcome fits, the first logo
     row is on screen, and the old block banner never shows."""
-    CASES = {(124, 34): (46, 5), (100, 30): (46, 5), (80, 24): (46, 5), (64, 20): (46, 5), (50, 16): (40, 4),
+    CASES = {(124, 34): (46, 5), (100, 30): (46, 5), (80, 24): (46, 5), (64, 20): (46, 5), (50, 16): (40, 4),   # with the tab bar counted: the logo and its tagline only
              (40, 12): None}
 
     def look(self, size, long_lists=False, env=None):

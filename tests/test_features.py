@@ -208,7 +208,7 @@ class ModelTest(unittest.TestCase):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await send(pilot, app, "default")
-                default_status = plain_screen(app).splitlines()[-2]
+                default_status = plain_screen(app).splitlines()[0]             # the tab bar
                 app.composer.set_value("/models")                          # the document's name
                 await pilot.press("enter")
                 await pilot.pause(0.1)
@@ -226,7 +226,8 @@ class ModelTest(unittest.TestCase):
                 app.composer.set_value("/model gpt-6.2-astra")
                 await pilot.press("enter")
                 await send(pilot, app, "codex with model")
-                codex_status = plain_screen(app).splitlines()[-2]
+                codex_status = plain_screen(app).splitlines()[0]
+                self.assertEqual(app.current, "codex")
                 return labels, default_status, codex_effort, codex_status
             labels, default_status, codex_effort, codex_status = run_app(box, (130, 40), scenario)
             self.assertEqual(labels, ["Default", "fable", "opus", "sonnet", "other…"])
@@ -252,7 +253,9 @@ class MarkdownTest(unittest.TestCase):
             async def scenario(pilot, app):
                 await send(pilot, app, "show [fake:lines]")
                 return plain_screen(app)
-            lines = [line.strip() for line in run_app(box, (140, 40), scenario).splitlines()]
+            screen = run_app(box, (140, 40), scenario)
+            self.assertRegex(screen, r"(?m)^▎ +FIRST: LANTERN")       # inside the reply, under its bar
+            lines = [line.replace("▎", "").strip() for line in screen.splitlines()]
             self.assertIn("FIRST: LANTERN", lines)
             self.assertIn("SECOND: COBALT", lines)
 
@@ -262,7 +265,11 @@ class MarkdownTest(unittest.TestCase):
             async def scenario(pilot, app):
                 await send(pilot, app, "spacing [fake:showcase]")
                 return plain_screen(app)
-            lines = run_app(box, (120, 60), scenario).splitlines()
+            screen = run_app(box, (120, 60), scenario).splitlines()
+            # The agent's bar runs down the whole reply block, blank lines included.
+            self.assertTrue(all(line.startswith("▎") for line in screen
+                                if "Plan for the parser fix" in line or "must stay visible" in line))
+            lines = [line.replace("▎", "", 1) if line.startswith("▎") else line for line in screen]
             user = next(i for i, line in enumerate(lines) if line.startswith("❯ spacing"))
             plan = next(i for i, line in enumerate(lines) if "Plan for the parser fix" in line)
             steps = next(i for i, line in enumerate(lines) if "The bug is in how" in line)

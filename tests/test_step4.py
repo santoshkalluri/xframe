@@ -169,28 +169,34 @@ class TurnKeepsItsAgent(unittest.TestCase):
     """3: switching mid-turn is refused; status, footer and history keep the turn's agent."""
 
     def test_switch_during_a_turn(self):
+        """Step 15: while a reply runs, /model and /effort are for the next message, /new and
+        /sessions wait, and /codex shows Codex's own pane: the running turn stays Claude's."""
         with Sandbox(FAKE_DELAY="0.03") as box:
             async def scenario(pilot, app):
                 app.composer.set_value("long one [fake:slow]")
                 await pilot.press("enter")
                 await until(pilot, lambda: app.busy_since is not None)
                 await pilot.pause(0.5)
-                for command in ("/codex", "/model sonnet", "/effort high", "/new", "/sessions"):
+                for command in ("/model sonnet", "/effort high", "/new", "/sessions", "/codex"):
                     app.composer.set_value(command)
                     await pilot.press("enter")
                     await pilot.pause(0.05)
-                during = plain_screen(app).splitlines()[-2]
-                await until(pilot, lambda: app.busy_since is None, timeout=20)
-                return during, plain_screen(app), notes(app), app.ws.agent
-            during, after, text, agent = run_app(box, (140, 40), scenario)
-            self.assertIn("Claude Code", during)
-            self.assertNotIn("Codex ·", during)
-            self.assertIn("Claude Code · ", after)                 # the footer
-            self.assertEqual(agent, "claude")
-            for command in ("/codex", "/model", "/effort", "/new", "/sessions"):
-                self.assertIn(f"A reply is running: {command} waits until it ends", text)
+                claude = app.panes["claude"]
+                said_in_claude = "\n".join(str(w.text) for w in claude.transcript.query("Line"))
+                during = (app.current, claude.ws.busy)
+                await until(pilot, lambda: claude.busy_since is None, timeout=20)
+                return said_in_claude, during, claude.ws.model(), claude.ws.effort()
+            said, during, model, effort = run_app(box, (140, 40), scenario)
+            self.assertEqual(during, ("codex", True))              # switched; Claude's reply ran on
+            self.assertIn("Model for Claude Code: sonnet, from your next message.", said)
+            self.assertIn("Effort for Claude Code: high, from your next message.", said)
+            for command in ("/new", "/sessions"):
+                self.assertIn(f"A reply is running: {command} waits until it ends", said)
+            self.assertEqual((model, effort), ("sonnet", "high"))
             row = box.db.execute("SELECT agent FROM turns ORDER BY id DESC").fetchone()
             self.assertEqual(row["agent"], "claude")
+            first = box.turn_calls()[0]["argv"]
+            self.assertNotIn("--model", first)                     # the running reply kept its model
 
 
 class CodexModelsAndStreaming(unittest.TestCase):
@@ -202,7 +208,7 @@ class CodexModelsAndStreaming(unittest.TestCase):
                 app.ws.set_agent("codex")
                 app.refresh_status()
                 await pilot.pause(0.1)
-                status_line = plain_screen(app).splitlines()[-2]
+                status_line = plain_screen(app).splitlines()[0]          # the tab bar
                 await send(pilot, app, "first")             # the stream now reports astra · high
                 app.composer.set_value("/model")
                 await pilot.press("enter")
@@ -219,9 +225,9 @@ class CodexModelsAndStreaming(unittest.TestCase):
                 app.composer.set_value("/effort xhigh")
                 await pilot.press("enter")
                 await pilot.pause(0.1)
-                chosen_line = plain_screen(app).splitlines()[-2]
+                chosen_line = plain_screen(app).splitlines()[0]
                 await send(pilot, app, "hi")
-                after_turn = plain_screen(app).splitlines()[-2]
+                after_turn = plain_screen(app).splitlines()[0]
                 argv, _, lock = await app.ws.prepare_native()
                 app.ws.finish_native(lock, 0, 0)
                 return status_line, models, efforts, argv, chosen_line, after_turn

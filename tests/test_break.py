@@ -224,13 +224,15 @@ class InputAttacks(unittest.TestCase):
                 app.composer.set_value("slow [fake:working]")
                 await pilot.press("enter")
                 await until(pilot, lambda: any(r.state == "running" for r in items(app, ToolRow)))
-                await pilot.press(*"next one", "enter")      # queued
-                states["queued"] = app.queued
+                await pilot.press(*"next one", "enter")      # waits its turn
+                states["queued"] = list(app.pane.queue)
                 await pilot.press("ctrl+d")                   # running, empty input: nothing
                 states["ctrl+d running"] = app.is_running
                 await pilot.press("ctrl+c")                   # running: interrupts
                 await until(pilot, lambda: app.busy_since is None)
                 await pilot.pause(0.2)
+                states["paused after interrupt"] = (list(app.pane.queue), app.composer.text)
+                await pilot.press("escape")                   # takes the waiting one back
                 states["draft after interrupt"] = app.composer.text
                 await pilot.press("ctrl+c")                   # typing: clears
                 await pilot.press("ctrl+c")                   # idle: arms
@@ -244,8 +246,9 @@ class InputAttacks(unittest.TestCase):
             self.assertEqual(states["ctrl+c typing"], "")
             self.assertFalse(states["ctrl+c overlay"])
             self.assertTrue(states["ctrl+d overlay"])
-            self.assertEqual(states["queued"], "next one")
+            self.assertEqual(states["queued"], ["next one"])
             self.assertTrue(states["ctrl+d running"])
+            self.assertEqual(states["paused after interrupt"], (["next one"], ""))   # not sent, not lost
             self.assertEqual(states["draft after interrupt"], "next one")
             self.assertTrue(states["armed"])
             self.assertTrue(states["exited"])
@@ -261,7 +264,7 @@ class InputAttacks(unittest.TestCase):
                 await until(pilot, lambda: app.turns_finished >= 2, timeout=60)    # slow under load
                 return queued
             queued = run_app(box, (110, 30), scenario)
-            self.assertIn("queued second", queued)
+            self.assertIn("1 waiting  second", queued)
             self.assertEqual([c["argv"][-1] for c in box.turn_calls()], ["first [fake:slow]", "second"])
 
 

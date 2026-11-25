@@ -1,8 +1,23 @@
 # xframe
 
 Run `xframe` in a project directory. It opens a full-screen workspace for the
-Claude Code and Codex CLIs you already have installed. Three zones, top to
-bottom: the transcript, the input, and one status line.
+Claude Code and Codex CLIs you already have installed. Four zones, top to
+bottom: the tab bar, the chat, the input, and a two-line footer.
+
+Each agent has its own chat pane, kept alive in the window: its own chat, scroll
+position, running reply, draft and waiting messages. Switching only shows the other
+pane, exactly as you left it; nothing is redrawn or replayed. The tab bar on the
+first row has one tab per agent, Codex on the left and Claude Code on the right: a
+state glyph (● ready, a spinner with the seconds while replying, ✓ "new reply" for a
+reply that finished while you were elsewhere, ! with the state word when the agent
+cannot be used), the name, "model · effort", and "+N" for waiting messages. The
+shown tab is bold in its agent's colour over a heavy rule. Each agent has its own
+colour (Codex cyan, Claude Code orange; declared on the adapter, checked for
+contrast on your terminal's colours): its tab, a thin bar down the left of each of
+its replies, its name in the reply footer and the usage line, and the input's
+marker. Your own messages stay neutral. On a narrow screen the tabs drop the model
+and seconds, then shorten the names. With `NO_COLOR` there are no colours (the
+bar stays plain); ASCII mode draws `=` and `-` rules and a `|` bar.
 
 The transcript starts with the wordmark and an overview of the workspace:
 the path, each agent with its detected version (or "not installed"), task
@@ -24,8 +39,9 @@ The first message goes to the agent you used last, or the first one
 installed. **Native** mode (ctrl+t, `/native`, `/open`) hands the terminal to the
 real CLI on the same session; exit it (`/exit` there) to come back.
 
-The footer has two lines. The first: agent · model · effort · the chat's title (or
-"new chat") · task · state, and on the right only the keys that matter now. The
+The footer has two lines. The first: the chat's title (or "new chat") · task ·
+state, and on the right only the keys that matter now (the agent and its model are
+on the tab bar). The
 second: plan usage of every agent, each with its name (see Plan usage). The model
 is the one the next turn really uses, in plain words ("fable · high effort"): your
 choice when you set one; for Codex, a resumed chat's own model, else its config;
@@ -34,7 +50,7 @@ for Claude, `ANTHROPIC_MODEL`, else your own Claude settings ("model",
 folder's config sets. Where it comes from is shown in `/help`, not on the main
 screens. When it is not known, nothing is shown. A model only seen in earlier
 turns is history (turn footers), never shown as the next turn's. While a turn
-runs, the status line, footer and history all belong to that turn's agent. On a narrow terminal whole items drop out; words
+runs, its pane, tab and history belong to that turn's agent. On a narrow terminal whole items drop out; words
 are never cut.
 
 Where the checks run, and what they mean: everything XFRAME starts on its own
@@ -82,20 +98,50 @@ hint and stay in the input. XFRAME never clears text it did not act on.
 
 ### Keys
 
-    enter          send; while a turn runs, queue one message (sent when the turn ends cleanly)
+    enter          send; while this pane's reply runs, the message waits its turn (see Waiting messages)
     ctrl+j         new line (also alt+enter, or \ then enter)
     up / down      previous / next input (kept per workspace)
     /              command list: type to filter, up/down, enter runs, tab completes
-    esc            close a list; drop the queued message; interrupt the turn
+    esc            close a list; take back the newest waiting message; else interrupt the reply
+    tab            the other agent's pane (a tap; it switches a quarter second later)
+    tab + left     open Codex's own program on the Codex pane's chat (what ctrl+t does there)
+    tab + right    open Claude Code's own program on the Claude Code pane's chat
+    tab + up/down  the previous / next model of the pane Tab was pressed on (also the wheel);
+                   from the next message, also while a reply runs
     ctrl+t         native: open this conversation in the agent's own terminal
     pgup / pgdn    scroll; the transcript follows new output unless you scrolled up
     ctrl+c         interrupt, else clear the input, else twice to exit
     ctrl+d         exit when the input is empty
 
-While a turn runs, `/exit`, ctrl+c and ctrl+d say once that a turn is running;
-the same key again within a few seconds stops the turn and leaves. `/new`,
-`/sessions`, `/claude`, `/codex`, `/model`, `/effort`, `/native`, `/trust` and opening a
-task are refused with one line until the turn ends.
+A terminal cannot see a key held down or let go, so Tab works as a switch mode:
+Tab turns it on (the tab bar lights up with "← Codex program   → Claude Code
+program   ↑↓ model"); an arrow within a quarter second acts at once and no pane
+switch happens; with no arrow, the pane switches. The mode stays on about a second
+after the last key, so "Tab, Up, Up" works in one go; further Tabs while it is on
+(a held Tab's key repeat) are ignored; Esc, Enter or any other key ends it, and that
+key is handled as usual.
+
+Switching panes is allowed any time, also while replies run: a reply keeps
+streaming into its own pane, and two agents may reply at the same time. Esc and
+waiting messages act on the pane you see. `/exit`, ctrl+c and ctrl+d say once which
+agents are replying and how many messages still wait; the same key again within a
+few seconds stops them and leaves. `/model` and `/effort` work during a reply (for
+the next message). `/new`, `/sessions`, `/native`, `/trust` and opening a task are
+refused with one line while that pane's reply runs. `/sessions` opens a chat in its
+own agent's pane.
+
+### Waiting messages
+
+While a pane's reply runs, Enter adds your message to that pane's queue: nothing is
+cut off or replaced (at most 20; one line says so when full). The waiting messages
+are listed right above the input, oldest first ("1 waiting  …"; more than four: the
+first three, then "+N more waiting"). When the reply ends cleanly the oldest one is
+sent by itself, and so on. Esc takes back the newest waiting one (into the input if
+it is empty); with none waiting, Esc interrupts. A reply that fails, is interrupted
+or needs the trust question leaves the queue paused: "N messages waiting · enter
+sends the next · esc takes them back". Queues are per pane: a message typed in the
+Codex pane only ever goes to Codex. Waiting messages are not stored before they are
+sent: a crash loses them.
     //text         send a message that starts with /
 
 ### Commands
@@ -105,10 +151,9 @@ task are refused with one line until the turn ends.
     /sessions           open a saved chat (also /resume): a clean area headed "Chat: <title> ·
                         agent · last used …", then its history. A list with nothing in it does
                         not open; one line says what to do
-    tab (no list open)  switch to the next agent that can be used (with two: flip); you come back
-                        to the chat you had open with it in this window, or a new one; the draft
-                        in the input stays. In the command list Tab still completes.
-    /claude, /codex     switch to that agent: one command per registered agent, built from the
+    tab (no list open)  the other agent's pane, as you left it (see Keys); in the command
+                        list Tab still completes
+    /claude, /codex     show that agent's pane: one command per registered agent, built from the
                         adapter registry; the palette shows each with its state ("switch to Codex ·
                         ready"); an agent that is not installed, not logged in or cannot start is
                         not switched to, and the reason is said. An adapter whose id would clash
@@ -452,7 +497,7 @@ printout is a record to scroll back to, not a way to continue.
 
 Limits: no history for native turns; replay shows at most the last 40 turns;
 one reply is shown up to 200,000 characters (the log keeps up to 1,000,000);
-one queued message at a time. XFRAME sets no execution or resource limits of
+at most 20 waiting messages per pane, kept only in memory. XFRAME sets no execution or resource limits of
 its own (time, tokens, cost, processes) on what an agent does in a turn: those
 belong to the controller planned for roadmap phase 2; today the agent's own
 settings and Esc are the only limits.

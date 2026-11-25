@@ -122,6 +122,21 @@ async def scenes(found):
             await until(pilot, lambda: app.turns_finished > finished, timeout=30)
             await pilot.pause(0.3)
             measure(app, palette, found)                      # reply, tool rows, footer
+            # Codex selected: its entry on the bar, its colour bar down a reply, its name in the footer; and
+            # the lit tab bar of switch mode (both agents' colours).
+            app.select("codex")
+            finished = app.turns_finished
+            app.composer.set_value("And from Codex [fake:showcase]")
+            await pilot.press("enter")
+            await until(pilot, lambda: app.turns_finished > finished, timeout=30)
+            await pilot.pause(0.3)
+            measure(app, palette, found)
+            app.start_switch_mode()
+            app.cancel_tap()
+            await pilot.pause(0.1)
+            measure(app, palette, found)
+            app.end_switch_mode()
+            app.select("claude")
             finished = app.turns_finished
             app.composer.set_value("crash [fake:exit]")
             await pilot.press("enter")

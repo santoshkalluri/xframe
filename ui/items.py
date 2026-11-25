@@ -115,7 +115,8 @@ def footer_pieces(status, g, level):
     import time as _time
     import usage as _usage
     from ui.theme import agent_style
-    out = Text(status.name, style=agent_style(status.id))
+    out = Text()
+    out.append(status.name, style=agent_style(status.id))     # only the name in the agent's colour
     rows = sorted(footer_rows(status.usage or []), key=lambda r: (r["window"] != "7d", r["window"]))
     if not rows and status.usage:
         out.append("  other limits in /usage", style=DIMMER)      # only windows the footer leaves out
@@ -280,21 +281,34 @@ class UserMessage(Item):
     size: it was sent in full, the screen only keeps it short."""
     SHOWN_LINES = 6
 
-    def __init__(self, text, glyphs):
+    def __init__(self, text, glyphs, agent=None):
         super().__init__()
         self.text = text
         self.glyphs = glyphs
+        self.agent = agent              # who it went to: a quiet "→ Codex" after its first line
 
     def compose(self):
         from ui.composer import is_large, size_words
         yield Gutter(Text(self.glyphs.prompt, style=ACCENT_BOLD))
         if is_large(self.text):
             head = "\n".join(self.text[:4000].splitlines()[:self.SHOWN_LINES])
-            body = plain(head)
+            body = self.tagged(head)
             body.append(f"\n{self.glyphs.ellipsis} {size_words(self.text)} in all, sent in full", style=DIMMER)
             yield Static(body, classes="body")
         else:
-            yield Static(plain(self.text), classes="body")
+            yield Static(self.tagged(self.text), classes="body")
+
+    def tagged(self, text):
+        if not self.agent:
+            return plain(text)
+        import agents
+        from ui.theme import agent_style
+        first, newline, rest = text.partition("\n")
+        out = plain(first)
+        out.append(f"  {'→' if self.glyphs.fancy else '->'} {agents.name(self.agent)}", style=agent_style(self.agent))
+        if newline:
+            out.append_text(plain("\n" + rest))
+        return out
 
 
 class MonoCode(HighlightTheme):
@@ -634,14 +648,16 @@ class Welcome(Static):
                 if e[0] + 4 <= width and e[1] <= cap]
         # (tip, recent rows, task rows, compact: no version line, no blank line under the tagline)
         trims = [(True, None, None, False), (False, None, None, False), (False, 2, 2, False),
-                 (False, 1, 1, False), (False, 0, 0, False), (False, 0, 0, True)]
-        lines = {trim: self.body(max(10, self.size.width or width), *trim).plain.count("\n") + 1 for trim in trims}
+                 (False, 1, 1, False), (False, 0, 0, False), (False, 0, 0, True),
+                 (False, 0, 0, "bare")]         # bare: the mark only (the tab bar names the agents)
+        lines = {trim: 0 if trim[3] == "bare" else
+                 self.body(max(10, self.size.width or width), *trim).plain.count("\n") + 1 for trim in trims}
         for entry in sorted(sets, key=lambda e: -e[0]):
             for trim in trims:
                 if entry[1] + (1 if trim[3] else 2) + lines[trim] <= room:
                     return (self.frames_for(entry), *trim)
         for trim in trims:                     # no logo fits: the one-line mark
-            if 2 + lines[trim] <= room:
+            if (1 if trim[3] else 2) + lines[trim] <= room:
                 return (None, *trim)
         return (None, *trims[-1])
 
@@ -691,7 +707,8 @@ class Welcome(Static):
             out.append("\n")
         if not compact:
             out.append("\n")
-        out.append_text(self.body(width, tip, recent_limit, task_limit, compact))
+        if compact != "bare":
+            out.append_text(self.body(width, tip, recent_limit, task_limit, compact))
         out.rstrip()
         return out
 
@@ -759,7 +776,7 @@ class Welcome(Static):
                 broken = agent.state in ("cannot start", "did not answer", "not installed")
                 if agent.installed and not broken and (agent.model or agent.effort):
                     piece.append(f" {g.dot} ", style=DIMMER)
-                    piece.append(" · ".join([*([agent.model] if agent.model else []),
+                    piece.append(f" {g.dot} ".join([*([agent.model] if agent.model else []),
                                              *([f"{agent.effort} effort"] if agent.effort else [])]), style=DIM)
                 if agent.installed and agent.folder_login:
                     piece.append(f" {g.dot} ", style=DIMMER)

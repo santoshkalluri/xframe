@@ -277,7 +277,8 @@ class FastCommandsWithAListOpen(unittest.TestCase):
 
 
 class TabSwitchesAgent(unittest.TestCase):
-    """Tab (no list open) flips to the other agent and back to the chat it had open here."""
+    """Step 15: a tapped Tab (no list open) shows the other agent's own pane, exactly as it was:
+    its chat, its draft; nothing is replayed or re-headed. Allowed while a reply runs."""
 
     def test_flip_and_back_keeps_the_chat_and_the_draft(self):
         with Sandbox() as box:
@@ -286,45 +287,52 @@ class TabSwitchesAgent(unittest.TestCase):
                 first = app.ws.session
                 app.composer.set_value("my draft")
                 await pilot.press("tab")
-                await until(pilot, lambda: app.ws.agent == "codex", timeout=10)
+                await until(pilot, lambda: app.current == "codex", timeout=10)
+                await pilot.press("escape")
                 await pilot.pause(0.2)
                 on_codex = (plain_screen(app), app.composer.text)
-                app.composer.set_value("")
                 await send(pilot, app, "hello from codex")
                 codex_chat = app.ws.session
                 app.composer.set_value("second draft")
                 await pilot.press("tab")
-                await until(pilot, lambda: app.ws.agent == "claude", timeout=10)
+                await until(pilot, lambda: app.current == "claude", timeout=10)
+                await pilot.press("escape")
                 await pilot.pause(0.3)
                 back = (app.ws.session, plain_screen(app), app.composer.text)
                 await pilot.press("tab")
-                await until(pilot, lambda: app.ws.agent == "codex", timeout=10)
+                await until(pilot, lambda: app.current == "codex", timeout=10)
+                await pilot.press("escape")
                 await pilot.pause(0.3)
-                return first, on_codex, back, codex_chat, app.ws.session
-            first, on_codex, back, codex_chat, again = run_app(box, scenario)
-            self.assertIn("New chat with Codex", on_codex[0])
-            self.assertEqual(on_codex[1], "my draft")                     # the draft survives
+                return first, on_codex, back, codex_chat, app.ws.session, app.composer.text
+            first, on_codex, back, codex_chat, again, codex_draft = run_app(box, scenario)
+            self.assertNotIn("New chat with", on_codex[0])                # no header on a switch
+            self.assertNotIn("hello from claude", on_codex[0])            # Codex's own pane
+            self.assertEqual(on_codex[1], "")                             # each pane its own draft
             self.assertEqual(back[0], first)                              # the same Claude chat
-            self.assertIn("hello from claude", back[1])                   # with its history on screen
-            self.assertEqual(back[2], "second draft")
+            self.assertIn("hello from claude", back[1])                   # still on screen
+            self.assertNotIn("Chat:", back[1])                            # not replayed
+            self.assertEqual(back[2], "my draft")                         # Claude's draft came back
             self.assertEqual(again, codex_chat)                           # and back to Codex's chat
-            self.assertIn("tab switch agent", "".join(on_codex[0].splitlines()[-2:]) + back[1])
+            self.assertEqual(codex_draft, "second draft")
+            self.assertIn("tab agent", "".join(on_codex[0].splitlines()[-2:]))
 
-    def test_refused_while_a_reply_runs(self):
+    def test_allowed_while_a_reply_runs(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 app.composer.set_value("wait [fake:hang]")
                 await pilot.press("enter")
                 await until(pilot, lambda: app.ws.turn is not None, timeout=10)
                 await pilot.press("tab")
+                await until(pilot, lambda: app.current == "codex", timeout=10)
+                await pilot.press("escape", "escape")         # the mode, then Esc in Codex's pane
                 await pilot.pause(0.3)
-                said, agent = notes(app), app.ws.agent
-                app.ws.interrupt()
-                await until(pilot, lambda: not app.ws.busy, timeout=10)
-                return said, agent
-            said, agent = run_app(box, scenario)
-            self.assertIn("A reply is running: switching agents waits until it ends", said)
-            self.assertEqual(agent, "claude")
+                running = app.panes["claude"].ws.busy
+                app.panes["claude"].ws.interrupt()
+                await until(pilot, lambda: not app.panes["claude"].ws.busy, timeout=10)
+                return running, app.current
+            running, current = run_app(box, scenario)
+            self.assertTrue(running)                                      # the reply ran on
+            self.assertEqual(current, "codex")
 
 
 class AgentCommands(unittest.TestCase):

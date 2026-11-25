@@ -198,9 +198,9 @@ class Actions:
     async def open_task(self, task_id):
         task = tasks.get(self.ws.db, task_id)
         pane = self.panes.get(task["agent"], self.pane)
-        if pane.ws.busy:
-            await self.note(f"A reply is running in {agents.name(pane.key)}'s pane: opening a task waits "
-                            "until it ends. Press esc there to stop it first.")
+        if self.running or self.queue:
+            await self.note("A reply is running or messages wait: opening a task waits until they are "
+                            "done. Press esc to stop or take them back first.")
             return
         linked = tasks.linked_session(self.ws.db, task_id)
         with self.ws.db:
@@ -208,13 +208,11 @@ class Actions:
         if linked:
             await self.resume_session(linked["native_id"])
         else:
-            self.show_pane(pane.key)                  # the task's agent's own pane
-            self.ws.new_conversation()
+            await self.new_conversation()             # a fresh conversation in this window
+            self.select(pane.key)                     # the task's agent
             self.ws.task = task_id
-            await self.chat_header(f"New chat for task #{task_id} with {agents.name(task['agent'])}",
-                                   "the task text goes as the first message")
             self.update_placeholder()
-            await self.start_turn(tasks.prompt(self.ws.db, task_id))
+            await self.start_turn(tasks.prompt(self.ws.db, task_id), pane.key)
             return
         self.update_placeholder()
 
@@ -266,7 +264,7 @@ class Actions:
             await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"))
             return
         self.ws.set_effort(value)
-        if self.busy_since is not None:
+        if self.running:
             self.model_changed[self.current] = True     # the running reply keeps its own
         self.reported_model[self.ws.session] = ""
         self.refresh_status()
