@@ -1,0 +1,617 @@
+"""The book of Phase 2 jobs: tables, the allowed state changes, tries, needs, evidence, reviews.
+
+Every change and its `job_events` row are written in ONE transaction: both or neither. Listeners
+hear about changes after the commit, never inside it. Nothing here starts an agent or draws.
+The Phase 1 job cards (table `tasks`) are not touched.
+"""
+
+import fcntl
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import agents
+import history
+import sessions
+from controller.policy import needs_user
+from textsafe import path_key, stored
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY, description TEXT NOT NULL, workspace TEXT NOT NULL,
+    constraints TEXT NOT NULL DEFAULT '', criteria TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'draft' CHECK (state IN ('draft','active','done','cancelled')),
+    created REAL NOT NULL, changed REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS job_tasks (
+    id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id), position INTEGER NOT NULL,
+    description TEXT NOT NULL, agent TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
+    criteria TEXT NOT NULL DEFAULT '',
+    check_command TEXT, check_approved TEXT,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','ready','running','blocked',
+        'awaiting_review','completed','failed','interrupted','cancelled')),
+    max_tries INTEGER NOT NULL CHECK (max_tries > 0), max_seconds INTEGER NOT NULL CHECK (max_seconds > 0),
+    native_id TEXT, changed REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS task_needs (
+    task_id INTEGER NOT NULL REFERENCES job_tasks(id), needs_id INTEGER NOT NULL REFERENCES job_tasks(id),
+    PRIMARY KEY (task_id, needs_id), CHECK (task_id <> needs_id));
+CREATE TABLE IF NOT EXISTS attempts (
+    id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES job_tasks(id), number INTEGER NOT NULL,
+    workspace TEXT NOT NULL, agent TEXT NOT NULL, model TEXT, native_id TEXT,
+    turn_id INTEGER REFERENCES turns(id), started REAL NOT NULL, finished REAL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('running','ended','failed','crashed','interrupted','timeout')),
+    tokens INTEGER, cost REAL,
+    UNIQUE (task_id, number));
+CREATE UNIQUE INDEX IF NOT EXISTS one_try_per_task ON attempts(task_id) WHERE outcome = 'running';
+CREATE UNIQUE INDEX IF NOT EXISTS one_try_per_folder ON attempts(workspace) WHERE outcome = 'running';
+CREATE TABLE IF NOT EXISTS evidence (
+    id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, task_id INTEGER NOT NULL,
+    attempt_id INTEGER REFERENCES attempts(id), stamp REAL NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('claim','check','file','note')),
+    source TEXT NOT NULL CHECK (source IN ('agent_said','xframe_saw','verified')),
+    summary TEXT NOT NULL, location TEXT, hash TEXT);
+CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES job_tasks(id),
+    attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+    decision TEXT NOT NULL CHECK (decision IN ('accept','reject')), note TEXT NOT NULL DEFAULT '',
+    "by" TEXT NOT NULL, stamp REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS job_events (
+    id INTEGER PRIMARY KEY, stamp REAL NOT NULL, job_id INTEGER, task_id INTEGER, attempt_id INTEGER,
+    kind TEXT NOT NULL, source TEXT NOT NULL CHECK (source IN ('user','xframe','agent')),
+    payload TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id, id);
+CREATE INDEX IF NOT EXISTS job_tasks_job ON job_tasks(job_id, position);
+"""
+
+# The picture of a task's life (docs/PHASE2-PLAN.md section 5). Nothing else is allowed.
+FINISHED = ("completed", "cancelled")
+ALLOWED = {
+    ("pending", "ready"), ("pending", "blocked"),
+    ("ready", "running"), ("ready", "blocked"),
+    ("ready", "pending"),                      # the owner added a need that is not completed yet
+    ("blocked", "pending"),
+    ("running", "awaiting_review"), ("running", "failed"), ("running", "interrupted"),
+    ("awaiting_review", "completed"), ("awaiting_review", "failed"),
+    ("failed", "ready"), ("interrupted", "ready"),
+    *((state, "cancelled") for state in ("pending", "ready", "blocked", "awaiting_review", "failed",
+                                         "interrupted")),
+}
+EVENT_FOR = {"pending": "task.pending", "ready": "task.ready", "running": "task.started",
+             "awaiting_review": "task.review", "completed": "task.completed", "failed": "task.failed",
+             "interrupted": "task.interrupted", "blocked": "task.blocked", "cancelled": "task.cancelled"}
+
+# Limits, from the settings table; each task keeps the ones it was made with.
+LIMITS = {"tries": ("jobs.tries_per_task", 3), "seconds": ("jobs.seconds_per_try", 1800),
+          "running": ("jobs.running_at_once", 1), "check_seconds": ("jobs.check_seconds", 600)}
+
+
+class Refused(Exception):
+    """A change that is not allowed. Nothing was written. The text says why, plainly."""
+
+
+class AlreadyRunning(Refused):
+    """The database refused a second running try (same task, or same folder)."""
+
+
+def limit(db, name):
+    key, default = LIMITS[name]
+    try:
+        value = int(sessions.setting(db, key, default))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def initialize(db):
+    """The Phase 2 tables, in the same database file. A file that already holds data is backed
+    up first (sessions.backup), the first time only."""
+    has_jobs = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone()
+    if not has_jobs and any(db.execute(f"SELECT 1 FROM {name} LIMIT 1").fetchone()
+                            for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'"
+                                                      " AND name NOT LIKE 'sqlite_%'").fetchall()):
+        db.commit()
+        sessions.backup(db, "jobs")
+    sessions.initialize(db)                  # settings (the limits) and sessions
+    history.initialize(db)                   # turns (a try links to its turn)
+    db.executescript(SCHEMA)
+
+
+class Store:
+    """The jobs in one database. Use open() so that stale tries are dealt with first."""
+
+    def __init__(self, db):
+        self.db = db
+        initialize(db)
+        self.listeners = []
+        self._depth = 0
+        self._refreshing = False
+        self._heard = []          # events of the open transaction, told to listeners after its commit
+
+    # -- transactions and the notifier ----------------------------------------------------
+    @contextmanager
+    def _tx(self):
+        """One transaction. Nested calls join the outer one; the outer one commits or rolls back."""
+        outer = self._depth == 0
+        if outer:
+            if self.db.in_transaction:
+                self.db.commit()
+            self.db.execute("BEGIN IMMEDIATE")
+        self._depth += 1
+        try:
+            yield
+        except BaseException:
+            self._depth -= 1
+            if outer:
+                self.db.rollback()
+                self._heard = []
+            raise
+        self._depth -= 1
+        if outer:
+            self.db.commit()
+            heard, self._heard = self._heard, []
+            self._tell(heard)
+
+    def listen(self, listener):
+        """listener(events) after each commit; events are dicts like the job_events rows."""
+        self.listeners.append(listener)
+
+    def _tell(self, heard):
+        if not heard:
+            return
+        for listener in list(self.listeners):
+            try:
+                listener(heard)
+            except Exception:
+                pass                   # a broken listener never breaks the book
+
+    def _event(self, kind, source, job_id=None, task_id=None, attempt_id=None, **payload):
+        row = {"stamp": time.time(), "job_id": job_id, "task_id": task_id, "attempt_id": attempt_id,
+               "kind": kind, "source": source, "payload": payload}
+        self.db.execute("INSERT INTO job_events(stamp, job_id, task_id, attempt_id, kind, source, payload) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        stored((row["stamp"], job_id, task_id, attempt_id, kind, source, json.dumps(payload))))
+        self._heard.append(row)
+
+    # -- reading ---------------------------------------------------------------------------
+    def _rows(self, sql, args=()):
+        cursor = self.db.cursor()
+        cursor.row_factory = sqlite3.Row
+        return cursor.execute(sql, args).fetchall()
+
+    def _row(self, sql, args=()):
+        rows = self._rows(sql, args)
+        return rows[0] if rows else None
+
+    def job(self, job_id):
+        return self._row("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    def jobs(self):
+        return self._rows("SELECT * FROM jobs ORDER BY id")
+
+    def task(self, task_id):
+        return self._row("SELECT * FROM job_tasks WHERE id=?", (task_id,))
+
+    def tasks(self, job_id):
+        return self._rows("SELECT * FROM job_tasks WHERE job_id=? ORDER BY position, id", (job_id,))
+
+    def needs(self, task_id):
+        return [row[0] for row in self.db.execute("SELECT needs_id FROM task_needs WHERE task_id=? "
+                                                  "ORDER BY needs_id", (task_id,))]
+
+    def attempts(self, task_id):
+        return self._rows("SELECT * FROM attempts WHERE task_id=? ORDER BY number", (task_id,))
+
+    def attempt(self, attempt_id):
+        return self._row("SELECT * FROM attempts WHERE id=?", (attempt_id,))
+
+    def newest_attempt(self, task_id):
+        return self._row("SELECT * FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1", (task_id,))
+
+    def evidence(self, attempt_id):
+        return self._rows("SELECT * FROM evidence WHERE attempt_id=? ORDER BY id", (attempt_id,))
+
+    def reviews(self, task_id):
+        return self._rows("SELECT * FROM reviews WHERE task_id=? ORDER BY id", (task_id,))
+
+    def events(self, job_id):
+        return self._rows("SELECT * FROM job_events WHERE job_id=? ORDER BY id", (job_id,))
+
+    @staticmethod
+    def check_is_approved(task):
+        """Approved means: the command is exactly the text the user approved."""
+        return bool(task["check_command"]) and task["check_approved"] == task["check_command"]
+
+    def _get_task(self, task_id):
+        task = self.task(task_id)
+        if task is None:
+            raise Refused(f"There is no task {task_id}.")
+        return task
+
+    def _open_job(self, job_id):
+        job = self.job(job_id)
+        if job is None:
+            raise Refused(f"There is no job {job_id}.")
+        if job["state"] not in ("draft", "active"):
+            raise Refused(f"Job {job_id} is {job['state']}: its tasks cannot be changed.")
+        return job
+
+    # -- the one function that changes a task's state ---------------------------------------
+    def move(self, task_id, to, source="user", **payload):
+        """Change a task's state, with its event, in one transaction. Refuses every change that
+        is not in the picture, and the ones whose proof is missing: `running` needs its running
+        try, `awaiting_review` its ended try, `completed` an accept for the newest try."""
+        with self._tx():
+            self._move(task_id, to, source, **payload)
+
+    def _move(self, task_id, to, source, **payload):
+        task = self._get_task(task_id)
+        if (task["state"], to) not in ALLOWED:
+            raise Refused(f"Task {task_id} cannot go from {task['state']} to {to}.")
+        newest = self.newest_attempt(task_id)
+        if to == "running" and not (newest and newest["outcome"] == "running"):
+            raise Refused(f"Task {task_id} has no running try.")
+        if to == "awaiting_review" and not (newest and newest["outcome"] == "ended"):
+            raise Refused(f"Task {task_id}: only an ended try leads to review.")
+        if to == "completed" and not (newest and self.db.execute(
+                "SELECT 1 FROM reviews WHERE attempt_id=? AND decision='accept'", (newest["id"],)).fetchone()):
+            raise Refused(f"Task {task_id}: only the user's accept of its newest try completes it.")
+        changed = self.db.execute("UPDATE job_tasks SET state=?, changed=? WHERE id=? AND state=?",
+                                  (to, time.time(), task_id, task["state"])).rowcount
+        if changed != 1:
+            raise Refused(f"Task {task_id} changed meanwhile.")
+        self._event(EVENT_FOR[to], source, task["job_id"], task_id,
+                    newest["id"] if newest and to in ("running", "awaiting_review", "completed", "failed",
+                                                      "interrupted") else None,
+                    **{"from": task["state"], **payload})
+        if to in ("completed", "failed", "cancelled", "ready", "interrupted") and not self._refreshing:
+            self._refresh(task["job_id"])
+
+    def _refresh(self, job_id):
+        """Needs decide: all completed -> ready; one failed or cancelled -> blocked; else pending.
+        A job whose tasks are all finished is done."""
+        job = self.job(job_id)
+        if job["state"] != "active":
+            return
+        self._refreshing = True
+        try:
+            self._refresh_tasks(job_id)
+        finally:
+            self._refreshing = False
+        states = [t["state"] for t in self.tasks(job_id)]
+        if states and all(s in FINISHED for s in states):
+            self.db.execute("UPDATE jobs SET state='done', changed=? WHERE id=?", (time.time(), job_id))
+            self._event("job.done", "xframe", job_id)
+
+    def _refresh_tasks(self, job_id):
+        for task_id in [t["id"] for t in self.tasks(job_id)]:
+            task = self.task(task_id)                 # read now: an earlier move may have changed it
+            if task["state"] not in ("pending", "ready", "blocked"):
+                continue
+            states = [self.task(n)["state"] for n in self.needs(task["id"])]
+            if any(s in ("failed", "cancelled") for s in states):
+                target = "blocked"
+            elif all(s == "completed" for s in states):
+                target = "ready"
+            else:
+                target = "pending"
+            if target == task["state"]:
+                continue
+            if task["state"] == "blocked" and target == "ready":
+                self._move(task["id"], "pending", "xframe")
+            self._move(task["id"], target, "xframe")
+
+    # -- jobs and tasks --------------------------------------------------------------------
+    def create_job(self, description, workspace, tasks, constraints="", criteria="", by="user"):
+        """A job (draft) with its tasks (pending). tasks: dicts with description, agent, and
+        optionally after (positions, 0-based), check, criteria, priority. All or nothing."""
+        if not tasks:
+            raise Refused("A job needs at least one task.")
+        with self._tx():
+            now = time.time()
+            job_id = self.db.execute(
+                "INSERT INTO jobs(description, workspace, constraints, criteria, state, created, changed) "
+                "VALUES (?, ?, ?, ?, 'draft', ?, ?)",
+                stored((description, path_key(workspace), constraints, criteria, now, now))).lastrowid
+            self._event("job.created", "user", job_id, by=by)
+            ids = [self._add_task(job_id, t["description"], t["agent"], t.get("check"), t.get("criteria", ""),
+                                  t.get("priority", 0), by) for t in tasks]
+            for index, task in enumerate(tasks):
+                for after in task.get("after", ()):
+                    if not (isinstance(after, int) and 0 <= after < len(ids)):
+                        raise Refused(f"Task {index + 1} comes after a task that is not in the list.")
+                    self._add_need(ids[index], ids[after], by)
+            if needs_user("approve list"):
+                self._event("approval.asked", "xframe", job_id, what="approve list")
+        return job_id
+
+    def approve_job(self, job_id, by):
+        """The user approves the list (this also approves each task's check command as written
+        now). The job becomes active; tasks whose needs are met become ready."""
+        if needs_user("approve list") and not by:
+            raise Refused("Approving a list needs the name of who approved it.")
+        with self._tx():
+            job = self.job(job_id)
+            if job is None or job["state"] != "draft":
+                raise Refused(f"Job {job_id} is not waiting for approval.")
+            self.db.execute("UPDATE job_tasks SET check_approved=check_command WHERE job_id=? "
+                            "AND check_command IS NOT NULL", (job_id,))
+            self.db.execute("UPDATE jobs SET state='active', changed=? WHERE id=?", (time.time(), job_id))
+            self._event("approval.given", "user", job_id, what="approve list", by=by)
+            self._event("job.active", "user", job_id, by=by)
+            self._refresh(job_id)
+
+    def add_task(self, job_id, description, agent, after=(), check=None, criteria="", priority=0, by="user"):
+        """The owner adds a task to an open job. A check command added to an active job waits for
+        its own approval."""
+        with self._tx():
+            job = self._open_job(job_id)
+            task_id = self._add_task(job_id, description, agent, check, criteria, priority, by)
+            for needs_id in after:
+                self._add_need(task_id, needs_id, by)
+            if check and job["state"] == "active" and needs_user("run check"):
+                self._event("approval.asked", "xframe", job_id, task_id, what="run check", command=check)
+            self._refresh(job_id)
+        return task_id
+
+    def _add_task(self, job_id, description, agent, check, criteria, priority, by):
+        if not (description or "").strip():
+            raise Refused("A task needs a description.")
+        if not agents.known(agent):
+            raise Refused(f"There is no agent called {agent!r} (known: {', '.join(agents.ids())}).")
+        position = self.db.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM job_tasks WHERE job_id=?",
+                                   (job_id,)).fetchone()[0]
+        task_id = self.db.execute(
+            "INSERT INTO job_tasks(job_id, position, description, agent, priority, criteria, check_command, "
+            "state, max_tries, max_seconds, changed) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+            stored((job_id, position, description.strip(), agent, int(priority or 0), criteria or "",
+                    (check or "").strip() or None, limit(self.db, "tries"), limit(self.db, "seconds"),
+                    time.time()))).lastrowid
+        self._event("task.created", "user", job_id, task_id, by=by, position=position)
+        return task_id
+
+    CHANGEABLE = ("description", "agent", "criteria", "check_command", "priority")
+
+    def change_task(self, task_id, by="user", **fields):
+        """The owner changes a task that is not running or finished. A changed check command is
+        no longer the approved text, so it is not run until approved again."""
+        unknown = set(fields) - set(self.CHANGEABLE)
+        if unknown:
+            raise Refused(f"These cannot be changed: {', '.join(sorted(unknown))}.")
+        with self._tx():
+            task = self._get_task(task_id)
+            self._open_job(task["job_id"])
+            if task["state"] in ("running", *FINISHED):
+                raise Refused(f"Task {task_id} is {task['state']}: it cannot be changed now.")
+            if "agent" in fields and not agents.known(fields["agent"]):
+                raise Refused(f"There is no agent called {fields['agent']!r}.")
+            if "check_command" in fields:
+                fields["check_command"] = (fields["check_command"] or "").strip() or None
+            for name, value in fields.items():
+                self.db.execute(f"UPDATE job_tasks SET {name}=?, changed=? WHERE id=?",
+                                stored((value, time.time(), task_id)))
+            self._event("task.changed", "user", task["job_id"], task_id, by=by, fields=fields)
+            if fields.get("check_command") and fields["check_command"] != task["check_approved"] \
+                    and needs_user("run check"):
+                self._event("approval.asked", "xframe", task["job_id"], task_id, what="run check",
+                            command=fields["check_command"])
+
+    def approve_check(self, task_id, by):
+        if needs_user("run check") and not by:
+            raise Refused("Approving a check needs the name of who approved it.")
+        with self._tx():
+            task = self._get_task(task_id)
+            if not task["check_command"]:
+                raise Refused(f"Task {task_id} has no check command.")
+            self.db.execute("UPDATE job_tasks SET check_approved=check_command, changed=? WHERE id=?",
+                            (time.time(), task_id))
+            self._event("approval.given", "user", task["job_id"], task_id, what="run check",
+                        command=task["check_command"], by=by)
+
+    def cancel_task(self, task_id, by="user"):
+        """The owner cancels a task that is not finished and not running (stop it first)."""
+        with self._tx():
+            task = self._get_task(task_id)
+            self._open_job(task["job_id"])
+            self._move(task_id, "cancelled", "user", by=by)
+
+    # -- needs -----------------------------------------------------------------------------
+    def add_need(self, task_id, needs_id, by="user"):
+        with self._tx():
+            task = self._get_task(task_id)
+            self._open_job(task["job_id"])
+            self._add_need(task_id, needs_id, by)
+            self._refresh(task["job_id"])
+
+    def _add_need(self, task_id, needs_id, by):
+        task, need = self._get_task(task_id), self._get_task(needs_id)
+        if task["job_id"] != need["job_id"]:
+            raise Refused("A task can only wait for a task of the same job.")
+        if task["state"] not in ("pending", "ready", "blocked"):
+            raise Refused(f"Task {task_id} is {task['state']}: what it waits for cannot change now.")
+        if task_id == needs_id or self._waits_for(needs_id, task_id):
+            raise Refused(f"Task {task_id} after task {needs_id} would make a loop.")
+        self.db.execute("INSERT OR IGNORE INTO task_needs(task_id, needs_id) VALUES (?, ?)", (task_id, needs_id))
+        self._event("task.changed", "user", task["job_id"], task_id, by=by, needs_added=needs_id)
+
+    def _waits_for(self, start, target):
+        """True when `start` waits (directly or through others) for `target`."""
+        seen, todo = set(), [start]
+        while todo:
+            current = todo.pop()
+            if current == target:
+                return True
+            if current not in seen:
+                seen.add(current)
+                todo.extend(self.needs(current))
+        return False
+
+    def remove_need(self, task_id, needs_id, by="user"):
+        with self._tx():
+            task = self._get_task(task_id)
+            self._open_job(task["job_id"])
+            removed = self.db.execute("DELETE FROM task_needs WHERE task_id=? AND needs_id=?",
+                                      (task_id, needs_id)).rowcount
+            if not removed:
+                raise Refused(f"Task {task_id} does not wait for task {needs_id}.")
+            self._event("task.changed", "user", task["job_id"], task_id, by=by, needs_removed=needs_id)
+            self._refresh(task["job_id"])
+
+    # -- tries -----------------------------------------------------------------------------
+    def start_try(self, task_id):
+        """Try row (running) + task running + event, in one transaction. The database's own
+        indexes refuse a second running try of the task or in its folder."""
+        with self._tx():
+            task = self._get_task(task_id)
+            job = self.job(task["job_id"])
+            if task["state"] != "ready" or job["state"] != "active":
+                raise Refused(f"Task {task_id} is {task['state']}, not ready to start.")
+            used = len(self.attempts(task_id))
+            if used >= task["max_tries"]:
+                raise Refused(f"Task {task_id} has used all {task['max_tries']} tries.")
+            running = self.db.execute("SELECT COUNT(*) FROM attempts WHERE outcome='running'").fetchone()[0]
+            if running >= limit(self.db, "running"):
+                raise Refused(f"{running} task(s) already running (the limit is {limit(self.db, 'running')}).")
+            try:
+                attempt_id = self.db.execute(
+                    "INSERT INTO attempts(task_id, number, workspace, agent, native_id, started, outcome) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'running')",
+                    (task_id, used + 1, job["workspace"], task["agent"], task["native_id"], time.time())).lastrowid
+            except sqlite3.IntegrityError:
+                same = self.db.execute("SELECT 1 FROM attempts WHERE task_id=? AND outcome='running'",
+                                       (task_id,)).fetchone()
+                raise AlreadyRunning(f"Task {task_id} is already running." if same else
+                                     "Another task is running in this folder.") from None
+            self._move(task_id, "running", "xframe", number=used + 1)
+        return attempt_id
+
+    def session_started(self, attempt_id, native_id):
+        """The task's own agent session (a later try continues it)."""
+        with self._tx():
+            attempt = self.attempt(attempt_id)
+            self.db.execute("UPDATE attempts SET native_id=? WHERE id=?", (native_id, attempt_id))
+            self.db.execute("UPDATE job_tasks SET native_id=? WHERE id=?", (native_id, attempt["task_id"]))
+            task = self.task(attempt["task_id"])
+            self._event("task.changed", "xframe", task["job_id"], task["id"], attempt_id, native_id=native_id)
+
+    def end_try(self, attempt_id, outcome, turn_id=None, model=None, tokens=None, cost=None, why=""):
+        """Try ended + task moved + event, one transaction. ended -> awaiting_review;
+        interrupted -> interrupted; failed, crashed, timeout -> failed."""
+        if outcome not in ("ended", "failed", "crashed", "interrupted", "timeout"):
+            raise ValueError(outcome)
+        with self._tx():
+            attempt = self.attempt(attempt_id)
+            changed = self.db.execute(
+                "UPDATE attempts SET outcome=?, finished=?, turn_id=COALESCE(?, turn_id), "
+                "model=COALESCE(?, model), tokens=?, cost=? WHERE id=? AND outcome='running'",
+                (outcome, time.time(), turn_id, model, tokens, cost, attempt_id)).rowcount
+            if changed != 1:
+                raise Refused(f"Try {attempt_id} is not running.")
+            task = self.task(attempt["task_id"])
+            if outcome == "timeout":
+                self._event("limit.hit", "xframe", task["job_id"], task["id"], attempt_id,
+                            limit="seconds per try", seconds=task["max_seconds"])
+            to = {"ended": "awaiting_review", "interrupted": "interrupted"}.get(outcome, "failed")
+            self._move(task["id"], to, "xframe", outcome=outcome, **({"why": why} if why else {}))
+
+    def add_evidence(self, attempt_id, kind, source, summary, location=None, hash=None):
+        """One evidence row and its event (check.ran for a check), together."""
+        with self._tx():
+            attempt = self.attempt(attempt_id)
+            task = self.task(attempt["task_id"])
+            evidence_id = self.db.execute(
+                "INSERT INTO evidence(job_id, task_id, attempt_id, stamp, kind, source, summary, location, hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                stored((task["job_id"], task["id"], attempt_id, time.time(), kind, source, summary,
+                        location, hash))).lastrowid
+            self._event("check.ran" if kind == "check" else "evidence.added", "xframe", task["job_id"],
+                        task["id"], attempt_id, evidence=evidence_id, what=kind, said_by=source)
+        return evidence_id
+
+    # -- reviews ---------------------------------------------------------------------------
+    def _review(self, task_id, attempt_id, decision, by, note):
+        if needs_user("accept") and not by:
+            raise Refused("A review needs the name of who gave it.")
+        task = self._get_task(task_id)
+        if task["state"] != "awaiting_review":
+            raise Refused(f"Task {task_id} is {task['state']}, not waiting for a review.")
+        newest = self.newest_attempt(task_id)
+        if newest is None or newest["id"] != attempt_id:
+            raise Refused(f"Try {attempt_id} is not the newest try of task {task_id}.")
+        self.db.execute('INSERT INTO reviews(task_id, attempt_id, decision, note, "by", stamp) '
+                        "VALUES (?, ?, ?, ?, ?, ?)", stored((task_id, attempt_id, decision, note or "", by,
+                                                            time.time())))
+
+    def accept(self, task_id, attempt_id, by, note=""):
+        with self._tx():
+            self._review(task_id, attempt_id, "accept", by, note)
+            self._move(task_id, "completed", "user", by=by)
+
+    def reject(self, task_id, attempt_id, by, note=""):
+        """Task failed (reason: rejected). It never starts a new try by itself (see again)."""
+        with self._tx():
+            self._review(task_id, attempt_id, "reject", by, note)
+            self._move(task_id, "failed", "user", reason="rejected", by=by, note=note or "")
+
+    def again(self, task_id, by):
+        """A failed or interrupted task becomes ready again, if it has tries left. Needs who said so."""
+        task = self._get_task(task_id)
+        what = "restart" if task["state"] == "interrupted" else "again"
+        if needs_user(what) and not by:
+            raise Refused(f"Starting a task {'again' if what == 'again' else 'after a cut-off'} needs the name "
+                          f"of who authorised it.")
+        with self._tx():
+            task = self._get_task(task_id)
+            if task["state"] not in ("failed", "interrupted"):
+                raise Refused(f"Task {task_id} is {task['state']}: only a failed or cut-off task goes again.")
+            if len(self.attempts(task_id)) >= task["max_tries"]:
+                raise Refused(f"Task {task_id} has used all {task['max_tries']} tries.")
+            self._event("approval.given", "user", task["job_id"], task_id, what=what, by=by)
+            self._move(task_id, "ready", "user", by=by)
+
+
+# -- the lock a running try holds (another xframe running it is told apart from a dead one) -----
+def try_lock_path(db, attempt_id):
+    database = Path(db.execute("PRAGMA database_list").fetchone()[2])
+    return database.parent / (database.name + ".locks") / f"try-{attempt_id}"
+
+
+def hold_try_lock(db, attempt_id):
+    path = try_lock_path(db, attempt_id)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle = path.open("a")
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return handle
+
+
+def try_lock_held(db, attempt_id):
+    try:
+        handle = open(try_lock_path(db, attempt_id), "r")
+    except OSError:
+        return False
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+def recover(store):
+    """Once when a database is opened: a try still marked running that no process holds (neither
+    its try lock nor its session lock) is interrupted, and so is its task. Nothing restarts."""
+    found = []
+    for attempt in store._rows("SELECT * FROM attempts WHERE outcome='running'"):
+        if try_lock_held(store.db, attempt["id"]):
+            continue                      # another xframe is running it
+        if attempt["native_id"] and sessions.is_locked(attempt["native_id"]):
+            continue
+        store.end_try(attempt["id"], "interrupted", why="xframe stopped while it ran")
+        found.append(attempt["id"])
+    return found
+
+
+def open_store(db):
+    store = Store(db)
+    recover(store)
+    return store

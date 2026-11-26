@@ -54,6 +54,7 @@ class Workspace:
         self.session = None          # native id of the active conversation
         self.fresh = False           # True until the first turn or native run on a new id
         self.turn = None
+        self.turn_id = None          # the `turns` row of the last turn sent (the controller links its try)
         self.turn_agent = None       # the agent of the running turn (never relabelled mid-turn)
         self.sending = False         # from Enter until the turn ends (busy)
         self._once = None            # (folder, identity): a one-turn yes for unbindable config
@@ -505,6 +506,7 @@ class Workspace:
             raise
         self._once = None                # a one-turn yes is used up
         log = history.TurnLog(self.db, native_id, self.agent, self.task)
+        self.turn_id = log.turn_id
         relay = getattr(prompt, "relay", None)        # a message with another agent's reply attached
         log.event("user", text=str(prompt), **({"shown": prompt.shown, "relay": relay} if relay else {}))
         recorder = Recorder(log)
