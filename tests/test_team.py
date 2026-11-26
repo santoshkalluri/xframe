@@ -72,8 +72,8 @@ async def start_team(pilot, app, goal="add a login page", workers_row=0):
 
 
 async def card(pilot, app, task_id, kind="review"):
-    await until(pilot, lambda: app.job_card == (kind, task_id) and app.job_run is None, timeout=40)
-    await pilot.pause(0.4)
+    from test_phase2_screen import card as opened
+    await opened(pilot, app, kind, task_id)
 
 
 class TeamJob(unittest.TestCase):

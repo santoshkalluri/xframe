@@ -38,7 +38,8 @@ async def one_task(pilot, app, box, description="first"):
     job = store.create_job("tidy", box.workspace, [{"description": description, "agent": "codex"}])
     store.approve_job(job, by="you")
     await app.job_next(job)
-    await until(pilot, lambda: app.job_card == ("review", 1) and app.job_run is None, timeout=30)
+    from test_phase2_screen import card as opened
+    await opened(pilot, app, "review", 1, timeout=30)
     await pilot.pause(0.4)
     return store
 

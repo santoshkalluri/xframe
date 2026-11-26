@@ -510,6 +510,7 @@ class Pane:
         self.busy_since = None
         self.activity = ""
         self.turn_over = True
+        self.job_turn = False         # its running turn is xframe's (a plan or the supervisor's advice)
         self.tool_rows = {}
         self.block = None             # the ReplyBlock of its running reply
         self.running_line = None      # that block's last line while it runs
@@ -789,6 +790,7 @@ class XframeApp(Team, Jobs, Actions, App):
         Binding("ctrl+d", "ctrl_d", priority=True, show=False),
         Binding("ctrl+r", "relay", priority=True, show=False),
         Binding("alt+r", "auto_relay", priority=True, show=False),
+        Binding("alt+t", "open_waiting", priority=True, show=False),
         Binding("ctrl+s", "simple", priority=True, show=False),
         Binding("escape", "escape", show=False, priority=True),
         Binding("pageup", "page(-1)", show=False, priority=True),
@@ -812,6 +814,7 @@ class XframeApp(Team, Jobs, Actions, App):
         # The window's one running reply (only one at a time) and its one queue.
         self.last_item = None
         self.review_lines, self.advice_waiting = {}, {}     # team mode: cards the advice fills in; turns asked
+        self.owner_typed_at = self.owner_sent_at = 0.0       # when he last typed / sent a chat message
         self.idle_state = "ready"
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
         self.order = []                  # agents in the order they joined this conversation
@@ -1880,6 +1883,8 @@ class XframeApp(Team, Jobs, Actions, App):
         """Keys the chooser takes before the text area. Returns True when handled."""
         self.finish_intro()       # any key ends the opening animation; the key still counts
         chooser = self.chooser
+        if not chooser.is_open and self.ask is None:
+            self.owner_typed_at = time.time()    # typing in the input (a card's own keys do not count)
         if self.switch_mode:
             if key == "tab":
                 self.switch_tab_again()              # a held Tab's key repeat, or another tap
@@ -2858,6 +2863,8 @@ class XframeApp(Team, Jobs, Actions, App):
             ("ctrl+c", "interrupt, clear the input, twice to exit"),
             ("ctrl+d", "exit when the input is empty (twice while a turn runs)"),
             ("//text", "send a message that starts with /"),
+            ("alt+t", "open the task card (or plan) that waits for you, as /tasks does; a card that arrives "
+                      "while you type never takes your keys"),
             ("a  r  v", "on a task's review card: accept, reject and try again, view the work"),
             ("s  l", "on a cut-off or failed task: start it again, leave it"),
             ("e", "on a plan card: change the list (enter starts it, esc drops it)"),
@@ -2986,6 +2993,8 @@ class XframeApp(Team, Jobs, Actions, App):
         in typing order. Nothing is cut off or replaced."""
         agent = self.current
         pane = self.panes[agent]
+        if getattr(text, "plan", None) is None:
+            self.owner_sent_at = time.time()     # he is chatting: a card that arrives does not take the keys
         pane.pending = False                     # a message makes a not-yet-used entry real
         pane.last_used = time.monotonic()
         if self.attachment is not None:          # fixed now, at Enter
@@ -3063,6 +3072,7 @@ class XframeApp(Team, Jobs, Actions, App):
         turn_model, turn_context = "", None      # what this reply's own stream said
         add = functools.partial(self.add, in_turn=pane)
         plan = getattr(prompt, "plan", None)     # /tasks: the answer is a list, shown as the plan card
+        pane.job_turn = plan is not None         # not a chat reply of his (a card may open meanwhile)
 
         try:
             async for event in ws.send(prompt):
@@ -3553,6 +3563,10 @@ class XframeApp(Team, Jobs, Actions, App):
 
     # -- Alt+R: replies pass between the two agents by themselves ------------------------
     auto = None                    # {"keys": (one entry, the other), "done": passes so far, "max": the limit}
+
+    def action_open_waiting(self):
+        """alt+t: the card (or plan) that waits for him, as /tasks does, without typing."""
+        self.run_worker(self.open_waiting())
 
     def action_auto_relay(self):
         self.finish_intro()

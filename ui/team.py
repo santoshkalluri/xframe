@@ -403,16 +403,17 @@ class Team:
     def update_review_card(self, attempt_id):
         """The review card of that try, drawn again in place (it may have scrolled up)."""
         from textual.widgets import Static
-        line = self.review_lines.get(attempt_id)
-        if line is None or not line.is_attached:
+        lines = [line for line in self.review_lines.get(attempt_id, []) if line.is_attached]
+        if not lines:
             return
         attempt = self.jobs.attempt(attempt_id)
         text = self.review_card(self.jobs.task(attempt["task_id"]), attempt)
-        line.text = text
-        try:
-            line.query_one(".main", Static).update(text)
-        except Exception:                             # not composed yet: it draws line.text then
-            pass
+        for line in lines:                            # every copy of the card in the chat
+            line.text = text
+            try:
+                line.query_one(".main", Static).update(text)
+            except Exception:                         # not composed yet: it draws line.text then
+                pass
 
     @staticmethod
     def uses(item):

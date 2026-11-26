@@ -51,6 +51,9 @@ def size_words(size):
         size /= 1000
 
 
+BUSY_SECONDS = 60     # he typed or sent a chat message this recently: the plan card does not take his keys
+
+
 def card_line(text):
     """A card in the chat: each of its lines stays one line (cut with … when narrow)."""
     line = Line("", text)
@@ -89,6 +92,7 @@ class Jobs:
     panel_job = None            # the job whose panel is shown
     plan_wait = None            # the plan card waiting for Enter / e / Esc: {text, tasks, answer, agent}
     job_card = None             # (kind, task id) of the card waiting for the owner
+    plan_asked_at = 0.0         # when the last plan was asked for
 
     # -- start ---------------------------------------------------------------------------
     def start_jobs(self):
@@ -112,7 +116,7 @@ class Jobs:
                                                  f"({agents.name(task['agent'])}). Nothing was restarted.",
                                                  style=ERROR)))
                 break
-        if await self.show_waiting_card(job["id"]):
+        if await self.show_waiting_card(job["id"], by_itself=True):
             self.set_timer(0.3, self.fit_welcome)
 
     def fit_welcome(self):
@@ -268,6 +272,7 @@ class Jobs:
             shown = change["line"]
         outgoing = Outgoing(prompt, shown, None, None)
         outgoing.plan = {"text": text, "answer": "", "stream": "", "team": team}
+        self.plan_asked_at = time.time()          # his own /tasks line's keys do not count as busy
         self.plan_wait = None
         await self.route(outgoing)
 
@@ -292,7 +297,19 @@ class Jobs:
         self.plan_wait = {"text": plan["text"], "tasks": tasks, "answer": answer, "agent": pane.agent,
                           "team": team["team"] if team else None, "workers": team["workers"] if team else None}
         await self.add(card_line(self.plan_card()))
-        self.open_plan_chooser()
+        if self.owner_busy(since=self.plan_asked_at):         # he went on with something else meanwhile
+            await self.waits_line("the plan", ("plan",))
+        else:
+            self.open_plan_chooser()
+
+    async def open_waiting(self):
+        """/tasks or alt+t: the plan that waits, else the card that waits, else the jobs."""
+        if self.plan_wait is not None:
+            if not self.still_last(("plan",)):
+                await self.add(card_line(self.plan_card()))
+            self.open_plan_chooser()
+            return
+        await self.tasks_command("")
 
     def plan_card(self):
         wait = self.plan_wait
@@ -442,7 +459,7 @@ class Jobs:
             await block.remove()
         self.refresh_panel()
         if runner.outcome is not None:
-            await self.show_card(task_id)
+            await self.show_card(task_id, by_itself=True)   # its choices never open by themselves
 
     def job_stop_now(self):
         """Leaving or Esc: stop the running try the way a turn is stopped. Returns its turn."""
@@ -454,26 +471,69 @@ class Jobs:
         return turn
 
     # -- cards -------------------------------------------------------------------------------
-    async def show_waiting_card(self, job_id):
+    async def show_waiting_card(self, job_id, by_itself=False):
         for task in self.jobs.tasks(job_id):
             if task["state"] in ("awaiting_review", "interrupted", "failed"):
-                await self.show_card(task["id"])
+                await self.show_card(task["id"], by_itself=by_itself)
                 return True
         return False
 
-    async def show_card(self, task_id):
+    def owner_busy(self, since=0.0):
+        """He is busy (a plan card that arrives must not take his keys): text in the input, a
+        question or a list open, Tab + arrows on, a chat reply of his still running (not a job's
+        own turn), or he typed / sent a chat message in the last BUSY_SECONDS since `since`."""
+        if self.composer.text or self.ask is not None or self.chooser.is_open or self.switch_mode:
+            return True
+        if any(p.replying and not p.job_turn for p in self.panes.values()):
+            return True
+        last = max(self.owner_typed_at, self.owner_sent_at)
+        return last >= since and time.time() - last < BUSY_SECONDS
+
+    async def waits_line(self, what, key):
+        """Under a card whose choices did not open: how he opens them when he wants. key: what it
+        is for (("task", id) or ("plan",)), so opening it right away does not repeat the card."""
+        line = Line("", Text(f"{what} waits for you · /tasks or alt+t when you are ready", style=DIM))
+        await self.add(line)
+        self.waits = (key, line)
+
+    def still_last(self, key):
+        """The card for `key` and its waits line are still the last thing in the chat: opening its
+        choices needs no second copy of the card (the waits line goes: it is answered)."""
+        waits = getattr(self, "waits", None)
+        if waits is None or waits[0] != key or self.last_item is not waits[1] or not waits[1].is_attached:
+            return False
+        waits[1].remove()
+        self.waits = None
+        return True
+
+    async def show_card(self, task_id, by_itself=False):
+        """The task's card. by_itself (a try ended, a restart found it): the card is said in the
+        chat but its choices never open by themselves (he may be chatting); /tasks or alt+t opens
+        them. Asked for (/tasks, alt+t, the job's list): its choices open."""
         task = self.jobs.task(task_id)
+        if not by_itself and self.still_last(("task", task_id)):
+            if task["state"] == "awaiting_review":
+                self.open_review_chooser(task)
+            elif task["state"] in ("interrupted", "failed"):
+                self.open_stopped_chooser(task)
+            return
         if task["state"] == "awaiting_review":
             attempt = self.jobs.newest_attempt(task_id)
             line = card_line(self.review_card(task, attempt))
             await self.add(line)
-            self.review_lines[attempt["id"]] = line          # the supervisor's advice fills it in later
-            self.open_review_chooser(task)
+            self.review_lines.setdefault(attempt["id"], []).append(line)   # every copy: the advice fills it in
+            if by_itself:
+                await self.waits_line(f"task {self.position(task)}", ("task", task_id))
+            else:
+                self.open_review_chooser(task)
             if self.job_team(self.jobs.job(task["job_id"])) and self.advice_of(attempt) is None:
                 await self.ask_advice(task, attempt)
         elif task["state"] in ("interrupted", "failed"):
             await self.add(card_line(self.stopped_card(task)))
-            self.open_stopped_chooser(task)
+            if by_itself:
+                await self.waits_line(f"task {self.position(task)}", ("task", task_id))
+            else:
+                self.open_stopped_chooser(task)
 
     def try_facts(self, attempt):
         rows = self.jobs.evidence(attempt["id"])
@@ -883,6 +943,9 @@ class Jobs:
     async def tasks_command(self, argument):
         if argument:
             await self.start_plan(argument)
+            return
+        if self.plan_wait is not None:
+            await self.open_waiting()                         # the plan that waits for him
             return
         job = self.open_job_here()
         if job is not None and self.job_run is None and any(

@@ -79,7 +79,8 @@ class StaleNoteInSight(unittest.TestCase):
             run(box, first, size=(146, 32))
 
             async def again(pilot, app):
-                await until(pilot, lambda: app.job_card is not None, timeout=10)
+                # At start the waiting card is said in the chat; its choices wait for alt+t.
+                await until(pilot, lambda: "task 1 waits for you · /tasks or alt+t" in plain_screen(app), timeout=10)
                 await voice_ready(pilot, app)
                 await pilot.press("escape")
                 await pilot.pause(0.5)

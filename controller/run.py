@@ -236,7 +236,7 @@ def biggest_new(folder, before, after):
     NEW_FILES_SHOWN [path, bytes], biggest first. Read only; xframe never deletes a file."""
     sizes = []
     for path, info in (after.get("files") or {}).items():
-        if path in (before.get("files") or {}) or path.endswith("/"):
+        if path in (before.get("files") or {}) or path.endswith("/") or python_cache(path):
             continue
         if isinstance(info, (list, tuple)) and info and isinstance(info[0], int):
             size = info[0]

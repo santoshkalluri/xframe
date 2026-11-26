@@ -146,8 +146,7 @@ class NeedsYou(unittest.TestCase):
                 store.approve_job(job, by="you")
                 app.panel_job = job
                 await app.job_next(job)
-                await until(pilot, lambda: app.job_card is not None and app.job_run is None, timeout=30)
-                await pilot.pause(0.4)
+                await jobs.card(pilot, app, "stopped", 1, timeout=30)      # he opens it (alt+t)
                 return plain_screen(app)
             screen = run(box, scenario, size=(146, 40))
             self.assertIn("! task 1 needs you · make hello.py", screen)
@@ -170,12 +169,14 @@ class FailedCardAtStart(unittest.TestCase):
             run(box, first, size=(146, 32))
 
             async def again(pilot, app):
-                await until(pilot, lambda: app.job_card == ("stopped", 1), timeout=10)
+                await until(pilot, lambda: "task 1 waits for you · /tasks" in plain_screen(app), timeout=10)
                 await pilot.pause(0.8)
-                return app.welcome.short, app.transcript.scroll_y, app.transcript.max_scroll_y, plain_screen(app)
-            short, scroll, top, screen = run(box, again, size=(146, 32))
+                return (app.welcome.short, app.transcript.scroll_y, app.transcript.max_scroll_y, plain_screen(app),
+                        app.chooser.is_open)
+            short, scroll, top, screen, chooser_open = run(box, again, size=(146, 32))
             self.assertIn("✗ task 1 failed · build the login form", screen)
-            self.assertIn("start it again", screen)
+            self.assertIn("task 1 waits for you · /tasks or alt+t when you are ready", screen)
+            self.assertFalse(chooser_open)                           # at start it never takes his keys
             self.assertTrue(short or top == 0)                       # the logo whole or not there
             self.assertGreaterEqual(scroll, 0)
 

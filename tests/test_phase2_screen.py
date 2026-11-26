@@ -34,7 +34,14 @@ async def plan(pilot, app, text="add a login page"):
 
 
 async def card(pilot, app, kind, task_id, timeout=40):
-    await until(pilot, lambda: app.job_card == (kind, task_id) and app.job_run is None, timeout=timeout)
+    """A task's card with its choices open. A card that arrives by itself never opens them (he may
+    be chatting): once its try has ended, he opens them himself with alt+t, as here."""
+    states = ("awaiting_review",) if kind == "review" else ("interrupted", "failed")
+    await until(pilot, lambda: app.job_run is None and app.jobs.task(task_id)["state"] in states, timeout=timeout)
+    await pilot.pause(0.2)
+    if not (app.chooser.is_open and app.job_card == (kind, task_id)):
+        await pilot.press("alt+t")
+    await until(pilot, lambda: app.chooser.is_open and app.job_card == (kind, task_id), timeout=10)
     await pilot.pause(0.4)
 
 
@@ -201,7 +208,7 @@ class CutOff(unittest.TestCase):
             self.assertFalse(any(alive(pid) for pid in pids))
 
             async def again(pilot, app):
-                await until(pilot, lambda: app.job_card == ("stopped", 1), timeout=10)
+                await card(pilot, app, "stopped", 1, timeout=10)
                 await pilot.pause(0.4)
                 return plain_screen(app)
             back = run(box, again, size=(146, 40))

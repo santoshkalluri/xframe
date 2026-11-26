@@ -224,7 +224,7 @@ class RejectEsc(unittest.TestCase):
                 job = store.create_job("tidy", box.workspace, [{"description": "first", "agent": "codex"}])
                 store.approve_job(job, by="you")
                 await app.job_next(job)
-                await until(pilot, lambda: app.job_card == ("review", 1) and app.job_run is None, timeout=30)
+                await screen_tests.card(pilot, app, "review", 1, timeout=30)
                 await pilot.pause(0.3)
                 await pilot.press("r")
                 await pilot.pause(0.2)
@@ -276,7 +276,8 @@ class JobActions(unittest.TestCase):
                 await until(pilot, lambda: store.task(1)["state"] != "running", timeout=30)
                 await app.job_action(("cancel", 1))
                 await pilot.pause(0.2)
-                await until(pilot, lambda: app.job_card is not None, timeout=30)   # task 2 started next
+                await until(pilot, lambda: store.task(2)["state"] == "awaiting_review" and app.job_run is None,
+                            timeout=30)                            # task 2 started next and ended
                 await pilot.pause(0.3)
                 return rows, asked, plain_screen(app)
             rows, asked, screen = run(box, scenario, size=(146, 44))
@@ -340,7 +341,8 @@ class HandCheckFixes(unittest.TestCase):
             results = []
             for kind in ("stopped", "review"):
                 async def again(pilot, app):
-                    await until(pilot, lambda: app.job_card is not None, timeout=10)
+                    # At start the waiting card is said in the chat; its choices wait for alt+t.
+                    await until(pilot, lambda: "waits for you · /tasks or alt+t" in plain_screen(app), timeout=10)
                     await pilot.pause(1.0)
                     return (app.welcome.short, app.transcript.max_scroll_y, plain_screen(app))
                 results.append(run(box, again, size=(146, 32)))
@@ -348,7 +350,7 @@ class HandCheckFixes(unittest.TestCase):
                     os.environ["FAKE_JOB_SCRIPT"] = json.dumps({"build the login form": {"write": "form.html"}})
 
                     async def restart(pilot, app):
-                        await until(pilot, lambda: app.job_card is not None, timeout=10)
+                        await screen_tests.card(pilot, app, "stopped", 1, timeout=10)
                         await pilot.press("s")
                         await screen_tests.card(pilot, app, "review", 1)
                         return True
@@ -358,7 +360,7 @@ class HandCheckFixes(unittest.TestCase):
                 self.assertTrue("AGENT ORCHESTRATION FRAMEWORK" in screen or short)
             self.assertIn("! task 1 was cut off", results[0][2])
             self.assertIn("◆ task 1 waits for you", results[1][2])
-            self.assertIn("accept", results[1][2])
+            self.assertIn("task 1 waits for you · /tasks or alt+t when you are ready", results[1][2])
 
     def test_the_lock_names_the_task_that_failed_and_stopped_cards_can_be_viewed(self):
         import test_phase2_screen as screen_tests
