@@ -721,6 +721,7 @@ class Line(Item):
     Line > Vertical { width: 1fr; height: auto; }
     Line .main { width: 1fr; height: auto; }
     Line.single .main { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+    Line.nowrap .main { text-wrap: nowrap; text-overflow: ellipsis; }
     Line .detail { width: 1fr; height: auto; }
     """
 

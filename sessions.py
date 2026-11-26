@@ -141,6 +141,9 @@ def conversation_of(db, native_id):
     return (row[0] or native_id) if row else None
 
 
+JOB_THREAD = "job:"        # the conversation of a job task's own session: not a chat, never listed
+
+
 def list_conversations(db, workspace=None, limit=None):
     """Conversations, latest first: {"id", "title" (its first message), "agents" (each once, in
     the order they joined), "entries" [{"agent", "session", "model", "effort"}] (every session,
@@ -151,7 +154,8 @@ def list_conversations(db, workspace=None, limit=None):
     if workspace is not None:
         query += " WHERE workspace=?"
         params.append(path_key(workspace))
-    rows = db.execute(query, params).fetchall()
+    rows = [r for r in db.execute(query, params).fetchall()
+            if not (r["conversation"] or "").startswith(JOB_THREAD)]
     firsts = {r[0]: (r[1], r[2]) for r in db.execute(
         "SELECT native_id, MIN(started), MAX(started) FROM turns GROUP BY native_id")}
     groups = {}
@@ -408,6 +412,7 @@ def list_sessions(db, workspace=None, limit=None):
     if workspace is not None:
         query += " WHERE workspace=?"
         params.append(path_key(workspace))
+    query += (" AND" if workspace is not None else " WHERE") + " COALESCE(conversation, '') NOT LIKE 'job:%'"
     query += " ORDER BY updated DESC"
     if limit is not None:
         query += " LIMIT ?"

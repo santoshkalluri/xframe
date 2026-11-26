@@ -13,7 +13,7 @@ def next_task(db, job_id=None):
     row = db.execute(
         "SELECT t.id FROM job_tasks t JOIN jobs j ON j.id = t.job_id "
         "WHERE t.state = 'ready' AND j.state = 'active' AND (? IS NULL OR j.id = ?) "
-        "AND (SELECT COUNT(*) FROM attempts a WHERE a.task_id = t.id) < t.max_tries "
+        "AND (SELECT COUNT(*) FROM attempts a WHERE a.task_id = t.id AND a.turn_id IS NOT NULL) < t.max_tries "
         "AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.workspace = j.workspace AND a.outcome = 'running') "
         "ORDER BY t.priority DESC, j.id, t.position, t.id LIMIT 1", (job_id, job_id)).fetchone()
     return row[0] if row else None

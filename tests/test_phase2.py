@@ -35,9 +35,13 @@ def kinds(store, job):
 
 
 def fake_end(store, task_id, outcome="ended"):
-    """A try that starts and ends without an agent (the store's rules only)."""
+    """A try that starts and ends without an agent (the store's rules only). It has a turn, as a
+    try that reached the agent has (only those count against the limit)."""
     attempt = store.start_try(task_id)
-    store.end_try(attempt, outcome)
+    with store.db:
+        turn = store.db.execute("INSERT INTO turns(native_id, agent, started, outcome) VALUES "
+                                "('stand-in', 'claude', ?, 'completed')", (time.time(),)).lastrowid
+    store.end_try(attempt, outcome, turn_id=turn)
     return attempt
 
 

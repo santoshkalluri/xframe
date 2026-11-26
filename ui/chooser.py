@@ -30,6 +30,8 @@ class Picker:
     empty: str = "nothing here yet"
     keeps_input: bool = False        # a question asked about the draft: it never filters by,
                                      # or clears, what is typed in the input
+    keys: dict = field(default_factory=dict)   # one-letter shortcuts {key: value} (an empty input only)
+    on_escape: object = None         # Esc picks this value (a card's "leave it" or "drop")
 
 
 def score(query, choice):

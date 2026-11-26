@@ -33,6 +33,7 @@ from ui import safe_output
 from ui.chooser import Choice, Chooser, Picker
 from ui.composer import Composer
 from ui.actions import Actions
+from ui.jobs import JobPanel, Jobs
 from ui.items import (OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
                       ReplyBlock, UserMessage, Welcome, agent_error, config_line, cut, error_line, footer_line, reply_from_text,
                       info_line, warn_line)
@@ -45,7 +46,7 @@ COMMANDS = [
     ("/sessions", "Open a saved chat", "resume history conversation"),
     ("/model", "Which model the agent uses", "models alias"),
     ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
-    ("/tasks", "Job cards: a named job, the chat for it, notes, done or not", "task todo job new"),
+    ("/tasks", "Jobs: /tasks <what to do> makes a task list; /tasks alone lists the jobs", "task todo job new"),
     ("/benchmark", "Run or reopen a benchmark trial", "trial bench"),
     ("/native", "Open the chosen agent in its own window", "open terminal handoff tui window"),
     ("/close", "Close this agent's session here and its window", "end remove entry session window"),
@@ -717,7 +718,7 @@ class Fold(OutsideSelection, Static):
         return self.line(self.size.width or self.app.size.width)
 
 
-class XframeApp(Actions, App):
+class XframeApp(Jobs, Actions, App):
     ENABLE_COMMAND_PALETTE = False
     TITLE = "XFRAME"
     CSS = """
@@ -1074,6 +1075,7 @@ class XframeApp(Actions, App):
         self._welcome = Welcome(self.glyphs, self.ws.path, facts, tip=self.tip)
         with Transcript(id="transcript", classes="transcript"):
             yield self._welcome
+        yield JobPanel(id="job-panel")
         yield Chooser(self.glyphs, id="chooser")
         yield QueuedLine(id="queued")
         yield RelayLine(id="relay")
@@ -1117,6 +1119,7 @@ class XframeApp(Actions, App):
         self.check_agents()
         self.start_model_versions()
         self.start_disk()
+        self.start_jobs()
 
     # -- disk space on the usage line ---------------------------------------------------
     DISK_SECONDS = 10
@@ -1327,6 +1330,10 @@ class XframeApp(Actions, App):
                 events.kill_group(turn.process.pid, signal.SIGTERM)
                 self.groups_to_stop.add(turn.process.pid)
             pane.ws.interrupt()
+        turn = self.job_stop_now()                   # a task's try too
+        if turn is not None and turn.process is not None and turn.process.returncode is None:
+            events.kill_group(turn.process.pid, signal.SIGTERM)
+            self.groups_to_stop.add(turn.process.pid)
 
     def terminate(self, number):
         """SIGTERM/SIGHUP: stop the agent's process group now, then leave cleanly. After a
@@ -1340,6 +1347,8 @@ class XframeApp(Actions, App):
         SIGKILL what is left, all before the screen's loop closes (a process still running
         when the loop is gone makes asyncio print errors on the way out)."""
         turns = [pane.ws.turn for pane in self.panes.values()]
+        if self.job_run is not None and self.job_run.ws is not None:
+            turns.append(self.job_run.ws.turn)    # a task's try stops the same way
         self.leaving = True                       # nothing more is drawn from here on
         self.stop_turn_group()
         for turn in turns:
@@ -1356,6 +1365,7 @@ class XframeApp(Actions, App):
                     await asyncio.sleep(0.05)
         for key in self.panes:                    # last events must not draw on a closing screen
             self.workers.cancel_group(self, f"turn-{key}")
+        self.workers.cancel_group(self, "job-try")        # its try is ended (cut off) on the way out
         self.exit(return_code=code)
 
     def facts(self, probe=True):
@@ -1430,6 +1440,8 @@ class XframeApp(Actions, App):
     # -- ticking --------------------------------------------------------------
     def tick(self):
         self.frame += 1
+        if self.job_run is not None and self.frame % 12 == 0:
+            self.refresh_panel()                       # its "working 2m 10s"
         if self.voice_chip == "listening" and self.frame % 6 == 0:
             self.refresh_agents_line()                 # its seconds
         if self.busy_since is not None:
@@ -1827,6 +1839,12 @@ class XframeApp(Actions, App):
             if key == "tab":
                 return True                          # in a question Tab does nothing
             return False
+        shortcut = chooser.picker.keys.get(key, None) if not self.composer.text else None
+        if shortcut is not None:                     # a card's one-letter keys (a, r, v, s, l, e)
+            choice = next((c for c in chooser.picker.choices if c.value == shortcut), None)
+            if choice is not None:
+                self.on_chooser_picked(Chooser.Picked(chooser.picker, choice))
+                return True
         if key in ("up", "ctrl+p"):
             chooser.move(-1)
             return True
@@ -1951,7 +1969,10 @@ class XframeApp(Actions, App):
         if self.chooser.is_open:
             kind = self.chooser.picker.kind
             keeps = self.chooser.picker.keeps_input
+            on_escape = self.chooser.picker.on_escape
             self.close_chooser()
+            if on_escape is not None:
+                self.run_worker(self.picked(kind, on_escape))     # a card's own meaning of Esc
             if not keeps and (kind != "palette" or self.composer.text.startswith("/")):
                 self.composer.set_value("")
             self.flow = None
@@ -1981,6 +2002,8 @@ class XframeApp(Actions, App):
             target = chosen[0] if chosen else (running[0] if len(running) == 1 else None)
             if target is not None:
                 target.ws.interrupt()
+            elif self.job_run is not None:
+                self.job_stop_now()                  # a task's try stops the way a reply does
 
     def selected_waiting(self):
         """Where the selected entry's newest waiting message is in the line, or None."""
@@ -2593,7 +2616,8 @@ class XframeApp(Actions, App):
 
     def leaving_needs_asking(self):
         """A reply that is really running (not only its bookkeeping) or a waiting message."""
-        return bool(self.queue) or any(pane.ws.busy and not pane.turn_over for pane in self.panes.values())
+        return bool(self.queue) or any(pane.ws.busy and not pane.turn_over for pane in self.panes.values()) \
+            or self.job_run is not None
 
     async def leave_during_turn(self, how):
         """Leaving while replies run or messages wait: say which, once; the same key again
@@ -2606,6 +2630,9 @@ class XframeApp(Actions, App):
             return
         self.leave_armed = time.monotonic()
         running = [self.entry_name(p.key) for p in self.panes.values() if p.ws.busy and not p.turn_over]
+        if self.job_run is not None:
+            task = self.jobs.task(self.job_run.task_id)
+            running.append(f"task {self.position(task)} ({agents.name(task['agent'])})")
         parts = []
         if running:
             parts.append(f"{' and '.join(running)} {'is' if len(running) == 1 else 'are'} replying")
@@ -2727,6 +2754,19 @@ class XframeApp(Actions, App):
             ("//text", "send a message that starts with /"),
         ]
         sections.append((Text("\nkeys", style=BOLD), [(key, Text(about, style=DIM)) for key, about in keys]))
+        jobs = [
+            ("/tasks <text>", "the selected agent makes a task list; enter starts it (and allows its check "
+                              "commands), e changes it, esc drops it"),
+            ("/tasks", "the jobs, and the card that waits for you"),
+            ("a  r  v", "on a card: accept, reject and try again, view the work"),
+            ("s  l", "on a cut-off or failed task: start it again, leave it"),
+            ("esc", "while a task runs (and no reply of yours does): stop it"),
+            ("", "Agents run with your own settings and permissions; xframe adds none and removes none."),
+            ("", "xframe sees the agent's event stream and which files changed, not what happens inside "
+                 "commands or in an agent's own window."),
+            ("", "A passed check is a hint, not a verdict: you decide."),
+        ]
+        sections.append((Text("\njobs", style=BOLD), [(key, Text(about, style=DIM)) for key, about in jobs]))
         rows = []
         for key in agents.ids():
             status = self.ws.status(key)
@@ -2883,9 +2923,17 @@ class XframeApp(Actions, App):
         stopped = False
         turn_model, turn_context = "", None      # what this reply's own stream said
         add = functools.partial(self.add, in_turn=pane)
+        plan = getattr(prompt, "plan", None)     # /tasks: the answer is a list, shown as the plan card
 
         try:
             async for event in ws.send(prompt):
+                if plan is not None and isinstance(event, (events.TextDelta, events.Text)):
+                    if isinstance(event, events.TextDelta):
+                        plan["stream"] += event.text
+                    else:
+                        plan["answer"], plan["stream"] = event.text, ""
+                    pane.activity = "making the list"
+                    continue
                 if pane.activity == "starting" and not isinstance(event, SessionStarted):
                     pane.activity = "working"        # the agent has answered
                 if isinstance(event, SessionStarted):
@@ -3027,6 +3075,8 @@ class XframeApp(Actions, App):
             sessions.set_setting(ws.db, f"effort:{pane.agent}", ws.entry_effort or "")
         self.refresh_facts()              # the welcome block too: a turn may have reported usage
         self.refresh_usage([ws.agent])
+        if plan is not None:
+            await self.plan_answered(pane, plan, clean_end)
         await self.after_turn(clean_end, pane)
 
     def drop_user_band(self, pane):
@@ -3146,6 +3196,7 @@ class XframeApp(Actions, App):
         self.set_timer(self.COPIED_SECONDS + 0.05, self.refresh_status)
 
     def on_unmount(self):
+        self.job_stop_now()                          # a task's try is cut off, not left running
         self.stop_terminal()                         # also when XFRAME ends some other way
         self.stop_voice()
         self.close_windows_now()                     # and every window it opened

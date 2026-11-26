@@ -205,6 +205,12 @@ class Store:
     def attempt(self, attempt_id):
         return self._row("SELECT * FROM attempts WHERE id=?", (attempt_id,))
 
+    def tries_used(self, task_id):
+        """Tries that count against the limit: the ones that reached the agent (they have a
+        turn) and the one running now. A try that failed before the agent started does not."""
+        return self.db.execute("SELECT COUNT(*) FROM attempts WHERE task_id=? AND (turn_id IS NOT NULL "
+                               "OR outcome='running')", (task_id,)).fetchone()[0]
+
     def newest_attempt(self, task_id):
         return self._row("SELECT * FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1", (task_id,))
 
@@ -466,9 +472,11 @@ class Store:
             job = self.job(task["job_id"])
             if task["state"] != "ready" or job["state"] != "active":
                 raise Refused(f"Task {task_id} is {task['state']}, not ready to start.")
-            used = len(self.attempts(task_id))
+            used = self.tries_used(task_id)
             if used >= task["max_tries"]:
                 raise Refused(f"Task {task_id} has used all {task['max_tries']} tries.")
+            number = self.db.execute("SELECT COALESCE(MAX(number), 0) + 1 FROM attempts WHERE task_id=?",
+                                     (task_id,)).fetchone()[0]
             running = self.db.execute("SELECT COUNT(*) FROM attempts WHERE outcome='running'").fetchone()[0]
             if running >= limit(self.db, "running"):
                 raise Refused(f"{running} task(s) already running (the limit is {limit(self.db, 'running')}).")
@@ -476,13 +484,13 @@ class Store:
                 attempt_id = self.db.execute(
                     "INSERT INTO attempts(task_id, number, workspace, agent, native_id, started, outcome) "
                     "VALUES (?, ?, ?, ?, ?, ?, 'running')",
-                    (task_id, used + 1, job["workspace"], task["agent"], task["native_id"], time.time())).lastrowid
+                    (task_id, number, job["workspace"], task["agent"], task["native_id"], time.time())).lastrowid
             except sqlite3.IntegrityError:
                 same = self.db.execute("SELECT 1 FROM attempts WHERE task_id=? AND outcome='running'",
                                        (task_id,)).fetchone()
                 raise AlreadyRunning(f"Task {task_id} is already running." if same else
                                      "Another task is running in this folder.") from None
-            self._move(task_id, "running", "xframe", number=used + 1)
+            self._move(task_id, "running", "xframe", number=number)
         return attempt_id
 
     def session_started(self, attempt_id, native_id):
@@ -564,7 +572,7 @@ class Store:
             task = self._get_task(task_id)
             if task["state"] not in ("failed", "interrupted"):
                 raise Refused(f"Task {task_id} is {task['state']}: only a failed or cut-off task goes again.")
-            if len(self.attempts(task_id)) >= task["max_tries"]:
+            if self.tries_used(task_id) >= task["max_tries"]:
                 raise Refused(f"Task {task_id} has used all {task['max_tries']} tries.")
             self._event("approval.given", "user", task["job_id"], task_id, what=what, by=by)
             self._move(task_id, "ready", "user", by=by)
@@ -606,7 +614,11 @@ def recover(store):
             continue                      # another xframe is running it
         if attempt["native_id"] and sessions.is_locked(attempt["native_id"]):
             continue
-        store.end_try(attempt["id"], "interrupted", why="xframe stopped while it ran")
+        turn = store.db.execute("SELECT id FROM turns WHERE native_id=? AND started >= ? ORDER BY id DESC LIMIT 1",
+                                (attempt["native_id"], attempt["started"] - 1)).fetchone() \
+            if attempt["native_id"] else None
+        store.end_try(attempt["id"], "interrupted", turn_id=turn[0] if turn else None,
+                      why="xframe stopped while it ran")
         found.append(attempt["id"])
     return found
 

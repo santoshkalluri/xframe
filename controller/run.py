@@ -17,6 +17,7 @@ from agents import base as events
 from agents.base import die_with_parent, kill_group
 import history
 import redact
+import sessions
 from controller.policy import needs_user
 from controller.store import hold_try_lock, limit
 from sessions import ProtocolError
@@ -28,6 +29,7 @@ LISTED_FILES = 200             # changed files filed one by one; the rest are co
 HASH_BYTES = 50 << 20          # files larger than this are not hashed (said in the row)
 CLAIM_CHARS = 20000
 CHECK_OUTPUT = 20000           # the tail of a check's output that is kept
+JOB_THREAD = sessions.JOB_THREAD
 
 
 class TryRun:
@@ -65,6 +67,7 @@ class TryRun:
             ws = self.ws = Workspace(store.db, folder)
             ws.agent = task["agent"]
             ws.entry_model, ws.entry_effort = "", ""          # the agent's own default model and effort
+            ws.thread.id = f"{JOB_THREAD}{task['id']}"      # its own conversation: reached through the job
             if task["native_id"]:
                 ws.session, ws.fresh = agents.get(task["agent"]).resume_session(task["native_id"]), False
             prompt = task_text(store, job, task, store.attempt(attempt_id)["number"])

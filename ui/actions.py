@@ -39,7 +39,7 @@ class Actions:
                                        "enter creates the task, esc cancels")
             return True
         if name == "/tasks":
-            self.open_chooser(self.tasks_picker())
+            await self.tasks_command(argument)
             return True
         if name == "/benchmark":
             self.open_chooser(self.bench_picker())
@@ -72,6 +72,9 @@ class Actions:
         self.refresh_status()
 
     async def ask_answered(self, ask, value):
+        if ask.kind.startswith("job-"):
+            await self.job_answered(ask, value)       # an empty answer means something there
+            return
         if not value:
             await self.note("Nothing entered; cancelled.")
             return
@@ -89,7 +92,9 @@ class Actions:
             await self.set_model(value)
 
     async def extra_picked(self, kind, value, picker):
-        if kind == "tasks":
+        if kind == "jobs" or kind.startswith("job-"):
+            await self.job_picked(kind, value)
+        elif kind == "tasks":
             if value == "new":
                 self.start_ask("task", "What is the job? One line (a leading / is plain text here); "
                                        "enter creates the task, esc cancels")

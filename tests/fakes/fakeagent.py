@@ -62,8 +62,48 @@ FABLE_REFUSAL = ("API Error: Fable 5.2's safeguards flagged this message (https:
 
 
 def mode_for(prompt):
+    if (prompt or "").startswith("Plan this job"):              # xframe's plan prompt (controller/plan.py)
+        if "[fake:badplan]" in prompt:
+            return "badplan"
+        return "planedit" if "Change it like this" in prompt else "plan"
+    scripted = job_script(prompt)
+    if scripted:
+        return scripted
     match = re.search(r"\[fake:([a-z]+)\]", prompt or "")
     return match.group(1) if match else os.environ.get("FAKE_MODE", "normal")
+
+
+DEFAULT_PLAN = [
+    {"task": "build the login form", "agent": "codex", "after": [], "check": "test -f form.html"},
+    {"task": "check the password", "agent": "codex", "after": [], "check": "test -f password.txt"},
+    {"task": "write the tests", "agent": "claude", "after": [1, 2], "check": "true"},
+]
+
+
+def plan_text(mode):
+    """The answer to xframe's plan prompt: FAKE_PLAN (JSON) or the default list; after an edit
+    FAKE_PLAN_EDIT or the default with its last task reworded; badplan: prose, no list."""
+    if mode == "badplan":
+        return "I would start by reading app/routes.py and then decide what to do."
+    chosen = os.environ.get("FAKE_PLAN_EDIT" if mode == "planedit" else "FAKE_PLAN")
+    plan = json.loads(chosen) if chosen else json.loads(json.dumps(DEFAULT_PLAN))
+    if mode == "planedit" and not chosen:
+        plan[-1]["task"] = "write the tests for the whole login page"
+    return "Here is the list:\n```json\n" + json.dumps(plan, indent=1) + "\n```"
+
+
+def job_script(prompt):
+    """Stand-in work for a job's task (FAKE_JOB_SCRIPT, JSON): {"words of the task": {"write":
+    "a file", "on_try": 2, "mode": "slow"}}: from try `on_try` on, the file is written in the
+    folder; the task runs in `mode`. Returns that mode or None."""
+    script = json.loads(os.environ.get("FAKE_JOB_SCRIPT") or "{}")
+    for words, what in script.items():
+        if f"Your task: {words}" in (prompt or ""):
+            found = re.search(r"This is try (\d+)", prompt)
+            if what.get("write") and (int(found.group(1)) if found else 1) >= what.get("on_try", 1):
+                Path(what["write"]).write_text("written by the stand-in\n")
+            return what.get("mode")
+    return None
 
 
 def delay():
@@ -546,7 +586,10 @@ def claude_turn(native_id, mode):
         sys.stdout.flush()
         os.kill(os.getpid(), signal.SIGKILL)
     emit(init)
-    if mode == "markdown":
+    if mode in ("plan", "planedit", "badplan"):
+        stream_text(plan_text(mode))
+        result(plan_text(mode))
+    elif mode == "markdown":
         tool("toolu_fake_read", "Read", {"file_path": os.path.join(os.getcwd(), "embedded.py")},
              "1\tdef lines(chunks):", False)
         stream_text(LONG_MARKDOWN)
@@ -1057,9 +1100,9 @@ def appserver_turn(out, stop, thread, turn, mode):
         if not message("".join(f"{n}\n" for n in range(1, 9)), size=2):
             return interrupted()
         return completed()
-    if mode in ("markdown", "showcase", "lines", "inject", "longline", "unicode"):
+    if mode in ("markdown", "showcase", "lines", "inject", "longline", "unicode", "plan", "planedit", "badplan"):
         text = {"markdown": LONG_MARKDOWN, "showcase": LONG_MARKDOWN, "lines": "FIRST: LANTERN\nSECOND: COBALT",
-                "inject": INJECT, "longline": LONG_LINE, "unicode": UNICODE_REPLY}[mode]
+                "inject": INJECT, "longline": LONG_LINE, "unicode": UNICODE_REPLY}.get(mode) or plan_text(mode)
         if not message(text):
             return interrupted()
         note("thread/tokenUsage/updated", {"tokenUsage": {"last": {"inputTokens": 41000, "outputTokens": 180},

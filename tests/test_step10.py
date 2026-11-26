@@ -221,7 +221,7 @@ import test_tmux  # noqa: E402
 class FastCommandsWithAListOpen(unittest.TestCase):
     """A whole command arriving in one write ("/help" Enter in one send, as over SSH) while any
     list is open runs that command, never a row of the old list. In the two one-line prompts
-    ("+ new task", the review line) a leading "/" is plain text, and their hint says so."""
+    ("+ new job", the review line) a leading "/" is plain text, and their hint says so."""
     R = test_tmux.RealTerminalTest
     setUp, tmux, screen, wait_for, keys, started = R.setUp, R.tmux, R.screen, R.wait_for, R.keys, R.started
 
@@ -241,7 +241,7 @@ class FastCommandsWithAListOpen(unittest.TestCase):
             self.fast("hello", "Enter")                               # a saved chat for /sessions
             self.wait_for(re.compile(r"[●*]  (Claude Code|Codex)  [^\n]*  \d[\d.ms]*s(  | *[│|]? *$)", re.M))     # the reply's last line: it is over
             for opener, marker in (("/sessions", "saved chats"), ("/model", "Default"), ("/effort", "Default"),
-                                   ("/tasks", "+ new task")):
+                                   ("/tasks", "+ new job")):
                 self.fast(opener, "Enter")
                 self.wait_for(marker)
                 self.fast("/help", "Enter")
@@ -257,7 +257,7 @@ class FastCommandsWithAListOpen(unittest.TestCase):
             self.fast("/task write the README", "Enter")
             self.wait_for("open in Claude Code")
             self.fast("/tasks", "Enter")
-            screen = self.wait_for("+ new task")
+            screen = self.wait_for("+ new job")
             self.assertNotIn("no match for", screen)
             self.fast("Escape")
             # /trust asks nothing (step 27): "/help" fast right after it runs /help
@@ -269,11 +269,17 @@ class FastCommandsWithAListOpen(unittest.TestCase):
             self.ran_help()
             # the two one-line prompts: a leading "/" is the text itself
             self.fast("/tasks", "Enter")
-            self.wait_for("+ new task")
-            self.fast("Enter")                                        # "+ new task"
+            self.wait_for("+ new job")
+            self.fast("Enter")                                        # "+ new job" (step: Phase 2)
             self.wait_for("a leading / is plain text here")
             self.fast("/help", "Enter")
-            self.wait_for(re.compile(r"task #2\s+open"))
+            self.wait_for('plan for "/help"')                         # the text itself went to the agent
+            self.fast("Escape")
+            self.wait_for("List dropped")
+            self.fast("/tasks", "Enter")
+            self.wait_for("write the README")
+            self.fast("Down", "Enter")                                # the old card, under its heading
+            self.wait_for(re.compile(r"task #1\s+open"))
             screen = self.wait_for("finish")
             self.fast("Down", "Down", "Enter")                        # finish: the review-line prompt
             self.wait_for("a leading / is plain text here")

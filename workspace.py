@@ -442,7 +442,7 @@ class Workspace:
         if self.session is not None:
             return None
         task = tasks.get(self.db, self.task) if self.task else None
-        title = sessions.title_for(task["objective"] if task else prompt, self.name)
+        title = sessions.title_for(task["objective"] if task else getattr(prompt, "shown", prompt), self.name)
         workspace = textsafe.path_from_key(task["workspace"]) if task else self.path
         native_id = await asyncio.to_thread(self.adapter.start_session, workspace, title)
         self._stopped_before_start()     # Esc while the session was being created: keep nothing
