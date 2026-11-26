@@ -513,10 +513,13 @@ class Jobs:
         out.append(" (xframe saw them change while it ran; it cannot say who changed them)", style=DIM)
         for path in files or ["none"]:
             out.append(f"\n   {path}")
-        if any(e["kind"] == "note" and "git listed what changed" in e["summary"]
-               for e in self.jobs.evidence(attempt["id"])):
+        notes = [e["summary"] for e in self.jobs.evidence(attempt["id"]) if e["kind"] == "note"]
+        if any("git listed what changed" in n for n in notes):
             out.append("\n   Changes deep inside folders git does not track can be missed (the folder has too many "
                        "files to look at each, so git listed the changes).", style=DIM)
+        if any("Hidden folders at the top of your home folder" in n for n in notes):
+            out.append("\n   Hidden folders at the top of your home folder (.codex, .semgrep, ...) are left out: they "
+                       "are other programs' own folders.", style=DIM)
         if more:
             out.append(f"\n   {more}", style=DIMMER)
         out.append("\n\ncheck command, run by xframe", style=BOLD)
@@ -571,6 +574,8 @@ class Jobs:
                     await self.view_work(value[1], value[2])
                 elif action == "leave":
                     await self.note("It keeps waiting for you; the panel shows it; /tasks brings the card back.")
+            elif kind == "job-tries":
+                await self.view_work(value[1], value[2])
             elif kind == "job-stopped" and value[0] == "view":
                 await self.view_work(value[1], value[2])
             elif kind == "job-stopped":
@@ -735,12 +740,15 @@ class Jobs:
             job = self.jobs.job(value[1])
             self.panel_job = job["id"]
             self.refresh_panel()
-            if job["state"] == "active" and self.job_run is None and await self.show_waiting_card(job["id"]):
-                return
             self.open_chooser(self.job_actions(job))
 
     def job_actions(self, job):
         rows = []
+        waiting = next((t for t in self.jobs.tasks(job["id"]) if t["state"] in ("awaiting_review", "interrupted",
+                                                                                "failed")), None)
+        if job["state"] == "active" and self.job_run is None and waiting is not None:
+            rows.append(Choice(("card", waiting["id"]), [(f"the card that waits · task {self.position(waiting)}",
+                                                           BOLD), ("your call", DIM)]))
         if job["state"] == "active" and self.job_run is None and schedule.next_task(self.ws.db, job["id"]):
             rows.append(Choice(("next", job["id"]), [("start the next task", PLAIN)]))
         if job["state"] in ("draft", "active"):
@@ -751,12 +759,20 @@ class Jobs:
                 rows.append(Choice(("change", task["id"]), [(f"change {label}", PLAIN), ("text, agent or check", DIM)]))
                 rows.append(Choice(("cancel", task["id"]), [(f"cancel {label}", PLAIN)]))
             rows.append(Choice(("add", job["id"]), [("add a task", PLAIN), ("one line", DIM)]))
+        for task in self.jobs.tasks(job["id"]):            # every task that ran, accepted ones too
+            tries = self.jobs.attempts(task["id"])
+            if tries:
+                rows.append(Choice(("view", task["id"]), [
+                    (f"view the work · task {self.position(task)} · {plain_one(task['description'], 50)}", PLAIN),
+                    (f"{len(tries)} tr{'ies' if len(tries) != 1 else 'y'}", DIM)]))
         rows.append(Choice(("back",), [("back", PLAIN)]))
         return Picker("job-actions", f"job · {plain_one(job['description'], 60)}", rows)
 
     async def job_action(self, value):
         action = value[0]
-        if action == "next":
+        if action == "card":
+            await self.show_card(value[1])
+        elif action == "next":
             await self.job_next(value[1])
         elif action == "change":
             self.open_chooser(Picker("job-change", "change what", [
@@ -771,3 +787,11 @@ class Jobs:
             await self.job_next(task["job_id"])
         elif action == "add":
             self.start_ask("job-add", "The new task, one line; it goes to the selected agent. esc cancels", value[1])
+        elif action == "view":
+            tries = self.jobs.attempts(value[1])
+            if len(tries) == 1:
+                await self.view_work(value[1], tries[0]["id"])
+            else:
+                self.open_chooser(Picker("job-tries", "which try", [
+                    Choice(("view", value[1], t["id"]), [(f"try {t['number']}", PLAIN), (t["outcome"], DIM)])
+                    for t in reversed(tries)]))

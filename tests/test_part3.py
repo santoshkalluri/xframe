@@ -179,6 +179,7 @@ class Simple(unittest.TestCase):
                 await say_command(pilot, app, "/simple be serious today, no jokes")
                 await say(pilot, app, "third")
                 await say_command(pilot, app, "/simple reset")
+                await say_command(pilot, app, "/simple")                  # part 4: only /simple alone shows it
                 return on, off, plain_screen(app)
             on, off, reset = run(box, scenario, size=(146, 40))
             prompts = [c["argv"][-1] for c in box.turn_calls()]

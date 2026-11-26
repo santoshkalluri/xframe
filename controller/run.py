@@ -31,6 +31,7 @@ HASH_BYTES = 50 << 20          # files larger than this are not hashed (said in 
 CLAIM_CHARS = 20000
 CHECK_OUTPUT = 20000           # the tail of a check's output that is kept
 JOB_THREAD = sessions.JOB_THREAD
+HOME_HIDDEN = " Hidden folders at the top of your home folder are left out: they are other programs' own (.codex, ...)."
 
 
 class TryRun:
@@ -153,7 +154,8 @@ class TryRun:
         if after.get("coarse"):
             store.add_evidence(attempt_id, "note", "xframe_saw",
                                "The folder has too many files to look at each: git listed what changed in it "
-                               "(a new folder git does not track is listed as the folder, not every file in it).")
+                               "(a new folder git does not track is listed as the folder, not every file in it)."
+                               + (HOME_HIDDEN if after.get("home") else ""))
         for path in changed[:LISTED_FILES]:
             summary, digest = await asyncio.to_thread(describe, Path(folder) / path)
             store.add_evidence(attempt_id, "file", "xframe_saw", summary, location=path.rstrip("/") or ".",
@@ -296,8 +298,11 @@ def _git_look(folder, deadline):
             if prefix and not name.startswith(prefix):
                 continue                                  # outside the job folder: never counted
             files[name[len(prefix):]] = _stat(top / name)
+    home = Path(folder).resolve() == Path.home().resolve()
+    if home:      # the home folder: its hidden top-level folders are other programs' own (.codex, .semgrep)
+        files = {name: value for name, value in files.items() if not name.startswith(".")}
     return {"kind": "git", "root": str(folder), "head": head, "prefix": prefix, "top": str(top), "files": files,
-            "coarse": True}
+            "coarse": True, "home": home}
 
 
 def changes(before, after):
@@ -316,6 +321,8 @@ def changes(before, after):
         prefix = after["prefix"]
         changed |= {n.decode("utf-8", "replace")[len(prefix):] for n in committed.split(b"\0")
                     if n and n.decode("utf-8", "replace").startswith(prefix)}
+        if after.get("home"):
+            changed = {n for n in changed if not n.startswith(".")}
     return sorted(changed)
 
 

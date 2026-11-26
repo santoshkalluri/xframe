@@ -57,6 +57,7 @@ COMMANDS = [
      "hooks mcp project trusted"),
     ("/simple", "A line asking the agents for short, plain answers (ctrl+s: on/off)", "style plain short words"),
     ("/shortcuts", "Every key, one per line", "keys hotkeys"),
+    ("/auto", "How many passes alt+r makes between the agents; /auto <1-50> sets it", "relay passes limit"),
     ("/help", "Keys and commands", "keys shortcuts"),
     ("/exit", "Leave XFRAME", "quit close"),
 ]
@@ -2665,6 +2666,8 @@ class XframeApp(Jobs, Actions, App):
             await self.add(Line("", text, body=body))
         elif name == "/simple":
             await self.simple_command(argument)
+        elif name == "/auto":
+            await self.auto_command(argument)
         elif name == "/exit":
             self.exit()
         elif name == "/trust":
@@ -3509,9 +3512,20 @@ class XframeApp(Jobs, Actions, App):
             return
         self.run_worker(self.start_auto())
 
+    async def auto_command(self, argument):
+        """/auto: how many passes Alt+R makes; /auto <1-50> sets it (saved)."""
+        words = argument.strip()
+        if words:
+            if not words.isdigit() or not 1 <= int(words) <= 50:
+                await self.note("/auto takes a number from 1 to 50: how many passes alt+r makes.")
+                return
+            sessions.set_setting(self.ws.db, "auto.passes", str(int(words)))
+        await self.note(f"alt+r passes replies between the two agents at most {self.auto_limit()} times. "
+                        f"/auto <1-50> changes it.")
+
     def auto_limit(self):
         try:
-            return max(1, int(sessions.setting(self.ws.db, "auto.passes") or 6))
+            return min(50, max(1, int(sessions.setting(self.ws.db, "auto.passes") or 6)))
         except ValueError:
             return 6
 
@@ -3578,6 +3592,8 @@ class XframeApp(Jobs, Actions, App):
         self.finish_intro()
         self.run_worker(self.simple_command("off" if simple_on(self.ws.db) else "on"))
 
+    SIMPLE_MAX = 2000              # characters of your own /simple line
+
     async def simple_command(self, argument):
         words = argument.strip()
         db = self.ws.db
@@ -3587,9 +3603,13 @@ class XframeApp(Jobs, Actions, App):
             sessions.set_setting(db, "simple.line", "")
             sessions.set_setting(db, "simple", "on")
         elif words:
-            sessions.set_setting(db, "simple.line", one_line(words, 600))
+            sessions.set_setting(db, "simple.line", one_line(words, self.SIMPLE_MAX))
             sessions.set_setting(db, "simple", "on")
         state = "on" if simple_on(db) else "off"
+        if words:                                  # a change: only the state, in two words
+            await self.add(Line("", Text(f"simple {state}", style=ACCENT if state == "on" else DIM)))
+            self.refresh_status()
+            return
         line = sessions.setting(db, "simple.line") or SIMPLE_LINE
         text = Text()
         text.append(f"simple {state}", style=ACCENT if state == "on" else DIM)
