@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 from pathlib import Path
 from dataclasses import dataclass
 import functools
@@ -11,6 +12,7 @@ import sqlite3
 import threading
 import time
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events as tevents, work
 from textual.app import App
@@ -739,13 +741,18 @@ class Fold(OutsideSelection, Static):
             tail = [(f"  {count} line{'s' if count != 1 else ''}", DIM)] if count else []
             tail.append(("   tab to read", look("yellow")))
             quote = said
-        tail_len = sum(len(piece) for piece, _ in tail)
+        # Measured in screen columns (an emoji or a CJK letter takes two): "tab to read" always fits;
+        # the line count goes first, then the quote gets shorter.
         quote = " ".join(clean(quote).split())
-        room = width - text.cell_len - tail_len - 4
+        if tail and text.cell_len + sum(cell_len(piece) for piece, _ in tail) > width:
+            tail = tail[-1:]                             # no room for "N lines"
+        room = width - text.cell_len - sum(cell_len(piece) for piece, _ in tail) - 4
         if quote and room >= 6:
-            if len(quote) > room:
-                quote = quote[:room - 1].rstrip() + g.ellipsis
-            text.append(f'  "{quote}"', style=DIM)
+            shown = Text(quote)
+            if shown.cell_len > room:
+                shown.truncate(room - cell_len(g.ellipsis))
+                shown = Text(shown.plain.rstrip() + g.ellipsis)
+            text.append(f'  "{shown.plain}"', style=DIM)
         for piece, style in tail:
             text.append(piece, style=style)
         text.truncate(width)
@@ -1290,6 +1297,11 @@ class XframeApp(Jobs, Actions, App):
         into the input right here, in arrival order. Sent on to the transcript (focused first at
         start), it bubbles back to on_key and could land after a later key the input took directly
         (seen in tmux as "abdc" for "abcd")."""
+        if isinstance(event, (tevents.MouseDown, tevents.MouseUp, tevents.Click)) and event.button not in (0, 1):
+            # Right and middle buttons do nothing in xframe: never part of a double click (that
+            # would select the whole line), never a new selection. What is highlighted stays, and
+            # it was copied when it was highlighted.
+            return
         if isinstance(event, tevents.MouseDown) and self.switch_mode:
             self.end_switch_mode()                   # a click ends the Tab gesture at once
         line_break = isinstance(event, tevents.Key) and event.key in ("enter", "ctrl+j")
@@ -3057,7 +3069,10 @@ class XframeApp(Jobs, Actions, App):
                     pane.activity = "writing"
                     await reply.write(event.text)
                 elif isinstance(event, events.Text):
-                    if reply is not None and reply.streaming and event.text.startswith(reply.source[:40]):
+                    raw = event.text
+                    if self.auto is not None and pane.key in self.auto["keys"]:
+                        event = events.Text(self.auto_shown(event.text))      # tags in plain words
+                    if reply is not None and reply.streaming and raw.startswith(reply.source[:40]):
                         await reply.finish(event.text)
                     else:
                         if reply is not None and reply.streaming:
@@ -3099,7 +3114,8 @@ class XframeApp(Jobs, Actions, App):
                     if ws.session and ws.session not in self.closing_transcript:
                         self.closing_transcript.append(ws.session)     # resumed ones too
                     if reply is not None and reply.streaming:
-                        await reply.finish()
+                        auto = self.auto is not None and pane.key in self.auto["keys"]
+                        await (reply.finish(self.auto_shown(reply.source)) if auto else reply.finish())
                     for row in pane.tool_rows.values():
                         row.stop()
                     await self.drop_running_line(pane)
@@ -3540,14 +3556,32 @@ class XframeApp(Jobs, Actions, App):
         if source is None or source == target:
             await self.note("Nothing to pass yet: no finished reply from another agent in this chat. Auto stays off.")
             return
-        self.auto = {"keys": (source, target), "done": 0, "max": self.auto_limit()}
-        await self.note(f"Auto on: each finished reply of {self.entry_name(source)} goes to {self.entry_name(target)} "
-                        f"and back, at most {self.auto['max']} passes. esc stops it.")
+        self.auto = {"keys": (source, target), "done": 0, "max": self.auto_limit(), "proposal": None}
+        await self.note(f"Auto on: {self.entry_name(source)} and {self.entry_name(target)} pass their replies to each "
+                        f"other until both agree they are done (safety limit {self.auto['max']} passes). esc stops it.")
         await self.auto_pass(item, target)
+
+    AUTO_NOTE = ("(xframe auto: you are working on this with {other}. Question its work, push back, ask what is "
+                 "missing. When you think nothing is left to do, end your reply with a line `[done?] <why>`. If {other} "
+                 "proposed that and you agree, end with `[agreed] <why>`; if something is missing, say what instead.)")
+    AUTO_TAG = re.compile(r"^\s*\[(done\?|agreed)\]\s*(.*)$", re.M)
+
+    @classmethod
+    def auto_tag(cls, text):
+        """("done?" | "agreed", reason) from a reply's last tag line, or (None, "")."""
+        found = cls.AUTO_TAG.findall(text or "")
+        return (found[-1][0], one_line(found[-1][1], 200)) if found else (None, "")
+
+    @classmethod
+    def auto_shown(cls, text):
+        """The tags in plain words on screen (the raw tag stays in the record for the other agent)."""
+        return cls.AUTO_TAG.sub(lambda m: ("→ proposes to stop: " if m.group(1) == "done?" else "→ agrees to stop: ")
+                                + m.group(2), text)
 
     async def auto_pass(self, item, target):
         self.auto["done"] += 1
-        text = Outgoing(relay_prompt("", item), "", self.relay_name(item), item)
+        other = self.relay_name(item)
+        text = Outgoing(relay_prompt("", item) + "\n\n" + self.AUTO_NOTE.format(other=other), "", other, item)
         pane = self.panes[target]
         if pane.replying or pane.ws.busy or pane.paused or target in self.windows or pane.needs \
                 or any(a == target for a, _ in self.queue):
@@ -3576,14 +3610,22 @@ class XframeApp(Jobs, Actions, App):
         if other not in self.panes:
             self.stop_auto("one of the two was closed")
             return
-        if auto["done"] >= auto["max"]:
-            self.stop_auto(f"{auto['max']} passes done")
-            return
         conversation = getattr(self.thread, "id", None)
         item = next((r for r in history.finished_replies(self.ws.db, conversation, self.RELAY_LIMIT)
                      if r["session"] == pane.ws.session), None) if conversation else None
         if item is None:
             self.stop_auto("there was nothing to pass")
+            return
+        tag, reason = self.auto_tag(item["text"])
+        proposal = auto.get("proposal")
+        if tag == "agreed" and proposal and proposal[0] == other:
+            # Both agree: the one who proposed, then the one who agreed, each with their reason.
+            self.stop_auto(f"both agree they are done. {self.entry_name(other)}: {proposal[1] or 'no reason given'}. "
+                           f"{self.entry_name(pane.key)}: {reason or 'no reason given'}")
+            return
+        auto["proposal"] = (pane.key, reason) if tag in ("done?", "agreed") else None   # an objection: go on
+        if auto["done"] >= auto["max"]:
+            self.stop_auto(f"the safety limit of {auto['max']} passes was hit (/auto changes it)")
             return
         await self.auto_pass(item, other)
 

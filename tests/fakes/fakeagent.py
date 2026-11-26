@@ -69,8 +69,32 @@ def mode_for(prompt):
     scripted = job_script(prompt)
     if scripted:
         return scripted
+    if "(xframe auto:" in (prompt or ""):
+        auto = auto_mode()
+        if auto:
+            return auto
     match = re.search(r"\[fake:([a-z]+)\]", prompt or "")
     return match.group(1) if match else os.environ.get("FAKE_MODE", "normal")
+
+
+AUTO_TEXT = {
+    "autopropose": "Looks complete to me: the file is there and its test passes.\n[done?] the file and its test are done",
+    "autoagree": "I checked it as well.\n[agreed] nothing is left to do",
+    "autoobject": "Not yet: the README still says nothing about how to run it.",
+}
+
+
+def auto_mode():
+    """Alt+R passes: FAKE_AUTO_CLAUDE / FAKE_AUTO_CODEX = "object,propose,agree" — one per pass, in order
+    (the last one repeats); this stand-in is the one its program name says."""
+    agent = Path(sys.argv[0]).name
+    modes = [m for m in os.environ.get(f"FAKE_AUTO_{agent.upper()}", "").split(",") if m]
+    if not modes:
+        return None
+    counter = state() / f"auto-{agent}"
+    count = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(count + 1))
+    return "auto" + modes[min(count, len(modes) - 1)]
 
 
 DEFAULT_PLAN = [
@@ -592,6 +616,9 @@ def claude_turn(native_id, mode):
     if mode in ("plan", "planedit", "badplan"):
         stream_text(plan_text(mode))
         result(plan_text(mode))
+    elif mode in AUTO_TEXT:
+        stream_text(AUTO_TEXT[mode])
+        result(AUTO_TEXT[mode])
     elif mode == "markdown":
         tool("toolu_fake_read", "Read", {"file_path": os.path.join(os.getcwd(), "embedded.py")},
              "1\tdef lines(chunks):", False)
@@ -938,10 +965,11 @@ def app_server(threads):
                           "policy:" + json.dumps({k: params[k] for k in POLICY_KEYS if k in params}), "--", text])
             out({"id": number, "result": {"turn": {"id": turn, "status": "inProgress"}}})
             codex_turn_record(codex_record(params.get("threadId", "")), text)
-            if mode_for(text) == "stubborn":       # only the main thread may change signal handling
+            mode = mode_for(text)                  # once per turn (it may count turns or write files)
+            if mode == "stubborn":                 # only the main thread may change signal handling
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
             worker = threading.Thread(target=appserver_turn, args=(out, stop, params.get("threadId"), turn,
-                                                                    mode_for(text)), daemon=True)
+                                                                    mode), daemon=True)
             running[turn] = worker
             worker.start()
             continue
@@ -1103,9 +1131,10 @@ def appserver_turn(out, stop, thread, turn, mode):
         if not message("".join(f"{n}\n" for n in range(1, 9)), size=2):
             return interrupted()
         return completed()
-    if mode in ("markdown", "showcase", "lines", "inject", "longline", "unicode", "plan", "planedit", "badplan"):
+    if mode in ("markdown", "showcase", "lines", "inject", "longline", "unicode", "plan", "planedit", "badplan",
+                *AUTO_TEXT):
         text = {"markdown": LONG_MARKDOWN, "showcase": LONG_MARKDOWN, "lines": "FIRST: LANTERN\nSECOND: COBALT",
-                "inject": INJECT, "longline": LONG_LINE, "unicode": UNICODE_REPLY}.get(mode) or plan_text(mode)
+                "inject": INJECT, "longline": LONG_LINE, "unicode": UNICODE_REPLY, **AUTO_TEXT}.get(mode) or plan_text(mode)
         if not message(text):
             return interrupted()
         note("thread/tokenUsage/updated", {"tokenUsage": {"last": {"inputTokens": 41000, "outputTokens": 180},

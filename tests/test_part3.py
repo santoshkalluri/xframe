@@ -98,7 +98,7 @@ class AutoPassing(unittest.TestCase):
             during, passes, after = run(box, scenario, size=(146, 44))
             self.assertRegex(during, r"auto [01] of 3 · esc stops")
             self.assertEqual(passes, 3)
-            self.assertIn("Auto stopped after 3 passes: 3 passes done.", after)
+            self.assertIn("Auto stopped after 3 passes: the safety limit of 3 passes was hit (/auto changes it).", after)
             relays = [e for e in user_events(box) if e.get("relay")]
             self.assertEqual([e["relay"] for e in relays], ["Claude Code", "Codex", "Claude Code"])
 
