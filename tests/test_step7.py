@@ -334,7 +334,7 @@ class Truth(unittest.TestCase):
             line = run_app(box, (140, 34), scenario)
             # Step 26: the older session is its own entry with its own model (the default it was
             # started with): the line says so, and its next turn passes no --model.
-            self.assertIn("claude-haiku-5-5", line)
+            self.assertIn("haiku 5.5", line)                          # step 29: family and version
             self.assertNotIn("--model", box.turn_calls()[-1]["argv"])
 
     def test_a_slow_agent_gets_another_chance_with_a_true_message(self):

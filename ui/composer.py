@@ -62,6 +62,10 @@ class Composer(TextArea):
         self.draft = ""
         self.pastes = {}          # token shown in the input -> the text it stands for
 
+    def get_selection(self, selection):
+        """A mouse selection over the chat that runs into the input does not copy the input."""
+        return None
+
     @property
     def text(self):
         """The whole message: every held paste in full."""

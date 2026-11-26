@@ -81,8 +81,8 @@ class Close(unittest.TestCase):
             reopened, shown = run(box, again)
             kept = box.db.execute("SELECT count(*) FROM agent_sessions WHERE native_id=?", (closed,)).fetchone()[0]
         self.assertEqual(panes, ["codex", "claude"])
-        self.assertEqual(current, "claude")                               # the entry before it
-        self.assertIn("Codex gpt-6.2-sol closed here. Its chat is kept (/sessions).", screen)
+        self.assertEqual(current, "codex")                                # step 29: the same agent
+        self.assertIn("Codex gpt-6.2-sol closed here. Its chat is kept (/sessions). Next message goes to Codex", screen)
         self.assertIn("second codex", screen)                             # what it said stays
         self.assertNotIn("Codex 6.2-sol", screen.splitlines()[-5])        # gone from the line
         self.assertEqual(reopened, ["codex", "claude"])                   # not an entry again
@@ -449,7 +449,7 @@ class WrapperEnds(unittest.TestCase):
                 self.assertEqual(seen["status"]["state"], "done")          # it wrote its end itself
                 self.assertFalse(alive(pid))
                 self.assertFalse(group_alive(group))
-                self.assertRegex(screen, r"Claude Code( \(\S+\))? window closed")
+                self.assertRegex(screen, r"Claude Code( \([^)]+\))? window closed")
                 self.assertTrue(left and all(row[0] is not None for row in left))
 
 

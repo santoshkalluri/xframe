@@ -148,6 +148,10 @@ class Workspace:
             self.entry_model = value or ""
             if self.session:
                 sessions.set_entry(self.db, self.session, model=self.entry_model)
+            # (A new chat starts with an entry's model only once a reply with it succeeded:
+            # a name the agent refused is never remembered as the default.)
+            sessions.set_setting(self.db, f"model-seen-after:{key or self.agent}", str(time.time()))
+            return
         sessions.set_setting(self.db, f"model:{key or self.agent}", value or "")
         # Whatever was seen before this choice no longer says what the next turn uses.
         sessions.set_setting(self.db, f"model-seen-after:{key or self.agent}", str(time.time()))

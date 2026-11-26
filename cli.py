@@ -358,7 +358,7 @@ def native_run(job_path):
         code, tail = sessions.run_native(job["argv"], job["cwd"], tuple(h.fileno() for h in lock.handles))
         ran = time.monotonic() - started
         if ran < SHORT_RUN_SECONDS:
-            write_status(status, state="ended", code=code, seconds=ran)   # known even if the window is shut
+            write_status(status, state="ended", code=code, seconds=ran, pid=os.getpid())   # still closable by XFRAME
             # It ended soon after it started, whatever its exit code: keep its own words on
             # screen and say why, instead of the window just vanishing.
             print(f"\n{name} ended after {max(0, round(ran))} s (exit {code}). Press Enter to close this window.",

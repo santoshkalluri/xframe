@@ -84,7 +84,7 @@ class HistoryTest(unittest.TestCase):
                 return plain_screen(app) + notes, items(app, UserMessage), items(app, ToolRow)
             screen, users, rows = run_app(box, (120, 60), second)
             self.assertIn("remember the word MAPLE", screen)
-            self.assertRegex(screen, r"Claude Code( \(\S+\))? window closed\.")   # a visit, in short
+            self.assertRegex(screen, r"Claude Code( \([^)]+\))? window closed\.")   # a visit, in short
             self.assertIn("never finished", screen)
             self.assertIn("●  Claude Code  ", screen)    # the last line rebuilt from the logged result
             self.assertEqual(len(users), 3)
@@ -232,7 +232,7 @@ class ModelTest(unittest.TestCase):
             labels, default_status, codex_effort, codex_status = run_app(box, (130, 40), scenario)
             self.assertEqual(labels, ["Default", "fable", "opus", "sonnet", "haiku", "other…"])
             # The default, once Claude has said which model it is, is shown by that name (step 20).
-            self.assertIn("●  Claude Code claude-haiku-5-5", default_status)
+            self.assertIn("●  Claude Code default · haiku 5.5", default_status)   # step 29
             self.assertNotIn("last seen", default_status)
             calls = box.turn_calls()
             self.assertNotIn("--model", calls[0]["argv"])

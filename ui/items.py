@@ -64,17 +64,20 @@ def bar_cells(percent, cells, limited=False):
     return min(cells - 1, max(1, round(percent / 100 * cells)))
 
 
-def usage_bar(g, percent, level, cells, small=False):
+def usage_bar(g, percent, level, cells, small=False, tone=None):
     """A bar as Text: filled cells in the level's colour (normal, amber, red), the rest in the
-    quiet colour. Without fancy glyphs: "[####------]"."""
+    quiet colour (`tone` sets the filled colour instead). Without fancy glyphs: "[####------]"."""
     import os
     plain = not g.fancy or "NO_COLOR" in os.environ     # no colour: the shape alone must say it
     full, empty = (("#", "-") if plain else (g.meter_full, g.meter_empty) if small else (g.bar_full, g.bar_empty))
     filled = 0 if percent is None else bar_cells(percent, cells, level == "limit" and percent >= 100)
-    tone = {"limit": ERROR, "warn": WARN}.get(level, PLAIN)
-    if not plain and percent is not None:
+    if tone is not None and not plain:
+        pass                                             # the caller's colour (the disk)
+    elif not plain and percent is not None:
         from ui.theme import fill_style
         tone = fill_style(100 if level == "limit" else percent, 100)    # green, yellow from 50%, red from 80%
+    else:
+        tone = {"limit": ERROR, "warn": WARN}.get(level, PLAIN)
     out = Text()
     if plain:
         out.append("[", style=DIMMER)
@@ -114,9 +117,11 @@ def usage_entries(status, g, now=None):
     return out
 
 
-def footer_pieces(status, g, level):
+def footer_pieces(status, g, level, compact=False, clock=True):
     """One agent's part of the usage line at a level of detail: 0 with bars and reset times,
-    1 without reset times, 2 without bars, 3 short ("week 34%")."""
+    1 without reset times, 2 without bars, 3 short ("week 34%"). Compact (when the disk item
+    shares the line): one space after the name, no "used", and the reset day without its
+    clock time unless `clock`."""
     import time as _time
     import usage as _usage
     from ui.theme import agent_style
@@ -134,9 +139,9 @@ def footer_pieces(status, g, level):
             out.append(" ")
         out.append(words, style=DIMMER)
         return out
-    for row in rows:
+    for number, row in enumerate(rows):
         word = window_word(row["window"])
-        out.append(f"  {word} ", style=DIM)
+        out.append(f"{' ' if compact and not number else '  '}{word} ", style=DIM)
         if row.get("reset"):
             percent, tone, words = None, DIMMER, ("reset, no reading since" if level <= 2 else "reset")
         elif row["status"] in _usage.LIMITED or row["percent"] >= 100:
@@ -144,7 +149,7 @@ def footer_pieces(status, g, level):
         else:
             percent = row["percent"]
             tone = {"limit": ERROR, "warn": WARN}.get(_usage.level(row), PLAIN)
-            words = f"{percent:.0f}% used" if level <= 2 else f"{percent:.0f}%"
+            words = f"{percent:.0f}% used" if level <= 2 and not compact else f"{percent:.0f}%"
         level_name = "limit" if percent == 100.0 and tone is ERROR else _usage.level(row)
         if level <= 1:
             out.append_text(usage_bar(g, percent, level_name, 10, small=True))
@@ -160,25 +165,78 @@ def footer_pieces(status, g, level):
         else:
             out.append(words, style=tone)
         if level == 0 and not row.get("reset") and row["resets_at"] and row["resets_at"] > _time.time():
-            out.append(f" {g.dot} resets {_usage.when_text(row['resets_at'])}", style=DIMMER)
+            when = _usage.when_text(row["resets_at"]) if clock else _usage.when_day(row["resets_at"])
+            out.append(f" {g.dot} resets {when}", style=DIMMER)
     return out
 
 
-def footer_usage(statuses, g, width):
-    """The second footer line: every installed agent's usage, each with its name, always.
-    Narrow: reset times go first, then the bars; "Claude Code week 34% · Codex week 19%" stays."""
+def disk_amount(count):
+    """Free space in words: whole GB from 10 GB, one decimal below, MB below 1 GB."""
+    gb = count / 1e9
+    if gb >= 10:
+        return f"{gb:.0f} GB"
+    if gb >= 1:
+        return f"{gb:.1f} GB"
+    return f"{max(0, count) / 1e6:.0f} MB"
+
+
+def disk_change(change):
+    """'1.2 GB gone' (less free space than when XFRAME started) or '0.4 GB freed'; nothing
+    under 0.1 GB."""
+    size = abs(change) / 1e9
+    if size < 0.1:
+        return ""
+    amount = f"{size:.0f} GB" if size >= 10 else f"{size:.1f} GB"
+    return f"{amount} {'gone' if change > 0 else 'freed'}"
+
+
+def disk_tone(used):
+    """The disk's colour by the share used: green below 80%, yellow from 80%, red from 90%."""
+    from ui.theme import meta_style
+    return meta_style("green" if used < 80 else "yellow" if used < 90 else "red")
+
+
+def footer_disk(disk, g, level=0):
+    """The disk item of the usage line: 0 'disk ▰▰▰ 74 GB free · 1.2 GB gone', 1 without the
+    change, 2 without the bar ('disk 74 GB free')."""
+    out = Text("disk ", style=DIM)
+    tone = disk_tone(disk["used"])
+    if level <= 1:
+        out.append_text(usage_bar(g, disk["used"], "ok", 10, small=True, tone=tone))
+        out.append(" ")
+    plain = "NO_COLOR" in os.environ
+    out.append(disk_amount(disk["free"]), style=PLAIN if plain else tone)
+    out.append(" free", style=DIM)
+    change = disk_change(disk.get("change", 0)) if level == 0 else ""
+    if change:
+        out.append(f" {g.dot} {change}", style=DIMMER)
+    return out
+
+
+def footer_usage(statuses, g, width, disk=None):
+    """The second footer line: every installed agent's usage, each with its name, always, and
+    the disk to the right of them when its reading is known. Narrow: with the disk, first the
+    reset clock times go, then the disk's change, then its bar, then the disk item; then (as
+    without the disk) reset times, bars; "Claude Code week 34% · Codex week 19%" stays."""
     shown = [s for s in statuses if s.installed]
-    if not shown:
+    if not shown and not disk:
         return Text("")
-    for level in (0, 1, 2, 3):
-        parts = [footer_pieces(status, g, level) for status in shown]
-        gap = "     " if level < 3 else f" {g.dot} "
+    # (week level, compact, reset clock time, disk level or None)
+    ladder = [(level, False, True, None) for level in (0, 1, 2, 3)]
+    if disk:
+        ladder = [(0, True, True, 0), (0, True, False, 0), (0, True, False, 1), (0, True, False, 2),
+                  (0, True, False, None)] + [(level, True, False, None) for level in (1, 2, 3)]
+    for step, (level, compact, clock, disk_level) in enumerate(ladder):
+        parts = [footer_pieces(status, g, level, compact, clock) for status in shown]
+        if disk_level is not None:
+            parts.append(footer_disk(disk, g, disk_level))
+        gap = f" {g.dot} " if level == 3 else "   " if compact else "     "
         line = Text("  ")
         for index, part in enumerate(parts):
             if index:
                 line.append(gap, style=DIMMER)
             line.append_text(part)
-        if line.cell_len <= width or level == 3:
+        if line.cell_len <= width or step == len(ladder) - 1:
             if line.cell_len > width:
                 line.truncate(width, overflow="ellipsis")
             return line
@@ -260,6 +318,19 @@ def middle(text, width, ellipsis="…"):
     while cells(end) > tail:
         end = end[1:]
     return start + ellipsis + end
+
+
+class OutsideSelection:
+    """A part of the frame, not of the chat: a mouse selection that runs over it neither
+    highlights nor copies it (Textual selects every widget between the two ends)."""
+    ALLOW_SELECT = False
+
+    @property
+    def text_selection(self):
+        return None
+
+    def get_selection(self, selection):
+        return None
 
 
 class Gutter(Static):
@@ -1072,6 +1143,17 @@ class Transcript(VerticalScroll):
     """
 
     def follow(self, force=False):
+        welcome_only = getattr(self.app, "welcome_only", None)
+        if welcome_only is not None and welcome_only():
+            # Only the welcome: it never moves and never scrolls. It stays at the top; an open
+            # list may cover its lower lines, and when the list closes all is where it was.
+            if self.is_anchored:
+                self.anchor(False)
+            self.styles.overflow_y = "hidden"
+            self.scroll_to(y=0, animate=False, immediate=True)
+            return
+        if self.styles.overflow_y == "hidden":
+            self.styles.overflow_y = "auto"
         tall = self.virtual_size.height > self.scrollable_content_region.height
         if not tall:
             if self.is_anchored:
@@ -1101,7 +1183,7 @@ class Transcript(VerticalScroll):
             self.app.switch_step_model(1)
 
 
-class Rule(Widget):
+class Rule(OutsideSelection, Widget):
     """A full-width hairline."""
     DEFAULT_CSS = "Rule { height: 1; width: 1fr; }"
 

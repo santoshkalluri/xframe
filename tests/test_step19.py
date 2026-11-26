@@ -135,7 +135,7 @@ class MetaLine(unittest.TestCase):
             seen = run(box, scenario)
         codex, claude_slow, claude_again = seen["done"]
         self.assertRegex(codex, r"^ ●  Codex  gpt-6.2-astra  [\d.]+s  2 tools  context 23k / 258k$")
-        self.assertRegex(claude_again, r"^ ●  Claude Code  claude-haiku-5-5  [\d.]+s  2 tools  context 35k / 1M$")
+        self.assertRegex(claude_again, r"^ ●  Claude Code  haiku 5\.5  [\d.]+s  2 tools  context 35k / 1M$")
         self.assertNotIn("tokens in", " ".join(seen["done"]))               # the context replaces it
         self.assertRegex(seen["running"], r"^ ●  Claude Code  .*  working 1s$")   # no reading yet: no context
         self.assertRegex(seen["later"], r"  working 2s$")                       # counting up live
@@ -233,7 +233,7 @@ class MetaColours(unittest.TestCase):
             colour, text = run(box, scenario)
         from ui.app import meta_style
         self.assertEqual(colour, colour_of(meta_style("red")))
-        self.assertRegex(text, r"^  Claude Code  (\S+  )?failed [\d.]+s$")
+        self.assertRegex(text, r"^  Claude Code  (\S+( [\d.]+)?  )?failed [\d.]+s$")
 
     def test_without_colour_the_line_is_plain_and_keeps_its_circle(self):
         with Sandbox(NO_COLOR="1"):

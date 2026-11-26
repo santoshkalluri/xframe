@@ -471,8 +471,9 @@ class AgentsLineFits(unittest.TestCase):
     def test_short_model_names(self):
         import agents
         claude, codex = agents.get("claude"), agents.get("codex")
-        self.assertEqual(claude.short_model("claude-haiku-5-5"), "haiku")
-        self.assertEqual(claude.short_model("claude-opus-5-5"), "opus")
+        # Step 29: a Claude model is shown as family and version, also on a crowded line.
+        self.assertEqual(claude.short_model("claude-haiku-5-5"), "haiku 5.5")
+        self.assertEqual(claude.short_model("claude-opus-5-5"), "opus 5.5")
         self.assertEqual(claude.short_model("opus"), "opus")
         self.assertEqual(codex.short_model("gpt-6.2-astra"), "6.2-astra")
         self.assertEqual(claude.short_name, "Claude")
@@ -484,13 +485,17 @@ class AgentsLineFits(unittest.TestCase):
                 app.make_pane(app.new_entry_key("claude"), "claude", model="claude-haiku-5-5")
                 app.panes["codex"].ws.entry_model = "gpt-6.2-astra"
                 app.make_pane(app.new_entry_key("codex"), "codex", model="")
+                app.make_pane(app.new_entry_key("claude"), "claude", model="claude-opus-4-8")
+                app.make_pane(app.new_entry_key("claude"), "claude", model="claude-opus-4-8-20260101")
                 return app.short_models()
             names = run(box, scenario)
-        self.assertEqual(names["claude"], "claude-opus-5-5")             # would read the same: full
-        self.assertEqual(names["claude~2"], "claude-opus-5-6")
-        self.assertEqual(names["claude~3"], "haiku")
+        self.assertEqual(names["claude"], "opus 5.5")
+        self.assertEqual(names["claude~2"], "opus 5.6")
+        self.assertEqual(names["claude~3"], "haiku 5.5")
         self.assertEqual(names["codex"], "6.2-astra")
         self.assertEqual(names["codex~2"], "default")                    # follows his setting
+        self.assertEqual((names["claude~4"], names["claude~5"]),           # would read the same: full
+                         ("claude-opus-4-8", "claude-opus-4-8-20260101"))
 
 
 class Bands(unittest.TestCase):

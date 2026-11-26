@@ -666,8 +666,8 @@ class NextModel(unittest.TestCase):
                 return before, app.shown_model("claude"), flat(app), agents_row(plain_screen(app))
             before, after, screen, bar = run_app(box, scenario)
             # Never blank: "default" until Claude says which model that is, then its name, kept.
-            self.assertEqual((before, after), ("default", "claude-haiku-5-5"))
-            self.assertIn("●  Claude Code claude-haiku-5-5", bar)
+            self.assertEqual((before, after), ("default", "haiku 5.5"))   # step 29: family and version
+            self.assertIn("●  Claude Code default · haiku 5.5", bar)
             self.assertNotIn("model unknown", screen)
             self.assertNotIn("last seen", screen)
 

@@ -15,6 +15,7 @@ Environment:
   FAKE_EXIT    exit code of the interactive form (default 0)
   FAKE_NATIVE_SECONDS  how long the interactive form waits for a key (default 30)
   FAKE_NATIVE_QUICK    the interactive form ends at once with exit 0
+  FAKE_CODEX_RESET     the moment (epoch seconds) Codex says its week resets
 """
 
 import json
@@ -435,7 +436,11 @@ def claude(argv):
                 or options.get("--effort", "low") not in ("low", "medium", "high", "xhigh", "max")):
             fail(f"bad print-mode arguments: {argv!r}")
         flag, native_id, prompt = rest[0], rest[1], rest[3]
-        os.environ["FAKE_REPORTED_MODEL"] = options.get("--model", "claude-haiku-5-5")
+        chosen = options.get("--model", "claude-haiku-5-5")
+        # As the real one: an alias is reported as the full name it stands for (FAKE_ALIAS_VERSION).
+        if chosen in ("fable", "opus", "sonnet", "haiku"):
+            chosen = f"claude-{chosen}-{os.environ.get('FAKE_ALIAS_VERSION', '5-5')}"
+        os.environ["FAKE_REPORTED_MODEL"] = chosen
         if options.get("--model", "").startswith("bogus"):
             # Like the real CLI: the init line names the model, then the API refuses it.
             emit({"type": "system", "subtype": "init", "session_id": native_id, "model": options["--model"],
@@ -908,6 +913,8 @@ def app_server(threads):
             if (limits["primary"].get("resetsAt") or 0) < time.time():
                 # The recorded week ends at a fixed moment: once that is past, it ends in 5 days.
                 limits["primary"]["resetsAt"] = int(time.time()) + 5 * 86400
+            if os.environ.get("FAKE_CODEX_RESET"):
+                limits["primary"]["resetsAt"] = int(os.environ["FAKE_CODEX_RESET"])     # a chosen moment
             if shape == "limited":
                 limits["primary"]["usedPercent"] = 100.0
                 limits["rateLimitReachedType"] = "rate_limit_reached"

@@ -104,6 +104,14 @@ def limit_message(db, agent, name):
     return None
 
 
+def when_day(stamp):
+    """The reset day without its clock time: 'Mon' within six days, else 'Dec 02'."""
+    if not stamp:
+        return ""
+    moment = time.localtime(stamp)
+    return time.strftime("%a" if abs(stamp - time.time()) < 86400 * 6 else "%b %d", moment)
+
+
 def when_text(stamp):
     if not stamp:
         return ""

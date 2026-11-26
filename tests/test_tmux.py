@@ -187,7 +187,7 @@ class RealTerminalTest(unittest.TestCase):
             self.assertIn("Press Enter to close this window.", crashed)
             self.assertIn("⧉", self.screen())             # the agents line: its own window is open
             self.window_keys("Enter")
-            back = self.wait_for(re.compile(r"Claude Code( \(\S+\))? window closed"))
+            back = self.wait_for(re.compile(r"Claude Code( \([^)]+\))? window closed"))
             self.assertIn("AGENT ORCHESTRATION FRAMEWORK", back)
             self.keys("-l", "still works [fake:normal]")
             self.keys("Enter")
@@ -326,7 +326,7 @@ class RealTerminalTest(unittest.TestCase):
             self.assertRegex(failed, r"Claude Code ended after \d+ s \(exit 1\)\. Press Enter to close this window\.")
             self.assertIn("Error: No conversation found with session ID", failed)
             self.window_keys("Enter")
-            self.wait_for(re.compile(r"Claude Code( \(\S+\))? window closed"))
+            self.wait_for(re.compile(r"Claude Code( \([^)]+\))? window closed"))
 
     def test_normal_exit_leaves_the_conversation_in_scrollback(self):
         with Sandbox() as box, self.started(box, "NO_COLOR=1", after="sleep 30"):
@@ -389,7 +389,7 @@ class RealTerminalTest(unittest.TestCase):
         session = re.search(r"session ([0-9a-f-]{36})", native).group(1)
         self.keep("tmux-native-120x34")
         self.close_window("m")                           # "m": a message is sent in there
-        back = self.wait_for(re.compile(r"Claude Code( \(\S+\))? window closed"))
+        back = self.wait_for(re.compile(r"Claude Code( \([^)]+\))? window closed"))
         self.assertIn("must stay visible", back)        # this window was never taken over
         native_calls = [c for c in box.calls() if c["argv"][:1] == ["--resume"]]
         self.assertEqual(native_calls[-1]["argv"], ["--resume", session])

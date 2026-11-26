@@ -117,7 +117,7 @@ class Lines(unittest.TestCase):
                         isinstance(last, Line) and last.glyph.style
                 text, style = run(box, scenario)
                 from ui.theme import meta_style
-                self.assertRegex(text, r"^ ●  Claude Code  (\S+  )?failed [\d.]+s")
+                self.assertRegex(text, r"^ ●  Claude Code  (\S+( [\d.]+)?  )?failed [\d.]+s")
                 self.assertEqual(style.color, meta_style("red").color)
 
     def test_the_default_model_is_named_and_kept(self):
@@ -141,10 +141,10 @@ class Lines(unittest.TestCase):
             (row, shown), (row_after, shown_after), names = run(box, scenario)
         self.assertIn("●  Claude Code default", row)                 # never blank
         self.assertEqual(shown, "default")
-        self.assertIn("●  Claude Code claude-haiku-5-5", row_after)  # what it said, kept
-        self.assertEqual(shown_after, "claude-haiku-5-5")
+        self.assertIn("●  Claude Code default · haiku 5.5", row_after)  # what it said, kept
+        self.assertEqual(shown_after, "haiku 5.5")                    # step 29: family and version
         self.assertNotIn("", names)
-        self.assertIn("claude-haiku-5-5", names)                      # the default entry, named
+        self.assertIn("haiku 5.5", names)                             # the default entry, named
 
     def test_a_running_reply_keeps_the_model_it_started_with(self):
         with Sandbox(FAKE_DELAY="0.03") as box:

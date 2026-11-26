@@ -221,11 +221,17 @@ class Actions:
         info = self.ws.agent_info()
         current = self.ws.model() or ""
         default = self.default_choice("model")
-        rows = [Choice("", [("Default", PLAIN), (default, DIM), ("current" if not current else "", DIMMER)])]
-        for alias in info.model_aliases:
-            rows.append(Choice(alias, [(alias, PLAIN), ("", DIM), ("current" if alias == current else "", DIMMER)]))
-        if current and current not in info.model_aliases:
-            rows.append(Choice(current, [(current, PLAIN), ("", DIM), ("current", DIMMER)]))
+        adapter = self.ws.adapter
+        rows = [Choice("", [("Default", PLAIN), (adapter.model_label(default), DIM),
+                            ("current" if not current else "", DIMMER)])]
+        values = adapter.model_rows(info.model_aliases)          # the aliases, then the versions in use
+        for value in values:
+            rows.append(Choice(value, [(adapter.model_label(value), PLAIN), ("", DIM),
+                                       ("current" if value == current else "", DIMMER)],
+                               search=value))
+        if current and current not in values:
+            rows.append(Choice(current, [(adapter.model_label(current), PLAIN), ("", DIM), ("current", DIMMER)],
+                               search=current))
         rows.append(Choice(None, [("other" + self.glyphs.ellipsis, PLAIN), ("type a model name", DIM), ("", DIMMER)]))
         return Picker("model", f"model for {info.name}", rows)
 

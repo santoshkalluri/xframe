@@ -112,7 +112,7 @@ class NativeReturnRechecks(unittest.TestCase):
                 self.wait_window("FAKE CLAUDE INTERACTIVE")  # its own window
                 login.write_text("out")                     # the user logs out in there
                 self.close_window("q")
-                self.wait_for(re.compile(r"Claude Code( \(\S+\))? window closed"))
+                self.wait_for(re.compile(r"Claude Code( \([^)]+\))? window closed"))
                 screen = self.wait_for("not logged in", 15)
                 self.assertNotIn("new chat · ready", screen.splitlines()[-2])
 

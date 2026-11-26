@@ -422,6 +422,20 @@ class AgentAdapter:
     def same_model(self, chosen, running):
         """Whether a model chosen by name is the model an entry already runs (its reported id)."""
         return bool(chosen) and chosen == running
+
+    shows_default = False            # True: its Default entry is shown as "default · <model>"
+
+    def display_model(self, name):
+        """How a model name is shown (the agent's own form when it has one)."""
+        return name
+
+    def model_label(self, value):
+        """How a row of the model list is shown."""
+        return self.display_model(value)
+
+    def model_rows(self, aliases):
+        """The model list after Default (values; model_label shows them)."""
+        return list(aliases)
     usage_note = ""                  # why there is no usage yet (shown instead of nothing)
     # True when a resumed conversation keeps its own model (what it last reported is what
     # its next turn uses, unless you choose another); False when the agent's defaults apply.

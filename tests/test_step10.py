@@ -69,7 +69,7 @@ class OtherWindows(unittest.TestCase):
         self.assertRegex(bottom, r"other limit \(seven_day_overage_included\) ▰{9}▱ 97% used")
         week = next(l for l in report.splitlines() if "12% used" in l)
         other = next(l for l in report.splitlines() if "other limit (seven_day_overage_included)" in l)
-        self.assertEqual(week.index("█"), other.index("█"))       # one column, wide enough
+        self.assertEqual(week.index("▰"), other.index("▰"))       # one column, wide enough
         self.assertIn("97% used", other)
 
 
@@ -117,7 +117,7 @@ class FooterUsage(unittest.TestCase):
             agents_line = next(l for l in welcome.splitlines() if "Codex 0.167.0" in l)
             self.assertNotIn("%", agents_line)                           # numbers left the agents lines
             self.assertNotRegex(welcome, r"\b7d\b")       # (a temp folder name may hold "7d")
-            self.assertRegex(report, r"week\s+█{7}░{13}\s+34% used .*plan max\s+from its replies")
+            self.assertRegex(report, r"week\s+▰{7}▱{13}\s+34% used .*plan max\s+from its replies")
 
     def test_no_reading_reset_and_limit(self):
         now = time.time()
@@ -230,7 +230,7 @@ class FastCommandsWithAListOpen(unittest.TestCase):
 
     def ran_help(self):
         self.wait_for("ctrl+t", 10)
-        screen = self.wait_for("choose the other agent for your next message", 10)
+        screen = self.wait_for("step to the next entry on the agents line", 10)
         self.assertNotIn("no match for", screen)
         return screen
 

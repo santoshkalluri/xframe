@@ -219,26 +219,142 @@ class Claude(AgentAdapter):
     executable = "claude"
     short_name = "Claude"
 
-    def same_model(self, chosen, running):
-        """The alias "opus" is the model Claude Code reports as "claude-opus-5-5" (and the same
-        name is the same model); two versions are not."""
+    # -- model names: "claude-opus-4-8" is shown as "opus 4.8" ------------------------
+    shows_default = True             # its Default entry is shown as "default · opus 5.5"
+    SCAN_FILES = 5000                # the session records read for the versions in use, newest first
+    SCAN_DAYS = 30
+    SCAN_SECONDS = 15                # then it stops and keeps what it found
+    SCAN_CHUNK = 1 << 20             # a big record is read a piece at a time, never whole
+
+    def __init__(self):
+        super().__init__()
+        self.known_versions = []     # full names found in Claude Code's own records (scan_versions)
+        self.alias_seen = {}         # alias -> the full name Claude Code reported for it
+
+    @staticmethod
+    def parse_model(name):
+        """("opus", 4, 8, "[1m]") for "claude-opus-4-8[1m]" (a trailing date is dropped), else None."""
         import re
+        match = re.fullmatch(r"claude-([a-z]+)-(\d+)-(\d+)(?:-\d{8})?(\[[^\]]*\])?", name or "")
+        if not match:
+            return None
+        return match.group(1), int(match.group(2)), int(match.group(3)), match.group(4) or ""
+
+    def canonical(self, name):
+        parsed = self.parse_model(name)
+        if parsed is None:
+            return name
+        family, major, minor, extra = parsed
+        return f"claude-{family}-{major}-{minor}{extra}"
+
+    def display_model(self, name):
+        """Family and version: "claude-opus-4-8" -> "opus 4.8"; an alias or an unknown shape as it is."""
+        parsed = self.parse_model(name)
+        if parsed is None:
+            return name
+        family, major, minor, extra = parsed
+        return f"{family} {major}.{minor}" + (f" {extra}" if extra else "")
+
+    def versions_by_family(self):
+        """{family: [full names, newest first]} from the records, one per version."""
+        out = {}
+        for name in {self.canonical(n) for n in self.known_versions}:
+            parsed = self.parse_model(name)
+            if parsed is not None:
+                out.setdefault(parsed[0], []).append(name)
+        for family, names in out.items():
+            names.sort(key=lambda n: self.parse_model(n)[1:3], reverse=True)
+        return out
+
+    def alias_version(self, alias):
+        """The full name an alias stands for: what Claude Code reported for it when XFRAME used
+        it, else the newest version of that family in its records; None when not known."""
+        if alias in self.alias_seen:
+            return self.canonical(self.alias_seen[alias])
+        found = self.versions_by_family().get(alias)
+        return found[0] if found else None
+
+    def model_label(self, value):
+        """A row of the model list: an alias with its version when known ("opus 5.5")."""
+        if value and not value.startswith("claude-"):
+            known = self.alias_version(value)
+            return self.display_model(known) if known else value
+        return self.display_model(value)
+
+    def model_rows(self, aliases):
+        """The list after Default: the aliases, then every other version found in the records,
+        grouped by family (the aliases' families first), newest first. No twins: a version an
+        alias already stands for is not listed again."""
+        rows = list(aliases)
+        taken = {self.alias_version(a) for a in aliases} - {None}
+        families = self.versions_by_family()
+        order = [a for a in aliases if a in families] + sorted(f for f in families if f not in aliases)
+        for family in order:
+            rows += [name for name in families[family] if name not in taken]
+        return rows
+
+    def same_model(self, chosen, running):
+        """The alias "opus" is the model it stands for ("claude-opus-5-5", see alias_version);
+        "claude-opus-4-8" is not "opus" then. Unknown: the family decides."""
         if not chosen or not running:
             return False
-        if chosen == running:
+        if self.canonical(chosen) == self.canonical(running):
             return True
         for alias, full in ((chosen, running), (running, chosen)):
-            if not alias.startswith("claude-") and re.fullmatch(
-                    rf"claude-{re.escape(alias)}-\d+([.-]\d+)*(\[[^\]]*\])?", full):
-                return True
+            if not alias.startswith("claude-") and full.startswith("claude-"):
+                known = self.alias_version(alias)
+                if known:
+                    return self.canonical(full) == known
+                parsed = self.parse_model(full)
+                return parsed is not None and parsed[0] == alias
         return False
 
     def short_model(self, model):
-        """"claude-haiku-5-5" -> "haiku", "claude-opus-5-5" -> "opus"; aliases stay."""
+        """On a crowded line: family and version ("opus 4.8"); never cut."""
+        return self.display_model(model)
+
+    @classmethod
+    def scan_versions(cls, config_dir=None):
+        """Read only: the "claude-..." model names in Claude Code's own session records
+        (projects/**/*.jsonl) changed in the last SCAN_DAYS days, newest first, each read whole
+        a piece at a time, by a plain byte search; after SCAN_SECONDS it stops with what it has.
+        A record that vanishes or cannot be read is passed over."""
         import re
-        short = re.sub(r"^claude-", "", model)
-        short = re.sub(r"(-\d+([.-]\d+)*)+(\[[^\]]*\])?$", "", short)    # a trailing version
-        return short or model
+        import time
+        root = Path(config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+        cutoff = time.time() - cls.SCAN_DAYS * 86400
+        deadline = time.monotonic() + cls.SCAN_SECONDS
+        found = []
+        try:
+            for path in root.glob("**/*.jsonl"):
+                try:
+                    changed = path.stat().st_mtime
+                except OSError:
+                    continue
+                if changed >= cutoff:
+                    found.append((changed, path))
+                if time.monotonic() > deadline:
+                    break
+        except OSError:
+            pass                                    # a folder gone during the walk: keep the rest
+        names = set()
+        pattern = re.compile(rb'"model"\s*:\s*"(claude-[a-z]+-[0-9][0-9a-z.\-]*(?:\[[^\]"]{1,10}\])?)"')
+        for _, path in sorted(found, reverse=True)[:cls.SCAN_FILES]:
+            if time.monotonic() > deadline:
+                break
+            try:
+                with open(path, "rb") as handle:
+                    tail = b""
+                    while time.monotonic() <= deadline:
+                        chunk = handle.read(cls.SCAN_CHUNK)
+                        if not chunk:
+                            break
+                        data = tail + chunk
+                        names.update(m.decode("ascii", "replace") for m in pattern.findall(data))
+                        tail = data[-256:]          # a name cut between two pieces is found whole
+            except OSError:
+                continue
+        return sorted(names)
 
     def probe(self, path, cwd):
         def output(*args):
