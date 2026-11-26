@@ -134,7 +134,7 @@ class WholeTaskText(unittest.TestCase):
             for task in LONG_PLAN:
                 self.assertIn(task["task"], flat_card)
             self.assertIn("after 1", card)
-            self.assertIn(f"◆ task 1 waits for you · {LONG_PLAN[0]['task']}", flat_review)
+            self.assertIn("task 1 ended ·", flat_review)        # the done message: short (details hold the rest)
 
 
 class NeedsYou(unittest.TestCase):
@@ -153,7 +153,7 @@ class NeedsYou(unittest.TestCase):
             self.assertIn("Codex has not been allowed to work in this folder yet. Open Codex in its own window", screen)
             self.assertRegex(screen, r"! 1  make hello.py\s+Codex\s+needs your OK")
             self.assertIn("start it again", screen)
-            self.assertIn("leave it for now", screen)
+            self.assertIn("close this job: it will not ask again", screen)
             self.assertNotIn("failed, error", screen)
             self.assertEqual(Store(sqlite3.connect(box.db_path)).tries_used(1), 0)   # no try used
 
@@ -169,13 +169,13 @@ class FailedCardAtStart(unittest.TestCase):
             run(box, first, size=(146, 32))
 
             async def again(pilot, app):
-                await until(pilot, lambda: "task 1 waits for you · /tasks" in plain_screen(app), timeout=10)
+                await until(pilot, lambda: "Alt+T: start it again or close this job" in plain_screen(app), timeout=10)
                 await pilot.pause(0.8)
                 return (app.welcome.short, app.transcript.scroll_y, app.transcript.max_scroll_y, plain_screen(app),
                         app.chooser.is_open)
             short, scroll, top, screen, chooser_open = run(box, again, size=(146, 32))
             self.assertIn("✗ task 1 failed · build the login form", screen)
-            self.assertIn("task 1 waits for you · /tasks or alt+t when you are ready", screen)
+            self.assertIn("Alt+T: start it again or close this job", screen)
             self.assertFalse(chooser_open)                           # at start it never takes his keys
             self.assertTrue(short or top == 0)                       # the logo whole or not there
             self.assertGreaterEqual(scroll, 0)

@@ -509,7 +509,10 @@ class Workspace:
         self.turn_id = log.turn_id
         relay = getattr(prompt, "relay", None)        # a message with another agent's reply attached
         plan = getattr(prompt, "plan", None) is not None    # /tasks: the plan prompt (it must answer JSON only)
-        style = "" if plan else simple_line(self.db)
+        # The plan prompt asks for JSON only: no style line. The supervisor's advice is talk to the
+        # owner (a short report): his style line goes with it.
+        advice = plan and prompt.plan.get("advice") is not None
+        style = "" if plan and not advice else simple_line(self.db)
         # What is stored as your message is your own words; the added style line is kept apart.
         log.event("user", text=getattr(prompt, "shown", str(prompt)) if plan else str(prompt),
                   **({"shown": prompt.shown, "relay": relay} if relay else {}),

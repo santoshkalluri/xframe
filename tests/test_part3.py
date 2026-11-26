@@ -342,7 +342,7 @@ class HandCheckFixes(unittest.TestCase):
             for kind in ("stopped", "review"):
                 async def again(pilot, app):
                     # At start the waiting card is said in the chat; its choices wait for alt+t.
-                    await until(pilot, lambda: "waits for you · /tasks or alt+t" in plain_screen(app), timeout=10)
+                    await until(pilot, lambda: "Alt+T: " in plain_screen(app), timeout=10)
                     await pilot.pause(1.0)
                     return (app.welcome.short, app.transcript.max_scroll_y, plain_screen(app))
                 results.append(run(box, again, size=(146, 32)))
@@ -359,8 +359,7 @@ class HandCheckFixes(unittest.TestCase):
                 self.assertTrue(short or scroll == 0, (short, scroll))      # never a logo cut in half
                 self.assertTrue("AGENT ORCHESTRATION FRAMEWORK" in screen or short)
             self.assertIn("! task 1 was cut off", results[0][2])
-            self.assertIn("◆ task 1 waits for you", results[1][2])
-            self.assertIn("task 1 waits for you · /tasks or alt+t when you are ready", results[1][2])
+            self.assertIn("✅ task 1 ended · xframe's check passed · Alt+T: accept or reject", results[1][2])
 
     def test_the_lock_names_the_task_that_failed_and_stopped_cards_can_be_viewed(self):
         import test_phase2_screen as screen_tests
@@ -375,7 +374,8 @@ class HandCheckFixes(unittest.TestCase):
                 return failed, plain_screen(app), app.chooser.picker.kind if app.chooser.is_open else None
             failed, viewed, back = run(box, scenario, size=(146, 44))
             self.assertIn("✗ task 1 failed · build the login form", failed)
-            self.assertIn("view the work", failed)
+            self.assertIn("details", failed)
+            self.assertIn("close this job: it will not ask again", failed)
             self.assertRegex(failed, r"3  write the tests\s+Claude Code\s+locked: task 1 failed")
             self.assertNotIn("1, 2 failed", failed)
             self.assertIn("task 1 · try 1 · build the login form", viewed)

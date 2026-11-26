@@ -505,6 +505,26 @@ class Store:
             self._event("approval.given", "user", task["job_id"], task_id, what="run check",
                         command=task["check_command"], by=by)
 
+    def close_job(self, job_id, by="user"):
+        """The owner closes a job for good: every task not completed is cancelled, the job is
+        cancelled; one transaction. Nothing is deleted (tries, evidence, files stay). Not while a
+        try runs (stop it first)."""
+        with self._tx():
+            job = self._open_job(job_id)
+            tasks = self.tasks(job_id)
+            if any(t["state"] == "running" for t in tasks):
+                raise Refused("A task is running: stop it first.")
+            self._refreshing = True               # one by one, without the job being marked done meanwhile
+            try:
+                for task in tasks:
+                    if task["state"] not in ("completed", "cancelled"):
+                        self._move(task["id"], "cancelled", "user", by=by, why="job closed")
+            finally:
+                self._refreshing = False
+            self.db.execute("UPDATE jobs SET state='cancelled', changed=? WHERE id=?", (time.time(), job_id))
+            self._event("job.cancelled", "user", job_id, by=by)
+            return job
+
     def cancel_task(self, task_id, by="user"):
         """The owner cancels a task that is not finished and not running (stop it first)."""
         with self._tx():

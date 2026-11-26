@@ -25,7 +25,7 @@ def advice_said(text):
     advice = planning.parse_advice(text)
     if advice is None:
         return "No usable advice was given (its answer was not in the asked form)."
-    return f"Supervisor's advice: {advice['verdict']} · {advice['reason']}"
+    return f"Supervisor: {one_line(advice['reason'], 300) or advice['verdict']} (advises {advice['verdict']})"
 
 
 class Team:
@@ -229,40 +229,6 @@ class Team:
                 mismatch = f"{agents.name(task['agent'])} says {says}; xframe saw {head}"
         return report, mismatch, tampered, attempt["tokens"]
 
-    def team_review_rows(self, card, task, attempt):
-        report, mismatch, tampered, tokens = self.team_facts(task, attempt)
-        worker = self.task_worker(task)
-        for item in tampered or []:
-            card.append("\n   ")
-            card.append("! changed a test".ljust(26), style=ERROR)
-            card.append(f"{item['file']} ({self.uses(item)}). ")
-            card.append("Look before you trust this pass.", style=ERROR)
-        label = f"{worker} reported"
-        card.append("\n   ")
-        card.append(label.ljust(26) if len(label) < 26 else label + "  ", style=agent_style(task["agent"]))
-        if report is None or report.get("missing"):
-            card.append("no report", style=WARN)
-            card.append("   (it did not end with the three report lines)", style=DIM)
-        else:
-            card.append(f"tests run: {report['tests_run']} · all passed: {report['all_passed']} · "
-                        f"done: {report['done']}")
-            card.append("   (its own short report)", style=DIM)
-        if mismatch:
-            card.append("\n   ")
-            card.append("does not match".ljust(26), style=ERROR)
-            card.append(mismatch, style=ERROR)
-        advice = self.advice_of(attempt)
-        if advice is not None:
-            self.advice_rows(card, advice, attempt)
-        card.append("\n   " + "used".ljust(26))
-        card.append(f"{worker} {tokens // 1000}k tokens" if tokens else f"{worker}: unknown",
-                    style=PLAIN if tokens else DIM)
-        if advice is not None and ("verdict" in advice or "tokens" in advice):
-            used = advice.get("tokens")
-            card.append(f"  ·  supervisor {used // 1000}k tokens" if used else "  ·  supervisor: unknown",
-                        style=PLAIN if used else DIM)
-        return bool(tampered)
-
     # -- T2: the supervisor's advice on a try ---------------------------------------------------------
     @staticmethod
     def advice_of(attempt):
@@ -271,32 +237,13 @@ class Team:
         except ValueError:
             return None
 
-    def advice_rows(self, card, advice, attempt):
-        card.append("\n   ")
-        card.append("supervisor says".ljust(26), style=BOLD)
+    def advice_words(self, advice, attempt):
+        """The supervisor's advice in full, for details: (verdict, its report, note) or why none."""
         if "verdict" in advice:
-            room = max(30, (self.size.width or 100) - 3 - 26 - 12)
-            card.append(advice["verdict"], style=ACCENT if advice["verdict"] == "accept" else WARN)
-            # The reason: up to three lines, wrapped under itself.
-            from ui.jobs import wrapped_after
-            used = 3 + 26 + len(advice["verdict"]) + 3
-            lines = wrapped_after(advice["reason"], used, max(60, (self.size.width or 100) - 20), indent=3 + 26)
-            if len(lines) > 3:
-                lines = lines[:2] + [lines[2][:-2].rstrip() + " …"]
-            card.append(f" · {lines[0]}")
-            for line in lines[1:]:
-                card.append("\n" + line)
-            card.append("   (advice)", style=DIM)
-            if advice.get("note"):
-                card.append("\n   " + " " * 26)
-                card.append(f"its note for the worker: {one_line(advice['note'], room)}", style=DIM)
-        elif "asking" in advice and attempt["id"] in self.advice_waiting:
-            card.append("asking…", style=DIM)
-            card.append("   (advice; you need not wait for it)", style=DIMMER)
-        else:
-            why = advice.get("none") or "xframe was closed before it came"
-            card.append(f"no advice: {why}", style=DIM)
-            card.append("   (decide without it)", style=DIMMER)
+            return advice["verdict"], advice.get("reason", ""), advice.get("note") or ""
+        if "asking" in advice and attempt["id"] in self.advice_waiting:
+            return "asking…", "", ""
+        return "no advice", advice.get("none") or "xframe was closed before it came", ""
 
     def advice_facts(self, task, attempt):
         """xframe's own facts about the try, as plain lines for the supervisor."""
@@ -348,8 +295,10 @@ class Team:
         return self.entry_with(agent, model)
 
     async def ask_advice(self, task, attempt):
-        """One supervisor turn in the supervisor's own entry of this chat. Never blocks the card:
-        a busy supervisor, an error or no answer in time each just says so on it."""
+        """One supervisor turn in the supervisor's own session (it made the plan), run quietly: its
+        answer is a short report to the owner plus two strict lines xframe reads and hides. Never
+        blocks the task: a busy supervisor, an error, a broken answer or no answer in time each give
+        xframe's own line instead."""
         from ui.app import Outgoing
         team = self.job_team(self.jobs.job(task["job_id"]))
         key = self.supervisor_key(team)
@@ -357,7 +306,7 @@ class Team:
         if pane is None or pane.replying or pane.ws.busy or pane.paused or key in self.windows \
                 or any(a == key for a, _ in self.queue):
             self.jobs.set_advice(attempt["id"], {"none": "the supervisor was busy in this chat"})
-            self.update_review_card(attempt["id"])
+            await self.advice_done(attempt["id"])
             return
         facts, words = self.advice_facts(task, attempt)
         outgoing = Outgoing(planning.advice_prompt(facts, words),
@@ -365,10 +314,36 @@ class Team:
         outgoing.plan = {"text": "", "answer": "", "stream": "", "advice": attempt["id"]}
         self.jobs.set_advice(attempt["id"], {"asking": True})
         self.advice_waiting[attempt["id"]] = key
-        self.set_timer(self.advice_seconds, functools.partial(self.advice_late, attempt["id"]))
         pane.pending = False
-        await self.start_turn(outgoing, key)
-        self.update_review_card(attempt["id"])
+        self.set_timer(self.advice_seconds, functools.partial(self.advice_late, attempt["id"]))
+        self.run_worker(self.run_advice(pane, outgoing, attempt["id"]), group=f"advice-{attempt['id']}")
+
+    async def run_advice(self, pane, outgoing, attempt_id):
+        """The advice turn: nothing of it is drawn while it runs (the pending line says it)."""
+        from agents import base as events
+        answer, stream, done, clean = "", "", None, False
+        try:
+            async for event in pane.ws.send(outgoing):
+                if isinstance(event, events.TextDelta):
+                    stream += event.text
+                elif isinstance(event, events.Text):
+                    answer, stream = event.text, ""
+                elif isinstance(event, events.Done):
+                    done = event
+                elif isinstance(event, events.Exit):
+                    clean = event.code == 0 and not event.interrupted and done is not None and done.ok
+        except Exception:                             # it never reached the agent, or broke: no advice
+            clean = False
+        if self.advice_waiting.pop(attempt_id, None) is not None:     # not too late
+            tokens = ((done.tokens_in or 0) + (done.tokens_out or 0)) if done and (done.tokens_in or done.tokens_out) \
+                else None
+            text = (answer or stream).strip()
+            parsed = planning.parse_advice(text) if clean else None
+            self.jobs.set_advice(attempt_id, dict(parsed, tokens=tokens) if parsed else
+                                 {"none": "its turn did not finish" if not clean else "its answer was not in the asked "
+                                  "form", "tokens": tokens})
+            await self.advice_done(attempt_id)
+        await self.send_next()                        # messages that waited for the supervisor go now
 
     def advice_late(self, attempt_id):
         key = self.advice_waiting.pop(attempt_id, None)
@@ -376,44 +351,45 @@ class Team:
             return
         self.jobs.set_advice(attempt_id, {"none": f"none came in {int(self.advice_seconds)} s"})
         pane = self.panes.get(key)
-        if pane is not None and pane.replying:
+        if pane is not None and pane.ws.busy:
             pane.ws.interrupt()                       # its turn stops; a late answer is not used
-        self.update_review_card(attempt_id)
+        self.run_worker(self.advice_done(attempt_id))
 
-    async def advice_answered(self, pane, plan, clean_end):
-        attempt_id = plan["advice"]
-        if self.advice_waiting.pop(attempt_id, None) is None:
-            return                                    # too late: the card already says so
-        done = plan.get("done")
-        tokens = ((done.tokens_in or 0) + (done.tokens_out or 0)) if done and (done.tokens_in or done.tokens_out) \
-            else None
-        answer = (plan["answer"] or plan["stream"]).strip()
-        parsed = planning.parse_advice(answer) if clean_end else None
-        if parsed is not None:
-            advice = dict(parsed, tokens=tokens)
-        else:
-            advice = {"none": "its turn did not finish" if not clean_end else "its answer was not in the asked form",
-                      "tokens": tokens}
-        self.jobs.set_advice(attempt_id, advice)
-        self.update_review_card(attempt_id)
-        task = self.jobs.task(self.jobs.attempt(attempt_id)["task_id"])
-        await self.add(Line("", Text(advice_said(answer) if parsed else f"No advice: {advice['none']}.", style=DIM)
-                            + Text(f"  (on the task {self.position(task)} card)", style=DIMMER)))
-
-    def update_review_card(self, attempt_id):
-        """The review card of that try, drawn again in place (it may have scrolled up)."""
-        from textual.widgets import Static
-        lines = [line for line in self.review_lines.get(attempt_id, []) if line.is_attached]
-        if not lines:
-            return
+    async def advice_done(self, attempt_id):
+        """The pending line becomes the supervisor's words, or xframe's own line when there is no
+        advice. The task's menu still opens only on his key."""
         attempt = self.jobs.attempt(attempt_id)
-        text = self.review_card(self.jobs.task(attempt["task_id"]), attempt)
-        for line in lines:                            # every copy of the card in the chat
-            line.text = text
-            try:
-                line.query_one(".main", Static).update(text)
-            except Exception:                         # not composed yet: it draws line.text then
-                pass
+        task = self.jobs.task(attempt["task_id"])
+        pending = self.advice_pending.pop(attempt_id, None)
+        if task["state"] != "awaiting_review":
+            if pending is not None and pending.is_attached:
+                await pending.remove()                # he decided meanwhile: nothing to say any more
+            return
+        advice = self.advice_of(attempt) or {}
+        if "verdict" in advice:
+            await self.say_advice(task, attempt, after=pending)
+        else:
+            await self.say_ended(task, attempt, team=True, after=pending)
+
+    async def say_advice(self, task, attempt, after=None):
+        """● Supervisor   <its short report>  · xframe's red line when the facts disagree · the hint."""
+        advice = self.advice_of(attempt)
+        agent, model = self.job_team(self.jobs.job(task["job_id"]))["supervisor"]
+        said = Text()
+        said.append("● Supervisor   ", style=agent_style(agent))
+        report = [line.strip() for line in (advice.get("reason") or "").splitlines() if line.strip()]
+        report = report or [f"I say {advice['verdict']}."]
+        said.append(report[0])
+        for line in report[1:]:
+            said.append("\n" + " " * 15 + line)
+        widgets = [Line("", said)]
+        state, red = self.try_verdict(task, attempt)
+        if advice["verdict"] == "accept" and (state == "failed" or red):
+            words = (["the check FAILED"] if state == "failed" else []) + red
+            widgets.append(Line("", Text("xframe: " + " · ".join(words), style=ERROR), tight=True))
+        widgets.append(Line("", Text("Alt+T: accept or reject", style=DIM), tight=True))
+        await self.put(widgets, after)
+        self.waits = (("task", task["id"]), widgets[-1])
 
     @staticmethod
     def uses(item):
@@ -441,6 +417,20 @@ class Team:
             out.append("\n   no test file a check uses was changed")
         out.append("\n   xframe only knows the files a check command names; anything else a check reads is not known "
                    "to it.", style=DIM)
+        advice = self.advice_of(attempt)
+        out.append("\n\nthe supervisor's reply", style=BOLD)
+        out.append(" (advice only: you decide)", style=DIM)
+        if advice is None:
+            out.append("\n   not asked", style=DIM)
+        else:
+            verdict, reply, note = self.advice_words(advice, attempt)
+            out.append(f"\n   advises {verdict}" if verdict in ("accept", "reject") else f"\n   {verdict}",
+                       style=ACCENT if verdict == "accept" else WARN if verdict == "reject" else DIM)
+            for line in (reply or "").splitlines():
+                if line.strip():
+                    out.append(f"\n   {line.strip()}", style=PLAIN if verdict in ("accept", "reject") else DIM)
+            if note:
+                out.append(f"\n   its note for the worker: {note}", style=DIM)
 
     # -- /team record --------------------------------------------------------------------------------
     def team_record(self):

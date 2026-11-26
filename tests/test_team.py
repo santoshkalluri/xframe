@@ -112,9 +112,9 @@ class TeamJob(unittest.TestCase):
             self.assertEqual(calls[-1]["argv"][calls[-1]["argv"].index("--model") + 1], "sonnet")  # its model
             self.assertIn("─ team · add a login page", review)
             self.assertRegex(review, r"supervisor\s+Codex · default\s+made the plan")
-            self.assertIn("Claude Code · sonnet reported", review)
-            self.assertIn("tests run: yes · all passed: yes · done: yes", review)
-            self.assertNotIn("does not match", review)
+            self.assertIn("● Supervisor   ", review)                     # the supervisor reports in the chat
+            self.assertIn("Alt+T: accept or reject", review)
+            self.assertNotIn("xframe:", review)                           # no red fact: no xframe line
             store = Store(sqlite3.connect(box.db_path))
             self.assertEqual(json.loads(store.job(1)["team"])["workers"], "all")
             self.assertEqual(json.loads(store.task(1)["check_files"]), {})    # form.html did not exist at approval
@@ -127,13 +127,13 @@ class TeamJob(unittest.TestCase):
                 await start_team(pilot, app)
                 await pilot.press("enter")
                 await card(pilot, app, 1)
-                first = plain_screen(app)
+                first = await view_of(pilot, app)
                 await pilot.press("a")
                 await card(pilot, app, 2)
-                return first, plain_screen(app)
-            first, second = run(box, scenario, size=(146, 50))
-            self.assertIn("does not match", first)
-            self.assertIn("Codex says not all passed; xframe saw exit 0", first)
+                return first, await view_of(pilot, app)
+            first, second = run(box, scenario, size=(146, 110))
+            self.assertIn("does not match: Codex says not all passed; xframe saw exit 0", first)   # in details
+            self.assertIn("tests run: yes · all passed: no · done: yes", first)
             self.assertIn("no report", second)
 
     def test_only_an_existing_test_file_a_check_uses_is_flagged(self):
@@ -141,7 +141,7 @@ class TeamJob(unittest.TestCase):
         plan = [dict(PLAN[0], check=check), dict(PLAN[1], check="true")]
         script = {"build the login form": {"write": ["form.html", "tests/test_new.py"], "report": "yes,yes,yes"},
                   "polish the form": {"write": ["form.html", "tests/test_form.py"], "report": "yes,yes,yes"}}
-        with team_box(script, plan) as box:
+        with team_box(script, plan, FAKE_ADVICE="accept|Done, it works.|none") as box:
             (box.workspace / "tests").mkdir()
             (box.workspace / "tests" / "test_form.py").write_text("assert True\n")   # there before approval
             (box.workspace / "form.html").write_text("<form></form>\n")             # a product file the check names
@@ -155,16 +155,15 @@ class TeamJob(unittest.TestCase):
                 await card(pilot, app, 2)
                 second = plain_screen(app)
                 choices = [c.cells[0][0] for c in app.chooser.matches]
-                await pilot.press("v")
-                await pilot.pause(0.6)
-                return first, second, choices, plain_screen(app)
-            first, second, choices, view = run(box, scenario, size=(146, 50))
+                return first, second, choices, await view_of(pilot, app)
+            first, second, choices, view = run(box, scenario, size=(146, 110))
             # Task 1 changed form.html (a product file its check names) and created a new test: no line.
-            self.assertNotIn("! changed a test", first)
+            self.assertNotIn("changed a test:", first)
             # Task 2 changed form.html again (no line) and an existing test task 1's check uses (a line).
-            self.assertIn("! changed a test", second)
-            self.assertIn("tests/test_form.py (the check of task 1 uses it). Look before you trust this pass.", second)
-            self.assertNotIn("form.html (the check", second)
+            self.assertIn("xframe: changed a test: tests/test_form.py", second)   # the supervisor said accept
+            self.assertNotIn("changed a test: form.html", second)
+            self.assertIn("! changed a test: tests/test_form.py (the check of task 1 uses it). Look before you trust "
+                          "this pass.", view)
             self.assertEqual(choices[0], "accept anyway")
             self.assertIn("xframe only knows the files a check command names", view)
             # The report lines are not drawn in the reply or the said lines, but stay stored.
@@ -174,6 +173,13 @@ class TeamJob(unittest.TestCase):
             self.assertTrue(all("xframe-report all-passed: yes" in c[0] for c in claims))
             packets = [c["argv"][-1] for c in box.turn_calls() if c["argv"][-1].startswith("Advise on this try.")]
             self.assertIn("a test file was changed: tests/test_form.py (the check of task 1 uses it)", packets[-1])
+
+async def view_of(pilot, app):
+    """v in the task's menu: its details (the menu comes back after them)."""
+    await pilot.press("v")
+    await pilot.pause(0.6)
+    return plain_screen(app)
+
 
 def advice_given(app, task_id=1, key="verdict"):
     attempt = app.jobs.newest_attempt(task_id)
@@ -191,18 +197,20 @@ class TeamAdvice(unittest.TestCase):
                 await until(pilot, lambda: advice_given(app), timeout=30)
                 await pilot.pause(0.4)
                 screen = plain_screen(app)
+                view = await view_of(pilot, app)
                 await pilot.press("r")
                 await pilot.pause(0.3)
                 offered = app.composer.document.text
                 await pilot.press("escape")
-                return screen, offered
-            screen, offered = run(box, scenario, size=(146, 50))
-            self.assertRegex(screen, r"supervisor says\s+reject · the report says not all passed but the check "
-                                     r"passed\s+\(advice\)")
-            self.assertIn("its note for the worker: run the tests again and say which one failed", screen)
-            self.assertRegex(screen, r"used\s+Codex · gpt-6\.2-sol \d+k tokens  ·  supervisor 41k tokens")
-            self.assertIn("Supervisor's advice: reject", screen)          # the short line in the chat
-            self.assertNotIn("advice: reject\n", screen)                 # its raw answer is not drawn
+                return screen, view, offered
+            screen, view, offered = run(box, scenario, size=(146, 110))
+            self.assertIn("● Supervisor   The worker says not all tests passed, but xframe's check passed. I say "
+                          "reject.", screen)                              # its short report, in the chat
+            self.assertNotIn("advice: reject", screen)                    # the strict lines are never drawn
+            self.assertNotIn("note: run the tests", screen)
+            self.assertIn("advises reject", view)                         # all of it in details
+            self.assertIn("its note for the worker: run the tests again and say which one failed", view)
+            self.assertRegex(view, r"Codex · gpt-6\.2-sol: \d+k tokens\s*\n\s*supervisor: 41k tokens")
             self.assertEqual(offered, "run the tests again and say which one failed")
             turns = [c["argv"] for c in box.turn_calls() if c["argv"][0] == "app-server:turn/start"]
             plan = next(a for a in turns if a[-1].startswith("Plan this job"))
@@ -216,8 +224,8 @@ class TeamAdvice(unittest.TestCase):
             self.assertIn("<<<\nI did the task.", packet)
 
     def test_no_advice_in_time_or_a_bad_answer_never_blocks_the_card(self):
-        for asked, words in (("wait", "no advice: none came in 1 s"),
-                             ("bad", "no advice: its answer was not in the asked form")):
+        for asked, words in (("wait", "none came in 1 s"),
+                             ("bad", "its answer was not in the asked form")):          # (in details)
             script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"}}
             with team_box(script, FAKE_ADVICE=asked) as box:
                 async def scenario(pilot, app):
@@ -227,14 +235,17 @@ class TeamAdvice(unittest.TestCase):
                     await card(pilot, app, 1)
                     open_at_once = app.chooser.picker.kind if app.chooser.picker else None
                     await until(pilot, lambda: advice_given(app, key="none"), timeout=30)
-                    await pilot.pause(0.4)
+                    await pilot.pause(0.6)
                     screen = plain_screen(app)
+                    view = await view_of(pilot, app)
                     await pilot.press("a")                            # his call works as always
                     await card(pilot, app, 2)
-                    return open_at_once, screen
-                open_at_once, screen = run(box, scenario, size=(146, 50))
+                    return open_at_once, screen, view
+                open_at_once, screen, view = run(box, scenario, size=(146, 110))
                 self.assertEqual(open_at_once, "job-review", asked)
-                self.assertIn(words, screen, asked)
+                self.assertIn("task 1 ended · xframe's check passed", screen, asked)   # xframe's own line instead
+                self.assertNotIn("the supervisor is looking", screen, asked)
+                self.assertIn(words, view, asked)
 
 
 LONG_CHECK = ("python3 -m pytest tests/test_login.py tests/test_password.py tests/test_session.py -q "
@@ -265,7 +276,7 @@ class CardDetails(unittest.TestCase):
                 return plain_screen(app)
             self.assertIn(" ".join(LONG_CHECK.split()), joined(run(box, scenario, size=(100, 50))))
 
-    def test_the_advice_reason_takes_up_to_three_lines(self):
+    def test_the_whole_reply_is_in_details(self):
         reason = ("the check passed but the worker says not all tests passed, and the changed files include "
                   "the form only, so the password rule asked for in the task was not touched at all; ask it "
                   "to add the rule and run the tests again before you accept REASON-END")
@@ -277,11 +288,9 @@ class CardDetails(unittest.TestCase):
                 await card(pilot, app, 1)
                 await until(pilot, lambda: advice_given(app), timeout=30)
                 await pilot.pause(0.4)
-                return plain_screen(app)
-            screen = run(box, scenario, size=(146, 50))
-            self.assertIn("reject · " + " ".join(reason.split()) + " (advice)", joined(screen))
-            start = next(n for n, line in enumerate(screen.splitlines()) if "supervisor says" in line)
-            self.assertIn("(advice)", screen.splitlines()[start + 2])       # three lines, all of it
+                return await view_of(pilot, app)
+            view = run(box, scenario, size=(146, 110))
+            self.assertIn("advises reject " + " ".join(reason.split()), joined(view))     # all of it, never cut
 
     def test_python_cache_files_are_not_listed_as_changed(self):
         script = {"build the login form": {"write": ["form.html", "__pycache__/form.cpython-312.pyc",
@@ -291,10 +300,10 @@ class CardDetails(unittest.TestCase):
                 await start_team(pilot, app)
                 await pilot.press("enter")
                 await card(pilot, app, 1)
-                return plain_screen(app)
-            screen = run(box, scenario, size=(146, 50))
-            self.assertRegex(screen, r"changed while it ran\s+form\.html[\s│]*\n")   # form.html only
-            self.assertNotIn(".pyc", screen)
+                return await view_of(pilot, app)
+            view = run(box, scenario, size=(146, 110))
+            self.assertRegex(view, r"files changed \(xframe saw[^\n]*\n\s+form\.html\s*\n")   # form.html only
+            self.assertNotIn(".pyc", view)
 
 
 class TeamDoorAndNotes(unittest.TestCase):

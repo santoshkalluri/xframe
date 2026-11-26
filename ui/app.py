@@ -813,7 +813,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.current = first.agent if first.agent in self.panes else tab_order()[0]   # the selected agent
         # The window's one running reply (only one at a time) and its one queue.
         self.last_item = None
-        self.review_lines, self.advice_waiting = {}, {}     # team mode: cards the advice fills in; turns asked
+        self.advice_pending, self.advice_waiting = {}, {}   # team mode: "the supervisor is looking" lines; turns asked
         self.owner_typed_at = self.owner_sent_at = 0.0       # when he last typed / sent a chat message
         self.idle_state = "ready"
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored

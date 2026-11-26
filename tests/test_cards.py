@@ -54,8 +54,7 @@ class NeverOpensByItself(unittest.TestCase):
             self.assertFalse(opened)                                  # no chooser took his keys
             self.assertEqual(typed, "a")                              # the "a" is text, not an accept
             self.assertEqual(state, "awaiting_review")                # nothing was accepted
-            self.assertIn("◆ task 1 waits for you · build the login form", screen)    # the card is said
-            self.assertIn("task 1 waits for you · /tasks or alt+t when you are ready", screen)
+            self.assertIn("✅ task 1 ended · xframe's check passed · Alt+T: accept or reject", screen)   # said
             sent = [c for c in box.turn_calls() if c["agent"] == "claude"]
             self.assertEqual(len(sent), 2)                            # "a ok" went to the agent he talks to
             self.assertIn("a ok", screen)
@@ -107,7 +106,7 @@ class NeverOpensByItself(unittest.TestCase):
                 return app.chooser.is_open, plain_screen(app)
             opened, screen = run(box, scenario, size=(146, 44))
             self.assertFalse(opened)
-            self.assertIn("task 2 waits for you · /tasks or alt+t when you are ready", screen)
+            self.assertRegex(screen, r"task 2 ended · .* · Alt\+T: accept or reject")
 
 
 class PlanCard(unittest.TestCase):

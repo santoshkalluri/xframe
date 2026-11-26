@@ -65,9 +65,7 @@ class PlanCard(unittest.TestCase):
             self.assertEqual(before, [])                                      # nothing until Enter
             self.assertIn("You approved the list and its 3 check commands.", after)
             self.assertIn("● Codex · task 1 · try 1", after)
-            self.assertIn("◆ task 1 waits for you · build the login form", after)
-            self.assertRegex(after, r"xframe saw\s+test -f form.html  →  exit 0   \(xframe ran it\)")
-            self.assertRegex(after, r"changed while it ran\s+form.html")
+            self.assertIn("✅ task 1 ended · xframe's check passed · Alt+T: accept or reject", after)   # one line
             self.assertRegex(after, r"─ job · add a login page ─+ 0 of 3 accepted ─")
             self.assertRegex(after, r"· 2  check the password\s+Codex\s+waits its turn")
             self.assertRegex(after, r"· 3  write the tests\s+Claude Code\s+locked until 1, 2 are accepted")
@@ -137,17 +135,18 @@ class TheWalk(unittest.TestCase):
                 await pilot.pause(0.8)
                 return failed, viewed, second, plain_screen(app)
             failed, viewed, second, done = run(box, scenario, size=(146, 44))
-            self.assertRegex(failed, r"test -f password.txt  →  exit 1")
-            self.assertIn("reject and try again (try 2 of 3)", failed)
+            self.assertIn("⚠ task 2 ended · xframe's check FAILED · Alt+T: accept or reject", failed)
+            self.assertRegex(failed, r"reject: tell it what to fix\s+r\s+try 2 of 3")
             self.assertIn("files changed (xframe saw them change while it ran", viewed)
             self.assertIn("what Codex did", viewed)
             self.assertIn("Shell cat note.txt (ok)", viewed)
             self.assertIn("what Codex said (a claim, not checked)", viewed)
-            self.assertIn("task 2 rejected by you. Sent back to Codex (try 2 of 3)", second)
+            self.assertIn('task 2 rejected by you · sent to the worker: "the empty password crashes" · try 2 of 3',
+                          second)
             self.assertIn("● Codex · task 2 · try 2", second)
-            self.assertRegex(second, r"test -f password.txt  →  exit 0")
+            self.assertIn("✅ task 2 ended · xframe's check passed", second)
             self.assertRegex(second, r"waits for you   try 2 of 3")
-            self.assertIn("view try 1", second)
+            self.assertIn("details of try 1", second)
             self.assertIn("✓ job done · 3 of 3 accepted by you.", done)
             prompts = [json.loads(p)["text"] for (p,) in sqlite3.connect(box.db_path).execute(
                 "SELECT payload FROM turn_events WHERE kind='user'")]
@@ -214,7 +213,8 @@ class CutOff(unittest.TestCase):
             back = run(box, again, size=(146, 40))
             self.assertIn("! xframe was closed while task 1 was running (Codex). Nothing was restarted.", back)
             self.assertIn("! task 1 was cut off · build the login form", back)
-            self.assertIn("leave it for now", back)
+            self.assertIn("close this job: it will not ask again", back)
+            self.assertNotIn("leave it for now", back)
 
 
 class ChatAndSmallScreens(unittest.TestCase):
@@ -236,7 +236,7 @@ class ChatAndSmallScreens(unittest.TestCase):
             during, screen = run(box, scenario, size=(146, 44))
             self.assertTrue(during)                                              # the try was still running
             self.assertIn("hello while it works", screen)
-            self.assertIn("◆ task 1 waits for you", screen)
+            self.assertIn("⚠ task 1 ended · xframe's check FAILED", screen)     # (slow: no form.html)
 
     def test_on_80x24_the_panel_folds_to_its_header_and_the_active_task(self):
         with box_for() as box:
@@ -252,7 +252,7 @@ class ChatAndSmallScreens(unittest.TestCase):
             head = next(i for i, l in enumerate(lines) if "─ job · add a login page" in l)
             self.assertIn("◆ 1  build the login form", lines[head + 1])
             self.assertNotIn("check the password", lines[head + 2])           # folded
-            self.assertTrue(any("◆ task 1 waits for you" in l for l in lines[:head]))   # the chat keeps room
+            self.assertTrue(any("task 1 ended · xframe's check passed" in l for l in lines[:head]))   # room kept
             self.assertIn("It keeps waiting for you", screen)
 
 

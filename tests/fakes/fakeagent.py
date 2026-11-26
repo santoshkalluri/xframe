@@ -62,16 +62,18 @@ FABLE_REFUSAL = ("API Error: Fable 5.2's safeguards flagged this message (https:
 
 
 def advice_mode():
-    """The supervisor's advice (team mode): FAKE_ADVICE = "verdict|reason|note", "bad" (not in the
-    asked form) or "wait" (never answers until stopped)."""
-    asked = os.environ.get("FAKE_ADVICE", "reject|the report says not all passed but the check passed|"
-                                          "run the tests again and say which one failed")
+    """The supervisor's advice (team mode): FAKE_ADVICE = "verdict|its short report|note" (the
+    report first, then the strict lines), "bad" (no advice line) or "wait" (never answers until
+    stopped). FAKE_ADVICE_DELAY: seconds before it answers."""
+    asked = os.environ.get("FAKE_ADVICE", "reject|The worker says not all tests passed, but xframe's check "
+                                          "passed. I say reject.|run the tests again and say which one failed")
+    time.sleep(float(os.environ.get("FAKE_ADVICE_DELAY", "0")))
     if asked == "wait":
         return "working"
     if asked == "bad":
         return "say|I think it is fine, probably."
-    verdict, reason, note = asked.split("|")
-    return f"say|advice: {verdict}\nreason: {reason}\nnote: {note}"
+    verdict, report, note = asked.split("|")
+    return f"say|{report}\nadvice: {verdict}\nnote: {note}"
 
 
 LEFTOVER = ("import signal, sys, time\n"

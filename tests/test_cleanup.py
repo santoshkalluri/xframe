@@ -64,15 +64,12 @@ class LeftRunning(unittest.TestCase):
                 await pilot.pause(0.3)
                 return screen, rows, stopped_before_yes, plain_screen(app), [c.cells[0][0] for c in app.chooser.matches]
             screen, rows, before_yes, after, rows_after = run(box, scenario, size=(146, 50))
-            self.assertRegex(screen, r"left running\s+container cache \(docker\), container web \(docker\)\s+"
-                                     r"\(not running before this try")
-            self.assertNotIn("db", screen.split("left running")[1].splitlines()[0])   # running before: never offered
+            self.assertIn("2 containers left running", screen)          # named on the task's line (a red fact)
             self.assertIn("stop the docker container web", rows)
             self.assertIn("keep them running", rows)
             self.assertFalse(any("db" in r for r in rows))
             self.assertEqual(before_yes["docker"], [["c1", "db"], ["c9", "web"], ["c8", "cache"]])   # none stopped
             self.assertEqual(json.loads(state.read_text())["docker"], [["c1", "db"], ["c8", "cache"]])  # only web
-            self.assertRegex(after, r"container cache \(docker\), container web \(docker\): stopped")
             self.assertNotIn("stop the docker container web", rows_after)
             self.assertIn("stop the docker container cache", rows_after)             # still his to decide
             stops = [c["argv"] for c in box.calls() if c.get("agent") == "machine" and c["argv"][1] != "ps"
@@ -97,7 +94,7 @@ class LeftRunning(unittest.TestCase):
                 await pilot.pause(0.5)
                 return plain_screen(app), [c.cells[0][0] for c in app.chooser.matches]
             screen, rows_after = run(box, scenario, size=(146, 50))
-            self.assertRegex(screen, r"VM lab vm \(VBoxManage\): kept running")
+            self.assertIn("It keeps running.", screen)
             self.assertFalse(any(r.startswith(("stop the", "keep it")) for r in rows_after))
             self.assertEqual(json.loads(state.read_text())["VBoxManage"], [["u-7", "lab vm"]])
 
