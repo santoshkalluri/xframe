@@ -502,7 +502,7 @@ class Store:
             task = self.task(attempt["task_id"])
             self._event("task.changed", "xframe", task["job_id"], task["id"], attempt_id, native_id=native_id)
 
-    def end_try(self, attempt_id, outcome, turn_id=None, model=None, tokens=None, cost=None, why=""):
+    def end_try(self, attempt_id, outcome, turn_id=None, model=None, tokens=None, cost=None, why="", needs=""):
         """Try ended + task moved + event, one transaction. ended -> awaiting_review;
         interrupted -> interrupted; failed, crashed, timeout -> failed."""
         if outcome not in ("ended", "failed", "crashed", "interrupted", "timeout"):
@@ -520,7 +520,8 @@ class Store:
                 self._event("limit.hit", "xframe", task["job_id"], task["id"], attempt_id,
                             limit="seconds per try", seconds=task["max_seconds"])
             to = {"ended": "awaiting_review", "interrupted": "interrupted"}.get(outcome, "failed")
-            self._move(task["id"], to, "xframe", outcome=outcome, **({"why": why} if why else {}))
+            self._move(task["id"], to, "xframe", outcome=outcome, **({"why": why} if why else {}),
+                       **({"needs": needs} if needs else {}))
 
     def add_evidence(self, attempt_id, kind, source, summary, location=None, hash=None):
         """One evidence row and its event (check.ran for a check), together."""

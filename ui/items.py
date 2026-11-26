@@ -1180,6 +1180,11 @@ class Transcript(VerticalScroll):
         if not tall:
             if self.is_anchored:
                 self.anchor(False)
+            if self.scroll_y < 0:
+                # Left below 0 by a pin from when it was taller (the welcome then took its short
+                # form), with the target already 0: it hides the last line. Short content starts
+                # at the top (set directly: scroll_to(0) does nothing when its target is 0).
+                self.scroll_y = 0
             return
         if force or not self.is_anchored:
             self.anchor()

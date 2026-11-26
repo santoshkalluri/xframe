@@ -47,6 +47,7 @@ TAP_WAIT = 0.7           # a Space with no repeat after this long was a typed sp
 RELEASE = 0.15           # no Space this long while holding: released
 SETTLE = 0.25            # the hidden text unchanged this long (and no state shown): final
 GIVE_UP = 8.0            # after the release, final whatever is there
+STALE = 1.5              # a confirmed hold whose hidden screen shows no voice state by then: stale
 
 
 def settings_file(folder):
@@ -259,10 +260,12 @@ class Dictation:
     """Hold Space in XFRAME's input; the hidden session's words are mirrored at the cursor.
     The app gives: composer (the input), set_chip(text or ""), note(text) for quiet lines."""
 
-    def __init__(self, hidden, composer, set_chip):
+    def __init__(self, hidden, composer, set_chip, on_stale=None):
         self.hidden = hidden
         self.composer = composer
         self.set_chip = set_chip
+        self.on_stale = on_stale       # on_stale(screen lines): the hidden session did not react to a hold
+        self.reacted = False           # the hidden screen showed a voice state during this hold
         self.state = "idle"            # idle, holding, finishing
         self.run = []                  # times of the Spaces in the current row
         self.typed = 0                 # spaces of the current row typed into the input
@@ -317,7 +320,9 @@ class Dictation:
         self.piece = ""
         self.changed = time.monotonic()
         self.set_chip("listening")
+        self.reacted = bool(self.hidden.state())
         self.later(RELEASE, self.check_release)
+        self.later(STALE, self.check_stale)
 
     def remove_typed_spaces(self):
         row, column = self.composer.cursor_location
@@ -347,6 +352,8 @@ class Dictation:
         """Every chunk of the hidden session's output: mirror its box at the cursor."""
         if self.state == "idle":
             return
+        if self.hidden.state():
+            self.reacted = True
         text = self.hidden.box() or ""
         if text != self.piece:
             self.show(text)
@@ -355,6 +362,22 @@ class Dictation:
                 self.later(SETTLE, self.check_final)
         elif self.state == "finishing":
             self.later(SETTLE, self.check_final)
+
+    def check_stale(self):
+        """STALE seconds into a hold: the hidden screen never showed "keep holding…",
+        "listening…" or "Transcribing…". The hold ends with nothing in the input; the app is told
+        (with the screen as it is now) so that it can restart the hidden session."""
+        if self.state == "idle" or self.reacted or self.hidden.state():
+            return
+        lines = list(self.hidden.lines())
+        self.show("")
+        self.cancel()
+        self.state = "idle"
+        self.run, self.typed = [], 0
+        self.anchor, self.piece, self.lead = None, "", ""
+        self.set_chip("")
+        if self.on_stale is not None:
+            self.on_stale(lines)
 
     def show(self, text):
         """The piece in place at the cursor (with one space before it after a word), live."""

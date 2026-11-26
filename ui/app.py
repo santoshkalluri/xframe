@@ -1867,6 +1867,9 @@ class XframeApp(Jobs, Actions, App):
             # Any other key (or an arrow that is not part of the gesture): the gesture is over;
             # the key is handled as usual (a tap already selected the entry it is typed for).
             self.end_switch_mode()
+        if key == "space" and time.monotonic() - getattr(self, "swallow_spaces_at", -1e9) < 0.3:
+            self.swallow_spaces_at = time.monotonic()      # the rest of a hold that found voice stale
+            return True
         if self.dictation is not None:
             if key == "space" and not chooser.is_open and self.ask is None:
                 return self.voice_space()
@@ -3678,7 +3681,8 @@ class XframeApp(Jobs, Actions, App):
         import voice
         if await hidden.start(voice.READY_SECONDS):
             if hidden is self.voice:
-                self.dictation = voice.Dictation(hidden, self.composer, self.set_voice_chip)
+                self.dictation = voice.Dictation(hidden, self.composer, self.set_voice_chip,
+                                                 on_stale=self.voice_stale)
             return
         if hidden is self.voice:
             self.voice = self.dictation = None
@@ -3705,6 +3709,42 @@ class XframeApp(Jobs, Actions, App):
                 self.start_voice()
             return False
         return self.dictation.space()
+
+    STALE_RESTART_GAP = 60       # a stale hidden session is restarted at most once a minute
+    STALE_KEEP = 5               # voice-stale-*.txt files kept
+
+    def voice_stale(self, lines):
+        """A confirmed hold the hidden session did not react to (it went stale after hours open).
+        Called from the voice timer: handled on the app's own message queue, so the screen
+        is drawn as after a key. The rest of this hold's Spaces are not typed."""
+        self.swallow_spaces_at = time.monotonic()
+        self.call_later(self.handle_voice_stale, lines)
+
+    async def handle_voice_stale(self, lines):
+        """Keep the hidden screen for a look later, restart it (at most once a minute), say so."""
+        now = time.monotonic()
+        try:
+            folder = sessions.state_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"voice-stale-{time.strftime('%Y%m%d-%H%M%S')}.txt").write_text("\n".join(lines) + "\n")
+            for old in sorted(folder.glob("voice-stale-*.txt"))[:-self.STALE_KEEP]:
+                old.unlink()
+        except OSError:
+            pass                                   # the record is extra; the restart is what matters
+        if now - getattr(self, "voice_stale_at", -1e9) < self.STALE_RESTART_GAP:
+            await self.note("Voice is not answering, and it was restarted less than a minute ago. Try again in "
+                            "a minute, or /voice off and /voice on.")
+            self.voice_note_in_sight()
+            return
+        self.voice_stale_at = now
+        self.stop_voice()
+        self.start_voice()
+        await self.note("Voice had gone stale and was restarted. Hold Space again.")
+        self.voice_note_in_sight()
+
+    def voice_note_in_sight(self):
+        """The chat is shown to its end (a line said with no key pressed)."""
+        self.call_after_refresh(self.action_to_bottom)
 
     def set_voice_chip(self, text):
         if text == "listening":

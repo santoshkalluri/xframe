@@ -31,6 +31,20 @@ def card_line(text):
     return line
 
 
+def wrapped(text, width):
+    """A task's whole text as lines of at most `width` (never cut: he reads all of it)."""
+    import textwrap
+    return textwrap.wrap(one_line(text or ""), max(20, width)) or [""]
+
+
+def title_lines(card, head, text, width, style=BOLD):
+    """'◆ task 1 waits for you · <the whole task text>', wrapped under itself."""
+    lines = wrapped(text, width - len(head) - 2)
+    card.append(head + lines[0], style=style)
+    for line in lines[1:]:
+        card.append("\n" + " " * len(head) + line, style=style)
+
+
 def plain_one(text, limit):
     return one_line(text or "", limit)
 
@@ -88,10 +102,27 @@ class Jobs:
         rows = [j for j in self.jobs.jobs() if j["state"] == "active" and j["workspace"] == path_key(self.ws.path)]
         return rows[-1] if rows else None
 
-    def last_why(self, task_id):
+    def last_stop(self, task_id):
+        """The payload of the task's last failed / cut-off event ({why, needs, ...})."""
         row = self.ws.db.execute("SELECT payload FROM job_events WHERE task_id=? AND kind IN "
                                  "('task.failed', 'task.interrupted') ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
-        return json.loads(row[0]).get("why", "") if row else ""
+        return json.loads(row[0]) if row else {}
+
+    def last_why(self, task_id):
+        return self.last_stop(task_id).get("why", "")
+
+    def needs_you(self, task):
+        """"trust" or "login" when the task's agent needs the owner before it can work, else ""."""
+        return self.last_stop(task["id"]).get("needs", "") if task["state"] == "failed" else ""
+
+    def needs_words(self, task):
+        name = agents.name(task["agent"])
+        keys = self.window_key_name(task["agent"])
+        if self.needs_you(task) == "login":
+            return (f"{name} is not logged in. Open {name} in its own window ({keys}), log in there, close it, "
+                    f"then start the task again.")
+        return (f"{name} has not been allowed to work in this folder yet. Open {name} in its own window ({keys}), "
+                f"say yes there, close it, then start the task again.")
 
     def position(self, task):
         return next(n for n, t in enumerate(self.jobs.tasks(task["job_id"]), 1) if t["id"] == task["id"])
@@ -119,6 +150,8 @@ class Jobs:
             return "✓", ACCENT, "accepted by you", ACCENT
         if state == "interrupted":
             return "!", ERROR, "cut off, not restarted", ERROR
+        if state == "failed" and self.needs_you(task):
+            return "!", WARN, "needs your OK" if self.needs_you(task) == "trust" else "needs you to log in", WARN
         if state == "failed":
             left = self.jobs.tries_used(task["id"]) < task["max_tries"]
             outcome = (self.jobs.newest_attempt(task["id"]) or {"outcome": ""})["outcome"]
@@ -223,13 +256,24 @@ class Jobs:
         card.append("● ", style=agent_style(wait["agent"]))
         card.append(agents.name(wait["agent"]), style=agent_style(wait["agent"]))
         card.append(f"   plan for \"{plain_one(wait['text'], 80)}\"")
-        width = min(48, max(len(plain_one(t["description"], 48)) for t in wait["tasks"]) + 2)
+        longest = max(len(one_line(t["description"])) for t in wait["tasks"])
+        width = min(48, longest + 2)
+        room = max(30, (self.size.width or 100) - 8)
         for number, task in enumerate(wait["tasks"], 1):
             after = f"(after {', '.join(str(a + 1) for a in task['after'])})" if task["after"] else ""
-            card.append(f"\n  {number}  {plain_one(task['description'], width - 2).ljust(width)}{after.ljust(14)}")
+            if longest <= 46:                    # short tasks: one row each, as in the approved look
+                card.append(f"\n  {number}  {one_line(task['description']).ljust(width)}{after.ljust(14)}")
+            else:                                # real agents write sentences: all of it, wrapped
+                lines = wrapped(task["description"], room)
+                card.append(f"\n  {number}  {lines[0]}")
+                for line in lines[1:]:
+                    card.append(f"\n     {line}")
+                card.append("\n     ")
             card.append(agents.name(task["agent"]).ljust(14), style=agent_style(task["agent"]))
+            if longest > 46 and after:
+                card.append(after.ljust(14))
             card.append("check: ", style=DIM)
-            card.append(plain_one(task["check"], 60) if task["check"] else "none", style=PLAIN if task["check"]
+            card.append(one_line(task["check"]) if task["check"] else "none", style=PLAIN if task["check"]
                         else DIMMER)
         checks = sum(1 for t in wait["tasks"] if t["check"])
         allows = f"this also allows the {checks} check command{'s' if checks != 1 else ''}" if checks \
@@ -351,7 +395,7 @@ class Jobs:
     # -- cards -------------------------------------------------------------------------------
     async def show_waiting_card(self, job_id):
         for task in self.jobs.tasks(job_id):
-            if task["state"] in ("awaiting_review", "interrupted"):
+            if task["state"] in ("awaiting_review", "interrupted", "failed"):
                 await self.show_card(task["id"])
                 return True
         return False
@@ -379,7 +423,7 @@ class Jobs:
         claim, check, not_run, files, more = self.try_facts(attempt)
         name = agents.name(task["agent"])
         card = Text()
-        card.append(f"◆ task {self.position(task)} waits for you · {plain_one(task['description'], 80)}", style=BOLD)
+        title_lines(card, f"◆ task {self.position(task)} waits for you · ", task["description"], self.size.width)
         card.append("\n   ")
         card.append(f"{name} said".ljust(26), style=agent_style(task["agent"]))
         card.append(plain_one(claim, max(20, self.size.width - 3 - 26 - 30)) or "(nothing)")
@@ -425,15 +469,18 @@ class Jobs:
         attempt = self.jobs.newest_attempt(task["id"])
         card = Text()
         if task["state"] == "interrupted":
-            card.append(f"! task {self.position(task)} was cut off · {plain_one(task['description'], 80)}", style=BOLD)
+            title_lines(card, f"! task {self.position(task)} was cut off · ", task["description"], self.size.width)
             card.append(f"\n   {name} may have changed files before it stopped. xframe does not start it again "
                         f"by itself.")
+        elif self.needs_you(task):
+            title_lines(card, f"! task {self.position(task)} needs you · ", task["description"], self.size.width)
+            card.append(f"\n   {self.needs_words(task)}")
         else:
             outcome = attempt["outcome"] if attempt else ""
             why = {"crashed": f"{name} stopped unexpectedly (it crashed).",
                    "timeout": f"It hit the time limit ({task['max_seconds'] // 60} min): xframe stopped it.",
                    "ended": "You rejected it."}.get(outcome, self.last_why(task["id"]) or f"{name} reported an error.")
-            card.append(f"✗ task {self.position(task)} failed · {plain_one(task['description'], 80)}", style=BOLD)
+            title_lines(card, f"✗ task {self.position(task)} failed · ", task["description"], self.size.width)
             card.append(f"\n   {why}")
             if self.jobs.tries_used(task["id"]) >= task["max_tries"]:
                 card.append("\n   No tries left: it stays failed and the tasks after it stay locked.", style=ERROR)
@@ -460,12 +507,16 @@ class Jobs:
         name = agents.name(task["agent"])
         claim, check, not_run, files, more = self.try_facts(attempt)
         out = Text()
-        out.append(f"task {self.position(task)} · {plain_one(task['description'], 80)} · try {attempt['number']}",
-                   style=BOLD)
+        title_lines(out, f"task {self.position(task)} · try {attempt['number']} · ", task["description"],
+                    self.size.width)
         out.append("\n\nfiles changed", style=BOLD)
         out.append(" (xframe saw them change while it ran; it cannot say who changed them)", style=DIM)
         for path in files or ["none"]:
             out.append(f"\n   {path}")
+        if any(e["kind"] == "note" and "git listed what changed" in e["summary"]
+               for e in self.jobs.evidence(attempt["id"])):
+            out.append("\n   Changes deep inside folders git does not track can be missed (the folder has too many "
+                       "files to look at each, so git listed the changes).", style=DIM)
         if more:
             out.append(f"\n   {more}", style=DIMMER)
         out.append("\n\ncheck command, run by xframe", style=BOLD)
@@ -639,7 +690,7 @@ class Jobs:
             return
         job = self.open_job_here()
         if job is not None and self.job_run is None and any(
-                t["state"] in ("awaiting_review", "interrupted") for t in self.jobs.tasks(job["id"])):
+                t["state"] in ("awaiting_review", "interrupted", "failed") for t in self.jobs.tasks(job["id"])):
             self.panel_job = job["id"]
             self.refresh_panel()
             await self.show_waiting_card(job["id"])           # the card that waits comes back
@@ -657,7 +708,7 @@ class Jobs:
             tasks = self.jobs.tasks(job["id"])
             accepted = sum(t["state"] == "completed" for t in tasks)
             folder = path_from_key(job["workspace"])
-            waits = any(t["state"] in ("awaiting_review", "interrupted") for t in tasks)
+            waits = any(t["state"] in ("awaiting_review", "interrupted", "failed") for t in tasks)
             state = "waits for you" if waits and job["state"] == "active" else job["state"]
             rows.append(Choice(("job", job["id"]), [
                 (state, BOLD if waits else DIM), (plain_one(job["description"], 120), PLAIN),

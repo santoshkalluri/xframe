@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import agents
@@ -22,7 +23,7 @@ from controller.policy import needs_user
 from controller.store import hold_try_lock, limit
 from sessions import ProtocolError
 from textsafe import path_from_key
-from workspace import SessionStarted, StoppedBeforeStart, Workspace
+from workspace import NeedsTrust, SessionStarted, StoppedBeforeStart, Workspace
 
 FOLDER_FILES = 5000            # files noted in a folder that is not a git repository
 LISTED_FILES = 200             # changed files filed one by one; the rest are counted
@@ -71,7 +72,7 @@ class TryRun:
             if task["native_id"]:
                 ws.session, ws.fresh = agents.get(task["agent"]).resume_session(task["native_id"]), False
             prompt = task_text(store, job, task, store.attempt(attempt_id)["number"])
-            said, last, model, done, exit_event, why = "", "", None, None, None, ""
+            said, last, model, done, exit_event, why, needs = "", "", None, None, None, "", ""
             watchdog = asyncio.create_task(self._time_limit(task["max_seconds"]))
             try:
                 async for event in ws.send(prompt):
@@ -94,6 +95,11 @@ class TryRun:
                 self._stopping = True
             except ProtocolError as exc:
                 why = str(exc)                               # it never reached the agent
+                # The agent needs the owner first (this folder's OK, a login): not a failure of the work.
+                if isinstance(exc, NeedsTrust):
+                    needs = "trust"
+                elif ws.status().state == "not logged in":
+                    needs = "login"
             finally:
                 watchdog.cancel()
             last = said if said.strip() else last
@@ -113,7 +119,7 @@ class TryRun:
             if done and (done.tokens_in is not None or done.tokens_out is not None):
                 tokens = (done.tokens_in or 0) + (done.tokens_out or 0)
             store.end_try(attempt_id, outcome, turn_id=ws.turn_id, model=model, tokens=tokens,
-                          cost=done.cost if done else None, why=why)
+                          cost=done.cost if done else None, why=why, needs=needs)
             ended, self.outcome = True, outcome
         except Exception as exc:
             broke = ("failed", f"xframe could not finish the try: {exc}")
@@ -134,15 +140,24 @@ class TryRun:
         else:
             store.add_evidence(attempt_id, "note", "xframe_saw", "The agent ended without a final message.")
         after = await asyncio.to_thread(snapshot, folder)
-        if before.get("over") or after.get("over"):
-            store.add_evidence(attempt_id, "note", "xframe_saw",
-                               f"The folder has more than {FOLDER_FILES} files: changed files were not compared.")
+        error = before.get("error") or after.get("error")
+        if error:
+            store.add_evidence(attempt_id, "note", "xframe_saw", error + ": changed files are not listed.")
             return
-        changed = await asyncio.to_thread(changes, before, after)
+        changed = None if before.get("over") or after.get("over") else await asyncio.to_thread(changes, before, after)
+        if changed is None:
+            store.add_evidence(attempt_id, "note", "xframe_saw",
+                               f"The folder has more than {FOLDER_FILES} files and git cannot list its changes: "
+                               f"changed files were not compared.")
+            return
+        if after.get("coarse"):
+            store.add_evidence(attempt_id, "note", "xframe_saw",
+                               "The folder has too many files to look at each: git listed what changed in it "
+                               "(a new folder git does not track is listed as the folder, not every file in it).")
         for path in changed[:LISTED_FILES]:
-            summary, digest = await asyncio.to_thread(describe, Path(after["root"]) / path)
-            store.add_evidence(attempt_id, "file", "xframe_saw", summary,
-                               location=os.path.relpath(Path(after["root"]) / path, folder), hash=digest)
+            summary, digest = await asyncio.to_thread(describe, Path(folder) / path)
+            store.add_evidence(attempt_id, "file", "xframe_saw", summary, location=path.rstrip("/") or ".",
+                               hash=digest)
         if len(changed) > LISTED_FILES:
             store.add_evidence(attempt_id, "note", "xframe_saw",
                                f"{len(changed) - LISTED_FILES} more changed files are not listed "
@@ -193,9 +208,26 @@ def task_text(store, job, task, number):
 
 
 # -- what changed in the folder ------------------------------------------------------------
-def _git(folder, *args):
-    result = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, timeout=30,
-                            stdin=subprocess.DEVNULL)
+SNAPSHOT_SECONDS = 10          # one look at the folder may take this long; then it is given up
+WALK_SECONDS = 5               # of which the walk through the folder's files may take this long
+
+
+class FolderLook(Exception):
+    """The folder could not be looked at in time (or git failed): said in a note, never fatal."""
+
+
+def _git(folder, *args, deadline=None):
+    left = None if deadline is None else deadline - time.monotonic()
+    if left is not None and left <= 0:
+        raise FolderLook("xframe could not compare the folder's files in time")
+    try:
+        result = subprocess.run(["git", "-C", str(folder), *args], capture_output=True,
+                                timeout=left if left is not None else 30, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise FolderLook(f"xframe could not compare the folder's files in time (git took over "
+                         f"{SNAPSHOT_SECONDS} s)") from None
+    except OSError as exc:
+        raise FolderLook(f"xframe could not run git to compare the folder's files: {exc.strerror or exc}") from None
     return result.stdout if result.returncode == 0 else None
 
 
@@ -208,55 +240,94 @@ def _stat(path):
 
 
 def snapshot(folder):
-    """The folder's files now. A git repository: the files git status lists (with size and time)
-    and HEAD. Otherwise every file's size and time, up to FOLDER_FILES (over: {"over": True})."""
-    top = _git(folder, "rev-parse", "--show-toplevel")
-    if top:
-        root = top.decode().strip()
-        head = (_git(folder, "rev-parse", "HEAD") or b"").decode().strip() or None
-        listed = (_git(folder, "status", "--porcelain=v1", "-z", "--untracked-files=all") or b"").split(b"\0")
-        files, skip = {}, False
-        for entry in listed:
-            if skip:                          # the old name of a rename
-                files[entry.decode("utf-8", "replace")] = _stat(Path(root) / entry.decode("utf-8", "replace"))
-                skip = False
-                continue
-            if len(entry) < 4:
-                continue
-            name = entry[3:].decode("utf-8", "replace")
-            files[name] = _stat(Path(root) / name)
-            skip = entry[:1] in (b"R", b"C")
-        return {"git": True, "root": root, "head": head, "files": files}
+    """The job folder's files now; only that folder counts, paths relative to it. First every
+    file's size and time (exact; files git ignores too), up to FOLDER_FILES files and WALK_SECONDS.
+    Over that, inside a git repository: what `git status -- .` lists for the folder (coarse:
+    untracked folders as the folder only, "name/"), {"coarse": True}. Over and no repository:
+    {"over": True}. Too slow or a git error: {"error": why}. Never raises."""
+    started = time.monotonic()
+    try:
+        walked = _walk(folder, started + WALK_SECONDS)
+        if walked is not None:
+            return walked
+        return _git_look(folder, started + SNAPSHOT_SECONDS)
+    except FolderLook as exc:
+        return {"kind": "none", "root": str(folder), "files": {}, "error": str(exc)}
+
+
+def _walk(folder, deadline):
+    """Every file under the folder, or None when there are too many or it takes too long."""
     files = {}
     for base, dirs, names in os.walk(folder):
+        if time.monotonic() > deadline:
+            return None
         dirs[:] = [d for d in dirs if d != ".git"]
         for name in names:
             full = Path(base) / name
             files[str(full.relative_to(folder))] = _stat(full)
             if len(files) > FOLDER_FILES:
-                return {"git": False, "root": str(folder), "files": {}, "over": True}
-    return {"git": False, "root": str(folder), "files": files}
+                return None
+    return {"kind": "walk", "root": str(folder), "files": files}
+
+
+def _git_look(folder, deadline):
+    top = _git(folder, "rev-parse", "--show-toplevel", deadline=deadline)
+    if not top:
+        return {"kind": "none", "root": str(folder), "files": {}, "over": True}
+    top = Path(top.decode().strip())
+    inside = os.path.relpath(Path(folder).resolve(), top.resolve())        # the folder, from the repo's top
+    prefix = "" if inside == "." else inside.rstrip("/") + "/"
+    head = (_git(folder, "rev-parse", "HEAD", deadline=deadline) or b"").decode().strip() or None
+    listed = (_git(folder, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", ".",
+                   deadline=deadline) or b"").split(b"\0")
+    if len(listed) > FOLDER_FILES:
+        return {"kind": "none", "root": str(folder), "files": {}, "over": True}
+    files, skip = {}, False
+    for entry in listed:
+        if skip:                              # the old name of a rename
+            names, skip = [entry.decode("utf-8", "replace")], False
+        elif len(entry) < 4:
+            continue
+        else:
+            names, skip = [entry[3:].decode("utf-8", "replace")], entry[:1] in (b"R", b"C")
+        for name in names:
+            if prefix and name.rstrip("/") + "/" == prefix:   # the whole job folder is untracked: git cannot tell
+                return {"kind": "none", "root": str(folder), "files": {}, "over": True}
+            if prefix and not name.startswith(prefix):
+                continue                                  # outside the job folder: never counted
+            files[name[len(prefix):]] = _stat(top / name)
+    return {"kind": "git", "root": str(folder), "head": head, "prefix": prefix, "top": str(top), "files": files,
+            "coarse": True}
 
 
 def changes(before, after):
-    """Paths (relative to after["root"]) that are new, gone or different."""
+    """Paths (relative to the job folder) that are new, gone or different. Two looks of a
+    different kind cannot be compared: None."""
+    if before["kind"] != after["kind"]:
+        return None
     names = set(before["files"]) | set(after["files"])
-    if after["git"] and not before["git"]:
-        names -= set(before["files"])          # the folder became a repository: compare its list only
     changed = {n for n in names if before["files"].get(n) != after["files"].get(n)}
-    if after.get("git") and before.get("git") and before["head"] and after["head"] \
-            and before["head"] != after["head"]:
-        committed = _git(after["root"], "diff", "--name-only", "-z", before["head"], after["head"]) or b""
-        changed |= {n.decode("utf-8", "replace") for n in committed.split(b"\0") if n}
+    if after["kind"] == "git" and before["head"] and after["head"] and before["head"] != after["head"]:
+        try:
+            committed = _git(after["root"], "diff", "--name-only", "-z", before["head"], after["head"], "--", ".",
+                             deadline=time.monotonic() + SNAPSHOT_SECONDS) or b""
+        except FolderLook:
+            committed = b""                    # the commits' files are not listed; the rest is
+        prefix = after["prefix"]
+        changed |= {n.decode("utf-8", "replace")[len(prefix):] for n in committed.split(b"\0")
+                    if n and n.decode("utf-8", "replace").startswith(prefix)}
     return sorted(changed)
 
 
 def describe(path):
-    """(summary, sha256 or None) for one changed file."""
+    """(summary, sha256 or None) for one changed file (or a folder git does not track)."""
     try:
-        size = os.lstat(path).st_size
+        info = os.lstat(path)
     except OSError:
         return "deleted", None
+    if os.path.isdir(path):
+        return "folder: new or changed (git does not track it; its files are not listed)", None
+    size = info.st_size
     if size > HASH_BYTES:
         return f"changed, {size} bytes: too large to hash (over {HASH_BYTES >> 20} MB)", None
     digest = hashlib.sha256()

@@ -291,6 +291,7 @@ def voice_session(argv):
     final words. Ctrl+U empties the box, Backspace removes a character, Enter is refused by the
     settings' hook. Every byte received is appended to FAKE_LOG + ".voice".
     FAKE_VOICE_TEXT: the sentence; FAKE_VOICE_NOT_READY=1: a login screen, never a box;
+    FAKE_VOICE_STALE=1: Space does nothing (as a hidden session gone stale after hours);
     FAKE_VOICE_LIVE=1: the words appear while it listens (the real one may show only its level
     meter, one of U+2581..U+2588, until the end)."""
     import termios
@@ -352,7 +353,9 @@ def voice_session(argv):
                     handle.write(data)
                 for byte in data:
                     char = bytes([byte])
-                    if char == b" ":
+                    if char == b" " and os.environ.get("FAKE_VOICE_STALE"):
+                        pass                                    # gone stale: Space does nothing
+                    elif char == b" ":
                         state["spaces"] = [t for t in state["spaces"] if now - t < 0.7] + [now]
                         state["last"] = now
                         if voice_on and state["mode"] in ("", "holding"):

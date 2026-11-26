@@ -349,6 +349,6 @@ class HandCheckFixes(unittest.TestCase):
             self.assertIn("view the work", failed)
             self.assertRegex(failed, r"3  write the tests\s+Claude Code\s+locked: task 1 failed")
             self.assertNotIn("1, 2 failed", failed)
-            self.assertIn("task 1 · build the login form · try 1", viewed)
+            self.assertIn("task 1 · try 1 · build the login form", viewed)
             self.assertIn("what Codex did", viewed)
             self.assertEqual(back, "job-stopped")                            # its choices come back
