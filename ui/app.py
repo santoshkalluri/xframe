@@ -39,7 +39,7 @@ from ui.items import (OutsideSelection, columns, cut, footer_usage, left_cut, us
                       info_line, warn_line)
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, LINE, PLAIN, THEME, WARN, Glyphs, agent_style,
                       unicode_ok)
-from workspace import SessionStarted, Workspace, relative_time, tilde
+from workspace import SIMPLE_LINE, SessionStarted, Workspace, relative_time, simple_on, tilde
 
 COMMANDS = [
     ("/new", "Start a new chat", "clear fresh reset conversation"),
@@ -55,11 +55,13 @@ COMMANDS = [
     ("/usage", "Plan usage as the agent CLIs report it", "limits quota weekly"),
     ("/trust", "What this folder would load and whether each agent trusts it; it changes nothing",
      "hooks mcp project trusted"),
+    ("/simple", "A line asking the agents for short, plain answers (ctrl+s: on/off)", "style plain short words"),
+    ("/shortcuts", "Every key, one per line", "keys hotkeys"),
     ("/help", "Keys and commands", "keys shortcuts"),
     ("/exit", "Leave XFRAME", "quit close"),
 ]
 ALIASES = {"/resume": "/sessions", "/quit": "/exit", "/clear": "/new",
-           "/bench": "/benchmark", "/models": "/model", "/open": "/native"}
+           "/bench": "/benchmark", "/models": "/model", "/open": "/native", "/keys": "/shortcuts"}
 RETIRED = ("/agents", "/agent")           # replaced by one command per agent (/claude, /codex)
 HIDDEN = ("/task",)                        # "/task some text": a quiet shortcut, not listed (/tasks is the door)
 
@@ -235,6 +237,29 @@ def window_closed(name, model="", ran=None):
     return f"{who} window closed."
 
 
+def jobs_here(db, folder):
+    """This folder's jobs for the welcome, open ones first, newest first: [{state, description,
+    accepted, total}] ([] before the jobs' tables exist)."""
+    try:
+        rows = db.execute("SELECT j.id, j.state, j.description, (SELECT COUNT(*) FROM job_tasks t WHERE "
+                          "t.job_id=j.id), (SELECT COUNT(*) FROM job_tasks t WHERE t.job_id=j.id AND "
+                          "t.state='completed') FROM jobs j WHERE j.workspace=? AND j.state IN ('active', 'done') "
+                          "ORDER BY j.state != 'active', j.id DESC", (textsafe.path_key(folder),)).fetchall()
+    except sqlite3.Error:
+        return []
+    return [{"state": r[1], "description": r[2], "total": r[3], "accepted": r[4]} for r in rows]
+
+
+def plan_said(text):
+    """What a reopened /tasks turn shows instead of the agent's raw list."""
+    from controller import plan as planning
+    try:
+        count = len(planning.parse_plan(text, agents.ids()))
+    except planning.PlanError:
+        return "No usable task list was proposed (nothing was created)."
+    return f"Task list proposed: {count} task{'s' if count != 1 else ''} (its jobs are in /tasks)."
+
+
 def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None, label=None):
     """Transcript items for one logged turn (history replay). seen: the agent notices already
     shown in this conversation (one repeated word for word is shown once). label: the entry's
@@ -248,8 +273,15 @@ def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None, la
             model = agents.get(row["agent"]).display_model(model)
         return [info_line(g, window_closed(name, model, visit.get("ran")))]
     items, tools, done, end, reading = [], {}, None, None, None
+    plan, proposed = False, False
     for kind, data in logged:
+        if kind == "text" and plan:
+            if not proposed:                 # a /tasks list: a short line, never the raw answer
+                proposed = True
+                items.append(info_line(g, plan_said(data.get("text", ""))))
+            continue
         if kind == "user":
+            plan = bool(data.get("plan"))
             items.append(UserMessage(data.get("shown", data.get("text", "")) if data.get("relay") else data.get("text", ""),
                                      g, row["agent"] if agents.known(row["agent"]) else None,
                                      relay=data.get("relay"), label=label))
@@ -354,7 +386,9 @@ class StatusLine(OutsideSelection, Static):
         # The agents, their models and efforts are on the agents line above the input.
         if time.monotonic() - app.copied_at < app.COPIED_SECONDS:
             chat = Text("copied", style=DIM)                        # quiet, for a moment
+        auto = app.auto
         items = [  # in display order; (priority: lower is kept longer, text)
+            (0, Text(f"auto {auto['done']} of {auto['max']} {g.dot} esc stops", style=ACCENT_BOLD) if auto else None),
             (5, chat),                                              # the chat's title, never its id
             (4, Text(f"task #{ws.task}", style=DIM) if ws.task else None),
             (1, state),
@@ -409,7 +443,9 @@ class StatusLine(OutsideSelection, Static):
             left.append_text(right)
         statuses = [self.app.ws.status(key) for key in agents.ids()]
         left.append("\n")
-        left.append_text(footer_usage(statuses, g, width, getattr(self.app, "disk", None)))
+        left.append_text(footer_usage(statuses, g, width, getattr(self.app, "disk", None),
+                                      simple=None if os.environ.get("XFRAME_NO_SIMPLE") else
+                                      simple_on(self.app.ws.db)))
         return left
 
 
@@ -740,6 +776,8 @@ class XframeApp(Jobs, Actions, App):
         Binding("ctrl+c", "ctrl_c", priority=True, show=False),
         Binding("ctrl+d", "ctrl_d", priority=True, show=False),
         Binding("ctrl+r", "relay", priority=True, show=False),
+        Binding("alt+r", "auto_relay", priority=True, show=False),
+        Binding("ctrl+s", "simple", priority=True, show=False),
         Binding("escape", "escape", show=False, priority=True),
         Binding("pageup", "page(-1)", show=False, priority=True),
         Binding("pagedown", "page(1)", show=False, priority=True),
@@ -1372,6 +1410,7 @@ class XframeApp(Jobs, Actions, App):
         """What the welcome block shows; per agent, so one slow or broken agent hides nothing."""
         recent_tasks = tasks.listing(self.ws.db, self.ws.path)[:3]
         return {"agents": [self.ws.status(key) for key in agents.ids()], "recent": self.ws.recent(),
+                "jobs": jobs_here(self.ws.db, self.ws.path),
                 "usage": {key: self.ws.usage(key) for key in agents.ids()},
                 "tasks": tasks.summary(self.ws.db, self.ws.path), "recent_tasks": recent_tasks,
                 "chats": len([c for c in sessions.list_conversations(self.ws.db, self.ws.path)
@@ -1978,7 +2017,40 @@ class XframeApp(Jobs, Actions, App):
             self.flow = None
         elif self.ask is not None:
             self.cancel_ask()
-        elif self.terminal_run is not None:
+        elif self.auto is not None:
+            self.stop_auto("you pressed esc")
+        elif self.composer.text:
+            self.escape_tapped()                    # two quick taps clear the input; one acts after the window
+        else:
+            self.escape_now()
+
+    ESC_DOUBLE = 0.4          # two Esc taps within this many seconds: the input is cleared
+
+    def escape_tapped(self):
+        """Text in the input: a second Esc within ESC_DOUBLE clears it (it goes into the input
+        history: Up brings it back). One Esc keeps its meaning, acted on once the window is over,
+        so a double tap never stops a reply or takes a message back by accident."""
+        now = time.monotonic()
+        timer = getattr(self, "esc_timer", None)
+        if timer is not None and now - self.esc_at <= self.ESC_DOUBLE:
+            timer.stop()
+            self.esc_timer = None
+            text = self.composer.text
+            self.composer.remember(text)
+            self.ws.remember(text)
+            self.composer.set_value("")
+            self.update_placeholder()
+            return
+        self.esc_at = now
+        self.esc_timer = self.set_timer(self.ESC_DOUBLE, self.escape_later)
+
+    def escape_later(self):
+        self.esc_timer = None
+        self.escape_now()
+
+    def escape_now(self):
+        """What one Esc does when no list, question or mode takes it."""
+        if self.terminal_run is not None:
             self.terminal_run.stop()                # a running command stops first
         elif self.selected_waiting() is not None and self.composer.document.text:
             # Text in the input: nothing is taken back (it would have nowhere to go); said once.
@@ -2585,6 +2657,11 @@ class XframeApp(Jobs, Actions, App):
         elif name == "/help":
             text, body = self.help_text()
             await self.add(Line("", text, body=body))
+        elif name == "/shortcuts":
+            text, body = self.shortcuts_text()
+            await self.add(Line("", text, body=body))
+        elif name == "/simple":
+            await self.simple_command(argument)
         elif name == "/exit":
             self.exit()
         elif name == "/trust":
@@ -2716,6 +2793,39 @@ class XframeApp(Jobs, Actions, App):
         sections = [(heading, rows)]
         return _flat(sections), columns(sections, label_width=13)
 
+    def key_rows(self):
+        """Every key xframe has, with what it does (/help and /shortcuts)."""
+        g = self.glyphs
+        return [
+            ("enter", "send; while a reply runs, the message waits its turn (up to 20)"),
+            ("ctrl+j", "new line (also alt+enter, or \\ then enter)"),
+            (g.up_down, "previous and next input"),
+            ("esc", "close a list; take back the last waiting message; stop the reply (or a task's try)"),
+            ("esc esc", "two quick taps clear the input (up brings it back)"),
+            ("tab", "step to the next entry on the agents line (each one is an agent and a model)"),
+            (f"tab+{'←' if g.fancy else 'left'}", "open Codex in its own window"),
+            (f"tab+{'→' if g.fancy else 'right'}", "open Claude Code in its own window"),
+            (f"tab+{g.up_down}", "change the chosen agent's model"),
+            ("ctrl+t", "open the chosen agent in its own window"),
+            ("ctrl+r", "attach another agent's last reply to your next message (again: an older one)"),
+            ("alt+r", f"auto: replies pass between the two agents by themselves (at most {self.auto_limit()}; "
+                      f"esc stops)"),
+            ("ctrl+s", "/simple on or off: a line asking the agents for short, plain answers"),
+            ("space", "hold to talk; your words land in the input (/voice turns it off)"),
+            ("pgup pgdn", "scroll the chat"),
+            ("ctrl+c", "interrupt, clear the input, twice to exit"),
+            ("ctrl+d", "exit when the input is empty (twice while a turn runs)"),
+            ("//text", "send a message that starts with /"),
+            ("a  r  v", "on a task's review card: accept, reject and try again, view the work"),
+            ("s  l", "on a cut-off or failed task: start it again, leave it"),
+            ("e", "on a plan card: change the list (enter starts it, esc drops it)"),
+        ]
+
+    def shortcuts_text(self):
+        """/shortcuts: the keys only, one per line."""
+        sections = [(Text("keys", style=BOLD), [(key, Text(about, style=DIM)) for key, about in self.key_rows()])]
+        return _flat(sections), columns(sections, label_width=12)
+
     def help_text(self):
         """(plain text, laid-out body): the body keeps every value in its column at any width."""
         g = self.glyphs
@@ -2736,35 +2846,18 @@ class XframeApp(Jobs, Actions, App):
                 for command, key in agent_commands().items():
                     rows.append((command, Text(f"Select {agents.name(key)}", style=DIM)))
         sections.append((Text("commands", style=BOLD), rows))
-        keys = [
-            ("enter", "send; while a reply runs, the message waits its turn (up to 20)"),
-            ("ctrl+j", "new line (also alt+enter, or \\ then enter)"),
-            (g.up_down, "previous and next input"),
-            ("esc", "close a list; take back the last waiting message; stop the reply"),
-            ("tab", "step to the next entry on the agents line (each one is an agent and a model)"),
-            (f"tab+{'←' if g.fancy else 'left'}", "open Codex in its own window"),
-            (f"tab+{'→' if g.fancy else 'right'}", "open Claude Code in its own window"),
-            (f"tab+{g.up_down}", "change the chosen agent's model"),
-            ("ctrl+t", "open the chosen agent in its own window"),
-            ("ctrl+r", "attach another agent's last reply to your next message (again: an older one)"),
-            ("space", "hold to talk; your words land in the input (/voice turns it off)"),
-            ("pgup pgdn", "scroll the chat"),
-            ("ctrl+c", "interrupt, clear the input, twice to exit"),
-            ("ctrl+d", "exit when the input is empty (twice while a turn runs)"),
-            ("//text", "send a message that starts with /"),
-        ]
+        keys = self.key_rows()
         sections.append((Text("\nkeys", style=BOLD), [(key, Text(about, style=DIM)) for key, about in keys]))
         jobs = [
             ("/tasks <text>", "the selected agent makes a task list; enter starts it (and allows its check "
                               "commands), e changes it, esc drops it"),
             ("/tasks", "the jobs, and the card that waits for you"),
-            ("a  r  v", "on a card: accept, reject and try again, view the work"),
-            ("s  l", "on a cut-off or failed task: start it again, leave it"),
-            ("esc", "while a task runs (and no reply of yours does): stop it"),
             ("", "Agents run with your own settings and permissions; xframe adds none and removes none."),
             ("", "xframe sees the agent's event stream and which files changed, not what happens inside "
                  "commands or in an agent's own window."),
             ("", "A passed check is a hint, not a verdict: you decide."),
+            ("/simple", "a line asking for short, plain answers, added under every message xframe sends; "
+                        "nothing is added in an agent's own window"),
         ]
         sections.append((Text("\njobs", style=BOLD), [(key, Text(about, style=DIM)) for key, about in jobs]))
         rows = []
@@ -3106,6 +3199,7 @@ class XframeApp(Jobs, Actions, App):
         """After a clean reply each free agent starts its oldest waiting message by itself;
         after one that did not end cleanly only THAT agent's queue waits (Enter sends the next,
         Esc takes them back); the other agent goes on."""
+        await self.auto_after(pane, clean_end)
         waiting = [text for agent, text in self.queue if agent == pane.key]
         if waiting and not clean_end and not pane.needs:
             # (A message that waits for the owner's OK was never sent: nothing to pause for.)
@@ -3238,6 +3332,8 @@ class XframeApp(Jobs, Actions, App):
             return
         first = pane.needs is None
         pane.needs = need
+        if self.auto is not None and key in self.auto["keys"]:
+            self.stop_auto(f"{self.entry_name(key)} needs you")
         self.show_queue()
         self.refresh_agents_line()
         if not first:
@@ -3399,6 +3495,108 @@ class XframeApp(Jobs, Actions, App):
         ids = [r["id"] for r in found]
         index = ids.index(self.attachment["id"]) if self.attachment["id"] in ids else -1
         self.set_attachment(found[index + 1] if index + 1 < len(found) else None)
+
+    # -- Alt+R: replies pass between the two agents by themselves ------------------------
+    auto = None                    # {"keys": (one entry, the other), "done": passes so far, "max": the limit}
+
+    def action_auto_relay(self):
+        self.finish_intro()
+        if self.auto is not None:
+            self.stop_auto("you pressed alt+r again")
+            return
+        self.run_worker(self.start_auto())
+
+    def auto_limit(self):
+        try:
+            return max(1, int(sessions.setting(self.ws.db, "auto.passes") or 6))
+        except ValueError:
+            return 6
+
+    async def start_auto(self):
+        """The newest finished reply of the other agent goes to the selected one (as ctrl+r and
+        enter would send it); from then on each cleanly finished reply of one of the two goes to
+        the other, up to auto.passes (6)."""
+        target = self.current
+        found = self.relay_candidates()
+        item = found[0] if found else None
+        source = next((k for k, p in self.panes.items() if item and p.ws.session == item["session"]), None)
+        if source is None or source == target:
+            await self.note("Nothing to pass yet: no finished reply from another agent in this chat. Auto stays off.")
+            return
+        self.auto = {"keys": (source, target), "done": 0, "max": self.auto_limit()}
+        await self.note(f"Auto on: each finished reply of {self.entry_name(source)} goes to {self.entry_name(target)} "
+                        f"and back, at most {self.auto['max']} passes. esc stops it.")
+        await self.auto_pass(item, target)
+
+    async def auto_pass(self, item, target):
+        self.auto["done"] += 1
+        text = Outgoing(relay_prompt("", item), "", self.relay_name(item), item)
+        pane = self.panes[target]
+        if pane.replying or pane.ws.busy or pane.paused or target in self.windows or pane.needs \
+                or any(a == target for a, _ in self.queue):
+            self.queue.append((target, text))        # after what is already waiting for it
+            self.show_queue()
+            await self.send_next()
+        else:
+            await self.start_turn(text, target)
+        self.refresh_status()
+
+    def stop_auto(self, why):
+        if self.auto is None:
+            return
+        done, self.auto = self.auto["done"], None
+        self.refresh_status()
+        self.run_worker(self.note(f"Auto stopped after {done} pass{'es' if done != 1 else ''}: {why}."))
+
+    async def auto_after(self, pane, clean_end):
+        auto = self.auto
+        if auto is None or pane.key not in auto["keys"]:
+            return
+        if not clean_end:
+            self.stop_auto(f"{self.entry_name(pane.key)}'s reply failed or was stopped")
+            return
+        other = auto["keys"][1] if pane.key == auto["keys"][0] else auto["keys"][0]
+        if other not in self.panes:
+            self.stop_auto("one of the two was closed")
+            return
+        if auto["done"] >= auto["max"]:
+            self.stop_auto(f"{auto['max']} passes done")
+            return
+        conversation = getattr(self.thread, "id", None)
+        item = next((r for r in history.finished_replies(self.ws.db, conversation, self.RELAY_LIMIT)
+                     if r["session"] == pane.ws.session), None) if conversation else None
+        if item is None:
+            self.stop_auto("there was nothing to pass")
+            return
+        await self.auto_pass(item, other)
+
+    # -- /simple and ctrl+s ---------------------------------------------------------------
+    def action_simple(self):
+        self.finish_intro()
+        self.run_worker(self.simple_command("off" if simple_on(self.ws.db) else "on"))
+
+    async def simple_command(self, argument):
+        words = argument.strip()
+        db = self.ws.db
+        if words.lower() in ("on", "off"):
+            sessions.set_setting(db, "simple", words.lower())
+        elif words.lower() == "reset":
+            sessions.set_setting(db, "simple.line", "")
+            sessions.set_setting(db, "simple", "on")
+        elif words:
+            sessions.set_setting(db, "simple.line", one_line(words, 600))
+            sessions.set_setting(db, "simple", "on")
+        state = "on" if simple_on(db) else "off"
+        line = sessions.setting(db, "simple.line") or SIMPLE_LINE
+        text = Text()
+        text.append(f"simple {state}", style=ACCENT if state == "on" else DIM)
+        text.append(" · " + ("xframe adds this line under every message it sends to an agent:" if state == "on"
+                             else "nothing is added; when on, xframe adds this line:"), style=DIM)
+        text.append(f"\n{line}", style=PLAIN if state == "on" else DIMMER)
+        text.append("\nctrl+s on/off · /simple <your words> · /simple reset · never in an agent's own window",
+                    style=DIMMER)
+        await self.add(Line("", text))
+        self.refresh_status()
 
     def relay_name(self, item):
         """Who wrote an attached reply: "Codex", or "Codex gpt-6.2-sol" when Codex has several

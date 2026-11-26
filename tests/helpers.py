@@ -61,6 +61,7 @@ class Sandbox:
             "XFRAME_NO_ANIMATION": "1",
             "XFRAME_NO_VOICE": "1",            # no hidden voice session unless a test asks for one
             "XFRAME_NO_DISK": "1",             # no disk item on the usage line unless a test asks for it
+            "XFRAME_NO_SIMPLE": "1",           # no /simple line under messages unless a test asks for it
             "COLORTERM": "",                   # the solid banner unless a test asks for truecolor
             "CLAUDE_CONFIG_DIR": str(self.claude_home),
             "CODEX_HOME": str(self.codex_home),

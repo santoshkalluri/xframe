@@ -260,20 +260,33 @@ class Actions:
         return Picker("effort", f"effort for {info.name}", rows)
 
     async def set_model(self, value):
+        """/model: the model of the entry you are in changes; it keeps its session and what was
+        said. The next message uses it; the lines under earlier replies keep the model of then.
+        (Tab+Up/Down still steps to another entry next to it.) If another entry of this agent
+        already has that model, that entry is selected instead: two entries never share a model."""
         value = one_line(value, 120)
         if value and not all(c.isalnum() or c in "-_.:/[]@" for c in value):
             await self.add(error_line(self.glyphs, f"Not a model name: {value!r}"))
             return
-        done = self.apply_model(value)
-        name = self.entry_name(self.current)
-        if done == "refused":
+        pane = self.pane
+        if (pane.ws.entry_model or "") == value:
+            await self.note(f"{self.entry_name(self.current)} already uses {value or 'its default model'}.")
             return
-        if done == "new":
-            await self.note(f"{name}: a new entry; your next message starts its own session.")
-        elif done == "selected":
-            await self.note(f"{name} selected: it already has its own session here.")
-        else:
-            await self.note(f"Model for {name}: {value or 'default'}, from your next message.")
+        existing = self.entry_for(pane.agent, value)
+        if existing is not None and existing != self.current:
+            self.select(existing)
+            await self.note(f"{self.entry_name(existing)} already runs that model here: selected it (it has its "
+                            f"own session). Close it first (/close) to give this chat that model instead.")
+            return
+        pane.ws.set_model(value)                     # the same entry and session, another model
+        if pane.replying:
+            self.model_changed[self.current] = True     # the running reply keeps its own
+        self.reported_model[pane.ws.session] = ""
+        self.update_placeholder()
+        self.refresh_status()
+        await self.note(f"Model for this chat with {agents.name(pane.agent)}: "
+                        f"{self.ws.adapter.model_label(value) if value else 'default'}, from your next message "
+                        f"(same session: it remembers the chat).")
 
     async def set_effort(self, value):
         # The levels the chosen model supports (Codex says so per model), not every level.

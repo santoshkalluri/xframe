@@ -83,9 +83,10 @@ class EscTakeBack(unittest.TestCase):
                 await until(pilot, lambda: app.ws.turn is not None)
                 await send(pilot, app, "second")
                 app.composer.set_value("draft")
+                await pilot.press("escape")                          # two single taps (part 3: a quick double
+                await pilot.pause(0.6)                               # tap clears the input)
                 await pilot.press("escape")
-                await pilot.press("escape")
-                await pilot.pause(0.3)
+                await pilot.pause(0.6)
                 first = (list(app.queue), app.composer.text, app.ws.busy, said(app))
                 app.composer.set_value("")
                 await pilot.press("escape")                           # empty input: taken back

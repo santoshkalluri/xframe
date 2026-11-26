@@ -9,7 +9,7 @@ TIPS = (
     "/sessions brings back any saved chat with its history",
     "/new starts a clean chat; the old one stays in /sessions",
     "/claude and /codex switch agents in one step",
-    "/tasks keeps job cards: a named job, its chat, notes, done or not",
+    "/tasks <what to do>: an agent makes a task list, you approve it, each task waits for your yes",
     "/usage shows each plan's week and 5-hour use with reset times",
     "/trust shows everything a folder would make the agent load",
     "/model and /effort change what the next message uses",

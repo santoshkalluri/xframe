@@ -71,7 +71,18 @@ class Jobs:
                                                  f"({agents.name(task['agent'])}). Nothing was restarted.",
                                                  style=ERROR)))
                 break
-        await self.show_waiting_card(job["id"])
+        if await self.show_waiting_card(job["id"]):
+            self.set_timer(0.3, self.fit_welcome)
+
+    def fit_welcome(self):
+        """At start with a card under the welcome: the pixel logo is shown whole or not at all.
+        When everything does not fit, the welcome takes its short form (no logo)."""
+        welcome = self.welcome
+        if welcome is None or not welcome.is_attached or self.transcript.max_scroll_y <= 0:
+            return
+        welcome.short = True
+        welcome.refresh(layout=True)
+        self.transcript.call_after_refresh(self.transcript.follow)
 
     def open_job_here(self):
         rows = [j for j in self.jobs.jobs() if j["state"] == "active" and j["workspace"] == path_key(self.ws.path)]
@@ -119,7 +130,9 @@ class Jobs:
         waiting = [positions[n] for n in self.jobs.needs(task["id"])
                    if self.jobs.task(n)["state"] != "completed"]
         if state == "blocked":
-            return "·", DIMMER, f"locked: {', '.join(map(str, waiting))} failed or cancelled", DIMMER
+            why = [f"task {positions[n]} {self.jobs.task(n)['state']}" for n in self.jobs.needs(task["id"])
+                   if self.jobs.task(n)["state"] in ("failed", "cancelled")]
+            return "·", DIMMER, f"locked: {', '.join(why)}", DIMMER
         if state == "pending" and waiting:
             word = "is" if len(waiting) == 1 else "are"
             return "·", DIMMER, f"locked until {', '.join(map(str, waiting))} {word} accepted", DIMMER
@@ -432,8 +445,12 @@ class Jobs:
         if used < most:
             rows.append(Choice(("again", task["id"]), [("start it again", PLAIN), ("s", DIMMER),
                                                          (f"try {used + 1} of {most}", DIM)]))
+        attempt = self.jobs.newest_attempt(task["id"])
+        if attempt is not None:
+            rows.append(Choice(("view", task["id"], attempt["id"]), [("view the work", PLAIN), ("v", DIMMER)]))
         rows.append(Choice(("leave", task["id"]), [("leave it for now", PLAIN), ("l", DIMMER)]))
-        keys = {"l": rows[-1].value, **({"s": rows[0].value} if used < most else {})}
+        keys = {"l": rows[-1].value, **({"s": rows[0].value} if used < most else {}),
+                **({"v": ("view", task["id"], attempt["id"])} if attempt is not None else {})}
         self.job_card = ("stopped", task["id"])
         self.open_chooser(Picker("job-stopped", f"task {self.position(task)}: your call", rows, keys=keys,
                                  on_escape=("leave", task["id"])))
@@ -476,6 +493,8 @@ class Jobs:
         await self.add(Line("", out))
         if task["state"] == "awaiting_review":
             self.open_review_chooser(task)
+        elif task["state"] in ("interrupted", "failed"):
+            self.open_stopped_chooser(task)
 
     # -- the owner's choices -----------------------------------------------------------------
     async def job_picked(self, kind, value):
@@ -501,6 +520,8 @@ class Jobs:
                     await self.view_work(value[1], value[2])
                 elif action == "leave":
                     await self.note("It keeps waiting for you; the panel shows it; /tasks brings the card back.")
+            elif kind == "job-stopped" and value[0] == "view":
+                await self.view_work(value[1], value[2])
             elif kind == "job-stopped":
                 action, task_id = value
                 task = store.task(task_id)

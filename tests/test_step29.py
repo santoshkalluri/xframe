@@ -91,6 +91,13 @@ async def versions_loaded(pilot, app):
     await pilot.pause(0.2)
 
 
+async def entry_with(pilot, app, model):
+    """Another entry with that model, as Tab+Up/Down makes it (part 3: /model changes the chat's
+    own model in place instead)."""
+    app.apply_model(model)
+    await pilot.pause(0.2)
+
+
 class ClaudeModelNames(unittest.TestCase):
     def test_family_and_version(self):
         import agents
@@ -169,7 +176,7 @@ class ClaudeModelNames(unittest.TestCase):
                 await send(pilot, app, "hello")                           # default: claude-haiku-5-5
                 await settle(pilot, app, 1)
                 line_default = plain_screen(app).splitlines()[-5]
-                await send(pilot, app, "/model claude-opus-4-8")
+                await entry_with(pilot, app, "claude-opus-4-8")
                 await pilot.pause(0.2)
                 placeholder = app.composer.placeholder
                 await send(pilot, app, "on opus 4.8")
@@ -211,17 +218,17 @@ class ClaudeModelNames(unittest.TestCase):
             async def scenario(pilot, app):
                 await to(pilot, app, "claude")
                 await versions_loaded(pilot, app)
-                await send(pilot, app, "/model claude-opus-4-8")
+                await entry_with(pilot, app, "claude-opus-4-8")
                 await send(pilot, app, "on opus 4.8")
                 await settle(pilot, app, 1)
                 four_eight = app.current
-                await send(pilot, app, "/model opus")                     # opus is 5.5, not 4.8
+                await entry_with(pilot, app, "opus")                     # opus is 5.5, not 4.8
                 await pilot.pause(0.2)
                 alias_entry = (app.current, app.pane.pending)
                 await send(pilot, app, "on opus")
                 await settle(pilot, app, 2)
                 used_alias = app.current
-                await send(pilot, app, "/model claude-opus-5-5")          # the same model as "opus"
+                await entry_with(pilot, app, "claude-opus-5-5")          # the same model as "opus"
                 await pilot.pause(0.2)
                 return four_eight, alias_entry, used_alias, app.current, list(app.panes)
             four_eight, (alias_key, pending), used_alias, current, panes = run(box, scenario)
@@ -244,11 +251,11 @@ class CloseKeepsMessagesWithTheirAgent(unittest.TestCase):
                 await send(pilot, app, "on the default")
                 await settle(pilot, app, 2)
                 await to(pilot, app, "codex")
-                await send(pilot, app, "/model gpt-6.2-sol")                # Codex sol: a new entry
+                await entry_with(pilot, app, "gpt-6.2-sol")                # Codex sol: a new entry
                 await send(pilot, app, "on sol")
                 await settle(pilot, app, 3)
                 await to(pilot, app, "claude")
-                await send(pilot, app, "/model custom-1")                  # right after Codex sol
+                await entry_with(pilot, app, "custom-1")                  # right after Codex sol
                 await send(pilot, app, "slow one [fake:slow]")
                 await until(pilot, lambda: app.pane.replying, timeout=10)
                 closed = app.current

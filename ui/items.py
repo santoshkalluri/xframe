@@ -213,20 +213,28 @@ def footer_disk(disk, g, level=0):
     return out
 
 
-def footer_usage(statuses, g, width, disk=None):
+def footer_usage(statuses, g, width, disk=None, simple=None):
     """The second footer line: every installed agent's usage, each with its name, always, and
-    the disk to the right of them when its reading is known. Narrow: with the disk, first the
-    reset clock times go, then the disk's change, then its bar, then the disk item; then (as
-    without the disk) reset times, bars; "Claude Code week 34% · Codex week 19%" stays."""
+    the disk to the right of them when its reading is known; with `simple` (True/False) "simple
+    on" (green) or "simple off" (dim) at the right end. Narrow: with the disk, first the reset
+    clock times go, then the disk's change, then its bar, then "simple", then the disk item;
+    then (as without the disk) reset times, bars; "Claude Code week 34% · Codex week 19%" stays.
+    Without the disk, "simple" is the first to go."""
     shown = [s for s in statuses if s.installed]
     if not shown and not disk:
         return Text("")
-    # (week level, compact, reset clock time, disk level or None)
-    ladder = [(level, False, True, None) for level in (0, 1, 2, 3)]
+    tail = None if simple is None else Text("simple on" if simple else "simple off",
+                                            style=ACCENT if simple else DIMMER)
+    # (week level, compact, reset clock time, disk level or None, with "simple")
+    ladder = [(level, False, True, None, False) for level in (0, 1, 2, 3)]
     if disk:
-        ladder = [(0, True, True, 0), (0, True, False, 0), (0, True, False, 1), (0, True, False, 2),
-                  (0, True, False, None)] + [(level, True, False, None) for level in (1, 2, 3)]
-    for step, (level, compact, clock, disk_level) in enumerate(ladder):
+        ladder = [(0, True, True, 0, True), (0, True, False, 0, True), (0, True, False, 1, True),
+                  (0, True, False, 2, True), (0, True, False, 2, False),
+                  (0, True, False, None, False)] + [(level, True, False, None, False) for level in (1, 2, 3)]
+    else:
+        ladder = [(0, False, True, None, True)] + ladder
+    for step, (level, compact, clock, disk_level, with_simple) in enumerate(ladder):
+        with_simple = with_simple and tail is not None       # no item: the same steps without it
         parts = [footer_pieces(status, g, level, compact, clock) for status in shown]
         if disk_level is not None:
             parts.append(footer_disk(disk, g, disk_level))
@@ -236,6 +244,11 @@ def footer_usage(statuses, g, width, disk=None):
             if index:
                 line.append(gap, style=DIMMER)
             line.append_text(part)
+        if with_simple:
+            if line.cell_len + 3 + tail.cell_len > width:
+                continue
+            line.append(" " * (width - line.cell_len - tail.cell_len - 1))
+            line.append_text(tail)
         if line.cell_len <= width or step == len(ladder) - 1:
             if line.cell_len > width:
                 line.truncate(width, overflow="ellipsis")
@@ -893,6 +906,8 @@ class Welcome(Static):
         self.facts = facts
         self.refresh(layout=True)
 
+    short = False      # the pixel logo is left out (a card shown under the welcome at start needs the room)
+
     def layout(self):
         """(logo frames or None, tip shown, recent rows, task rows): the largest logo set that fits
         the screen's width and height (5 rows from 20 screen rows, 4 from 14), with the whole welcome fitting
@@ -902,7 +917,7 @@ class Welcome(Static):
         width, height = self.app.size.width, self.app.size.height
         cap = 5 if height >= 20 else 4 if height >= 14 else 0    # logo rows: at most about a quarter of the screen
         room = height - 7                      # the transcript area (input, its two rules, footer, padding)
-        sets = [e for e in (opening.sets() if opening.mode(self.glyphs) == "logo" else [])
+        sets = [e for e in (opening.sets() if opening.mode(self.glyphs) == "logo" and not self.short else [])
                 if e[0] + 4 <= width and e[1] <= cap]
         # (tip, recent rows, task rows, compact: no version line, no blank line under the tagline)
         trims = [(True, None, None, False), (False, None, None, False), (False, 2, 2, False),
@@ -1068,29 +1083,35 @@ class Welcome(Static):
             out.append("\n")
 
         open_count, done_count, running = self.facts.get("tasks", (0, 0, 0))
-        recent_tasks = (self.facts.get("recent_tasks") or [])[:task_limit]
+        recent_tasks = [t for t in (self.facts.get("recent_tasks") or []) if t["state"] not in ("closed", "completed",
+                                                                                              "cancelled")]
+        jobs = self.facts.get("jobs") or []
         chats = self.facts.get("chats", 0)
         label("here")
         here = [f"{chats} chat{'s' if chats != 1 else ''}"]
-        if open_count or done_count:
-            here.append(f"{open_count} open task{'s' if open_count != 1 else ''}")
-            if done_count:
-                here.append(f"{done_count} done")
-            if running:
-                here.append(f"{running} running")
+        open_jobs = sum(j["state"] == "active" for j in jobs)
+        if jobs:
+            here.append(f"{open_jobs} open job{'s' if open_jobs != 1 else ''}")
+        if open_count:
+            here.append(f"{open_count} open job card{'s' if open_count != 1 else ''}")
         place = middle(tilde(self.workspace_path), max(8, avail - 40), g.ellipsis)
         out.append(place, style=PLAIN)
         out.append(cut(f" {g.dot} " + f" {g.dot} ".join(here), max(0, avail - cells(place)), g.ellipsis) + "\n",
                    style=DIM)
-        if open_count or done_count:
+        if jobs or recent_tasks:
             rows = []
-            for task in recent_tasks:
-                state_label, state_style = task_look(task["state"])
-                row = [(state_label, state_style), (one_line(task["objective"], 200), PLAIN)]
+            for job in jobs[:task_limit]:                # the jobs first (/tasks), then old job cards
+                row = [("open", ACCENT) if job["state"] == "active" else ("done", DIM),
+                       (one_line(job["description"], 200), PLAIN)]
+                if avail >= 60:
+                    row.append((f"{job['accepted']} of {job['total']} accepted", DIMMER))
+                rows.append(row)
+            for task in recent_tasks[:None if task_limit is None else max(0, task_limit - len(rows))]:
+                row = [("card", DIM), (one_line(task["objective"], 200), PLAIN)]
                 if avail >= 60:
                     row.append((agent_name(task["agent"]), DIMMER))
                 rows.append(row)
-            table("tasks", rows)
+            table("jobs", rows)
 
         recent = (self.facts.get("recent") or [])[:recent_limit]
         if recent:

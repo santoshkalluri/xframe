@@ -193,12 +193,13 @@ class TurnKeepsItsAgent(unittest.TestCase):
                 return said_in_claude, during, claude.ws.model(), list(app.panes)
             said, during, model, panes = run_app(box, (140, 40), scenario)
             self.assertEqual(during, ("codex", True))              # selected; Claude's reply ran on
-            # Step 26: another model is another entry; left without a message, it goes again.
-            self.assertIn("Claude Code sonnet: a new entry; your next message starts its own session.", said)
-            self.assertIn("Effort for Claude Code sonnet: high, from your next message.", said)
+            # Part 3: /model changes the model of the chat you are in (Tab+arrows makes another entry).
+            self.assertIn("Model for this chat with Claude Code: sonnet, from your next message (same session: "
+                          "it remembers the chat).", said)
+            self.assertIn("Effort for Claude Code: high, from your next message.", said)
             for command in ("/new", "/sessions"):
                 self.assertIn(f"A reply is running: {command} waits until it ends", said)
-            self.assertIsNone(model)                               # the running entry kept its model
+            self.assertEqual(model, "sonnet")                      # its next message uses it
             self.assertEqual(panes, ["codex", "claude"])
             row = box.db.execute("SELECT agent FROM turns ORDER BY id DESC").fetchone()
             self.assertEqual(row["agent"], "claude")
@@ -239,8 +240,9 @@ class CodexModelsAndStreaming(unittest.TestCase):
                 app.ws.finish_native(lock, 0, 0)
                 return status_line, models, efforts, argv, chosen_line, after_turn
             status_line, models, efforts, argv, chosen_line, after_turn = run_app(box, (140, 40), scenario)
-            # Step 26: the choice is a new entry ("new" until a message makes it real).
-            self.assertIn("●  Codex gpt-6.2-sol xhigh new ──", chosen_line)
+            # Part 3: /model changes this chat's model in place (no new entry).
+            self.assertIn("●  Codex gpt-6.2-sol xhigh ──", chosen_line)
+            self.assertNotIn(" new ──", chosen_line)
             self.assertIn("●  Codex gpt-6.2-sol xhigh ──", after_turn)
             self.assertIn("●  Codex gpt-6.2-astra high ──", status_line)
             self.assertEqual(models[1:3], ["gpt-6.2-sol", "gpt-6.2-astra"])

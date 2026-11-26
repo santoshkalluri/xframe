@@ -508,7 +508,13 @@ class Workspace:
         log = history.TurnLog(self.db, native_id, self.agent, self.task)
         self.turn_id = log.turn_id
         relay = getattr(prompt, "relay", None)        # a message with another agent's reply attached
-        log.event("user", text=str(prompt), **({"shown": prompt.shown, "relay": relay} if relay else {}))
+        plan = getattr(prompt, "plan", None) is not None    # /tasks: the plan prompt (it must answer JSON only)
+        style = "" if plan else simple_line(self.db)
+        # What is stored as your message is your own words; the added style line is kept apart.
+        log.event("user", text=getattr(prompt, "shown", str(prompt)) if plan else str(prompt),
+                  **({"shown": prompt.shown, "relay": relay} if relay else {}),
+                  **({"plan": True} if plan else {}), **({"style": style} if style else {}))
+        sent = f"{prompt}\n\n{style}" if style else prompt
         recorder = Recorder(log)
         code, interrupted, done = None, False, None
         warned = False
@@ -527,7 +533,7 @@ class Workspace:
             before = (await asyncio.to_thread(adapter.record_size, native_id)
                       if adapter.session_record_supported else None)
             answered = False
-            self.turn = adapter.send_message(native_id, self.fresh, prompt, self._session_workspace(), (),
+            self.turn = adapter.send_message(native_id, self.fresh, sent, self._session_workspace(), (),
                                              self.model() if caps.model else None,
                                              self.effort() if caps.effort else None)
             async for event in adapter.stream_events(self.turn):
@@ -718,6 +724,21 @@ class NeedsTrust(ProtocolError):
 
 
 OK_STATES = ("clean", "xframe", "agent", "once")
+
+# /simple: a standing style line added under every message xframe sends to an agent (never to the
+# plan prompt, never in an agent's own window). On unless switched off; the owner may set his own.
+SIMPLE_LINE = ("Talk like a normal person: friendly, a bit funny, emojis are fine. No paragraphs: short lines "
+               "or bullets, one idea per line. Easy words; explain any hard word. Keep every detail: names, "
+               "numbers, files, what is not done.")
+
+
+def simple_on(db):
+    return sessions.setting(db, "simple") != "off" and not os.environ.get("XFRAME_NO_SIMPLE")
+
+
+def simple_line(db):
+    """The line added to a message now, or "" when /simple is off."""
+    return (sessions.setting(db, "simple.line") or SIMPLE_LINE) if simple_on(db) else ""
 RECHECK_AFTER = 30          # seconds between checks of an agent that did not answer or could not start
 
 
