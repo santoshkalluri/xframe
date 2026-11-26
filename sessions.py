@@ -427,6 +427,9 @@ def finish_session(db, native_id, code):
                    (time.time(), code, native_id))
 
 
+last_closed = []     # what the keeper closed after the last native run (agents/keeper.py)
+
+
 def run_native(argv, workspace, lock_fds):
     """Run the interactive CLI in the foreground of this terminal.
 
@@ -442,7 +445,12 @@ def run_native(argv, workspace, lock_fds):
     # A Python handler (not SIG_IGN) so the child does not inherit "ignore".
     previous = signal.signal(signal.SIGINT, lambda *_: None)
     tail = bytearray()
+    global last_closed
+    last_closed = []
+    report = None
     try:
+        from agents.base import kept           # what it leaves running is closed when it ends
+        argv, report = kept(argv, die=False, native=True)
         process = subprocess.Popen(argv, cwd=workspace, pass_fds=lock_fds, stderr=subprocess.PIPE)
 
         def tee():
@@ -464,6 +472,8 @@ def run_native(argv, workspace, lock_fds):
         code = process.wait()
         reader.join(timeout=2)
         process.stderr.close()
+        from agents.base import closed_names
+        last_closed = closed_names(report)
     finally:
         signal.signal(signal.SIGINT, previous)
         if tty_state is not None:

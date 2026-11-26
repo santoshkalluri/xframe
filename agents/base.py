@@ -721,6 +721,7 @@ class Turn:
         self.interrupted = False
         self.sent = False            # the message was handed to the agent (stdin written, or turn/start)
         self._stop = asyncio.Event()
+        self.reports = []            # its keepers' reports (agents/keeper.py)
 
     def interrupt(self):
         """Stop the whole process group. Safe to call more than once."""
@@ -756,6 +757,11 @@ class Turn:
                         rest = stream.end()
                         if rest:
                             yield TextDelta(rest)
+                        if isinstance(event, Exit):
+                            # What the agent left running was closed by its keeper: said once.
+                            line = closed_line([n for report in self.reports for n in closed_names(report)])
+                            if line:
+                                yield Notice(line[0].upper() + line[1:] + ".", level="info")
                         if isinstance(event, Notice):
                             # "Reconnecting... 2/5" and the like: one line per kind of message.
                             key = re.sub(r"\d+", "#", event.text)
@@ -773,7 +779,7 @@ class Turn:
             if self.process is not None and self.process.returncode is None:
                 group = self.process.pid
                 self._signal(signal.SIGTERM)
-                timer = threading.Timer(2, kill_group, (group, signal.SIGKILL))
+                timer = threading.Timer(6, kill_group, (group, signal.SIGKILL))   # the keeper cleans first
                 timer.daemon = True
                 timer.start()
 
@@ -785,8 +791,11 @@ class Turn:
         parser = self.adapter.parser(self.session_id, self.workspace)
         on_stdin = self.adapter.prompt_on_stdin
         try:
+            argv, report = kept(self.adapter.turn_argv(self.session_id, self.fresh, self.prompt, self.model,
+                                                       self.effort))
+            self.reports.append(report)
             self.process = await asyncio.create_subprocess_exec(
-                *self.adapter.turn_argv(self.session_id, self.fresh, self.prompt, self.model, self.effort),
+                *argv,
                 cwd=self.workspace,
                 stdin=asyncio.subprocess.PIPE if on_stdin else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -931,7 +940,12 @@ class Turn:
         return self.process.returncode
 
     async def _wait(self):
-        code = await self._exited(1.5)
+        code = await self._exited(4.5)   # the keeper: the agent ends, then it closes what the agent left
+        if code is None:
+            # Still there: SIGTERM, so the keeper stops the agent (SIGKILL after 1.5 s) and still
+            # closes what it left. A SIGKILL now would end the keeper too, before it cleans up.
+            self._signal(signal.SIGTERM)
+            code = await self._exited(5)
         if code is None:
             self._signal(signal.SIGKILL)
             code = await self._exited(3)
@@ -947,6 +961,96 @@ class Turn:
                 return
             buffer.extend(chunk)
             del buffer[:-STDERR_KEEP]
+
+
+# -- the keeper: what an agent leaves running is closed when it ends (agents/keeper.py) -----------
+KEEPER = Path(__file__).with_name("keeper.py")
+_kept = {"folder": None, "open": set()}       # report files of keepers whose report was not read yet
+
+
+STALE_REPORT = 3600       # a report nobody read for an hour: its XFRAME is gone (killed); removed
+
+
+def report_folder():
+    """One private folder per user for the keepers' reports: in the runtime folder (cleared at
+    logout), else the temp folder. Never a new folder per process (a process killed by a signal
+    cannot clean up). Reports nobody read for an hour are removed here. A folder of that name that
+    is not this user's own private folder is not used: then a fresh one is made."""
+    import stat
+    import tempfile
+    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    folder = os.path.join(base, f"xframe-keeper-{os.getuid()}")
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    except OSError:
+        return tempfile.mkdtemp(prefix="xframe-keeper-")
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        return tempfile.mkdtemp(prefix="xframe-keeper-")
+    now = time.time()
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        try:
+            if now - os.lstat(path).st_mtime > STALE_REPORT:
+                os.remove(path)
+        except OSError:
+            pass
+    return folder
+
+
+def kept(argv, die=True, native=False):
+    """(argv run under a keeper, its report path). The executable is looked up first, so a
+    missing one fails here as before (OSError), not inside the keeper."""
+    import errno
+    import sys
+    import uuid
+    if shutil.which(argv[0]) is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), argv[0])
+    if _kept["folder"] is None or not os.path.isdir(_kept["folder"]):
+        _kept["folder"] = report_folder()
+    report = os.path.join(_kept["folder"], uuid.uuid4().hex + ".json")
+    _kept["open"].add(report)
+    flags = ",".join(f for f, on in (("die", die), ("native", native)) if on) or "-"
+    return [sys.executable, "-I", "-S", str(KEEPER), report, flags, "--", *argv], report
+
+
+def closed_names(report):
+    """The names of what a keeper closed (it wrote them before it ended); [] when nothing, or
+    when the keeper itself was killed. Called once its keeper has ended; read once."""
+    _kept["open"].discard(report)
+    try:
+        with open(report) as handle:
+            names = json.load(handle).get("closed") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    try:
+        os.remove(report)
+    except OSError:
+        pass
+    return [str(n) for n in names]
+
+
+def closed_line(names):
+    if not names:
+        return ""
+    shown = ", ".join(dict.fromkeys(names))
+    return f"closed {len(names)} leftover program{'s' if len(names) != 1 else ''}: {shown}"
+
+
+def closed_at_exit(wait=4.0):
+    """At XFRAME's exit: the keepers still running were told to stop (their agent's turn was
+    cancelled, or XFRAME's end reached them); wait a little for their reports. One line, or ""."""
+    deadline = time.monotonic() + wait
+    names = []
+    while _kept["open"] and time.monotonic() < deadline:
+        for report in list(_kept["open"]):
+            if os.path.exists(report):
+                names += closed_names(report)
+        if _kept["open"]:
+            time.sleep(0.05)
+    return closed_line(names)
 
 
 def die_with_parent():

@@ -29,7 +29,7 @@ from pathlib import Path
 
 from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Done, Error, Exit, Model, Notice,
                          ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, Context, die_with_parent,
-                         first_error_line, model_options, neutral_folder, no, short_path, yes)
+                         closed_names, first_error_line, kept, model_options, neutral_folder, no, short_path, yes)
 from textsafe import clean, one_line
 import redact
 import trust
@@ -91,9 +91,10 @@ class AppServer:
 
     def __enter__(self):
         self.errors = tempfile.TemporaryFile()
-        self.process = self.ready = None
+        self.process = self.ready = self.report = None
         try:
-            self.process = subprocess.Popen(["codex", "app-server"], cwd=neutral_folder(self.near),
+            argv, self.report = kept(["codex", "app-server"], die=False)   # it may start on any thread
+            self.process = subprocess.Popen(argv, cwd=neutral_folder(self.near),
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=self.errors, bufsize=0)
             self.ready = selectors.DefaultSelector()
@@ -154,6 +155,8 @@ class AppServer:
                     process.kill()
                     process.wait()
             process.stdout.close()
+            if self.report:
+                closed_names(self.report)    # what it left was closed; nobody waits on a line here
         if self.ready is not None:
             self.ready.close()
         self.errors.close()
@@ -293,8 +296,10 @@ class AppServerTurn(Turn):
     async def _app_server(self, started, tools):
         name = self.adapter.name
         try:
+            argv, report = kept([self.adapter.executable, "app-server"])
+            self.reports.append(report)
             self.process = await asyncio.create_subprocess_exec(
-                self.adapter.executable, "app-server", cwd=self.workspace,
+                *argv, cwd=self.workspace,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, limit=LINE_LIMIT, preexec_fn=die_with_parent)
         except OSError as exc:

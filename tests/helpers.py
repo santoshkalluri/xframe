@@ -58,6 +58,7 @@ class Sandbox:
             "FAKE_LOG": str(self.log),
             "FAKE_DELAY": "0.002",
             "XFRAME_STATE_DIR": str(self.dir / "state"),
+            "XDG_RUNTIME_DIR": str(self.dir),      # the keepers' reports (agents/keeper.py) stay in the sandbox
             "XFRAME_NO_ANIMATION": "1",
             "XFRAME_NO_VOICE": "1",            # no hidden voice session unless a test asks for one
             "XFRAME_NO_DISK": "1",             # no disk item on the usage line unless a test asks for it

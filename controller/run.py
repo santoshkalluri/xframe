@@ -164,6 +164,7 @@ class TryRun:
                                f"The folder has more than {FOLDER_FILES} files and git cannot list its changes: "
                                f"changed files were not compared.")
             return None
+        changed = [path for path in changed if not python_cache(path)]   # made by running Python, not work
         if after.get("coarse"):
             store.add_evidence(attempt_id, "note", "xframe_saw",
                                "The folder has too many files to look at each: git listed what changed in it "
@@ -207,6 +208,12 @@ def parse_report(text):
     or None when any is missing. Only these values are used; the rest of its words are not."""
     found = {key.lower().replace("-", "_"): value.lower() for key, value in REPORT_LINE.findall(text or "")}
     return found if set(found) == {"tests_run", "all_passed", "done"} else None
+
+
+def python_cache(path):
+    """__pycache__/ and *.pyc / *.pyo: left out of the "changed" list."""
+    parts = Path(path.rstrip("/")).parts
+    return "__pycache__" in parts or path.endswith((".pyc", ".pyo"))
 
 
 def frozen_tests(store, job):

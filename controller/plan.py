@@ -11,6 +11,13 @@ class PlanError(Exception):
     """The answer cannot be used. Nothing was created."""
 
 
+def fewest_tasks():
+    """The same rule in both plan prompts: as few tasks as possible."""
+    return (f"Use as few tasks as possible: a small job (for example \"create a folder and a hello file\") is ONE "
+            f"task. Split only where a later part really needs an earlier part accepted first (at most "
+            f"{MAX_TASKS} tasks). Tasks run one at a time.")
+
+
 def plan_prompt(description, agent_ids, folder):
     names = ", ".join(f'"{a}"' for a in agent_ids)
     return (
@@ -23,7 +30,7 @@ def plan_prompt(description, agent_ids, folder):
         f'   "after": [numbers of the tasks (1 = the first) that must be accepted before this one starts],\n'
         f'   "check": "one shell command, run in the folder, whose exit code shows the task is done, '
         f'or an empty string"}}\n'
-        f"Keep it to the tasks really needed (at most {MAX_TASKS}). Tasks run one at a time."
+        + fewest_tasks()
     )
 
 
@@ -47,7 +54,7 @@ def team_plan_prompt(description, workers, folder):
         f'   "after": [numbers of the tasks (1 = the first) that must be accepted before this one starts],\n'
         f'   "check": "one shell command, run in the folder, whose exit code shows the task is done, '
         f'or an empty string"}}\n'
-        f"Keep it to the tasks really needed (at most {MAX_TASKS}). Tasks run one at a time."
+        + fewest_tasks()
     )
 
 

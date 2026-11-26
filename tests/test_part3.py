@@ -215,6 +215,29 @@ class Simple(unittest.TestCase):
             self.assertEqual(stored[1]["style"], SIMPLE_LINE)                  # a task's text gets it
 
 
+class RejectEsc(unittest.TestCase):
+    def test_esc_on_the_reject_question_brings_the_cards_choices_back(self):
+        import test_phase2_screen as screen_tests
+        with screen_tests.box_for() as box:
+            async def scenario(pilot, app):
+                store = Store(sqlite3.connect(box.db_path))
+                job = store.create_job("tidy", box.workspace, [{"description": "first", "agent": "codex"}])
+                store.approve_job(job, by="you")
+                await app.job_next(job)
+                await until(pilot, lambda: app.job_card == ("review", 1) and app.job_run is None, timeout=30)
+                await pilot.pause(0.3)
+                await pilot.press("r")
+                await pilot.pause(0.2)
+                asked = app.ask.kind if app.ask else None
+                await pilot.press("escape")
+                await pilot.pause(0.3)
+                return asked, (app.chooser.picker.kind if app.chooser.is_open else None), store.task(1)["state"]
+            asked, back, state = run(box, scenario, size=(146, 44))
+            self.assertEqual(asked, "job-reject")
+            self.assertEqual(back, "job-review")              # no /tasks needed
+            self.assertEqual(state, "awaiting_review")        # nothing was rejected
+
+
 class JobActions(unittest.TestCase):
     def test_change_cancel_add_allow_and_start_next(self):
         import test_phase2_screen as screen_tests
@@ -248,6 +271,9 @@ class JobActions(unittest.TestCase):
                 app.composer.set_value("a third one")
                 await pilot.press("enter")
                 await pilot.pause(0.3)
+                # Task 1's try has started; a running task cannot be cancelled, so wait for its try to
+                # end (it used to end within the pauses above only by luck: about 1 run in 6 failed).
+                await until(pilot, lambda: store.task(1)["state"] != "running", timeout=30)
                 await app.job_action(("cancel", 1))
                 await pilot.pause(0.2)
                 await until(pilot, lambda: app.job_card is not None, timeout=30)   # task 2 started next

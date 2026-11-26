@@ -31,6 +31,16 @@ def hide_report(text):
     return REPORT_LINE.sub("", text or "").rstrip()
 
 
+def wrapped_after(text, used, room, indent=None):
+    """A check command in full (he approves it): its first line fits in `room` after `used`
+    cells, the others start at `indent` (default `used`). Never cut."""
+    import textwrap
+    indent = used if indent is None else indent
+    lines = textwrap.wrap(one_line(text or ""), max(20 + used, room), initial_indent="x" * used,
+                          subsequent_indent=" " * indent, break_on_hyphens=False) or ["x" * used]
+    return [lines[0][used:]] + lines[1:]
+
+
 def card_line(text):
     """A card in the chat: each of its lines stays one line (cut with … when narrow)."""
     line = Line("", text)
@@ -299,8 +309,14 @@ class Jobs:
             if longest > 46 and after:
                 card.append(after.ljust(14))
             card.append("check: ", style=DIM)
-            card.append(one_line(task["check"]) if task["check"] else "none", style=PLAIN if task["check"]
-                        else DIMMER)
+            if task["check"]:                    # in full, wrapped: he approves these commands
+                used = card.cell_len - card.plain.rfind("\n") - 1
+                lines = wrapped_after(task["check"], used, room)
+                card.append(lines[0], style=PLAIN)
+                for line in lines[1:]:
+                    card.append("\n" + line, style=PLAIN)
+            else:
+                card.append("none", style=DIMMER)
         checks = sum(1 for t in wait["tasks"] if t["check"])
         allows = f"this also allows the {checks} check command{'s' if checks != 1 else ''}" if checks \
             else "there are no check commands"
@@ -487,6 +503,12 @@ class Jobs:
         if self.job_team(self.jobs.job(task["job_id"])):
             self.team_review_rows(card, task, attempt)
         return card
+
+    def review_again(self, task_id):
+        """The card's choices again, when its task still waits for you."""
+        task = self.jobs.task(task_id)
+        if task is not None and task["state"] == "awaiting_review":
+            self.open_review_chooser(task)
 
     def open_review_chooser(self, task):
         used, most = self.jobs.tries_used(task["id"]), task["max_tries"]

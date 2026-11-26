@@ -210,6 +210,8 @@ def interactive(db):
     if sys.stdin.isatty():
         watch_terminal(app, sys.stdin.fileno())
     app.run()
+    from agents.base import closed_at_exit
+    closed = closed_at_exit()              # the keepers of turns stopped on the way out close what they left
     stop_groups(app.groups_to_stop)
     code = app.return_code or 0
     if code == 0 and app.closing_transcript:
@@ -219,6 +221,8 @@ def interactive(db):
         text = scrollback.render(db, app.closing_transcript, app.started_at, colour)
         if text:
             print(text)
+    if closed:
+        print(f"xframe {closed}.")
     return code
 
 
@@ -372,7 +376,7 @@ def native_run(job_path):
     finally:
         for number in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, signal.SIG_IGN)      # the bookkeeping below is not cut short
-        write_status(status, state="done", code=code, seconds=ran)
+        write_status(status, state="done", code=code, seconds=ran, closed=sessions.last_closed)
         lock.release()
     return code or 0
 

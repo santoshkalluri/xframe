@@ -237,6 +237,66 @@ class TeamAdvice(unittest.TestCase):
                 self.assertIn(words, screen, asked)
 
 
+LONG_CHECK = ("python3 -m pytest tests/test_login.py tests/test_password.py tests/test_session.py -q "
+              "--maxfail=1 && node scripts/count.js --expect suite.countTestCases --strict END-OF-CHECK")
+
+
+def joined(screen):
+    """The screen's words in order (wrapping and indents removed)."""
+    return " ".join(screen.replace("│", " ").replace("▕", " ").split())
+
+
+class CardDetails(unittest.TestCase):
+    def test_a_long_check_command_is_shown_whole_on_both_plan_cards(self):
+        plan = [dict(PLAN[0], check=LONG_CHECK), PLAN[1]]
+        with team_box({}, plan) as box:
+            async def scenario(pilot, app):
+                await start_team(pilot, app)
+                return plain_screen(app)
+            self.assertIn(" ".join(LONG_CHECK.split()), joined(run(box, scenario, size=(100, 50))))
+        normal = [{"task": "build the login form", "agent": "codex", "after": [], "check": LONG_CHECK}]
+        with Sandbox(FAKE_DELAY="0.005", FAKE_PLAN=json.dumps(normal)) as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                app.composer.set_value("/tasks add a login page")
+                await pilot.press("enter")
+                await until(pilot, lambda: app.plan_wait is not None, timeout=30)
+                await pilot.pause(0.4)
+                return plain_screen(app)
+            self.assertIn(" ".join(LONG_CHECK.split()), joined(run(box, scenario, size=(100, 50))))
+
+    def test_the_advice_reason_takes_up_to_three_lines(self):
+        reason = ("the check passed but the worker says not all tests passed, and the changed files include "
+                  "the form only, so the password rule asked for in the task was not touched at all; ask it "
+                  "to add the rule and run the tests again before you accept REASON-END")
+        script = {"build the login form": {"write": "form.html", "report": "yes,no,yes"}}
+        with team_box(script, FAKE_ADVICE=f"reject|{reason}|add the rule") as box:
+            async def scenario(pilot, app):
+                await start_team(pilot, app)
+                await pilot.press("enter")
+                await card(pilot, app, 1)
+                await until(pilot, lambda: advice_given(app), timeout=30)
+                await pilot.pause(0.4)
+                return plain_screen(app)
+            screen = run(box, scenario, size=(146, 50))
+            self.assertIn("reject · " + " ".join(reason.split()) + " (advice)", joined(screen))
+            start = next(n for n, line in enumerate(screen.splitlines()) if "supervisor says" in line)
+            self.assertIn("(advice)", screen.splitlines()[start + 2])       # three lines, all of it
+
+    def test_python_cache_files_are_not_listed_as_changed(self):
+        script = {"build the login form": {"write": ["form.html", "__pycache__/form.cpython-312.pyc",
+                                                     "lib/__pycache__/x.pyc", "old.pyc"], "report": "yes,yes,yes"}}
+        with team_box(script) as box:
+            async def scenario(pilot, app):
+                await start_team(pilot, app)
+                await pilot.press("enter")
+                await card(pilot, app, 1)
+                return plain_screen(app)
+            screen = run(box, scenario, size=(146, 50))
+            self.assertRegex(screen, r"changed while it ran\s+form\.html[\s│]*\n")   # form.html only
+            self.assertNotIn(".pyc", screen)
+
+
 class TeamDoorAndNotes(unittest.TestCase):
     def test_team_alone_opens_the_jobs_list_with_new_team_job_and_notes_are_his_own(self):
         with Sandbox() as box:

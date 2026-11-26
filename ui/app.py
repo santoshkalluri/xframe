@@ -2013,10 +2013,12 @@ class XframeApp(Team, Jobs, Actions, App):
         self.refresh_status()
 
     def cancel_ask(self):
-        self.ask = None
+        ask, self.ask = self.ask, None
         self.composer.set_value("")
         self.update_placeholder()
         self.refresh_status()
+        if ask is not None and ask.kind == "job-reject":
+            self.review_again(ask.context[0])       # Esc on "Why?": the card's choices are back
 
     def action_escape(self):
         self.finish_intro()
@@ -2890,6 +2892,10 @@ class XframeApp(Team, Jobs, Actions, App):
             ("", "A passed check is a hint, not a verdict: you decide."),
             ("/simple", "a line asking for short, plain answers, added under every message xframe sends; "
                         "nothing is added in an agent's own window"),
+            ("", "Programs an agent leaves running (helpers such as MCP servers, things it started in the "
+                 "background) are closed when that agent's process ends: after each reply, each task try, "
+                 "its own window, and when you leave xframe; one line says what was closed. Only what that "
+                 "agent started is closed. Not covered: xframe itself killed hard (kill -9, a crash)."),
         ]
         sections.append((Text("\njobs", style=BOLD), [(key, Text(about, style=DIM)) for key, about in jobs]))
         rows = []
@@ -3988,6 +3994,7 @@ class XframeApp(Team, Jobs, Actions, App):
             self.refresh_status()
             return
         code, reason = await self.watch_window(key)
+        closed = list((self.windows.get(key) or {}).get("closed") or [])
         finished = self.finish_window(key, code)
         if finished is None or self.leaving or self._closing or self._closed:
             return                               # /close or leaving already finished the visit
@@ -3996,6 +4003,10 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.add(warn_line(self.glyphs, f"{name}'s own window: {reason}"))
         else:
             await self.note(window_closed(name, shown, ran))
+        from agents.base import closed_line
+        line = closed_line([str(n) for n in closed])          # what its keeper closed (agents/keeper.py)
+        if line:
+            await self.note(line[0].upper() + line[1:] + ".")
         if error:
             await self.add(warn_line(self.glyphs, f"Could not save to history: {one_line(error, 120)}"))
         self.refresh_status()
@@ -4107,6 +4118,7 @@ class XframeApp(Team, Jobs, Actions, App):
                 return None, f"it did not start ({one_line(state.get('reason', ''), 160)})"
             if state.get("state") == "done":
                 window["ran"] = state.get("seconds")
+                window["closed"] = state.get("closed") or []
                 return state.get("code"), ""
             if state.get("state") == "ended":         # the program ended; its window shows why
                 window["ran"] = state.get("seconds")

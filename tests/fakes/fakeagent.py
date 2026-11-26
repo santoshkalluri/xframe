@@ -74,7 +74,30 @@ def advice_mode():
     return f"say|advice: {verdict}\nreason: {reason}\nnote: {note}"
 
 
+LEFTOVER = ("import signal, sys, time\n"
+            "for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):\n"
+            "    signal.signal(number, signal.SIG_IGN)\n"
+            "while True:\n"
+            "    time.sleep(1)\n")
+
+
+def leave_one_running():
+    """Like an MCP server left behind: a grandchild in its own session that ignores SIGTERM,
+    SIGHUP, SIGINT and the end of its stdin. Its pid goes to the log ("leftover")."""
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", LEFTOVER], start_new_session=True, stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    target = os.environ.get("FAKE_LOG")
+    if target:
+        with open(target, "a") as handle:
+            handle.write(json.dumps({"agent": "leftover", "argv": ["leftover"], "pid": child.pid}) + "\n")
+
+
 def mode_for(prompt):
+    if any(f"[fake:{m}]" in (prompt or "") for m in ("leftover", "leftover-hang", "leftover-linger")):
+        leave_one_running()
+        then = re.search(r"\[fake:leftover-?([a-z]*)\]", prompt).group(1)     # "", "hang" or "linger"
+        return then or "normal"
     if (prompt or "").startswith("Advise on this try."):         # xframe's advice prompt (controller/plan.py)
         return advice_mode()
     if (prompt or "").startswith("Plan this job"):              # xframe's plan prompt (controller/plan.py)
@@ -165,6 +188,8 @@ def job_script(prompt):
                 for name in ([what["write"]] if isinstance(what["write"], str) else what["write"]):
                     Path(name).parent.mkdir(parents=True, exist_ok=True)
                     Path(name).write_text("written by the stand-in\n")
+            if what.get("leftover"):
+                leave_one_running()
             if what.get("report"):
                 return "report|" + what["report"]
             return what.get("mode")
@@ -639,6 +664,13 @@ def claude_turn(native_id, mode):
     if mode in ("normal", "slow"):
         for line in recorded:
             emit(line, delay() * (8 if mode == "slow" else 1))
+        return
+    if mode == "linger":                 # the whole answer, its output closed, but it does not end
+        for line in recorded:
+            emit(line)
+        sys.stdout.flush()
+        os.close(1)
+        time.sleep(60)
         return
     if mode == "garbage":
         for index, line in enumerate(recorded):

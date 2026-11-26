@@ -524,20 +524,23 @@ class Storage(unittest.TestCase):
 
 
 class LockHoles(unittest.TestCase):
-    """13: a background process the agent leaves does not hold the lock; outside writers are seen."""
+    """13: a background process the agent leaves does not hold the lock; outside writers are seen.
+    (Since the keeper, agents/keeper.py, such a process is also closed when the agent ends.)"""
 
     def test_background_process_left_by_the_agent_does_not_hold_the_lock(self):
         with Sandbox() as box:
             ws = Workspace(box.db, box.workspace)
             ws.set_agent("claude")
-            asyncio.run(drain(ws, "start a daemon [fake:background]"))
+            first = asyncio.run(drain(ws, "start a daemon [fake:background]"))
             child = [c["pid"] for c in box.calls() if c["agent"] == "background"][0]
             try:
-                self.assertTrue(alive(child))
+                self.assertFalse(alive(child))                 # closed when the agent ended (his rule)
+                self.assertTrue(any(isinstance(e, ev.Notice) and "leftover program" in e.text for e in first))
                 got = asyncio.run(drain(ws, "next message"))
-                self.assertTrue(any(isinstance(e, ev.Done) for e in got), got)
+                self.assertTrue(any(isinstance(e, ev.Done) for e in got), got)    # the lock is free
             finally:
-                os.kill(child, 9)
+                if alive(child):
+                    os.kill(child, 9)
 
     def test_a_daemon_holding_the_agents_output_does_not_hang_the_turn(self):
         with Sandbox() as box:
@@ -546,7 +549,10 @@ class LockHoles(unittest.TestCase):
             started = time.monotonic()
             got = asyncio.run(asyncio.wait_for(drain(ws, "go [fake:orphanstdout]"), 20))
             child = [c["pid"] for c in box.calls() if c["agent"] == "background"][0]
-            os.kill(child, 9)
+            leftover = alive(child)
+            if leftover:
+                os.kill(child, 9)
+            self.assertFalse(leftover)                         # closed when the agent ended (his rule)
             self.assertLess(time.monotonic() - started, 10)
             self.assertTrue(any(isinstance(e, ev.Done) and e.ok for e in got))
             self.assertFalse(ws.busy)

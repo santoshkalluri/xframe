@@ -199,7 +199,14 @@ class Team:
             card.append(self.worker_label(task["agent"], task.get("model", "")).ljust(30), style=agent_style(task["agent"]))
             card.append(f"why: {one_line(task.get('why', ''), room - 40)}{after}", style=DIM)
             card.append("\n     check: ", style=DIM)
-            card.append(one_line(task["check"]) if task["check"] else "none", style=PLAIN if task["check"] else DIMMER)
+            if task["check"]:                    # in full, wrapped: he approves these commands
+                from ui.jobs import wrapped_after
+                lines = wrapped_after(task["check"], 12, room)
+                card.append(lines[0], style=PLAIN)
+                for line in lines[1:]:
+                    card.append("\n" + line, style=PLAIN)
+            else:
+                card.append("none", style=DIMMER)
         checks = sum(1 for t in wait["tasks"] if t["check"])
         card.append("\n  Enter start  ·  e edit  ·  w change a worker  ·  Esc drop", style=DIM)
         if checks:
@@ -270,7 +277,15 @@ class Team:
         if "verdict" in advice:
             room = max(30, (self.size.width or 100) - 3 - 26 - 12)
             card.append(advice["verdict"], style=ACCENT if advice["verdict"] == "accept" else WARN)
-            card.append(f" · {one_line(advice['reason'], room)}")
+            # The reason: up to three lines, wrapped under itself.
+            from ui.jobs import wrapped_after
+            used = 3 + 26 + len(advice["verdict"]) + 3
+            lines = wrapped_after(advice["reason"], used, max(60, (self.size.width or 100) - 20), indent=3 + 26)
+            if len(lines) > 3:
+                lines = lines[:2] + [lines[2][:-2].rstrip() + " …"]
+            card.append(f" · {lines[0]}")
+            for line in lines[1:]:
+                card.append("\n" + line)
             card.append("   (advice)", style=DIM)
             if advice.get("note"):
                 card.append("\n   " + " " * 26)

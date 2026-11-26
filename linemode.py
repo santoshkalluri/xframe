@@ -145,6 +145,9 @@ def run(db):
                 what = "continued in" if grew else "opened"
                 out(f"  {what} {agents.name(ws.agent)}'s terminal, exit {code}, {seconds:.0f}s"
                       + (", nothing was sent" if grew is False else ""))
+                from agents.base import closed_line
+                if closed_line(sessions.last_closed):
+                    out("  " + closed_line(sessions.last_closed))
             elif command.startswith("/") and not ("/" in command[1:] or "." in command or "~" in command):
                 out(f"  {command} is not a command (/help lists them); start with // to send it as a message")
             elif entry:
