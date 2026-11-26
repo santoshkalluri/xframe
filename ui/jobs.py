@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.widgets import Static
 
@@ -52,6 +53,31 @@ def size_words(size):
 
 
 BUSY_SECONDS = 60     # he typed or sent a chat message this recently: the plan card does not take his keys
+
+
+def wrap_cells(text, room):
+    """Words in lines of at most `room` screen columns (an emoji takes two); never cut."""
+    lines, line = [], ""
+    for word in text.split():
+        while cell_len(word) > room:                     # longer than a line: broken by columns
+            head = ""
+            for char in word:
+                if cell_len(head + char) > room:
+                    break
+                head += char
+            if line:
+                lines.append(line)
+                line = ""
+            lines.append(head)
+            word = word[len(head):]
+        if line and cell_len(line + " " + word) > room:
+            lines.append(line)
+            line = word
+        else:
+            line = f"{line} {word}" if line else word
+    if line:
+        lines.append(line)
+    return lines or [""]
 
 
 def card_line(text):
@@ -597,6 +623,7 @@ class Jobs:
         if self.last_item is after:
             self.last_item = widgets[-1]
         await after.remove()
+        self.transcript.call_after_refresh(self.transcript.follow)   # a longer reply stays in view
 
     def try_facts(self, attempt):
         rows = self.jobs.evidence(attempt["id"])

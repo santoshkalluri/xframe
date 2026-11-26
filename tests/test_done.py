@@ -119,6 +119,36 @@ class SupervisorReports(unittest.TestCase):
             self.assertIn("Never say you checked something you did not check.", advice)
 
 
+LONG = ("accept|Done boss ✅ The login form is ready and xframe's check passed; I did not open the file myself, "
+        "I am going by xframe's check and the worker's own words, which say the form has a password field ⚠️ "
+        "and a submit button.|none")
+
+
+class ReportLook(unittest.TestCase):
+    def test_a_long_report_wraps_under_its_own_column_at_146_and_80(self):
+        script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"}}
+        for width in (146, 80):
+            with team_box(script, FAKE_ADVICE=LONG) as box:
+                async def scenario(pilot, app):
+                    await team_try(pilot, app)
+                    return plain_screen(app)
+                screen = run(box, scenario, size=(width, 50))
+                lines = screen.splitlines()
+                first = next(n for n, line in enumerate(lines) if "● Supervisor   Done boss" in line)
+                column = lines[first].index("Done boss")
+                rest = []
+                for line in lines[first + 1:]:
+                    if "Alt+T: accept or reject" in line:
+                        break
+                    rest.append(line)
+                self.assertTrue(rest, width)                                   # it did wrap
+                for line in rest:
+                    self.assertEqual(line[:column].strip(), "", (width, line))   # nothing left of the column
+                    self.assertNotEqual(line[column], " ", (width, line))        # its words start on the column
+                self.assertNotIn("\ufe0f", screen, width)                        # drawn one column wide everywhere
+                self.assertIn("password field ⚠", " ".join(" ".join(lines).split()), width)
+
+
 class TheMenu(unittest.TestCase):
     def test_reject_passes_his_words_to_the_worker_in_its_next_try(self):
         script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"}}
@@ -138,6 +168,12 @@ class TheMenu(unittest.TestCase):
             rows, screen = run(box, scenario, size=(146, 44))
             self.assertEqual(rows[:3], ["accept", "reject: tell the supervisor what to fix", "details (check it yourself)"])
             self.assertIn('sent to the worker: "make the title blue" · try 2 of 3', screen)
+            advice = [c["argv"][-1] for c in box.turn_calls() if c["argv"][-1].startswith("Advise on this try.")]
+            self.assertEqual(len(advice), 2)
+            self.assertNotIn("What the owner asked for", advice[0])                # try 1: nothing asked yet
+            self.assertIn("the owner asked for this; it is part of the task now", advice[1])   # try 2: his words
+            self.assertIn('- sent with try 2: "make the title blue"', advice[1])
+            self.assertIn("No exit codes, no try numbers, no file lists.", advice[1])   # short when all is fine
             prompts = [json.loads(p)["text"] for (p,) in sqlite3.connect(box.db_path).execute(
                 "SELECT payload FROM turn_events WHERE kind='user'")]
             self.assertTrue(any("make the title blue" in p for p in prompts))   # it reached the worker

@@ -294,6 +294,13 @@ class Team:
                 return key
         return self.entry_with(agent, model)
 
+    def owner_asked(self, task, attempt):
+        """[(the try it was sent with, his words)]: every note the owner gave when he rejected an
+        earlier try of this task, in order. They are part of the task now."""
+        numbers = {a["id"]: a["number"] for a in self.jobs.attempts(task["id"])}
+        return [(numbers[r["attempt_id"]] + 1, r["note"]) for r in self.jobs.reviews(task["id"])
+                if r["decision"] == "reject" and r["note"].strip() and numbers.get(r["attempt_id"], 1e9) < attempt["number"]]
+
     async def ask_advice(self, task, attempt):
         """One supervisor turn in the supervisor's own session (it made the plan), run quietly: its
         answer is a short report to the owner plus two strict lines xframe reads and hides. Never
@@ -309,7 +316,7 @@ class Team:
             await self.advice_done(attempt["id"])
             return
         facts, words = self.advice_facts(task, attempt)
-        outgoing = Outgoing(planning.advice_prompt(facts, words),
+        outgoing = Outgoing(planning.advice_prompt(facts, words, asked=self.owner_asked(task, attempt)),
                             f"advice on task {self.position(task)} · try {attempt['number']}", None, None)
         outgoing.plan = {"text": "", "answer": "", "stream": "", "advice": attempt["id"]}
         self.jobs.set_advice(attempt["id"], {"asking": True})
@@ -375,14 +382,20 @@ class Team:
         """● Supervisor   <its short report>  · xframe's red line when the facts disagree · the hint."""
         advice = self.advice_of(attempt)
         agent, model = self.job_team(self.jobs.job(task["job_id"]))["supervisor"]
+        from ui.jobs import card_line, wrap_cells
+        head = "● Supervisor   "
         said = Text()
-        said.append("● Supervisor   ", style=agent_style(agent))
-        report = [line.strip() for line in (advice.get("reason") or "").splitlines() if line.strip()]
-        report = report or [f"I say {advice['verdict']}."]
-        said.append(report[0])
-        for line in report[1:]:
-            said.append("\n" + " " * 15 + line)
-        widgets = [Line("", said)]
+        said.append(head, style=agent_style(agent))
+        # Its words, wrapped under their own column (measured in screen columns). The emoji
+        # variation selector goes: "⚠️" is drawn one column wide by some terminals but counted two.
+        report = [line.strip() for line in (advice.get("reason") or "").replace("\ufe0f", "").splitlines()
+                  if line.strip()] or [f"I say {advice['verdict']}."]
+        room = max(20, (self.size.width or 100) - 6 - len(head))
+        lines = [part for line in report for part in wrap_cells(line, room)]
+        said.append(lines[0])
+        for line in lines[1:]:
+            said.append("\n" + " " * len(head) + line)
+        widgets = [card_line(said)]
         state, red = self.try_verdict(task, attempt)
         if advice["verdict"] == "accept" and (state == "failed" or red):
             words = (["the check FAILED"] if state == "failed" else []) + red
