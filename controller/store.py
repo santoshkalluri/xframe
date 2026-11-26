@@ -127,7 +127,8 @@ def initialize(db):
 TEAM_COLUMNS = {
     "jobs": ("team",),                                     # {"supervisor": [agent, model], "workers": ...} or NULL
     "job_tasks": ("model", "why", "check_files"),          # the worker's model, the reason, the check's files frozen
-    "attempts": ("report", "tampered", "advice"),          # the worker's report; tests it changed; the supervisor's advice
+    "attempts": ("report", "tampered", "advice",           # the worker's report; tests it changed; the supervisor's advice
+                 "machines", "disk"),                      # containers/VMs it left running; its disk use, new files
 }
 
 
@@ -592,6 +593,39 @@ class Store:
             task = self.task(attempt["task_id"])
             self._event("task.changed", "xframe", task["job_id"], task["id"], attempt_id, native_id=native_id)
 
+    def set_machine(self, attempt_id, index, state):
+        """A container/VM a try left running: "stopped", "kept" or "could not stop: …"."""
+        with self._tx():
+            attempt = self.attempt(attempt_id)
+            items = json.loads(attempt["machines"] or "[]")
+            items[index]["state"] = state
+            self.db.execute("UPDATE attempts SET machines=? WHERE id=?", (json.dumps(items), attempt_id))
+            task = self.task(attempt["task_id"])
+            self._event("machine." + state.split(":")[0].replace(" ", "_"), "user", task["job_id"], task["id"],
+                        attempt_id, tool=items[index]["tool"], name=items[index]["name"])
+
+    def job_tokens(self, job_id):
+        """(tokens of all its tries and advice turns added up, how many of those are unknown). A try
+        that never reached its agent counts for neither."""
+        total = unknown = 0
+        rows = self.db.execute("SELECT a.tokens, a.turn_id, a.advice FROM attempts a JOIN job_tasks t ON "
+                               "t.id = a.task_id WHERE t.job_id=?", (job_id,)).fetchall()
+        for tokens, turn_id, advice in rows:
+            if tokens is not None:
+                total += tokens
+            elif turn_id is not None:
+                unknown += 1
+            try:
+                advice = json.loads(advice) if advice else {}
+            except ValueError:
+                advice = {}
+            if "verdict" in advice or "tokens" in advice:       # an advice turn ran
+                if advice.get("tokens"):
+                    total += advice["tokens"]
+                else:
+                    unknown += 1
+        return total, unknown
+
     def set_advice(self, attempt_id, advice):
         """Team mode: the supervisor's advice on a try (parsed fields only), or why there is none.
         Advice only: it changes no state."""
@@ -606,7 +640,7 @@ class Store:
                             attempt_id, **{k: v for k, v in advice.items() if k in ("verdict", "none")})
 
     def end_try(self, attempt_id, outcome, turn_id=None, model=None, tokens=None, cost=None, why="", needs="",
-                report=None, tampered=None):
+                report=None, tampered=None, machines=None, disk=None):
         """Try ended + task moved + event, one transaction. ended -> awaiting_review;
         interrupted -> interrupted; failed, crashed, timeout -> failed."""
         if outcome not in ("ended", "failed", "crashed", "interrupted", "timeout"):
@@ -619,6 +653,10 @@ class Store:
                 (outcome, time.time(), turn_id, model, tokens, cost, attempt_id)).rowcount
             if changed != 1:
                 raise Refused(f"Try {attempt_id} is not running.")
+            if machines or disk:
+                self.db.execute("UPDATE attempts SET machines=?, disk=? WHERE id=?",
+                                (json.dumps(machines) if machines else None, json.dumps(disk) if disk else None,
+                                 attempt_id))
             if report is not None or tampered is not None:
                 self.db.execute("UPDATE attempts SET report=?, tampered=? WHERE id=?",
                                 (None if report is None else json.dumps(report),

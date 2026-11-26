@@ -187,9 +187,14 @@ def job_script(prompt):
             if what.get("write") and (int(found.group(1)) if found else 1) >= what.get("on_try", 1):
                 for name in ([what["write"]] if isinstance(what["write"], str) else what["write"]):
                     Path(name).parent.mkdir(parents=True, exist_ok=True)
-                    Path(name).write_text("written by the stand-in\n")
+                    size = (what.get("bytes") or {}).get(name)            # {"file": bytes}: a file that big
+                    Path(name).write_text("x" * size if size else "written by the stand-in\n")
             if what.get("leftover"):
                 leave_one_running()
+            if what.get("machine"):                  # [tool, id, name] or a list of them: what it "started"
+                import fakemachine
+                for one in ([what["machine"]] if isinstance(what["machine"][0], str) else what["machine"]):
+                    fakemachine.start(*one)
             if what.get("report"):
                 return "report|" + what["report"]
             return what.get("mode")

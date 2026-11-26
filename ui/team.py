@@ -323,6 +323,23 @@ class Team:
             facts.append(f"does not match: {mismatch}")
         return facts, claim
 
+    async def close_supervisor(self, job):
+        """A team job is done: its supervisor's entry closes by itself (as /close does; its chat
+        stays saved). Not while it answers, not when it is the only entry, never one it would make."""
+        team = self.job_team(job)
+        if not team:
+            return
+        agent, model = team["supervisor"]
+        key = next((k for k, p in self.panes.items()
+                    if p.agent == agent and (p.ws.entry_model or "") == (model or "")), None)
+        if key is None or len(self.panes) <= 1:
+            return
+        pane = self.panes[key]
+        if pane.replying or pane.ws.busy or key in self.windows or any(a == key for a, _ in self.queue):
+            await self.note(f"The supervisor ({self.entry_name(key)}) stays open: it is still busy. /close closes it.")
+            return
+        await self.close_entry(key, why="the team job is done, so its supervisor is closed")
+
     def supervisor_key(self, team):
         agent, model = team["supervisor"]
         for key, pane in self.panes.items():

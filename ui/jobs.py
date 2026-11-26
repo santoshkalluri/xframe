@@ -2,6 +2,7 @@
 cards and the /tasks door. It reads the store and calls the controller; every state change is
 the store's (controller/store.py), which refuses what is not allowed. Mixed into XframeApp."""
 
+import asyncio
 import json
 import time
 
@@ -11,6 +12,7 @@ from textual.widgets import Static
 import agents
 import sessions
 from agents import base as events
+from controller import machines
 from controller import plan as planning
 from controller import schedule
 from controller.run import TryRun
@@ -39,6 +41,14 @@ def wrapped_after(text, used, room, indent=None):
     lines = textwrap.wrap(one_line(text or ""), max(20 + used, room), initial_indent="x" * used,
                           subsequent_indent=" " * indent, break_on_hyphens=False) or ["x" * used]
     return [lines[0][used:]] + lines[1:]
+
+
+def size_words(size):
+    """1234567 -> "1.2 MB"."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < 1000 or unit == "TB":
+            return f"{size} bytes" if unit == "bytes" else f"{size:.1f} {unit}"
+        size /= 1000
 
 
 def card_line(text):
@@ -343,8 +353,10 @@ class Jobs:
         if job["state"] == "done":
             tasks = self.jobs.tasks(job_id)
             accepted = sum(t["state"] == "completed" for t in tasks)
-            await self.add(Line("", Text(f"✓ job done · {accepted} of {len(tasks)} accepted by you.",
-                                         style=ACCENT + BOLD)))
+            line = Text(f"✓ job done · {accepted} of {len(tasks)} accepted by you.", style=ACCENT + BOLD)
+            line.append(f"  {self.job_tokens_words(job_id)}", style=DIM)
+            await self.add(Line("", line))
+            await self.close_supervisor(job)
             return
         if self.job_run is not None:
             return
@@ -502,6 +514,7 @@ class Jobs:
             card.append("no file changed", style=DIM)
         if self.job_team(self.jobs.job(task["job_id"])):
             self.team_review_rows(card, task, attempt)
+        self.machine_rows(card, attempt)
         return card
 
     def review_again(self, task_id):
@@ -520,6 +533,7 @@ class Jobs:
                                                                ("a", DIMMER)]),
                 Choice(("reject", task["id"], attempt["id"]), [(reject, PLAIN), ("r", DIMMER)]),
                 Choice(("view", task["id"], attempt["id"]), [("view the work", PLAIN), ("v", DIMMER)])]
+        rows += self.machine_choices(task, attempt)
         for earlier in self.jobs.attempts(task["id"])[:-1]:
             rows.append(Choice(("view", task["id"], earlier["id"]),
                                [(f"view try {earlier['number']}", PLAIN), (earlier["outcome"], DIMMER)]))
@@ -549,7 +563,91 @@ class Jobs:
             card.append(f"\n   {why}")
             if self.jobs.tries_used(task["id"]) >= task["max_tries"]:
                 card.append("\n   No tries left: it stays failed and the tasks after it stay locked.", style=ERROR)
+        if attempt is not None:
+            self.machine_rows(card, attempt)
         return card
+
+    # -- containers and VMs a try left running (controller/machines.py) ------------------------
+    @staticmethod
+    def machines_of(attempt):
+        try:
+            return json.loads(attempt["machines"]) if attempt is not None and "machines" in attempt.keys() \
+                and attempt["machines"] else []
+        except ValueError:
+            return []
+
+    def disk_lines(self, out, attempt):
+        """How much disk the try used ("about": the whole filesystem counts) and its biggest new files."""
+        try:
+            disk = json.loads(attempt["disk"]) if "disk" in attempt.keys() and attempt["disk"] else None
+        except ValueError:
+            disk = None
+        if not disk:
+            return
+        out.append("\n\ndisk", style=BOLD)
+        out.append(" (free space on this folder's disk before and after the try; other programs count too)",
+                   style=DIM)
+        before, after = disk.get("free_before"), disk.get("free_after")
+        if before is None or after is None:
+            out.append("\n   unknown: the free space could not be read", style=DIM)
+        else:
+            used = before - after
+            out.append(f"\n   about {size_words(abs(used))} {'used' if used >= 0 else 'freed'}" +
+                       f"   ({size_words(before)} free before, {size_words(after)} after)")
+        new = disk.get("new") or []
+        out.append("\n   biggest new files in the job folder: " if new else "\n   no new files in the job folder",
+                   style=PLAIN if new else DIM)
+        for path, size in new:
+            out.append(f"\n      {size_words(size).rjust(8)}  {path}")
+        if new:
+            out.append("\n   xframe never deletes a file.", style=DIM)
+
+    def machine_rows(self, card, attempt):
+        items = self.machines_of(attempt)
+        if not items:
+            return
+        card.append("\n   ")
+        card.append("left running".ljust(26), style=WARN)
+        for n, item in enumerate(items):
+            card.append(", " if n else "")
+            card.append(f"{item['kind']} {item['name']} ({item['tool']})")
+            state = item.get("state")
+            if state:
+                card.append(f": {state}", style=ACCENT if state == "stopped" else DIM)
+        if any(not item.get("state") for item in items):
+            card.append("   (not running before this try; stop it below, or keep it)", style=DIM)
+
+    def machine_choices(self, task, attempt):
+        items = self.machines_of(attempt)
+        open_ones = [(n, item) for n, item in enumerate(items) if not item.get("state")]
+        rows = [Choice(("machine", task["id"], attempt["id"], n, "stop"),
+                       [(f"stop the {item['tool']} {item['kind']} {item['name']}", PLAIN),
+                        ("", DIMMER), ("it was not running before this try", DIM)]) for n, item in open_ones]
+        if open_ones:
+            rows.append(Choice(("machine", task["id"], attempt["id"], -1, "keep"),
+                               [("keep " + ("them" if len(open_ones) > 1 else "it") + " running", PLAIN),
+                                ("", DIMMER), ("xframe will not ask again", DIM)]))
+        return rows
+
+    async def machine_choice(self, value):
+        _, task_id, attempt_id, index, what = value
+        store = self.jobs
+        items = self.machines_of(store.attempt(attempt_id))
+        if what == "keep":
+            for n, item in enumerate(items):
+                if not item.get("state"):
+                    store.set_machine(attempt_id, n, "kept running")
+            await self.note("They keep running." if sum(not i.get("state") for i in items) > 1 else "It keeps running.")
+        else:
+            ok, words = await asyncio.to_thread(machines.stop, items[index])
+            store.set_machine(attempt_id, index, "stopped" if ok else "could not stop")
+            await self.add(info_line(self.glyphs, words) if ok else warn_line(self.glyphs, words))
+        self.update_review_card(attempt_id)
+        task = store.task(task_id)
+        if task["state"] == "awaiting_review":
+            self.open_review_chooser(task)
+        elif task["state"] in ("interrupted", "failed"):
+            self.open_stopped_chooser(task)
 
     def open_stopped_chooser(self, task):
         used, most = self.jobs.tries_used(task["id"]), task["max_tries"]
@@ -560,6 +658,7 @@ class Jobs:
         attempt = self.jobs.newest_attempt(task["id"])
         if attempt is not None:
             rows.append(Choice(("view", task["id"], attempt["id"]), [("view the work", PLAIN), ("v", DIMMER)]))
+            rows += self.machine_choices(task, attempt)
         rows.append(Choice(("leave", task["id"]), [("leave it for now", PLAIN), ("l", DIMMER)]))
         keys = {"l": rows[-1].value, **({"s": rows[0].value} if used < most else {}),
                 **({"v": ("view", task["id"], attempt["id"])} if attempt is not None else {})}
@@ -587,6 +686,7 @@ class Jobs:
                        "are other programs' own folders.", style=DIM)
         if more:
             out.append(f"\n   {more}", style=DIMMER)
+        self.disk_lines(out, attempt)
         out.append("\n\ncheck command, run by xframe", style=BOLD)
         if check is not None:
             out.append(f"   {task['check_command']}")
@@ -622,7 +722,9 @@ class Jobs:
     async def job_picked(self, kind, value):
         store = self.jobs
         try:
-            if kind.startswith("team-"):
+            if kind in ("job-review", "job-stopped") and value[0] == "machine":
+                await self.machine_choice(value)
+            elif kind.startswith("team-"):
                 await self.team_picked(kind, value)
             elif kind == "job-plan":
                 await self.plan_choice(value)
@@ -862,7 +964,17 @@ class Jobs:
                     (f"view the work · task {self.position(task)} · {plain_one(task['description'], 50)}", PLAIN),
                     (f"{len(tries)} tr{'ies' if len(tries) != 1 else 'y'}", DIM)]))
         rows.append(Choice(("back",), [("back", PLAIN)]))
-        return Picker("job-actions", f"job · {plain_one(job['description'], 60)}", rows)
+        return Picker("job-actions", f"job · {plain_one(job['description'], 60)} · {self.job_tokens_words(job['id'])}",
+                      rows)
+
+    def job_tokens_words(self, job_id):
+        """"312k tokens used by its tries and advice" (+ how many are unknown; never guessed)."""
+        total, unknown = self.jobs.job_tokens(job_id)
+        words = (f"{total // 1000}k" if total >= 1000 else str(total)) + " tokens used by its tries"
+        words += " and advice" if self.job_team(self.jobs.job(job_id)) else ""
+        if unknown:
+            words += f" (+ {unknown} unknown: the agent did not say)"
+        return words
 
     async def job_action(self, value):
         action = value[0]

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -21,6 +22,7 @@ from agents.base import die_with_parent, kill_group
 import history
 import redact
 import sessions
+from controller import machines
 from controller.policy import needs_user
 from controller.store import file_hash, hold_try_lock, is_test_file, limit
 from sessions import ProtocolError
@@ -45,6 +47,7 @@ class TryRun:
         self.attempt_id = None
         self.outcome = None
         self.ws = None
+        self.after = None             # the folder after the try (snapshot)
         self._stopping = False
         self._timed_out = False
 
@@ -67,7 +70,9 @@ class TryRun:
         lock = hold_try_lock(store.db, attempt_id)
         ended, broke = False, ("interrupted", "the run was abandoned")
         try:
-            before = await asyncio.to_thread(snapshot, folder)
+            before, machines_before, free_before = await asyncio.gather(   # at the same time: no extra wait
+                asyncio.to_thread(snapshot, folder), asyncio.to_thread(machines.running),
+                asyncio.to_thread(free_space, folder))
             tests = frozen_tests(store, job)                   # read here: the database stays on this thread
             tests_before = await asyncio.to_thread(hash_all, folder, tests)
             ws = self.ws = Workspace(store.db, folder)
@@ -118,7 +123,11 @@ class TryRun:
             else:
                 outcome = {"completed": "ended", "failed": "failed", "crashed": "crashed"}.get(
                     history.outcome(exit_event.code if exit_event else None, False, done), "failed")
+            machines_after = asyncio.ensure_future(asyncio.to_thread(machines.running))   # while files are compared
             await self._file_evidence(folder, before, last, outcome)
+            started = machines.new_since(machines_before, await machines_after)       # never what ran before
+            disk = {"free_before": free_before, "free_after": await asyncio.to_thread(free_space, folder),
+                    "new": await asyncio.to_thread(biggest_new, folder, before, self.after or {})}
             report = tampered = None
             if job["team"] if "team" in job.keys() else None:
                 report = parse_report(last) or {"missing": True}
@@ -133,7 +142,8 @@ class TryRun:
             if done and (done.tokens_in is not None or done.tokens_out is not None):
                 tokens = (done.tokens_in or 0) + (done.tokens_out or 0)
             store.end_try(attempt_id, outcome, turn_id=ws.turn_id, model=model, tokens=tokens,
-                          cost=done.cost if done else None, why=why, needs=needs, report=report, tampered=tampered)
+                          cost=done.cost if done else None, why=why, needs=needs, report=report, tampered=tampered,
+                          machines=started, disk=disk)
             ended, self.outcome = True, outcome
         except Exception as exc:
             broke = ("failed", f"xframe could not finish the try: {exc}")
@@ -153,7 +163,7 @@ class TryRun:
             store.add_evidence(attempt_id, "claim", "agent_said", redact.text(last.strip())[:CLAIM_CHARS])
         else:
             store.add_evidence(attempt_id, "note", "xframe_saw", "The agent ended without a final message.")
-        after = await asyncio.to_thread(snapshot, folder)
+        after = self.after = await asyncio.to_thread(snapshot, folder)
         error = before.get("error") or after.get("error")
         if error:
             store.add_evidence(attempt_id, "note", "xframe_saw", error + ": changed files are not listed.")
@@ -208,6 +218,35 @@ def parse_report(text):
     or None when any is missing. Only these values are used; the rest of its words are not."""
     found = {key.lower().replace("-", "_"): value.lower() for key, value in REPORT_LINE.findall(text or "")}
     return found if set(found) == {"tests_run", "all_passed", "done"} else None
+
+
+def free_space(folder):
+    """Free bytes on the folder's filesystem, or None."""
+    try:
+        return shutil.disk_usage(folder).free
+    except OSError:
+        return None
+
+
+NEW_FILES_SHOWN = 5
+
+
+def biggest_new(folder, before, after):
+    """The biggest files that are in the folder after the try and were not before: up to
+    NEW_FILES_SHOWN [path, bytes], biggest first. Read only; xframe never deletes a file."""
+    sizes = []
+    for path, info in (after.get("files") or {}).items():
+        if path in (before.get("files") or {}) or path.endswith("/"):
+            continue
+        if isinstance(info, (list, tuple)) and info and isinstance(info[0], int):
+            size = info[0]
+        else:
+            try:
+                size = os.lstat(Path(folder) / path).st_size
+            except OSError:
+                continue
+        sizes.append([path, size])
+    return sorted(sizes, key=lambda item: -item[1])[:NEW_FILES_SHOWN]
 
 
 def python_cache(path):

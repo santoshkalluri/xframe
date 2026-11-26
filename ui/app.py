@@ -1496,6 +1496,14 @@ class XframeApp(Team, Jobs, Actions, App):
 
     # -- ticking --------------------------------------------------------------
     def tick(self):
+        if self._closing or self._closed:
+            return                                     # the widgets may already be gone
+        try:
+            self._tick()
+        except NoMatches:
+            pass                                       # torn down between two ticks: nothing to draw
+
+    def _tick(self):
         self.frame += 1
         if self.job_run is not None and self.frame % 12 == 0:
             self.refresh_panel()                       # its "working 2m 10s"
@@ -3395,13 +3403,15 @@ class XframeApp(Team, Jobs, Actions, App):
     # -- /close: the selected entry leaves the line -----------------------------------
     CLOSE_AGAIN_SECONDS = 10
 
-    async def close_entry(self):
+    async def close_entry(self, key=None, why=None):
         """/close: every message of the selected entry comes back into the input (none is ever
         dropped), its own window closes, it leaves the agents line; what it said stays in the
         chat and its session stays saved. While its reply runs, the first /close only says so;
-        a second one within 10 s stops it first."""
-        key = self.current
-        pane = self.pane
+        a second one within 10 s stops it first. key/why: xframe closes that entry itself (a team
+        job's supervisor when the job is done); why goes in the one line that says so."""
+        was_current = key is None or key == self.current
+        key = self.current if key is None else key
+        pane = self.panes[key]
         name = self.entry_name(key)
         if len(self.panes) <= 1:
             await self.note("This is the only one. /new starts a fresh chat.")
@@ -3454,7 +3464,7 @@ class XframeApp(Team, Jobs, Actions, App):
         # meant for that agent), else the first entry on the line.
         others = [k for k in self.panes if k != key]
         same = [k for k in others if self.panes[k].agent == pane.agent]
-        target = same[0] if same else others[0]
+        target = (same[0] if same else others[0]) if was_current else self.current
         del self.panes[key]
         self.order = [k for k in self.order if k != key]
         self.reorder()
@@ -3462,7 +3472,9 @@ class XframeApp(Team, Jobs, Actions, App):
         self.drop_unused(keep=target)
         self.select_refresh()
         window = " (its window too)" if said else ""
-        if back:
+        if why and not back:
+            await self.note(f"{name} closed here{window}: {why}. Its chat is kept (/sessions).")
+        elif back:
             count = len(back)
             await self.note(f"{name} closed here{window}. Its {count} message{'s are' if count != 1 else ' is'} "
                             f"back in the input. Next message goes to {self.entry_name(self.current)}.")
