@@ -11,8 +11,9 @@ import tty
 
 from mock_phase2 import B, BAND, COLOUR, DIM, GREEN, RED, X, YELLOW, Demo, Quit, cut
 
-LINE = ["Answer in short plain sentences. Lead with the answer.",
-        "Explain any hard word. Do not leave out any detail."]
+LINE = ["Talk like a normal person: friendly, a bit funny, emojis are fine.",
+        "No paragraphs: short lines or bullets, one idea per line. Easy words.",
+        "Keep every detail: names, numbers, files, what is not done."]
 
 
 def band(text, agent="Codex", width=78):
@@ -33,7 +34,8 @@ FRAMES = [
         f"{B}What Codex really gets{X}",
         "   how does the login check work?",
         f"   {YELLOW}{LINE[0]}{X}   {DIM}← added by xframe{X}",
-        f"   {YELLOW}{LINE[1]}{X}      {DIM}← you do not see this{X}",
+        f"   {YELLOW}{LINE[1]}{X}    {DIM}← you do not see this{X}",
+        f"   {YELLOW}{LINE[2]}{X}",
         "",
         "The yellow line is the only thing xframe adds. Your own words are not changed.",
     ]),
@@ -45,32 +47,39 @@ FRAMES = [
         "",
         "Agents pay most attention to the newest text. So the line is always fresh.",
         "Both agents get it: Codex and Claude Code.",
-        f"{DIM}Cost: about 20 extra words per message. Almost nothing.{X}",
+        f"{DIM}Cost: about 35 extra words per message. Almost nothing.{X}",
     ]),
-    ("What changes in the answer  (made-up example, not a real reply)", [
-        f"{RED}Without the line{X}",
-        "   The authentication flow leverages a bcrypt-based credential verification",
-        "   pipeline wherein the submitted plaintext is hashed with the persisted salt",
-        "   and compared in constant time against the stored digest (auth.py:42),",
-        "   mitigating timing side channels.",
+    ("How an answer would look  (written by me as an example, not a real agent reply)", [
+        "  " + band("how does the login check work?", width=76),
         "",
-        f"{GREEN}With the line{X}",
-        "   It compares the password you type with a saved, scrambled copy.",
-        "   1. You type the password.",
-        "   2. It is scrambled the same way as the saved one. (This is called hashing.)",
-        "   3. If the two scrambled texts match, you are in.",
-        "   The code is in app/auth.py, line 42.",
-        "   The compare takes the same time for a right and a wrong password,",
-        "   so nobody can guess the password by measuring time.",
+        "   Short version: it checks your password against a scrambled copy. 🔐",
+        "   • You type the password.",
+        "   • It gets scrambled (nerds call this \"hashing\" 🤓).",
+        "   • The scrambled text is compared with the saved scrambled text.",
+        "   • Match? You are in. No match? The door stays shut. 🚪",
+        "   Where: app/auth.py, line 42.",
+        "   Nice touch: a right and a wrong password take the same time to check,",
+        "   so nobody can guess it with a stopwatch. ⏱️",
+    ]),
+    ("One more example: a report  (also written by me)", [
+        "  " + band("did the tests pass?", agent="Claude Code", width=76),
         "",
-        "Same details. Easier to read.",
+        "   Almost. 2 passed, 1 fell on its face. 😬",
+        "   • ✅ right password",
+        "   • ✅ wrong password",
+        "   • ❌ empty password: it crashed instead of saying \"no\"",
+        "   The bug is in app/auth.py, line 57.",
+        "   The fix is small. Want me to do it?",
+        "",
+        f"{DIM}Same facts as a long paragraph would have. Nothing left out.{X}",
     ]),
     ("You control it with one command", [
+        f"   {B}Ctrl+S{X}               turns it off and on",
         f"   {B}/simple{X}              shows if it is on, and the line it uses",
         f"   {B}/simple off{X}          the agents answer in their own style",
         f"   {B}/simple on{X}           back on",
         f"   {B}/simple{X} {DIM}your words{X}   use your own line, for example:",
-        f"                        /simple use bullet points, no code unless I ask",
+        f"                        /simple be serious today, no jokes",
         "",
         "It is ON from the first start. You do not have to do anything.",
         "",
