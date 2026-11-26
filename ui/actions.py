@@ -72,7 +72,7 @@ class Actions:
         self.refresh_status()
 
     async def ask_answered(self, ask, value):
-        if ask.kind.startswith("job-"):
+        if ask.kind.startswith("job-") or ask.kind.startswith("team-"):
             await self.job_answered(ask, value)       # an empty answer means something there
             return
         if not value:
@@ -92,7 +92,7 @@ class Actions:
             await self.set_model(value)
 
     async def extra_picked(self, kind, value, picker):
-        if kind == "jobs" or kind.startswith("job-"):
+        if kind == "jobs" or kind.startswith("job-") or kind.startswith("team-"):
             await self.job_picked(kind, value)
         elif kind == "tasks":
             if value == "new":

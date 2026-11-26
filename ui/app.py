@@ -36,6 +36,7 @@ from ui.chooser import Choice, Chooser, Picker
 from ui.composer import Composer
 from ui.actions import Actions
 from ui.jobs import JobPanel, Jobs
+from ui.team import Team
 from ui.items import (OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
                       ReplyBlock, UserMessage, Welcome, agent_error, config_line, cut, error_line, footer_line, reply_from_text,
                       info_line, warn_line)
@@ -49,6 +50,7 @@ COMMANDS = [
     ("/model", "Which model the agent uses", "models alias"),
     ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
     ("/tasks", "Jobs: /tasks <what to do> makes a task list; /tasks alone lists the jobs", "task todo job new"),
+    ("/team", "A supervisor plans and picks a worker per task; /team record, /team notes", "supervisor workers team"),
     ("/benchmark", "Run or reopen a benchmark trial", "trial bench"),
     ("/native", "Open the chosen agent in its own window", "open terminal handoff tui window"),
     ("/close", "Close this agent's session here and its window", "end remove entry session window"),
@@ -279,12 +281,14 @@ def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None, la
     plan, proposed = False, False
     for kind, data in logged:
         if kind == "text" and plan:
-            if not proposed:                 # a /tasks list: a short line, never the raw answer
+            if not proposed:                 # a /tasks list or team advice: a short line, never the raw answer
                 proposed = True
-                items.append(info_line(g, plan_said(data.get("text", ""))))
+                from ui.team import advice_said
+                said = advice_said if plan == "advice" else plan_said
+                items.append(info_line(g, said(data.get("text", ""))))
             continue
         if kind == "user":
-            plan = bool(data.get("plan"))
+            plan = "advice" if data.get("advice") else bool(data.get("plan"))
             items.append(UserMessage(data.get("shown", data.get("text", "")) if data.get("relay") else data.get("text", ""),
                                      g, row["agent"] if agents.known(row["agent"]) else None,
                                      relay=data.get("relay"), label=label))
@@ -762,7 +766,7 @@ class Fold(OutsideSelection, Static):
         return self.line(self.size.width or self.app.size.width)
 
 
-class XframeApp(Jobs, Actions, App):
+class XframeApp(Team, Jobs, Actions, App):
     ENABLE_COMMAND_PALETTE = False
     TITLE = "XFRAME"
     CSS = """
@@ -807,6 +811,7 @@ class XframeApp(Jobs, Actions, App):
         self.current = first.agent if first.agent in self.panes else tab_order()[0]   # the selected agent
         # The window's one running reply (only one at a time) and its one queue.
         self.last_item = None
+        self.review_lines, self.advice_waiting = {}, {}     # team mode: cards the advice fills in; turns asked
         self.idle_state = "ready"
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
         self.order = []                  # agents in the order they joined this conversation
@@ -2621,6 +2626,13 @@ class XframeApp(Jobs, Actions, App):
         return (word in {name for name, _, _ in COMMANDS} or word in agent_commands() or word in RETIRED
                 or word in HIDDEN or word in self.ws.adapter.native_commands)
 
+    def is_own_command(self, word):
+        """One of xframe's own commands (coloured in the input): not an agent's own, not retired,
+        not while the input answers a question."""
+        word = ALIASES.get(word, word)
+        return self.ask is None and (word in {name for name, _, _ in COMMANDS} or word in agent_commands()
+                                     or word in HIDDEN)
+
     @staticmethod
     def looks_like_path(word):
         return word.count("/") > 1 or "." in word or "~" in word
@@ -2678,6 +2690,8 @@ class XframeApp(Jobs, Actions, App):
             await self.add(Line("", text, body=body))
         elif name == "/simple":
             await self.simple_command(argument)
+        elif name == "/team":
+            await self.team_command(argument)
         elif name == "/auto":
             await self.auto_command(argument)
         elif name == "/exit":
@@ -3043,7 +3057,7 @@ class XframeApp(Jobs, Actions, App):
                         plan["stream"] += event.text
                     else:
                         plan["answer"], plan["stream"] = event.text, ""
-                    pane.activity = "making the list"
+                    pane.activity = "advising" if plan.get("advice") is not None else "making the list"
                     continue
                 if pane.activity == "starting" and not isinstance(event, SessionStarted):
                     pane.activity = "working"        # the agent has answered
@@ -3191,6 +3205,7 @@ class XframeApp(Jobs, Actions, App):
         self.refresh_facts()              # the welcome block too: a turn may have reported usage
         self.refresh_usage([ws.agent])
         if plan is not None:
+            plan["done"] = done                          # its tokens (team advice shows them)
             await self.plan_answered(pane, plan, clean_end)
         await self.after_turn(clean_end, pane)
 

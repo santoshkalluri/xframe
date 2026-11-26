@@ -9,6 +9,7 @@ from rich.text import Text
 from textual.widgets import Static
 
 import agents
+import sessions
 from agents import base as events
 from controller import plan as planning
 from controller import schedule
@@ -22,6 +23,12 @@ from ui.theme import ACCENT, BOLD, DIM, DIMMER, ERROR, PLAIN, WARN, agent_style
 BY = "you"                      # who approves, reviews and says "again" at this screen
 PANEL_ROWS = 6
 SHORT_SCREEN = 30               # fewer rows: the panel folds to its header and the active task
+
+
+def hide_report(text):
+    """The text without a team worker's three xframe-report lines (they stay in the stored text)."""
+    from controller.run import REPORT_LINE
+    return REPORT_LINE.sub("", text or "").rstrip()
 
 
 def card_line(text):
@@ -181,9 +188,15 @@ class Jobs:
         tasks = self.jobs.tasks(job["id"])
         positions = {t["id"]: n for n, t in enumerate(tasks, 1)}
         accepted = sum(t["state"] == "completed" for t in tasks)
-        left = f" ─ job · {plain_one(job['description'], max(10, width - 40))} "
+        team = self.job_team(job)
+        left = f" ─ {'team' if team else 'job'} · {plain_one(job['description'], max(10, width - 40))} "
         right = f" {accepted} of {len(tasks)} accepted ─"
         out.append(left + "─" * max(1, width - 1 - len(left) - len(right)) + right, style=DIMMER)
+        if team and self.size.height >= SHORT_SCREEN:
+            agent, model = team["supervisor"]
+            out.append("\n   supervisor  ", style=agent_style(agent))
+            out.append(self.worker_label(agent, model).ljust(32), style=agent_style(agent))
+            out.append("made the plan", style=DIMMER)
         # Nothing starts while a task works or waits for you: then the others wait their turn.
         busy = any(t["state"] in ("running", "awaiting_review") for t in tasks)
         next_id = None if busy or self.job_run else schedule.next_task(self.ws.db, job["id"])
@@ -205,7 +218,8 @@ class Jobs:
             out.append(mark, style=mark_style)
             out.append(f" {index + 1}  ")
             out.append(plain_one(task["description"], text_width - 2).ljust(text_width))
-            out.append(agents.name(task["agent"]).ljust(14), style=agent_style(task["agent"]))
+            who = self.task_worker(task) if team else agents.name(task["agent"])
+            out.append(who.ljust(32 if team else 14), style=agent_style(task["agent"]))
             out.append(words, style=words_style)
             used = self.jobs.tries_used(task["id"])
             if used > 1:
@@ -216,42 +230,54 @@ class Jobs:
         return out
 
     # -- the plan ----------------------------------------------------------------------------
-    async def start_plan(self, text, change=None):
+    async def start_plan(self, text, change=None, team=None):
         """/tasks <text>: the selected agent gets the plan prompt as a normal turn here. The band
-        shows what you typed; the answer is not shown as a reply: the plan card is."""
+        shows what you typed; the answer is not shown as a reply: the plan card is. A team plan
+        (team: {"team", "workers"}): the supervisor also picks a worker per task, with a reason."""
         from ui.app import Outgoing
         folder = self.ws.path
-        prompt = planning.plan_prompt(text, agents.ids(), folder)
-        shown = f"/tasks {text}"
+        if team:
+            prompt = planning.team_plan_prompt(text, team["workers"], folder)
+            shown = f"/team {text}"
+        else:
+            prompt = planning.plan_prompt(text, agents.ids(), folder)
+            shown = f"/tasks {text}"
         if change is not None:
             prompt += (f"\n\nYour previous list was:\n{change['answer']}\n\nChange it like this: {change['line']}\n"
                        f"Answer with the whole new list, in the same JSON form.")
             shown = change["line"]
         outgoing = Outgoing(prompt, shown, None, None)
-        outgoing.plan = {"text": text, "answer": "", "stream": ""}
+        outgoing.plan = {"text": text, "answer": "", "stream": "", "team": team}
         self.plan_wait = None
         await self.route(outgoing)
 
     async def plan_answered(self, pane, plan, clean_end):
+        if plan.get("advice") is not None:
+            await self.advice_answered(pane, plan, clean_end)      # team mode: advice, not a list
+            return
         answer = (plan["answer"] or plan["stream"]).strip()
         name = self.entry_name(pane.key)
         if not clean_end:
             await self.add(error_line(self.glyphs, f"{name} did not finish the list. Nothing was created."))
             return
         try:
-            tasks = planning.parse_plan(answer, agents.ids())
+            team = plan.get("team")
+            tasks = planning.parse_plan(answer, agents.ids(), workers=team["workers"] if team else None)
         except planning.PlanError as exc:
             await self.add(error_line(self.glyphs, f"That is not a task list I can use: {exc} Nothing was created."))
             reply = Reply(streaming=False)
             await self.add(reply)
             await reply.finish(answer or "(no answer)")
             return
-        self.plan_wait = {"text": plan["text"], "tasks": tasks, "answer": answer, "agent": pane.agent}
+        self.plan_wait = {"text": plan["text"], "tasks": tasks, "answer": answer, "agent": pane.agent,
+                          "team": team["team"] if team else None, "workers": team["workers"] if team else None}
         await self.add(card_line(self.plan_card()))
         self.open_plan_chooser()
 
     def plan_card(self):
         wait = self.plan_wait
+        if wait.get("team"):
+            return self.team_plan_card()
         card = Text()
         card.append("● ", style=agent_style(wait["agent"]))
         card.append(agents.name(wait["agent"]), style=agent_style(wait["agent"]))
@@ -282,11 +308,15 @@ class Jobs:
         return card
 
     def open_plan_chooser(self):
-        self.open_chooser(Picker("job-plan", "the agent made this list", [
-            Choice("start", [("start", PLAIN), ("enter", DIMMER), ("creates the job; the first task starts", DIM)]),
-            Choice("edit", [("edit", PLAIN), ("e", DIMMER), ("say in one line what to change", DIM)]),
-            Choice("drop", [("drop", PLAIN), ("esc", DIMMER), ("nothing is created", DIM)])],
-            keys={"e": "edit"}, on_escape="drop"))
+        team = bool(self.plan_wait and self.plan_wait.get("team"))
+        rows = [Choice("start", [("start", PLAIN), ("enter", DIMMER), ("creates the job; the first task starts", DIM)]),
+                Choice("edit", [("edit", PLAIN), ("e", DIMMER), ("say in one line what to change", DIM)])]
+        if team:
+            rows.append(Choice("worker", [("change a worker", PLAIN), ("w", DIMMER), ("pick another worker for a task",
+                                                                                     DIM)]))
+        rows.append(Choice("drop", [("drop", PLAIN), ("esc", DIMMER), ("nothing is created", DIM)]))
+        self.open_chooser(Picker("job-plan", "the supervisor made this list" if team else "the agent made this list",
+                                 rows, keys={"e": "edit", **({"w": "worker"} if team else {})}, on_escape="drop"))
 
     # -- running tries ----------------------------------------------------------------------
     async def job_next(self, job_id):
@@ -321,6 +351,9 @@ class Jobs:
         await self.transcript.mount(block)
         self.last_item = block
         reply, rows, done, model = None, {}, None, ""
+        # A team worker's three report lines are kept in the stored text; the card's own
+        # "reported" row shows them, so the reply as drawn leaves them out.
+        drawn = hide_report if self.job_team(store.job(task["job_id"])) else (lambda text: text)
         stream = runner.events()
         try:
             async for event in stream:
@@ -331,16 +364,16 @@ class Jobs:
                     await reply.write(event.text)
                 elif isinstance(event, events.Text):
                     if reply is not None and reply.streaming and event.text.startswith(reply.source[:40]):
-                        await reply.finish(event.text)
+                        await reply.finish(drawn(event.text))
                     else:
                         if reply is not None and reply.streaming:
-                            await reply.finish()
+                            await reply.finish(drawn(reply.source))
                         reply = Reply(streaming=False)
                         await block.mount(reply)
-                        await reply.finish(event.text)
+                        await reply.finish(drawn(event.text))
                 elif isinstance(event, events.Tool):
                     if reply is not None and reply.streaming:
-                        await reply.finish()
+                        await reply.finish(drawn(reply.source))
                     row = rows.get(event.id)
                     if row is None:
                         row = rows[event.id] = ToolRow(event, g)
@@ -356,7 +389,7 @@ class Jobs:
                     done = event
                 elif isinstance(event, events.Exit):
                     if reply is not None and reply.streaming:
-                        await reply.finish()
+                        await reply.finish(drawn(reply.source))
                     for row in rows.values():
                         row.stop()
                     from ui.app import turn_end
@@ -403,8 +436,13 @@ class Jobs:
     async def show_card(self, task_id):
         task = self.jobs.task(task_id)
         if task["state"] == "awaiting_review":
-            await self.add(card_line(self.review_card(task)))
+            attempt = self.jobs.newest_attempt(task_id)
+            line = card_line(self.review_card(task, attempt))
+            await self.add(line)
+            self.review_lines[attempt["id"]] = line          # the supervisor's advice fills it in later
             self.open_review_chooser(task)
+            if self.job_team(self.jobs.job(task["job_id"])) and self.advice_of(attempt) is None:
+                await self.ask_advice(task, attempt)
         elif task["state"] in ("interrupted", "failed"):
             await self.add(card_line(self.stopped_card(task)))
             self.open_stopped_chooser(task)
@@ -418,14 +456,15 @@ class Jobs:
         more = next((r["summary"] for r in rows if r["kind"] == "note" and "more changed files" in r["summary"]), "")
         return claim, check, not_run, files, more
 
-    def review_card(self, task):
-        attempt = self.jobs.newest_attempt(task["id"])
+    def review_card(self, task, attempt=None):
+        attempt = attempt or self.jobs.newest_attempt(task["id"])
         claim, check, not_run, files, more = self.try_facts(attempt)
         name = agents.name(task["agent"])
         card = Text()
         title_lines(card, f"◆ task {self.position(task)} waits for you · ", task["description"], self.size.width)
         card.append("\n   ")
         card.append(f"{name} said".ljust(26), style=agent_style(task["agent"]))
+        claim = hide_report(claim)                       # its report lines have their own row
         card.append(plain_one(claim, max(20, self.size.width - 3 - 26 - 30)) or "(nothing)")
         card.append("   (a claim, not checked)", style=DIM)
         card.append("\n   " + "xframe saw".ljust(26))
@@ -445,6 +484,8 @@ class Jobs:
                 card.append(f"  ({more})", style=DIMMER)
         else:
             card.append("no file changed", style=DIM)
+        if self.job_team(self.jobs.job(task["job_id"])):
+            self.team_review_rows(card, task, attempt)
         return card
 
     def open_review_chooser(self, task):
@@ -452,7 +493,9 @@ class Jobs:
         attempt = self.jobs.newest_attempt(task["id"])
         reject = (f"reject and try again (try {used + 1} of {most})" if used < most
                   else "reject (no tries left: it is marked failed)")
-        rows = [Choice(("accept", task["id"], attempt["id"]), [("accept", PLAIN), ("a", DIMMER)]),
+        tampered = bool(attempt["tampered"] and json.loads(attempt["tampered"])) if "tampered" in attempt.keys() else False
+        rows = [Choice(("accept", task["id"], attempt["id"]), [("accept anyway" if tampered else "accept", PLAIN),
+                                                               ("a", DIMMER)]),
                 Choice(("reject", task["id"], attempt["id"]), [(reject, PLAIN), ("r", DIMMER)]),
                 Choice(("view", task["id"], attempt["id"]), [("view the work", PLAIN), ("v", DIMMER)])]
         for earlier in self.jobs.attempts(task["id"])[:-1]:
@@ -541,8 +584,11 @@ class Jobs:
                 did.append(f"{data.get('name', '')} {data.get('summary', '')} ({data.get('state', '')})")
         for line in did or ["nothing it reported"]:
             out.append(f"\n   {one_line(line, 200)}")
+        if self.job_team(self.jobs.job(task["job_id"])):
+            self.team_view_lines(out, task, attempt)
         out.append(f"\n\nwhat {name} said", style=BOLD)
         out.append(" (a claim, not checked)", style=DIM)
+        claim = hide_report(claim)                       # its report lines are shown above
         out.append(f"\n   \"{plain_one(claim, 400)}\"" if claim else "\n   nothing")
         await self.add(Line("", out))
         if task["state"] == "awaiting_review":
@@ -554,7 +600,9 @@ class Jobs:
     async def job_picked(self, kind, value):
         store = self.jobs
         try:
-            if kind == "job-plan":
+            if kind.startswith("team-"):
+                await self.team_picked(kind, value)
+            elif kind == "job-plan":
                 await self.plan_choice(value)
             elif kind == "job-review":
                 action = value[0]
@@ -568,8 +616,15 @@ class Jobs:
                     await self.job_next(task["job_id"])
                 elif action == "reject":
                     task = store.task(value[1])
-                    self.start_ask("job-reject", f"Why? One line (optional); it goes to {agents.name(task['agent'])} "
-                                                 f"with the next try. enter rejects, esc keeps it waiting", value[1:])
+                    advice = self.advice_of(store.attempt(value[2])) or {}
+                    if advice.get("note"):                   # team mode: the supervisor's note, his to change
+                        self.start_ask("job-reject", f"The supervisor's note is filled in: change or clear it; it goes "
+                                                     f"to {agents.name(task['agent'])} with the next try. enter rejects, "
+                                                     f"esc keeps it waiting", value[1:])
+                        self.composer.set_value(advice["note"])
+                    else:
+                        self.start_ask("job-reject", f"Why? One line (optional); it goes to {agents.name(task['agent'])} "
+                                                     f"with the next try. enter rejects, esc keeps it waiting", value[1:])
                 elif action == "view":
                     await self.view_work(value[1], value[2])
                 elif action == "leave":
@@ -621,12 +676,14 @@ class Jobs:
         if value == "drop":
             self.plan_wait = None
             await self.add(Line("", Text("List dropped. Nothing ran.", style=DIM)))
+        elif value == "worker":
+            self.open_wtask()
         elif value == "edit":
             self.start_ask("job-edit", f"What should change in the list? One line; {agents.name(wait['agent'])} "
                                        f"answers with a new list. esc cancels")
         else:
             self.plan_wait = None
-            job_id = self.jobs.create_job(wait["text"], self.ws.path, wait["tasks"], by=BY)
+            job_id = self.jobs.create_job(wait["text"], self.ws.path, wait["tasks"], by=BY, team=wait.get("team"))
             self.jobs.approve_job(job_id, by=BY)
             checks = sum(1 for t in wait["tasks"] if t["check"])
             await self.add(Line("", Text(f"✓ You approved the list and its {checks} check command"
@@ -637,7 +694,16 @@ class Jobs:
     async def job_answered(self, ask, value):
         store = self.jobs
         try:
-            if ask.kind == "job-new":
+            if ask.kind == "team-new":
+                if value:
+                    await self.start_team(value)
+                else:
+                    await self.note("Nothing entered; no team job was started.")
+            elif ask.kind == "team-note":
+                agent, model = ask.context
+                sessions.set_setting(self.ws.db, f"team.note:{agent}|{model}", one_line(value, 120))
+                await self.note(f"Note for {self.worker_label(agent, model)}: {value or '(none)'}")
+            elif ask.kind == "job-new":
                 if value:
                     await self.start_plan(value)
                 else:
@@ -650,7 +716,8 @@ class Jobs:
                         self.open_plan_chooser()
                     return
                 self.select(next((k for k in self.panes if self.panes[k].agent == wait["agent"]), self.current))
-                await self.start_plan(wait["text"], change={"answer": wait["answer"], "line": value})
+                await self.start_plan(wait["text"], change={"answer": wait["answer"], "line": value},
+                                      team={"team": wait["team"], "workers": wait["workers"]} if wait.get("team") else None)
             elif ask.kind == "job-reject":
                 task_id, attempt_id = ask.context
                 task = store.task(task_id)
@@ -702,13 +769,17 @@ class Jobs:
             return
         self.open_chooser(self.jobs_picker())
 
-    def jobs_picker(self):
-        """/tasks: "+ new job", the jobs, then the old job cards under their own heading."""
+    def jobs_picker(self, team=False):
+        """/tasks: "+ new job", the jobs, then the old job cards under their own heading. /team:
+        "+ new team job" first."""
         import tasks as cards
         from ui.items import left_cut, task_look
         from workspace import tilde
         rows = [Choice(("new",), [("+ new job", PLAIN), ("", DIMMER), ("asks for one line; the selected agent "
                                                                          "makes the list", DIM), ("", DIM)])]
+        if team:
+            rows.insert(0, Choice(("newteam",), [("+ new team job", PLAIN), ("", DIMMER),
+                                                 ("a supervisor plans and picks a worker per task", DIM), ("", DIM)]))
         for job in reversed(self.jobs.jobs()):
             tasks = self.jobs.tasks(job["id"])
             accepted = sum(t["state"] == "completed" for t in tasks)
@@ -731,7 +802,10 @@ class Jobs:
         return Picker("jobs", "jobs", rows)
 
     async def door_picked(self, value):
-        if value[0] == "new":
+        if value[0] == "newteam":
+            self.start_ask("team-new", "What is the job? One line (a leading / is plain text here); then you pick "
+                                       "the supervisor and who may work. esc cancels")
+        elif value[0] == "new":
             self.start_ask("job-new", f"What is the job? One line (a leading / is plain text here); "
                                       f"{self.entry_name(self.current)} makes the list. esc cancels")
         elif value[0] == "card":

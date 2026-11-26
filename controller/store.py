@@ -16,7 +16,7 @@ import agents
 import history
 import sessions
 from controller.policy import needs_user
-from textsafe import path_key, stored
+from textsafe import path_from_key, path_key, stored
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -115,6 +115,80 @@ def initialize(db):
     sessions.initialize(db)                  # settings (the limits) and sessions
     history.initialize(db)                   # turns (a try links to its turn)
     db.executescript(SCHEMA)
+    # Team mode (version 1): new columns only, no table rebuilt; old jobs need none of them.
+    for table, columns in TEAM_COLUMNS.items():
+        have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        for name in columns:
+            if name not in have:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
+    db.commit()
+
+
+TEAM_COLUMNS = {
+    "jobs": ("team",),                                     # {"supervisor": [agent, model], "workers": ...} or NULL
+    "job_tasks": ("model", "why", "check_files"),          # the worker's model, the reason, the check's files frozen
+    "attempts": ("report", "tampered", "advice"),          # the worker's report; tests it changed; the supervisor's advice
+}
+
+
+# What counts as a test file (kept short, in one place). A check also names product files
+# (form.html, hello.py) that later tasks must edit; changing those is honest work, not flagged.
+TEST_NAMES = ("test_*.py", "*_test.*", "*.test.*", "*.spec.*", "conftest.py")
+TEST_FOLDERS = ("tests", "test", "__tests__")
+
+
+def is_test_file(path):
+    from fnmatch import fnmatch
+    from pathlib import PurePosixPath
+    parts = PurePosixPath(path).parts
+    return bool(parts) and (any(fnmatch(parts[-1], name) for name in TEST_NAMES)
+                            or any(part in TEST_FOLDERS for part in parts[:-1]))
+
+
+def file_hash(path):
+    """sha256 of a file; None when it is over 50 MB; "missing" when it is not there."""
+    import hashlib
+    try:
+        if Path(path).stat().st_size > 50 << 20:
+            return None
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def files_named(folder, command, cap=200):
+    """{path relative to the folder: sha256} of the files a check command names: words that look
+    like a path and exist in the folder (a named folder: its files, up to `cap`). xframe knows only
+    these; anything else a check reads is not known to it."""
+    import shlex
+    root = Path(folder).resolve()
+    try:
+        words = shlex.split(command or "")
+    except ValueError:
+        words = (command or "").split()
+    out = {}
+
+    def add(path):
+        digest = file_hash(path)
+        if digest != "missing":
+            out[str(path.relative_to(root))] = digest
+    for word in words:
+        if word.startswith("-") or not ("/" in word or "." in word) or len(out) >= cap:
+            continue
+        try:
+            path = (root / word).resolve()
+            path.relative_to(root)                        # never outside the job's folder
+        except (OSError, ValueError):
+            continue
+        if path.is_file():
+            add(path)
+        elif path.is_dir():
+            for inner in sorted(path.rglob("*")):
+                if len(out) >= cap:
+                    break
+                if inner.is_file() and ".git" not in inner.parts:
+                    add(inner)
+    return out
 
 
 class Store:
@@ -308,7 +382,7 @@ class Store:
             self._move(task["id"], target, "xframe")
 
     # -- jobs and tasks --------------------------------------------------------------------
-    def create_job(self, description, workspace, tasks, constraints="", criteria="", by="user"):
+    def create_job(self, description, workspace, tasks, constraints="", criteria="", by="user", team=None):
         """A job (draft) with its tasks (pending). tasks: dicts with description, agent, and
         optionally after (positions, 0-based), check, criteria, priority. All or nothing."""
         if not tasks:
@@ -319,9 +393,11 @@ class Store:
                 "INSERT INTO jobs(description, workspace, constraints, criteria, state, created, changed) "
                 "VALUES (?, ?, ?, ?, 'draft', ?, ?)",
                 stored((description, path_key(workspace), constraints, criteria, now, now))).lastrowid
-            self._event("job.created", "user", job_id, by=by)
+            if team:
+                self.db.execute("UPDATE jobs SET team=? WHERE id=?", (json.dumps(team), job_id))
+            self._event("job.created", "user", job_id, by=by, **({"team": team} if team else {}))
             ids = [self._add_task(job_id, t["description"], t["agent"], t.get("check"), t.get("criteria", ""),
-                                  t.get("priority", 0), by) for t in tasks]
+                                  t.get("priority", 0), by, t.get("model"), t.get("why")) for t in tasks]
             for index, task in enumerate(tasks):
                 for after in task.get("after", ()):
                     if not (isinstance(after, int) and 0 <= after < len(ids)):
@@ -342,10 +418,20 @@ class Store:
                 raise Refused(f"Job {job_id} is not waiting for approval.")
             self.db.execute("UPDATE job_tasks SET check_approved=check_command WHERE job_id=? "
                             "AND check_command IS NOT NULL", (job_id,))
+            self._freeze_checks(job)
             self.db.execute("UPDATE jobs SET state='active', changed=? WHERE id=?", (time.time(), job_id))
             self._event("approval.given", "user", job_id, what="approve list", by=by)
             self._event("job.active", "user", job_id, by=by)
             self._refresh(job_id)
+
+    def _freeze_checks(self, job, task_id=None):
+        """At approval: the hashes of the files each check command names. A try that changes one
+        of them that is a test file (is_test_file) gets a "changed a test" line."""
+        folder = path_from_key(job["workspace"])
+        for task in self.tasks(job["id"]):
+            if task["check_command"] and (task_id is None or task["id"] == task_id):
+                self.db.execute("UPDATE job_tasks SET check_files=? WHERE id=?",
+                                (json.dumps(files_named(folder, task["check_command"])), task["id"]))
 
     def add_task(self, job_id, description, agent, after=(), check=None, criteria="", priority=0, by="user"):
         """The owner adds a task to an open job. A check command added to an active job waits for
@@ -360,7 +446,7 @@ class Store:
             self._refresh(job_id)
         return task_id
 
-    def _add_task(self, job_id, description, agent, check, criteria, priority, by):
+    def _add_task(self, job_id, description, agent, check, criteria, priority, by, model=None, why=None):
         if not (description or "").strip():
             raise Refused("A task needs a description.")
         if not agents.known(agent):
@@ -373,10 +459,13 @@ class Store:
             stored((job_id, position, description.strip(), agent, int(priority or 0), criteria or "",
                     (check or "").strip() or None, limit(self.db, "tries"), limit(self.db, "seconds"),
                     time.time()))).lastrowid
-        self._event("task.created", "user", job_id, task_id, by=by, position=position)
+        if model is not None or why:
+            self.db.execute("UPDATE job_tasks SET model=?, why=? WHERE id=?", stored((model, why, task_id)))
+        self._event("task.created", "user", job_id, task_id, by=by, position=position,
+                    **({"model": model} if model is not None else {}))
         return task_id
 
-    CHANGEABLE = ("description", "agent", "criteria", "check_command", "priority")
+    CHANGEABLE = ("description", "agent", "criteria", "check_command", "priority", "model")
 
     def change_task(self, task_id, by="user", **fields):
         """The owner changes a task that is not running or finished. A changed check command is
@@ -411,6 +500,7 @@ class Store:
                 raise Refused(f"Task {task_id} has no check command.")
             self.db.execute("UPDATE job_tasks SET check_approved=check_command, changed=? WHERE id=?",
                             (time.time(), task_id))
+            self._freeze_checks(self.job(task["job_id"]), task_id)
             self._event("approval.given", "user", task["job_id"], task_id, what="run check",
                         command=task["check_command"], by=by)
 
@@ -502,7 +592,21 @@ class Store:
             task = self.task(attempt["task_id"])
             self._event("task.changed", "xframe", task["job_id"], task["id"], attempt_id, native_id=native_id)
 
-    def end_try(self, attempt_id, outcome, turn_id=None, model=None, tokens=None, cost=None, why="", needs=""):
+    def set_advice(self, attempt_id, advice):
+        """Team mode: the supervisor's advice on a try (parsed fields only), or why there is none.
+        Advice only: it changes no state."""
+        with self._tx():
+            row = self.db.execute("SELECT t.job_id, t.id FROM attempts a JOIN job_tasks t ON t.id = a.task_id "
+                                  "WHERE a.id = ?", (attempt_id,)).fetchone()
+            if row is None:
+                return
+            self.db.execute("UPDATE attempts SET advice=? WHERE id=?", (json.dumps(advice), attempt_id))
+            if "asking" not in advice:
+                self._event("advice.given" if "verdict" in advice else "advice.none", "agent", row[0], row[1],
+                            attempt_id, **{k: v for k, v in advice.items() if k in ("verdict", "none")})
+
+    def end_try(self, attempt_id, outcome, turn_id=None, model=None, tokens=None, cost=None, why="", needs="",
+                report=None, tampered=None):
         """Try ended + task moved + event, one transaction. ended -> awaiting_review;
         interrupted -> interrupted; failed, crashed, timeout -> failed."""
         if outcome not in ("ended", "failed", "crashed", "interrupted", "timeout"):
@@ -515,6 +619,10 @@ class Store:
                 (outcome, time.time(), turn_id, model, tokens, cost, attempt_id)).rowcount
             if changed != 1:
                 raise Refused(f"Try {attempt_id} is not running.")
+            if report is not None or tampered is not None:
+                self.db.execute("UPDATE attempts SET report=?, tampered=? WHERE id=?",
+                                (None if report is None else json.dumps(report),
+                                 None if tampered is None else json.dumps(tampered), attempt_id))
             task = self.task(attempt["task_id"])
             if outcome == "timeout":
                 self._event("limit.hit", "xframe", task["job_id"], task["id"], attempt_id,

@@ -62,6 +62,29 @@ class Composer(TextArea):
         self.draft = ""
         self.pastes = {}          # token shown in the input -> the text it stands for
 
+    # -- a recognised slash command shows in its own colour while typed ------------------------
+    def _set_theme(self, theme):
+        super()._set_theme(theme)
+        from ui.theme import ACCENT_BOLD
+        # Our own copy of the styles (the built-in theme's dict is shared): one more, for the command.
+        self._theme.syntax_styles = {**self._theme.syntax_styles, "xf-command": ACCENT_BOLD}
+
+    def command_word(self):
+        """The first word when it is one of xframe's own commands (/tasks, /model, /claude…):
+        an unknown /word, //text and an answer to a question stay plain."""
+        line = self.document.get_line(0) if self.document.line_count else ""
+        if not line.startswith("/") or line.startswith("//"):
+            return ""
+        word = line.split(None, 1)[0] if line.strip() else ""
+        check = getattr(self.app, "is_own_command", None)
+        return word if check is not None and check(word) else ""
+
+    def _build_highlight_map(self):
+        super()._build_highlight_map()
+        word = self.command_word()
+        if word:
+            self._highlights[0].append((0, len(word.encode()), "xf-command"))
+
     def get_selection(self, selection):
         """A mouse selection over the chat that runs into the input does not copy the input."""
         return None

@@ -61,10 +61,27 @@ FABLE_REFUSAL = ("API Error: Fable 5.2's safeguards flagged this message (https:
                  "req_000000000000000000000071 Message ID: msg_000000000000000000000072")
 
 
+def advice_mode():
+    """The supervisor's advice (team mode): FAKE_ADVICE = "verdict|reason|note", "bad" (not in the
+    asked form) or "wait" (never answers until stopped)."""
+    asked = os.environ.get("FAKE_ADVICE", "reject|the report says not all passed but the check passed|"
+                                          "run the tests again and say which one failed")
+    if asked == "wait":
+        return "working"
+    if asked == "bad":
+        return "say|I think it is fine, probably."
+    verdict, reason, note = asked.split("|")
+    return f"say|advice: {verdict}\nreason: {reason}\nnote: {note}"
+
+
 def mode_for(prompt):
+    if (prompt or "").startswith("Advise on this try."):         # xframe's advice prompt (controller/plan.py)
+        return advice_mode()
     if (prompt or "").startswith("Plan this job"):              # xframe's plan prompt (controller/plan.py)
         if "[fake:badplan]" in prompt:
             return "badplan"
+        if "pick a worker for each" in prompt:                    # the team plan prompt
+            return "teamplan|" + team_plan_text(prompt)
         return "planedit" if "Change it like this" in prompt else "plan"
     scripted = job_script(prompt)
     if scripted:
@@ -116,6 +133,26 @@ def plan_text(mode):
     return "Here is the list:\n```json\n" + json.dumps(plan, indent=1) + "\n```"
 
 
+def team_plan_text(prompt):
+    """A team plan: FAKE_TEAM_PLAN (JSON), or three tasks for the first allowed worker in the prompt."""
+    if os.environ.get("FAKE_TEAM_PLAN"):
+        return "```json\n" + os.environ["FAKE_TEAM_PLAN"] + "\n```"
+    first = re.search(r'\{"agent": "([a-z]+)", "model": "([^"]*)"\}', prompt)
+    agent, model = first.groups() if first else ("codex", "default")
+    plan = [dict(task, agent=agent, model=model, why=f"stand-in pick for task {n}")
+            for n, task in enumerate(DEFAULT_PLAN, 1)]
+    return "Here is the team plan:\n```json\n" + json.dumps(plan, indent=1) + "\n```"
+
+
+def report_text(values):
+    """A worker's answer that ends with xframe's three report lines ("yes,no,yes"), or none ("none")."""
+    if values == "none":
+        return "I did the task."
+    run, passed, done = values.split(",")
+    return (f"I did the task.\nxframe-report tests-run: {run}\nxframe-report all-passed: {passed}\n"
+            f"xframe-report done: {done}")
+
+
 def job_script(prompt):
     """Stand-in work for a job's task (FAKE_JOB_SCRIPT, JSON): {"words of the task": {"write":
     "a file", "on_try": 2, "mode": "slow"}}: from try `on_try` on, the file is written in the
@@ -125,7 +162,11 @@ def job_script(prompt):
         if f"Your task: {words}" in (prompt or ""):
             found = re.search(r"This is try (\d+)", prompt)
             if what.get("write") and (int(found.group(1)) if found else 1) >= what.get("on_try", 1):
-                Path(what["write"]).write_text("written by the stand-in\n")
+                for name in ([what["write"]] if isinstance(what["write"], str) else what["write"]):
+                    Path(name).parent.mkdir(parents=True, exist_ok=True)
+                    Path(name).write_text("written by the stand-in\n")
+            if what.get("report"):
+                return "report|" + what["report"]
             return what.get("mode")
     return None
 
@@ -619,6 +660,10 @@ def claude_turn(native_id, mode):
     elif mode in AUTO_TEXT:
         stream_text(AUTO_TEXT[mode])
         result(AUTO_TEXT[mode])
+    elif mode.startswith(("teamplan|", "report|", "say|")):
+        text = report_text(mode.split("|", 1)[1]) if mode.startswith("report|") else mode.split("|", 1)[1]
+        stream_text(text)
+        result(text)
     elif mode == "markdown":
         tool("toolu_fake_read", "Read", {"file_path": os.path.join(os.getcwd(), "embedded.py")},
              "1\tdef lines(chunks):", False)
@@ -1130,6 +1175,13 @@ def appserver_turn(out, stop, thread, turn, mode):
         # Numbered lines arriving one by one, as a real streamed reply does.
         if not message("".join(f"{n}\n" for n in range(1, 9)), size=2):
             return interrupted()
+        return completed()
+    if mode.startswith(("teamplan|", "report|", "say|")):
+        text = report_text(mode.split("|", 1)[1]) if mode.startswith("report|") else mode.split("|", 1)[1]
+        if not message(text):
+            return interrupted()
+        note("thread/tokenUsage/updated", {"tokenUsage": {"last": {"inputTokens": 41000, "outputTokens": 180},
+                                                          "total": {"inputTokens": 41000, "outputTokens": 180}}})
         return completed()
     if mode in ("markdown", "showcase", "lines", "inject", "longline", "unicode", "plan", "planedit", "badplan",
                 *AUTO_TEXT):

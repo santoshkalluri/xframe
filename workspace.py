@@ -513,7 +513,8 @@ class Workspace:
         # What is stored as your message is your own words; the added style line is kept apart.
         log.event("user", text=getattr(prompt, "shown", str(prompt)) if plan else str(prompt),
                   **({"shown": prompt.shown, "relay": relay} if relay else {}),
-                  **({"plan": True} if plan else {}), **({"style": style} if style else {}))
+                  **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
+                  **({"style": style} if style else {}))
         sent = f"{prompt}\n\n{style}" if style else prompt
         recorder = Recorder(log)
         code, interrupted, done = None, False, None

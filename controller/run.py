@@ -6,7 +6,9 @@ It never decides that a task is complete: the agent's word is filed as a claim."
 
 import asyncio
 import hashlib
+import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -20,7 +22,7 @@ import history
 import redact
 import sessions
 from controller.policy import needs_user
-from controller.store import hold_try_lock, limit
+from controller.store import file_hash, hold_try_lock, is_test_file, limit
 from sessions import ProtocolError
 from textsafe import path_from_key
 from workspace import NeedsTrust, SessionStarted, StoppedBeforeStart, Workspace
@@ -66,9 +68,12 @@ class TryRun:
         ended, broke = False, ("interrupted", "the run was abandoned")
         try:
             before = await asyncio.to_thread(snapshot, folder)
+            tests = frozen_tests(store, job)                   # read here: the database stays on this thread
+            tests_before = await asyncio.to_thread(hash_all, folder, tests)
             ws = self.ws = Workspace(store.db, folder)
             ws.agent = task["agent"]
-            ws.entry_model, ws.entry_effort = "", ""          # the agent's own default model and effort
+            # The worker's model (team mode), else the agent's own default; its default effort.
+            ws.entry_model, ws.entry_effort = (task["model"] if "model" in task.keys() and task["model"] else ""), ""
             ws.thread.id = f"{JOB_THREAD}{task['id']}"      # its own conversation: reached through the job
             if task["native_id"]:
                 ws.session, ws.fresh = agents.get(task["agent"]).resume_session(task["native_id"]), False
@@ -114,13 +119,21 @@ class TryRun:
                 outcome = {"completed": "ended", "failed": "failed", "crashed": "crashed"}.get(
                     history.outcome(exit_event.code if exit_event else None, False, done), "failed")
             await self._file_evidence(folder, before, last, outcome)
+            report = tampered = None
+            if job["team"] if "team" in job.keys() else None:
+                report = parse_report(last) or {"missing": True}
+                tests_after = await asyncio.to_thread(hash_all, folder, tests)
+                # A test file a frozen check uses, there before this try, and different after it.
+                tampered = [{"file": path, "task": tests[path][0], "own": tests[path][1] == task["id"]}
+                            for path in tests
+                            if tests_before[path] != "missing" and tests_after[path] != tests_before[path]]
             if outcome == "ended":
                 await self._run_check(folder)
             tokens = None
             if done and (done.tokens_in is not None or done.tokens_out is not None):
                 tokens = (done.tokens_in or 0) + (done.tokens_out or 0)
             store.end_try(attempt_id, outcome, turn_id=ws.turn_id, model=model, tokens=tokens,
-                          cost=done.cost if done else None, why=why, needs=needs)
+                          cost=done.cost if done else None, why=why, needs=needs, report=report, tampered=tampered)
             ended, self.outcome = True, outcome
         except Exception as exc:
             broke = ("failed", f"xframe could not finish the try: {exc}")
@@ -144,13 +157,13 @@ class TryRun:
         error = before.get("error") or after.get("error")
         if error:
             store.add_evidence(attempt_id, "note", "xframe_saw", error + ": changed files are not listed.")
-            return
+            return None
         changed = None if before.get("over") or after.get("over") else await asyncio.to_thread(changes, before, after)
         if changed is None:
             store.add_evidence(attempt_id, "note", "xframe_saw",
                                f"The folder has more than {FOLDER_FILES} files and git cannot list its changes: "
                                f"changed files were not compared.")
-            return
+            return None
         if after.get("coarse"):
             store.add_evidence(attempt_id, "note", "xframe_saw",
                                "The folder has too many files to look at each: git listed what changed in it "
@@ -164,6 +177,7 @@ class TryRun:
             store.add_evidence(attempt_id, "note", "xframe_saw",
                                f"{len(changed) - LISTED_FILES} more changed files are not listed "
                                f"(at most {LISTED_FILES} are).")
+        return [path.rstrip("/") for path in changed]
 
     async def _run_check(self, folder):
         task = self.store.task(self.task_id)
@@ -179,6 +193,39 @@ class TryRun:
         self.store.add_evidence(self.attempt_id, "check", "xframe_saw",
                                 head + ("\n" + redact.text(output) if output else ""),
                                 location=task["check_command"])
+
+
+REPORT_ASK = ("End your final message with exactly these three lines (fill in each value):\n"
+              "xframe-report tests-run: yes or no\n"
+              "xframe-report all-passed: yes, no or not-run\n"
+              "xframe-report done: yes or no")
+REPORT_LINE = re.compile(r"^\s*xframe-report\s+(tests-run|all-passed|done)\s*:\s*(yes|no|not-run)\s*$", re.I | re.M)
+
+
+def parse_report(text):
+    """The worker's three report lines -> {"tests_run", "all_passed", "done"} (yes/no/not-run),
+    or None when any is missing. Only these values are used; the rest of its words are not."""
+    found = {key.lower().replace("-", "_"): value.lower() for key, value in REPORT_LINE.findall(text or "")}
+    return found if set(found) == {"tests_run", "all_passed", "done"} else None
+
+
+def frozen_tests(store, job):
+    """{path: (task position, task id)}: the test files (is_test_file) among the files the job's
+    checks named when they were frozen at approval (a named folder: its files then)."""
+    out = {}
+    for position, task in enumerate(store.tasks(job["id"]), 1):
+        try:
+            frozen = json.loads(task["check_files"] or "{}") if "check_files" in task.keys() else {}
+        except ValueError:
+            frozen = {}
+        for path in frozen:
+            if is_test_file(path):
+                out.setdefault(path, (position, task["id"]))
+    return out
+
+
+def hash_all(folder, paths):
+    return {path: file_hash(Path(folder) / path) for path in paths}
 
 
 def task_text(store, job, task, number):
@@ -197,6 +244,8 @@ def task_text(store, job, task, number):
         lines.append("There is no check command: the user reviews your work.")
     lines.append("Do not mark anything as complete or accepted yourself: what you say about the result is "
                  "recorded as your claim, and the user decides.")
+    if "team" in job.keys() and job["team"]:
+        lines.append(REPORT_ASK)
     if number > 1:
         previous = store.attempts(task["id"])[-2]
         review = next((r for r in reversed(store.reviews(task["id"])) if r["attempt_id"] == previous["id"]), None)
