@@ -208,8 +208,7 @@ class Team:
             else:
                 card.append("none", style=DIMMER)
         checks = sum(1 for t in wait["tasks"] if t["check"])
-        card.append("\n  Enter start  ·  e edit  ·  w change a worker  ·  Esc drop", style=DIM)
-        if checks:
+        if checks:                               # the keys are on the menu's rows under the card
             card.append(f"\n  Enter also freezes the {checks} check{'s' if checks != 1 else ''}: a worker that changes "
                         f"an existing test file a check uses gets a \"changed a test\" line.", style=WARN)
         return card
@@ -402,7 +401,7 @@ class Team:
             widgets.append(Line("", Text("xframe: " + " · ".join(words), style=ERROR), tight=True))
         widgets.append(Line("", Text("Alt+T: accept or reject", style=DIM), tight=True))
         await self.put(widgets, after)
-        self.waits = (("task", task["id"]), widgets[-1])
+        self.waits = (("task", task["id"]), widgets)
 
     @staticmethod
     def uses(item):

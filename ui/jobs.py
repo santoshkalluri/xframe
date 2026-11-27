@@ -319,17 +319,37 @@ class Jobs:
             return
         self.plan_wait = {"text": plan["text"], "tasks": tasks, "answer": answer, "agent": pane.agent,
                           "team": team["team"] if team else None, "workers": team["workers"] if team else None}
-        await self.add(card_line(self.plan_card()))
         if self.owner_busy(since=self.plan_asked_at):         # he went on with something else meanwhile
-            await self.waits_line("the plan", ("plan",))
+            await self.plan_ready_line()                       # one line; the card only when he opens it
         else:
+            await self.show_plan_card()
             self.open_plan_chooser()
 
+    async def plan_ready_line(self):
+        """● Supervisor   Plan ready: 3 tasks. / Alt+T: see the plan and start it."""
+        wait = self.plan_wait
+        who = "Supervisor" if wait.get("team") else agents.name(wait["agent"])
+        count = len(wait["tasks"])
+        said = Text()
+        said.append(f"● {who}   ", style=agent_style(wait["agent"]))
+        said.append(f"Plan ready: {count} task{'s' if count != 1 else ''}.")
+        hint = Line("", Text("Alt+T: see the plan and start it", style=DIM), tight=True)
+        line = Line("", said)
+        await self.add(line)
+        await self.add(hint)
+        self.waits = (("plan", "line"), [line, hint])
+
+    async def show_plan_card(self):
+        line = card_line(self.plan_card())
+        await self.add(line)
+        self.waits = (("plan", "card"), [line])
+
     async def open_waiting(self):
-        """/tasks or alt+t: the plan that waits, else the card that waits, else the jobs."""
+        """/tasks or alt+t: the plan that waits, else the card that waits, else the jobs. The plan
+        card is added right above its menu, unless it is still the last thing in the chat."""
         if self.plan_wait is not None:
-            if not self.still_last(("plan",)):
-                await self.add(card_line(self.plan_card()))
+            if not self.still_last(("plan", "card")):
+                await self.show_plan_card()
             self.open_plan_chooser()
             return
         await self.tasks_command("")
@@ -368,9 +388,8 @@ class Jobs:
             else:
                 card.append("none", style=DIMMER)
         checks = sum(1 for t in wait["tasks"] if t["check"])
-        allows = f"this also allows the {checks} check command{'s' if checks != 1 else ''}" if checks \
-            else "there are no check commands"
-        card.append(f"\n  Enter start ({allows})  ·  e edit  ·  Esc drop", style=DIM)
+        if checks:                               # the keys are on the menu's rows under the card
+            card.append(f"\n  Starting it also allows the {checks} check command{'s' if checks != 1 else ''}.", style=DIM)
         return card
 
     def open_plan_chooser(self):
@@ -380,9 +399,10 @@ class Jobs:
         if team:
             rows.append(Choice("worker", [("change a worker", PLAIN), ("w", DIMMER), ("pick another worker for a task",
                                                                                      DIM)]))
-        rows.append(Choice("drop", [("drop", PLAIN), ("esc", DIMMER), ("nothing is created", DIM)]))
+        rows.append(Choice("drop", [("drop", PLAIN), ("d", DIMMER), ("the plan is thrown away; nothing is created", DIM)]))
+        # Esc only closes the menu: the plan keeps waiting (alt+t or /tasks opens it again).
         self.open_chooser(Picker("job-plan", "the supervisor made this list" if team else "the agent made this list",
-                                 rows, keys={"e": "edit", **({"w": "worker"} if team else {})}, on_escape="drop"))
+                                 rows, keys={"e": "edit", "d": "drop", **({"w": "worker"} if team else {})}))
 
     # -- running tries ----------------------------------------------------------------------
     async def job_next(self, job_id):
@@ -512,17 +532,36 @@ class Jobs:
         last = max(self.owner_typed_at, self.owner_sent_at)
         return last >= since and time.time() - last < BUSY_SECONDS
 
-    async def waits_line(self, what, key):
-        """Under the plan card when its choices did not open: how he opens them."""
-        line = Line("", Text(f"{what} waits for you · /tasks or alt+t when you are ready", style=DIM))
-        await self.add(line)
-        self.waits = (key, line)
-
     def still_last(self, key):
-        """What was said for `key` is still the last thing in the chat: its menu opens under it
-        with no second copy."""
+        """What was said for `key` (its lines) is still what the chat shows last: its menu opens
+        right under it with no second copy. Anything shown below it (a reply, a running one too)
+        means it is said again."""
         waits = getattr(self, "waits", None)
-        return waits is not None and waits[0] == key and self.last_item is waits[1] and waits[1].is_attached
+        if waits is None or waits[0] != key or not all(w.is_attached for w in waits[1]):
+            return False
+        shown = [w for w in self.transcript.children if w.display]
+        return bool(shown) and shown[-1] is waits[1][-1]
+
+    def keep_waiting_last(self):
+        """While a plan's or a task's menu is open, nothing comes between it and what it is about:
+        a reply that finishes (and moves to the bottom) or a new turn puts those lines back last."""
+        if not self.chooser.is_open:
+            return
+        kind = self.chooser.picker.kind
+        waits = getattr(self, "waits", None)
+        if waits is None or not (kind == "job-plan" and waits[0] == ("plan", "card") or
+                                 kind in ("job-review", "job-stopped") and self.job_card is not None
+                                 and waits[0] == ("task", self.job_card[1])):
+            return
+        transcript = self.transcript
+        if not all(w.is_attached and w.parent is transcript for w in waits[1]):
+            return
+        shown = [w for w in transcript.children if w.display]
+        if shown and shown[-1] is waits[1][-1]:
+            return
+        for widget in waits[1]:
+            transcript.move_child(widget, after=list(transcript.children)[-1])
+        transcript.call_after_refresh(lambda: (transcript.scroll_end(animate=False), transcript.follow(True)))
 
     async def show_card(self, task_id, by_itself=False):
         """A task's try ended (by_itself) or he asked for it (/tasks, alt+t, the job's list). It is
@@ -544,16 +583,17 @@ class Jobs:
                 line = Line("", Text(f"task {self.position(task)} ended · the supervisor is looking at it …",
                                      style=DIM))
                 await self.add(line)
-                self.waits = (key, line)
+                self.waits = (key, [line])
                 self.advice_pending[attempt["id"]] = line
                 await self.ask_advice(task, attempt)
             else:
                 await self.say_ended(task, attempt, team=bool(team))
         elif task["state"] in ("interrupted", "failed"):
-            await self.add(card_line(self.stopped_card(task)))
+            card = card_line(self.stopped_card(task))
             hint = Line("", Text("Alt+T: start it again or close this job", style=DIM), tight=True)
+            await self.add(card)
             await self.add(hint)
-            self.waits = (key, hint)
+            self.waits = (key, [card, hint])
         else:
             return
         if not by_itself:
@@ -611,7 +651,7 @@ class Jobs:
         else:
             widgets = [Line("", self.ended_line(task, attempt))]
         await self.put(widgets, after)
-        self.waits = (("task", task["id"]), widgets[-1])
+        self.waits = (("task", task["id"]), widgets)
 
     async def put(self, widgets, after=None):
         """Add widgets to the chat, at the end or in place of `after` (which goes)."""
@@ -957,7 +997,7 @@ class Jobs:
             self.open_wtask()
         elif value == "edit":
             self.start_ask("job-edit", f"What should change in the list? One line; {agents.name(wait['agent'])} "
-                                       f"answers with a new list. esc cancels")
+                                       f"answers with a new list. esc brings the plan's menu back")
         else:
             self.plan_wait = None
             job_id = self.jobs.create_job(wait["text"], self.ws.path, wait["tasks"], by=BY, team=wait.get("team"))
@@ -988,7 +1028,7 @@ class Jobs:
             elif ask.kind == "job-edit":
                 wait = self.plan_wait
                 if not value or wait is None:
-                    await self.note("Nothing changed: the list is as it was (Enter starts it, Esc drops it).")
+                    await self.note("Nothing changed: the plan is as it was.")
                     if wait is not None:
                         self.open_plan_chooser()
                     return

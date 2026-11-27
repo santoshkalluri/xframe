@@ -145,10 +145,11 @@ def load_conversation(db, conversation, max_turns=40):
     return result, max(0, total - len(rows))
 
 
-def finished_replies(db, conversation, limit=20):
+def finished_replies(db, conversation, limit=20, chat_only=False):
     """The last `limit` finished (completed) replies of a conversation, newest first:
     [{"id", "agent", "model", "text", "finished"}], the text being only the agent's words (no
-    tools, no meta line)."""
+    tools, no meta line). chat_only: never a turn xframe asked for itself (a plan, the
+    supervisor's advice, a job's task try): only replies to the owner's messages and relays."""
     where = ("(conversation=? OR (conversation IS NULL AND native_id IN "
              "(SELECT native_id FROM agent_sessions WHERE conversation=?)))")
     try:
@@ -157,8 +158,25 @@ def finished_replies(db, conversation, limit=20):
                           (conversation, conversation, limit)).fetchall()
     except sqlite3.Error:
         return []
+    asked_by_xframe = set()
+    if chat_only:
+        try:
+            asked_by_xframe = {turn for (turn,) in db.execute("SELECT turn_id FROM attempts WHERE turn_id IS NOT NULL")}
+        except sqlite3.Error:
+            pass                                       # no jobs yet
     found = []
     for row in rows:
+        if chat_only:
+            if row["id"] in asked_by_xframe:
+                continue
+            first = db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='user' ORDER BY seq LIMIT 1",
+                               (row["id"],)).fetchone()
+            try:
+                asked = json.loads(first[0]) if first else {}
+            except ValueError:
+                asked = {}
+            if asked.get("plan") or asked.get("advice"):
+                continue
         said = [textsafe.stored(json.loads(payload)) for (payload,) in db.execute(
             "SELECT payload FROM turn_events WHERE turn_id=? AND kind='text' ORDER BY seq", (row["id"],))]
         whole = [s.get("text", "") for s in said if not s.get("partial")] or [s.get("text", "") for s in said]

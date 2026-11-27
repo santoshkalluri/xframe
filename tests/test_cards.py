@@ -127,7 +127,9 @@ class PlanCard(unittest.TestCase):
             (opened, text, screen), later = run(box, scenario, size=(146, 44))
             self.assertFalse(opened)
             self.assertEqual(text, "hi")
-            self.assertIn("the plan waits for you · /tasks or alt+t when you are ready", screen)
+            self.assertIn("Plan ready: 3 tasks.", screen)                 # one line, not the card
+            self.assertIn("Alt+T: see the plan and start it", screen)
+            self.assertNotIn('plan for "add a login page"', screen)
             self.assertEqual(later, "job-plan")
 
     def test_typing_then_deleting_it_still_counts_as_busy(self):

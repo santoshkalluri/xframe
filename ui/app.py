@@ -1772,6 +1772,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if at_bottom:
                 transcript.call_after_refresh(lambda: (transcript.scroll_end(animate=False), transcript.follow(True)))
             self.refresh_agents_line()
+            self.keep_waiting_last()                  # an open plan/task menu keeps its lines right above it
             return
         children = list(transcript.children)
         if children and children[-1] is parts[-1]:
@@ -1783,6 +1784,7 @@ class XframeApp(Team, Jobs, Actions, App):
         else:
             self.unseen_reply = self.entry_name(pane.key)
             self.refresh_status()
+        self.keep_waiting_last()                      # an open plan/task menu keeps its lines right above it
 
     def collapsing(self):
         """Other agents' exchanges fold only while two or more agents are in use here."""
@@ -2032,6 +2034,8 @@ class XframeApp(Team, Jobs, Actions, App):
         self.refresh_status()
         if ask is not None and ask.kind == "job-reject":
             self.review_again(ask.context[0])       # Esc on "Why?": the card's choices are back
+        elif ask is not None and ask.kind == "job-edit" and self.plan_wait is not None:
+            self.open_plan_chooser()                # Esc on "What should change?": the plan's menu, plan kept
 
     def action_escape(self):
         self.finish_intro()
@@ -2867,7 +2871,7 @@ class XframeApp(Team, Jobs, Actions, App):
                       "while you type never takes your keys"),
             ("a  r  v", "on a task's review card: accept, reject and try again, view the work"),
             ("s  l", "on a cut-off or failed task: start it again, leave it"),
-            ("e", "on a plan card: change the list (enter starts it, esc drops it)"),
+            ("e", "on a plan's menu: change the list (enter starts it, d drops it; esc only closes the menu)"),
         ]
 
     def shortcuts_text(self):
@@ -2899,7 +2903,7 @@ class XframeApp(Team, Jobs, Actions, App):
         sections.append((Text("\nkeys", style=BOLD), [(key, Text(about, style=DIM)) for key, about in keys]))
         jobs = [
             ("/tasks <text>", "the selected agent makes a task list; enter starts it (and allows its check "
-                              "commands), e changes it, esc drops it"),
+                              "commands), e changes it, d drops it; esc only closes its menu (alt+t opens it again)"),
             ("/tasks", "the jobs, and the card that waits for you"),
             ("", "Agents run with your own settings and permissions; xframe adds none and removes none."),
             ("", "xframe sees the agent's event stream and which files changed, not what happens inside "
@@ -3046,6 +3050,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.exchanges.append(pane.exchange)
         self.run_turn(text, pane)
         self.refold()                                # not the selected agent's: one line at once
+        self.keep_waiting_last()                     # a new turn (an Alt+R pass) never sits between a card and its menu
 
     def run_turn(self, prompt, pane):
         """This agent's reply; each agent's runs in a worker of its own, at the same time."""
@@ -3540,7 +3545,7 @@ class XframeApp(Team, Jobs, Actions, App):
         conversation = getattr(getattr(self, "thread", None), "id", None)
         if not conversation:
             return []
-        return [r for r in history.finished_replies(self.ws.db, conversation, self.RELAY_LIMIT)
+        return [r for r in history.finished_replies(self.ws.db, conversation, self.RELAY_LIMIT, chat_only=True)
                 if r["session"] != self.ws.session]
 
     def action_relay(self):
@@ -3650,6 +3655,8 @@ class XframeApp(Team, Jobs, Actions, App):
         auto = self.auto
         if auto is None or pane.key not in auto["keys"]:
             return
+        if pane.job_turn:
+            return                                   # a plan xframe asked for is not a reply to pass
         if not clean_end:
             self.stop_auto(f"{self.entry_name(pane.key)}'s reply failed or was stopped")
             return

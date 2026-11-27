@@ -106,7 +106,7 @@ class TeamJob(unittest.TestCase):
             self.assertEqual(back, "job-plan")
             self.assertIn("Codex · gpt-6.2-sol", plan_card)
             self.assertIn("why: small edit, cheap", plan_card)
-            self.assertIn("w change a worker", plan_card)
+            self.assertRegex(plan_card, r"change a worker\s+w\s+pick another worker for a task")   # its menu row
             self.assertRegex(changed, r"build the login form\s*\n\s*Claude Code · sonnet\s+why: your pick")
             calls = [c for c in box.turn_calls() if c["agent"] == "claude"]
             self.assertEqual(calls[-1]["argv"][calls[-1]["argv"].index("--model") + 1], "sonnet")  # its model

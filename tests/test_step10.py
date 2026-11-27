@@ -274,7 +274,7 @@ class FastCommandsWithAListOpen(unittest.TestCase):
             self.wait_for("a leading / is plain text here")
             self.fast("/help", "Enter")
             self.wait_for('plan for "/help"')                         # the text itself went to the agent
-            self.fast("Escape")
+            self.fast("d")                                            # drop (Esc only closes its menu)
             self.wait_for("List dropped")
             self.fast("/tasks", "Enter")
             self.wait_for("write the README")

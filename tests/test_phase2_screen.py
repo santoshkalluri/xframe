@@ -61,7 +61,8 @@ class PlanCard(unittest.TestCase):
             self.assertNotIn('"agent"', shown)                                # nor the raw answer
             self.assertIn('plan for "add a login page"', shown)
             self.assertRegex(shown, r"3  write the tests\s+\(after 1, 2\)\s+Claude Code\s+check: true")
-            self.assertIn("Enter start (this also allows the 3 check commands)", shown)
+            self.assertIn("Starting it also allows the 3 check commands.", shown)
+            self.assertIn("the plan is thrown away; nothing is created", shown)    # its menu's "drop" row
             self.assertEqual(before, [])                                      # nothing until Enter
             self.assertIn("You approved the list and its 3 check commands.", after)
             self.assertIn("● Codex · task 1 · try 1", after)
@@ -73,11 +74,17 @@ class PlanCard(unittest.TestCase):
             store = Store(sqlite3.connect(box.db_path))
             self.assertEqual([t["state"] for t in store.tasks(1)], ["awaiting_review", "ready", "pending"])
 
-    def test_esc_drops_it_and_a_bad_answer_creates_nothing(self):
+    def test_esc_keeps_it_d_drops_it_and_a_bad_answer_creates_nothing(self):
         with box_for() as box:
             async def scenario(pilot, app):
                 await plan(pilot, app)
-                await pilot.press("escape")
+                await pilot.press("escape")                       # Esc only closes the menu
+                await pilot.pause(0.3)
+                self.assertIsNotNone(app.plan_wait)
+                self.assertNotIn("List dropped", plain_screen(app))
+                await pilot.press("alt+t")
+                await pilot.pause(0.3)
+                await pilot.press("d")                            # only "drop" throws it away
                 await pilot.pause(0.3)
                 dropped = plain_screen(app)
                 await plan(pilot, app, "do it [fake:badplan]")
