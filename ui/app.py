@@ -244,15 +244,46 @@ def window_closed(name, model="", ran=None):
 
 def jobs_here(db, folder):
     """This folder's jobs for the welcome, open ones first, newest first: [{state, description,
-    accepted, total}] ([] before the jobs' tables exist)."""
+    accepted, total, needs}] ([] before the jobs' tables exist). needs: see job_needs_you."""
     try:
         rows = db.execute("SELECT j.id, j.state, j.description, (SELECT COUNT(*) FROM job_tasks t WHERE "
                           "t.job_id=j.id), (SELECT COUNT(*) FROM job_tasks t WHERE t.job_id=j.id AND "
-                          "t.state='completed') FROM jobs j WHERE j.workspace=? AND j.state IN ('active', 'done') "
-                          "ORDER BY j.state != 'active', j.id DESC", (textsafe.path_key(folder),)).fetchall()
+                          "t.state='completed'), j.team FROM jobs j WHERE j.workspace=? AND j.state IN "
+                          "('active', 'done') ORDER BY j.state != 'active', j.id DESC",
+                          (textsafe.path_key(folder),)).fetchall()
+        return [{"state": r[1], "description": r[2], "total": r[3], "accepted": r[4],
+                 "needs": r[1] == "active" and job_needs_you(db, r[0], bool(r[5]))} for r in rows]
     except sqlite3.Error:
         return []
-    return [{"state": r[1], "description": r[2], "total": r[3], "accepted": r[4]} for r in rows]
+
+
+def job_needs_you(db, job_id, team):
+    """An open job waits for the owner (from the store alone, as at start-up): a task cut off or
+    failed (start it again or close the job); a task that waits for his review (in a team job only
+    when the supervisor's advice already hands it to him: unreadable, or tries used up without an
+    accept); or a team job whose tasks are all accepted (its end message waits for his accept)."""
+    import json
+    tasks = db.execute("SELECT id, state, max_tries FROM job_tasks WHERE job_id=?", (job_id,)).fetchall()
+    if any(state in ("interrupted", "failed") for _, state, _ in tasks):
+        return True
+    if team and tasks and all(state == "completed" for _, state, _ in tasks):
+        return True
+    for task_id, state, max_tries in tasks:
+        if state != "awaiting_review":
+            continue
+        if not team:
+            return True
+        row = db.execute("SELECT advice FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1",
+                         (task_id,)).fetchone()
+        try:
+            advice = json.loads(row[0]) if row and row[0] else {}
+        except ValueError:
+            advice = {"none": "unreadable"}
+        used = db.execute("SELECT COUNT(*) FROM attempts WHERE task_id=? AND (turn_id IS NOT NULL OR "
+                          "outcome='running')", (task_id,)).fetchone()[0]
+        if "none" in advice or (advice.get("verdict") == "reject" and used >= max_tries):
+            return True
+    return False
 
 
 def plan_said(text):

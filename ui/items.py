@@ -20,7 +20,6 @@ from textual.widget import Widget
 from textual.widgets import Markdown, Static
 from textual.widgets._markdown import MarkdownFence
 
-from agents import name as agent_name
 from textsafe import clean, one_line
 from terminal_ui import SUBTITLE
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, LINE, PLAIN, QUIET_STRING, WARN,
@@ -878,13 +877,35 @@ def one_line_mark(glyphs):
     return out
 
 
+LOGO_STOPS = ("#ff8c3d", "#d7e03d", "#5fd75f", "#3dd7c0", "#5f8fff", "#b46bff")   # the logo's rainbow, left to right
+
+
+def rainbow_subtitle(glyphs):
+    """AGENT ORCHESTRATION FRAMEWORK under the big logo in the logo's rainbow, bold, one colour per
+    letter (blended between the stops; each kept readable on the reported background). Plain
+    without colour, without fancy glyphs, or when the big logo is not shown in colour."""
+    from ui import opening, theme
+    if "NO_COLOR" in os.environ or not glyphs.fancy or opening.mode(glyphs) != "logo":
+        return Text(SUBTITLE, style=PLAIN)
+    out = Text()
+    last = max(1, len(SUBTITLE) - 1)
+    for index, ch in enumerate(SUBTITLE):
+        spot = index / last * (len(LOGO_STOPS) - 1)
+        low = min(int(spot), len(LOGO_STOPS) - 2)
+        colour = theme.mix(LOGO_STOPS[low], LOGO_STOPS[low + 1], spot - low)
+        if theme.KNOWN:
+            colour = theme.readable(colour, theme.REPORTED["fg"], theme.REPORTED["bg"])
+        out.append(ch, style=Style(color=colour, bold=True))
+    return out
+
+
 class Welcome(Static):
     """The banner (one of ui.banners, picked per launch), the subtitle, a facts block (xframe
-    version, agents, here: folder, chats, tasks), the open tasks and recent chats lists, and
-    one tip. Lays itself out for its width.
+    version, agents, here: folder and chats), ONE jobs line, the recent chats list, and one tip.
+    Lays itself out for its width.
 
     facts: {"agents": [Agent] or None while probing, "recent": [session rows], "chats": n,
-            "tasks": (open, done, running), "recent_tasks": [task rows]}
+            "tasks": (open, done, running) old job cards, "jobs": [{state, needs, ...}]}
     Empty sections are left out.
     """
     DEFAULT_CSS = "Welcome { width: 1fr; height: auto; padding: 1 0 0 0; }"
@@ -909,9 +930,9 @@ class Welcome(Static):
     short = False      # the pixel logo is left out (a card shown under the welcome at start needs the room)
 
     def layout(self):
-        """(logo frames or None, tip shown, recent rows, task rows): the largest logo set that fits
+        """(logo frames or None, tip shown, recent rows, compact): the largest logo set that fits
         the screen's width and height (5 rows from 20 screen rows, 4 from 14), with the whole welcome fitting
-        above the input (the tip goes first, then the lists get shorter, before a smaller
+        above the input (the tip goes first, then the recent list gets shorter, before a smaller
         logo; with no set at all the one-line "[X] FRAME")."""
         from ui import opening
         width, height = self.app.size.width, self.app.size.height
@@ -919,18 +940,18 @@ class Welcome(Static):
         room = height - 7                      # the transcript area (input, its two rules, footer, padding)
         sets = [e for e in (opening.sets() if opening.mode(self.glyphs) == "logo" and not self.short else [])
                 if e[0] + 4 <= width and e[1] <= cap]
-        # (tip, recent rows, task rows, compact: no version line, no blank line under the tagline)
-        trims = [(True, None, None, False), (False, None, None, False), (False, 2, 2, False),
-                 (False, 1, 1, False), (False, 0, 0, False), (False, 0, 0, True)]
+        # (tip, recent rows, compact: no version line, no blank line under the tagline)
+        trims = [(True, None, False), (False, None, False), (False, 2, False), (False, 1, False),
+                 (False, 0, False), (False, 0, True)]
         lines = {trim: self.body(self.body_width(), *trim).plain.count("\n") + 1 for trim in trims}
         for entry in sorted(sets, key=lambda e: -e[0]):
             for trim in trims:
-                if entry[1] + (1 if trim[3] else 2) + lines[trim] <= room:
+                if entry[1] + (1 if trim[2] else 2) + lines[trim] <= room:
                     return (self.frames_for(entry), *trim)
         for trim in trims:                     # no logo fits: the one-line mark
             if 2 + lines[trim] <= room:
                 return (None, *trim)
-        return (None, False, 0, 0, "bare")     # a very small window: the one-line mark only
+        return (None, False, 0, "bare")        # a very small window: the one-line mark only
 
     def frames_for(self, entry):
         from ui import opening
@@ -966,7 +987,7 @@ class Welcome(Static):
 
     def full(self):
         width = self.body_width()
-        logo, tip, recent_limit, task_limit, compact = self.layout()
+        logo, tip, recent_limit, compact = self.layout()
         out = Text(no_wrap=True, overflow="ellipsis")
         gutter = "  "
         if logo is not None:
@@ -974,7 +995,9 @@ class Welcome(Static):
                 out.append(gutter)
                 out.append_text(line)
                 out.append("\n")
-            out.append(gutter + SUBTITLE + "\n", style=PLAIN)    # plain: the rainbow logo leads
+            out.append(gutter)
+            out.append_text(rainbow_subtitle(self.glyphs))      # the logo's rainbow, letter by letter
+            out.append("\n")
         else:
             # The one-line mark: the logo's rainbow, bold, or plain bold without colour or fancy glyphs.
             out.append(gutter)
@@ -983,12 +1006,12 @@ class Welcome(Static):
         if not compact:
             out.append("\n")
         if compact != "bare":
-            out.append_text(self.body(width, tip, recent_limit, task_limit, compact))
+            out.append_text(self.body(width, tip, recent_limit, compact))
         out.rstrip()
         return out
 
-    def body(self, width, tip=True, recent_limit=None, task_limit=None, compact=False):
-        """Everything under the mark: version, agents, here, tasks, recent, tip."""
+    def body(self, width, tip=True, recent_limit=None, compact=False):
+        """Everything under the mark: version, agents, here, jobs (one line), recent, tip."""
         g = self.glyphs
         out = Text(no_wrap=True, overflow="ellipsis")
         gutter = "  "
@@ -1082,36 +1105,18 @@ class Welcome(Static):
                 used += piece.cell_len
             out.append("\n")
 
-        open_count, done_count, running = self.facts.get("tasks", (0, 0, 0))
-        recent_tasks = [t for t in (self.facts.get("recent_tasks") or []) if t["state"] not in ("closed", "completed",
-                                                                                              "cancelled")]
+        cards = self.facts.get("tasks", (0, 0, 0))[0]          # old job cards still open
         jobs = self.facts.get("jobs") or []
         chats = self.facts.get("chats", 0)
         label("here")
-        here = [f"{chats} chat{'s' if chats != 1 else ''}"]
-        open_jobs = sum(j["state"] == "active" for j in jobs)
-        if jobs:
-            here.append(f"{open_jobs} open job{'s' if open_jobs != 1 else ''}")
-        if open_count:
-            here.append(f"{open_count} open job card{'s' if open_count != 1 else ''}")
         place = middle(tilde(self.workspace_path), max(8, avail - 40), g.ellipsis)
         out.append(place, style=PLAIN)
-        out.append(cut(f" {g.dot} " + f" {g.dot} ".join(here), max(0, avail - cells(place)), g.ellipsis) + "\n",
-                   style=DIM)
-        if jobs or recent_tasks:
-            rows = []
-            for job in jobs[:task_limit]:                # the jobs first (/tasks), then old job cards
-                row = [("open", ACCENT) if job["state"] == "active" else ("done", DIM),
-                       (one_line(job["description"], 200), PLAIN)]
-                if avail >= 60:
-                    row.append((f"{job['accepted']} of {job['total']} accepted", DIMMER))
-                rows.append(row)
-            for task in recent_tasks[:None if task_limit is None else max(0, task_limit - len(rows))]:
-                row = [("card", DIM), (one_line(task["objective"], 200), PLAIN)]
-                if avail >= 60:
-                    row.append((agent_name(task["agent"]), DIMMER))
-                rows.append(row)
-            table("jobs", rows)
+        out.append(cut(f" {g.dot} {chats} chat{'s' if chats != 1 else ''}", max(0, avail - cells(place)),
+                       g.ellipsis) + "\n", style=DIM)
+        if jobs or cards:
+            label("jobs")
+            out.append_text(self.jobs_line(jobs, cards, avail))
+            out.append("\n")
 
         recent = (self.facts.get("recent") or [])[:recent_limit]
         if recent:
@@ -1127,6 +1132,25 @@ class Welcome(Static):
             out.append(cut(self.tip, avail, g.ellipsis) + "\n", style=DIM)
         out.rstrip()
         return out
+
+    def jobs_line(self, jobs, cards, avail):
+        """"0 working · 0 needs you · 5 done · 2 old cards   alt+t: all jobs": every open job is
+        working or needs you (it waits for him); never wraps, cut from the right."""
+        needs = sum(j["state"] == "active" and bool(j.get("needs")) for j in jobs)
+        working = sum(j["state"] == "active" for j in jobs) - needs
+        done = sum(j["state"] == "done" for j in jobs)
+        line = Text(no_wrap=True)
+        line.append(f"{working} working", style=ACCENT if working else DIM)
+        line.append(f" {self.glyphs.dot} ", style=DIM)
+        line.append(f"{needs} needs you", style=WARN if needs else DIM)
+        line.append(f" {self.glyphs.dot} {done} done {self.glyphs.dot} {cards} old card{'s' if cards != 1 else ''}",
+                    style=DIM)
+        line.append("   alt+t: all jobs", style=DIMMER)
+        if line.cell_len > avail:
+            ellipsis = self.glyphs.ellipsis
+            line.truncate(max(0, avail - cells(ellipsis)))
+            line.append(ellipsis, style=DIMMER)
+        return line
 
 
 class QuietScrollBar(ScrollBarRender):

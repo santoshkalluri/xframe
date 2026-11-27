@@ -447,7 +447,7 @@ class StorageAttacks(unittest.TestCase):
                 return text, plain_screen(app) + " ".join(str(w.text) for w in app.query("Line"))
             welcome, resumed = run_app(box, (120, 34), scenario)
             self.assertIn("an old conversation", welcome)
-            self.assertIn("1 open", welcome)
+            self.assertIn("0 done · 1 old card", welcome)          # the old open task: on the jobs line
             # Step 9 (D6): the true reason, not "turns typed in the agent's terminal".
             self.assertIn("from an older XFRAME that kept no history", resumed)
             tables = {r[0] for r in box.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}

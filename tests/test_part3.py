@@ -314,8 +314,9 @@ class Reopened(unittest.TestCase):
                 await pilot.pause(0.6)
                 return welcome, plain_screen(app)
             welcome, reopened = run(box, again, size=(146, 60))
-            self.assertRegex(welcome, r"jobs\s+open\s+add a login page\s+0 of 3 accepted")
-            self.assertIn("1 open job", welcome)
+            # One line: task 1 waits for his review, so the job needs him.
+            self.assertRegex(welcome, r"jobs\s+0 working · 1 needs you · 0 done · 0 old cards   alt\+t: all jobs")
+            self.assertNotIn("open job", welcome)
             self.assertIn("/tasks add a login page", reopened)
             self.assertIn("Task list proposed: 3 tasks", reopened)
             self.assertNotIn('"agent"', reopened)
