@@ -1661,10 +1661,10 @@ class XframeApp(Team, Jobs, Actions, App):
     def update_placeholder(self):
         if self.chooser.is_open and self.chooser.picker.kind != "palette":
             text = "type to filter"
-        elif self.ask is not None:
-            text = self.ask.placeholder
         elif getattr(self, "voice_chip", "") == "listening":
             text = f"Speak now{self.glyphs.ellipsis} let go of Space when you are done"
+        elif self.ask is not None:
+            text = self.ask.placeholder
         elif self.terminal_mode:
             text = "Type a command"
         elif self.welcome.agents and not any(a.installed or a.state == "checking" for a in self.welcome.agents):
@@ -1933,7 +1933,7 @@ class XframeApp(Team, Jobs, Actions, App):
             self.swallow_spaces_at = time.monotonic()      # the rest of a hold that found voice stale
             return True
         if self.dictation is not None:
-            if key == "space" and not chooser.is_open and self.ask is None:
+            if key == "space" and not chooser.is_open:     # a message or a one-line question
                 return self.voice_space()
             self.dictation.other_key()               # a piece not final yet is final now
         if not chooser.is_open:

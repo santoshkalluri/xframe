@@ -422,6 +422,9 @@ def changes(before, after):
     return sorted(changed)
 
 
+FOLDER_MARK = "folder:"   # how a changed folder's evidence summary starts (describe)
+
+
 def describe(path):
     """(summary, sha256 or None) for one changed file (or a folder git does not track)."""
     try:
@@ -429,7 +432,7 @@ def describe(path):
     except OSError:
         return "deleted", None
     if os.path.isdir(path):
-        return "folder: new or changed (git does not track it; its files are not listed)", None
+        return f"{FOLDER_MARK} new or changed (git does not track it; its files are not listed)", None
     size = info.st_size
     if size > HASH_BYTES:
         return f"changed, {size} bytes: too large to hash (over {HASH_BYTES >> 20} MB)", None

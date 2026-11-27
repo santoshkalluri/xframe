@@ -110,7 +110,7 @@ class JobPanel(OutsideSelection, Static):
     DEFAULT_CSS = "JobPanel { height: auto; width: 1fr; display: none; }"
 
     def render(self):
-        return self.app.panel_text(self.size.width or self.app.size.width)
+        return self.app.panel_with_steps(self.size.width or self.app.size.width)
 
 
 class Jobs:
@@ -362,6 +362,9 @@ class Jobs:
         said.append(f"● {who}   ", style=agent_style(wait["agent"]))
         said.append("Plan ready: one task. One agent is enough." if wait.get("team") and count == 1 else
                     f"Plan ready: {count} task{'s' if count != 1 else ''}.")
+        unchecked = sum(1 for t in wait["tasks"] if not t["check"])
+        if wait.get("team") and unchecked:       # xframe will not test those tasks
+            said.append(" It has no check." if count == 1 else f" {unchecked} without a check.", style=WARN)
         hint = Line("", Text("Alt+T: see the plan and start it", style=DIM), tight=True)
         line = Line("", said)
         await self.add(line)
@@ -550,10 +553,13 @@ class Jobs:
         job_id = task["job_id"]
         runner = TryRun(store, task_id)
         self.job_run = runner
+        self.try_steps = {}                       # the try's tool steps (ui/team.py try_step)
         await self.job_line(job_id)
         stream = runner.events()
         try:
             async for event in stream:
+                if isinstance(event, events.Tool):
+                    self.try_step(event)
                 if isinstance(event, events.Notice) and "leftover program" in event.text:
                     self.job_closed.setdefault(job_id, []).append(event.text)    # on the job's line
                 if not isinstance(event, (events.TextDelta, events.Text)):
@@ -568,6 +574,7 @@ class Jobs:
         finally:
             await stream.aclose()
             self.job_run = None
+            self.try_steps = {}
         if self.leaving:
             return
         self.refresh_panel()
@@ -1168,7 +1175,7 @@ class Jobs:
         if job is not None and self.job_run is None and self.job_team(job) and self.all_accepted(job):
             await self.show_end(job["id"])                    # the whole job waits for him
             return
-        self.open_chooser(self.jobs_picker())
+        self.open_chooser(self.with_watch_row(self.jobs_picker()))
 
     def jobs_picker(self, team=False):
         """/tasks: "+ new job", the jobs, then the old job cards under their own heading. /team:
@@ -1216,7 +1223,9 @@ class Jobs:
             job = self.jobs.job(value[1])
             self.panel_job = job["id"]
             self.refresh_panel()
-            self.open_chooser(self.job_actions(job))
+            self.open_chooser(self.with_watch_row(self.job_actions(job), job["id"]))
+        elif value[0] == "watch":
+            self.toggle_watch(value[1])
 
     def job_actions(self, job):
         rows = []
@@ -1259,7 +1268,9 @@ class Jobs:
 
     async def job_action(self, value):
         action = value[0]
-        if action == "card":
+        if action == "watch":
+            self.toggle_watch(value[1])
+        elif action == "card":
             await self.show_card(value[1])
         elif action == "next":
             await self.job_next(value[1])

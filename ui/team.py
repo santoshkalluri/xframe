@@ -14,7 +14,7 @@ from rich.text import Text
 import agents
 import sessions
 from controller import plan as planning
-from textsafe import one_line
+from textsafe import one_line, path_from_key
 from ui.chooser import Choice, Picker
 from ui.items import Line
 from ui.theme import ACCENT, BOLD, DIM, DIMMER, ERROR, PLAIN, WARN, agent_style
@@ -28,6 +28,17 @@ def advice_said(text):
     if advice is None:
         return "No usable advice was given (its answer was not in the asked form)."
     return f"Supervisor: {one_line(advice['reason'], 300) or advice['verdict']} (advises {advice['verdict']})"
+
+
+def files_line(folder, files, unknown):
+    """The end message's second xframe line: where the job's changed files are, from xframe's own
+    record (paths relative to the job's folder). None when it recorded no file."""
+    from controller.run import python_cache
+    names = sorted(path for path in files if not python_cache(path))
+    if not names:
+        return f"files in {folder}: unknown" if unknown else None
+    words = ", ".join(names[:4]) + (f" and {len(names) - 4} more" if len(names) > 4 else "")
+    return f"files in {folder}: {words}" + (" (some files unknown)" if unknown else "")
 
 
 class Team:
@@ -210,7 +221,7 @@ class Team:
                 for line in lines[1:]:
                     card.append("\n" + line, style=PLAIN)
             else:
-                card.append("none", style=DIMMER)
+                card.append("none · xframe will not test this task", style=WARN)
         steps, seconds = wait.get("looked") or (0, 0)
         took = f"{seconds} s" if seconds < 120 else f"{seconds // 60} min"
         if steps:
@@ -520,6 +531,7 @@ class Team:
                 if task["state"] == "running" and attempt is not None:
                     seconds = int(time.time() - attempt["started"])
                     words += f" · {self.task_worker(task)} working {seconds // 60}m {seconds % 60:02d}s"
+                    words += self.step_tail(words)
                 elif task["state"] == "awaiting_review" and job_id in self.supervisor_waits:
                     words += waits
                 elif task["state"] == "awaiting_review" and attempt is not None and attempt["id"] in self.advice_pending:
@@ -532,6 +544,93 @@ class Team:
         for words in self.job_closed.get(job_id, []):
             text.append(f" · {words[0].lower() + words[1:].rstrip('.')}", style=DIM)
         return text
+
+    # -- watching the worker: a team try's steps, never in the chat -----------------------------------
+    try_steps = None      # {tool id: [name, summary, state]} of the running team try, in order
+    watch_job = None      # the job whose worker's steps the panel shows (off by default)
+
+    def try_step(self, event):
+        """A tool event of the running try: a new step, or its row again by id (Claude sends each
+        tool's start twice; its end has the same id). The job's line is updated by the caller."""
+        if self.try_steps is None:
+            self.try_steps = {}
+        row = self.try_steps.setdefault(event.id, [event.name or "tool", event.summary, event.state])
+        row[0], row[1] = event.name or row[0], event.summary or row[1]
+        if row[2] != "denied":                   # a denial is final, as on the chat's tool rows
+            row[2] = event.state
+        if self.watch_job is not None:
+            self.refresh_panel()
+
+    def step_tail(self, words):
+        """" · Edit index.html": the running try's newest step after the job's line (`words`), cut
+        so that the line stays one line at this width. Nothing before the first step."""
+        from rich.cells import cell_len
+        from ui.items import cut
+        if not self.try_steps:
+            return ""
+        name, summary, _ = list(self.try_steps.values())[-1]
+        room = (self.size.width or 100) - 6 - cell_len(words) - 2 - 3      # "◐ " before, " · " here
+        if room < 8:
+            return ""
+        return " · " + cut(one_line(f"{name} {summary or ''}"), room)
+
+    def with_watch_row(self, picker, job_id=None):
+        """Alt+T or /tasks while a team try runs: "watch the worker" (or "stop watching") is the
+        menu's first row; w picks it. job_id: a job's own menu, only for the running job."""
+        run = self.job_run
+        if run is None:
+            return picker
+        job = self.jobs.job(self.jobs.task(run.task_id)["job_id"])
+        if not self.job_team(job) or job_id not in (None, job["id"]):
+            return picker
+        on = self.watch_job == job["id"]
+        cells = [("stop watching" if on else "watch the worker", PLAIN), ("w", DIMMER),
+                 ("" if on else "its steps, live, in the panel", DIM)]
+        row = Choice(("watch", job["id"]), cells + ([("", DIM)] if picker.kind == "jobs" else []))
+        picker.choices.insert(0, row)
+        picker.keys = {**picker.keys, "w": row.value}
+        return picker
+
+    def toggle_watch(self, job_id):
+        """On: the panel shows the worker's last steps under its task row for the rest of the job
+        (each task's try in turn). Nothing is said in the chat."""
+        self.watch_job = None if self.watch_job == job_id else job_id
+        self.panel_job = job_id
+        self.refresh_panel()
+
+    WATCH_STEPS = 5
+
+    def panel_with_steps(self, width):
+        """The panel (panel_text) with the running try's last steps under its task row, while he
+        watches: ✓ done, ✗ failed, ◐ running; one line each. Fewer (never under 2) when the panel
+        would take more than two fifths of the screen."""
+        out = self.panel_text(width)
+        run, steps = self.job_run, self.try_steps
+        if run is None or not steps or self.watch_job is None or self.watch_job != self.panel_job:
+            return out
+        task = self.jobs.task(run.task_id)
+        if task["job_id"] != self.watch_job or task["state"] != "running":
+            return out
+        lines = out.plain.split("\n")
+        mark = f"   ◐ {self.position(task)}  "
+        row = next((i for i, line in enumerate(lines) if line.startswith(mark)), None)
+        if row is None:
+            return out
+        count = max(2, min(self.WATCH_STEPS, (self.size.height or 32) * 2 // 5 - len(lines)))
+        shown = list(steps.values())[-count:]
+        name_width = max(len(one_line(name)) for name, _, _ in shown)
+        block = Text()
+        for name, summary, state in shown:
+            glyph, style = {"running": ("◐", WARN), "ok": ("✓", DIM)}.get(state, ("✗", ERROR))
+            block.append("\n          ")
+            block.append(glyph, style=style)
+            block.append(" " + one_line(name).ljust(name_width), style=PLAIN if state == "ok" else BOLD)
+            if summary:
+                block.append("  " + one_line(summary, 300), style=DIM)
+        at = sum(len(line) + 1 for line in lines[:row + 1]) - 1               # the end of the task's row
+        joined = out[:at] + block + out[at:]
+        joined.no_wrap, joined.overflow = True, "ellipsis"
+        return joined
 
     async def job_line(self, job_id):
         """The job's one line: made at the bottom the first time (and again for tasks added after
@@ -599,7 +698,9 @@ class Team:
         return bool(tasks) and job["state"] == "active" and all(t["state"] == "completed" for t in tasks)
 
     def end_facts(self, job):
-        """(xframe's own numbers for the whole job, as one line; facts for the supervisor's turn)."""
+        """(xframe's own numbers for the whole job, as one line; facts for the supervisor's turn;
+        the line naming the files the tries changed, or None)."""
+        from controller.run import FOLDER_MARK
         store = self.jobs
         tasks = store.tasks(job["id"])
         passed = unchecked = failed = 0
@@ -615,7 +716,8 @@ class Team:
             failed += state == "failed"
             for attempt_row in store.attempts(task["id"]):
                 rows = store.evidence(attempt_row["id"])
-                files |= {r["location"] for r in rows if r["kind"] == "file"}
+                files |= {r["location"] + ("/" if r["summary"].startswith(FOLDER_MARK) else "")   # a folder: "site/"
+                          for r in rows if r["kind"] == "file"}
                 unknown_files |= any(r["kind"] == "note" and ("not compared" in r["summary"] or "not listed"
                                                               in r["summary"]) for r in rows)
             by = store.accepted_by(task["id"])
@@ -643,7 +745,7 @@ class Team:
                              f"{len(files)} file{'s' if len(files) != 1 else ''} changed"),
                             tokens])
         facts.append(f"accepts xframe blocked: {blocked}")
-        return words, facts
+        return words, facts, files_line(path_from_key(job["workspace"]), files, unknown_files)
 
     async def job_end(self, job, by_itself=True):
         """Every task accepted: one message for the whole job. One task: the supervisor's words
@@ -675,7 +777,7 @@ class Team:
         if self.leaving:
             return
         if pane is not None:
-            _, facts = self.end_facts(job)
+            _, facts, _ = self.end_facts(job)
             outgoing = Outgoing(planning.end_prompt(job["description"], facts), "the job's summary", None, None)
             outgoing.plan = {"text": "", "answer": "", "stream": "", "advice": "end"}
             try:                                     # never waits forever: the same limit as advice
@@ -693,13 +795,15 @@ class Team:
     async def say_end(self, job, after=None):
         summary = json.loads(job["summary"]) if job["summary"] else {}
         agent, _ = self.job_team(job)["supervisor"]
-        numbers, _ = self.end_facts(job)
+        numbers, _, where = self.end_facts(job)
         widgets = []
         if summary.get("words"):
             widgets.append(self.supervisor_said(agent, summary["words"]))
         else:
             numbers += " · the supervisor gave no summary"
         widgets.append(self.xframe_said(numbers))
+        if where:
+            widgets.append(self.xframe_said(where))
         widgets.append(Line("", Text("Alt+T: accept or reject", style=DIM), tight=True))
         await self.put(widgets, after)
         self.waits = (("end", job["id"]), widgets)
