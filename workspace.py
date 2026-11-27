@@ -636,6 +636,16 @@ class Workspace:
     def usage(self, agent=None):
         return usage.latest(self.db, agent or self.agent)
 
+    async def steer(self, text):
+        """(True, "") when the running turn took `text` mid-run (it reads it at its next step);
+        (False, why) when it cannot: then the message goes after the reply, as before."""
+        turn = self.turn
+        if turn is None:
+            return False, "no reply runs"
+        if await turn.steer(text):
+            return True, ""
+        return False, getattr(turn, "steer_refusal", "") or ""
+
     def interrupt(self):
         """Stop the running turn. Before the agent's process exists (the session is still
         being created) the request is kept, and the turn then never starts."""
@@ -761,6 +771,7 @@ class Recorder:
         self.log = log
         self.buffer = []
         self.tools = {}
+        self.dropped = None      # the answer it was writing when a mid-run message was read (kept once)
 
     def flush(self):
         text = "".join(self.buffer)
@@ -775,6 +786,10 @@ class Recorder:
             self.buffer.append(event.text)
         elif isinstance(event, events.Text):
             self.buffer = []
+            dropped, self.dropped = self.dropped, None
+            if dropped and event.text.strip() and (dropped.startswith(event.text.strip())
+                                                   or event.text.strip().startswith(dropped)):
+                return            # Codex closing the answer it dropped: already kept (partial), once
             log.event("text", text=event.text[:self.TEXT_LIMIT], truncated=len(event.text) > self.TEXT_LIMIT)
         elif isinstance(event, events.Tool):
             self.flush()
@@ -788,6 +803,10 @@ class Recorder:
             else:
                 log.event("tool_end", id=event.id, name=seen["name"], summary=seen["summary"],
                           state=event.state, output=event.output[:4000])
+        elif isinstance(event, events.Steered) and event.state == "read":
+            self.dropped = "".join(self.buffer).strip() or None
+            self.flush()                     # what it had written so far comes before it
+            log.event("user", text=event.text, mid=True)         # his message, read mid-run: in this turn
         elif isinstance(event, events.Notice):
             log.event("notice", level=event.level, text=event.text)
         elif isinstance(event, events.Error):

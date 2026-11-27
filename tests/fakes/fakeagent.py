@@ -253,6 +253,7 @@ def step_name(n):
 
 def emit(obj, pause=None):
     line = obj if isinstance(obj, str) else json.dumps(obj)
+    StreamIn.step(line)                          # a Claude turn's next step: mid-run messages
     sys.stdout.write(line + "\n")
     sys.stdout.flush()
     time.sleep(delay() if pause is None else pause)
@@ -555,6 +556,8 @@ CLAUDE_HELP = """Usage: claude [options] [command] [prompt]
   -p, --print                 Print response and exit
   --output-format <format>    "text", "json", or "stream-json"
   --include-partial-messages  Include partial message chunks
+  --input-format <format>     "text" or "stream-json" (realtime streaming input)
+  --replay-user-messages      Re-emit user messages from stdin back on stdout
   --verbose                   Verbose output
   --session-id <uuid>         Use a specific session ID
   -r, --resume [value]        Resume a conversation
@@ -578,9 +581,88 @@ def stdin_prompt(argv, where):
     return argv[:where] + ["--", sys.stdin.read()]
 
 
+class StreamIn:
+    """`--input-format stream-json`, as the real claude 2.1.332 reads it: one JSON user line per
+    message; stdin stays open. Lines that come while the turn runs are handed over at its next
+    step (the next line it writes): echoed back (--replay-user-messages) and answered at the end
+    with "[got mid-run: <text>]". FAKE_NO_STEER=1: they are never read. The process ends when
+    stdin closes."""
+    on = False
+    replay = False
+    waiting = []        # read from stdin, not handed over yet
+    got = []            # handed over during this turn
+    closed = None       # threading.Event: stdin reached its end
+
+    @classmethod
+    def start(cls, argv):
+        import threading
+        argv = list(argv)
+        if argv[5:7] != ["--input-format", "stream-json"]:
+            return stdin_prompt(argv, len(argv))
+        cls.replay = argv[7:8] == ["--replay-user-messages"]
+        argv = argv[:5] + argv[7 + cls.replay:]
+        time.sleep(float(os.environ.get("FAKE_STDIN_DELAY", "0")))
+        if "--" in argv:
+            fail(f"prompt on the command line: {argv!r}")
+        first = sys.stdin.readline()
+        try:
+            prompt = cls.text(json.loads(first))
+        except ValueError:
+            fail(f"not a stream-json user line: {first[:200]!r}")
+        cls.on, cls.closed = True, threading.Event()
+
+        def read():
+            for line in sys.stdin:
+                if line.strip():
+                    cls.waiting.append(cls.text(json.loads(line)))
+            cls.closed.set()
+        threading.Thread(target=read, daemon=True).start()
+        return argv + ["--", prompt]
+
+    @staticmethod
+    def text(line):
+        content = (line.get("message") or {}).get("content")
+        return content if isinstance(content, str) else "".join(b.get("text", "") for b in content or [])
+
+    @classmethod
+    def echo(cls, text, native_id):
+        if cls.replay:
+            sys.stdout.write(json.dumps({"type": "user", "session_id": native_id, "isReplay": True,
+                                         "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+                             + "\n")
+
+    @classmethod
+    def step(cls, line):
+        """Before each line it writes: what came on stdin is handed over now; the result line
+        carries what it got mid-run in its answer."""
+        if not cls.on:
+            return
+        native = None
+        try:
+            native = json.loads(line).get("session_id") if line.startswith("{") else None
+        except ValueError:
+            pass
+        while cls.waiting and not os.environ.get("FAKE_NO_STEER"):
+            text = cls.waiting.pop(0)
+            cls.got.append(text)
+            cls.echo(text, native)
+        if cls.got and re.search(r'"type": ?"result"', line):
+            said = " ".join(f"[got mid-run: {t}]" for t in cls.got)
+            cls.got = []
+            sys.stdout.write(json.dumps({"type": "assistant", "session_id": native, "message": {
+                "id": "msg_fake_mid", "role": "assistant", "content": [{"type": "text", "text": said}]}}) + "\n")
+
+    @classmethod
+    def end(cls):
+        """As the real one: it ends once its stdin is closed."""
+        if cls.on:
+            sys.stdout.flush()
+            cls.closed.wait(30)
+
+
 def claude(argv):
     if argv[:1] == ["-p"]:
-        argv = stdin_prompt(argv, len(argv))
+        argv = StreamIn.start(argv)
     log("claude", argv)
     if argv == ["--version"]:
         time.sleep(float(os.environ.get("FAKE_CLAUDE_VERSION_DELAY", "0")))
@@ -644,7 +726,10 @@ def claude(argv):
         record.parent.mkdir(parents=True, exist_ok=True)
         with open(record, "a") as handle:                     # Claude appends a "user" line per message
             handle.write(json.dumps({"type": "user", "message": {"content": prompt}}, separators=(",", ":")) + "\n")
+        if StreamIn.on:
+            StreamIn.echo(prompt, native_id)                   # its own first message, shown again
         claude_turn(native_id, mode_for(prompt))
+        StreamIn.end()
         return
     if "--settings" in argv:
         voice_session(argv)
@@ -1118,6 +1203,17 @@ def app_server(threads):
         elif method == "turn/interrupt":
             stop.set()
             result = {}
+        elif method == "turn/steer":
+            # As the real one (0.167.0): answered with the turn's id; the turn hands the text over at
+            # its next step (a userMessage item). FAKE_NO_STEER=1: refused.
+            text = "".join(i.get("text", "") for i in params.get("input") or [])
+            log("codex", ["app-server:turn/steer", params.get("expectedTurnId") or "", "--", text])
+            worker = running.get(params.get("expectedTurnId"))
+            if os.environ.get("FAKE_NO_STEER") or worker is None or not worker.is_alive():
+                out({"id": number, "error": {"message": "no active turn to steer"}})
+                continue
+            STEERS.append(text)
+            result = {"turnId": params["expectedTurnId"]}
         elif method == "account/rateLimits/read":
             shape = os.environ.get("FAKE_CODEX_RATE", "normal")
             if shape == "error":
@@ -1187,19 +1283,38 @@ def codex_records_trust(folder):
 
 APPROVAL_ANSWERS = {}
 FULL_HISTORY = {}
+STEERS = []             # turn/steer texts the running turn has not taken yet
 POLICY_KEYS = ("approvalPolicy", "sandbox", "sandboxPolicy")
 
 
 def appserver_turn(out, stop, thread, turn, mode):
     """Stream one turn as the real app server does, from the recorded fixture or a mode."""
+    got = []                      # steered texts it took during this turn
+
+    def take_steers():
+        """Its next step: steered texts are handed over (a userMessage item each, as measured)."""
+        while STEERS:
+            text = STEERS.pop(0)
+            got.append(text)
+            for kind in ("item/started", "item/completed"):
+                out({"method": kind, "params": {"threadId": thread, "turnId": turn, "item": {
+                    "type": "userMessage", "id": f"user_{len(got)}",
+                    "content": [{"type": "text", "text": text, "text_elements": []}]}}})
+
     def note(method, params, pause=None):
         if stop.is_set():
             return False
+        take_steers()
         out({"method": method, "params": {"threadId": thread, "turnId": turn, **params}})
         time.sleep(delay() if pause is None else pause)
         return True
 
     def completed(status="completed", error=None):
+        if got and status == "completed":         # what it got mid-run, said at the end
+            said = " ".join(f"[got mid-run: {t}]" for t in got)
+            got.clear()
+            out({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": {
+                "type": "agentMessage", "id": "msg_fake_mid", "text": said}}})
         out({"method": "turn/completed", "params": {"threadId": thread, "turn": {
             "id": turn, "status": status, "error": error, "durationMs": 1200}}})
 
@@ -1209,12 +1324,32 @@ def appserver_turn(out, stop, thread, turn, mode):
     def item(kind, data, started=False):
         return note("item/started" if started else "item/completed", {"item": {"type": kind, **data}})
 
-    def message(text, size=7):
-        item("agentMessage", {"id": "msg_fake", "text": ""}, started=True)
+    def message(text, size=7, key="msg_fake"):
+        item("agentMessage", {"id": key, "text": ""}, started=True)
         for start in range(0, len(text), size):
-            if not note("item/agentMessage/delta", {"itemId": "msg_fake", "delta": text[start:start + size]}):
+            if not note("item/agentMessage/delta", {"itemId": key, "delta": text[start:start + size]}):
                 return False
-        return item("agentMessage", {"id": "msg_fake", "text": text})
+        return item("agentMessage", {"id": key, "text": text})
+
+    if mode == "writing":
+        # [fake:writing]: it writes its answer slowly. A steered message makes it drop that answer
+        # (no item/completed for it) and write a new one that follows it, as the real one does.
+        note("turn/started", {"turn": {"id": turn, "status": "inProgress"}})
+        item("agentMessage", {"id": "msg_first", "text": ""}, started=True)
+        for n in range(int(os.environ.get("FAKE_WRITING_WORDS", "120"))):
+            take_steers()
+            if not got and not note("item/agentMessage/delta", {"itemId": "msg_first", "delta": f"word{n} "}, 0.05):
+                return interrupted()
+            if got:
+                said = " ".join(f"[got mid-run: {t}]" for t in got)
+                got.clear()
+                time.sleep(0.3)
+                if not message(f"A new answer. {said}", key="msg_second"):
+                    return interrupted()
+                return completed()
+        item("agentMessage", {"id": "msg_first", "text": " ".join(f"word{n}" for n in range(
+            int(os.environ.get("FAKE_WRITING_WORDS", "120")))) + " "})
+        return completed()
 
     if mode == "gate":                            # [fake:gate]: replies once the file FAKE_GATE exists
         while not Path(os.environ["FAKE_GATE"]).exists():
@@ -1232,6 +1367,12 @@ def appserver_turn(out, stop, thread, turn, mode):
                 continue
             if stop.is_set():
                 return interrupted()
+            take_steers()
+            if data.get("method") == "turn/completed" and got:
+                said = " ".join(f"[got mid-run: {t}]" for t in got)
+                got.clear()
+                out({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": {
+                    "type": "agentMessage", "id": "msg_fake_mid", "text": said}}})
             text = line.replace(recorded_turn, turn) if recorded_turn else line
             if "Full-history hydration" in text and not FULL_HISTORY.get(thread):
                 continue                 # the real server warns only when the full history was asked for
