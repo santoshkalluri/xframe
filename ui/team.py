@@ -577,7 +577,8 @@ class Team:
 
     def with_watch_row(self, picker, job_id=None):
         """Alt+T or /tasks while a team try runs: "watch the worker" (or "stop watching") is the
-        menu's first row; w picks it. job_id: a job's own menu, only for the running job."""
+        menu's first row (w), "stop the task" the second (s, as Esc). job_id: a job's own menu,
+        only for the running job."""
         run = self.job_run
         if run is None:
             return picker
@@ -587,9 +588,13 @@ class Team:
         on = self.watch_job == job["id"]
         cells = [("stop watching" if on else "watch the worker", PLAIN), ("w", DIMMER),
                  ("" if on else "its steps, live, in the panel", DIM)]
-        row = Choice(("watch", job["id"]), cells + ([("", DIM)] if picker.kind == "jobs" else []))
-        picker.choices.insert(0, row)
-        picker.keys = {**picker.keys, "w": row.value}
+        tail = [("", DIM)] if picker.kind == "jobs" else []
+        row = Choice(("watch", job["id"]), cells + tail)
+        stop = Choice(("stop", job["id"]), [("stop the task", PLAIN), ("s", DIMMER),
+                                            ("the worker is cut off; you can start it again or close the job", DIM)]
+                      + tail)
+        picker.choices[0:0] = [row, stop]
+        picker.keys = {**picker.keys, "w": row.value, "s": stop.value}
         return picker
 
     def toggle_watch(self, job_id):

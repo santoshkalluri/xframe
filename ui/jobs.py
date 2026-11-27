@@ -587,6 +587,8 @@ class Jobs:
         if self.leaving:
             return
         self.refresh_panel()
+        self.job_lines_update()                   # "stopped" (or what comes next), no step, no clock
+        self.refresh_status()                     # its "esc stop the task" hint goes
         if runner.outcome is not None:
             await self.show_card(task_id, by_itself=True)
 
@@ -1259,6 +1261,8 @@ class Jobs:
             self.open_chooser(self.with_watch_row(self.job_actions(job), job["id"]))
         elif value[0] == "watch":
             self.toggle_watch(value[1])
+        elif value[0] == "stop":
+            self.job_stop_now()                   # as Esc does
 
     def job_actions(self, job):
         rows = []
@@ -1303,6 +1307,8 @@ class Jobs:
         action = value[0]
         if action == "watch":
             self.toggle_watch(value[1])
+        elif action == "stop":
+            self.job_stop_now()                   # as Esc does
         elif action == "card":
             await self.show_card(value[1])
         elif action == "next":

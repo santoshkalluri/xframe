@@ -812,5 +812,97 @@ class WatchTheWorker(unittest.TestCase):
                 self.assertIn("◐ team job · task 1 of", screen)           # and the chat's job line
 
 
+STOPPED_MENU = [["start it again", "s", "try 2 of 3"], ["details", "v", ""],
+                ["close this job: it will not ask again", "c", "nothing is deleted"]]
+
+
+def long_try(**env):
+    return team(TWO, WRITES, FAKE_WORK_STEPS="40", FAKE_STEP_GAP="0.5", **env)
+
+
+async def cut_off(pilot, app):
+    """Until the try is cut off and its message is in; then alt+t: (the menu, its rows)."""
+    await until(pilot, lambda: app.job_run is None and app.jobs.task(1)["state"] == "interrupted", timeout=20)
+    await until(pilot, lambda: "Alt+T: start it again or close this job" in plain_screen(app), timeout=10)
+    await pilot.pause(1.2)                                       # the clock would have ticked by now
+    await pilot.press("alt+t")
+    await pilot.pause(0.4)
+    return kind(app), [[c[0] for c in ch.cells] for ch in app.chooser.matches]
+
+
+class StopTheTask(unittest.TestCase):
+    def test_after_esc_the_job_line_says_stopped_and_try_2_runs_again(self):
+        with long_try() as box:
+            async def scenario(pilot, app):
+                await started(pilot, app)
+                await until(pilot, lambda: app.try_steps, timeout=30)
+                await pilot.pause(0.6)
+                before = app.job_lines[1].text.plain
+                await pilot.press("escape")
+                menu, rows = await cut_off(pilot, app)
+                stopped = app.job_lines[1].text.plain
+                await pilot.press("s")                               # start it again
+                await until(pilot, lambda: app.job_run is not None and app.try_steps, timeout=30)
+                await pilot.pause(0.6)
+                return before, stopped, menu, rows, app.job_lines[1].text.plain
+            before, stopped, menu, rows, again = run(box, scenario, size=(146, 40))
+        self.assertIn("· Shell cat step", before)
+        self.assertEqual(stopped, "◐ team job · task 1 of 2 · try 1 · stopped")      # no step, no clock
+        self.assertEqual((menu, rows), ("job-stopped", STOPPED_MENU))
+        self.assertRegex(again, r"^◐ team job · task 1 of 2 · try 2 · Codex · gpt-6.2-sol working \dm \d\ds · Shell")
+
+    def test_the_stop_row_cuts_the_try_off_as_esc_does(self):
+        with long_try() as box:
+            async def scenario(pilot, app):
+                await started(pilot, app)
+                await until(pilot, lambda: app.try_steps, timeout=30)
+                await pilot.press("alt+t")
+                await pilot.pause(0.4)
+                listed = [[c[0] for c in ch.cells] for ch in app.chooser.matches]
+                job_row = next(i for i, ch in enumerate(app.chooser.matches) if ch.value == ("job", 1))
+                for _ in range(job_row):
+                    await pilot.press("down")
+                await pilot.press("enter")                           # the job's own menu
+                await pilot.pause(0.4)
+                own = (kind(app), [[c[0] for c in ch.cells] for ch in app.chooser.matches][:2])
+                await pilot.press("s")
+                menu, rows = await cut_off(pilot, app)
+                return listed, own, menu, rows, plain_screen(app), app.jobs.newest_attempt(1)["outcome"]
+            listed, own, menu, rows, screen, outcome = run(box, scenario, size=(146, 40))
+        stop = ["stop the task", "s", "the worker is cut off; you can start it again or close the job"]
+        self.assertEqual(listed[1], stop + [""])                     # the jobs list: under "watch the worker"
+        self.assertEqual(own, ("job-actions", [listed[0][:3], stop]))
+        self.assertEqual(outcome, "interrupted")
+        self.assertIn("! task 1 was cut off · build the login form", screen)
+        self.assertEqual((menu, rows), ("job-stopped", STOPPED_MENU))
+
+    def test_the_hint_says_esc_stops_the_task_only_when_it_does(self):
+        with long_try() as box:
+            async def scenario(pilot, app):
+                seen = {}
+                await started(pilot, app)
+                await until(pilot, lambda: app.try_steps, timeout=30)
+                await pilot.pause(0.3)
+                seen["try"] = plain_screen(app)
+                app.composer.set_value("half a message")
+                await pilot.pause(0.3)
+                seen["typed"] = plain_screen(app)
+                seen["esc typed"] = app.esc_stops_task()                # Esc would not stop it now
+                app.composer.set_value("")
+                await to(pilot, app, "claude")
+                await send(pilot, app, "look [fake:working]")          # his chat reply runs (a tool that hangs)
+                await until(pilot, lambda: app.running, timeout=20)
+                await pilot.pause(0.3)
+                seen["reply"] = plain_screen(app)
+                seen["esc reply"] = app.esc_stops_task()                # Esc would stop his reply instead
+                return seen
+            seen = run(box, scenario, size=(146, 40))
+        self.assertIn("esc stop the task", seen["try"].splitlines()[-2])
+        self.assertNotIn("esc stop the task", seen["typed"])
+        self.assertNotIn("esc stop the task", seen["reply"])
+        self.assertIn("esc interrupt", seen["reply"])
+        self.assertEqual((seen["esc typed"], seen["esc reply"]), (False, False))
+
+
 if __name__ == "__main__":
     unittest.main()

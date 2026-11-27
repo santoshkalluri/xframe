@@ -1646,6 +1646,7 @@ class XframeApp(Team, Jobs, Actions, App):
         # Esc takes back only the selected entry's waiting message, and only into an empty input.
         take_back = self.selected_waiting() is not None and not self.composer.text.strip()
         esc = "esc take back last waiting" if take_back else "esc interrupt"
+        stop = ["esc stop the task"] if self.esc_stops_task() else []
         if self.running:
             if self.composer.text.strip():
                 return [f"{g.enter} queues", "esc interrupt"]
@@ -1654,10 +1655,10 @@ class XframeApp(Team, Jobs, Actions, App):
             sendable = any(agent not in self.windows and not getattr(self.panes.get(agent), "needs", None)
                            for agent, _ in self.queue)     # not held by a window or by the owner
             return [*([f"{g.enter} sends the next"] if sendable else []),
-                    *(["esc take back last waiting"] if take_back else []), *switch]
+                    *(["esc take back last waiting"] if take_back else []), *stop, *switch]
         if self.composer.text.strip():
             return [f"{g.enter} send", *switch, "ctrl+j newline"]
-        return [*switch, f"tab+{g.up_down} model", "/ commands"]
+        return [*stop, *switch, f"tab+{g.up_down} model", "/ commands"]
 
     def update_placeholder(self):
         if self.chooser.is_open and self.chooser.picker.kind != "palette":
@@ -2148,6 +2149,15 @@ class XframeApp(Team, Jobs, Actions, App):
                 target.ws.interrupt()
             elif self.job_run is not None:
                 self.job_stop_now()                  # a task's try stops the way a reply does
+
+    def esc_stops_task(self):
+        """One Esc now stops the running task's try (action_escape, then escape_now's last case):
+        no list, question, mode, attachment or Alt+R run, an empty input, no waiting message of
+        the selected entry, no command and no reply running."""
+        return (self.job_run is not None and self.terminal_run is None and not self.replying_panes
+                and not self.chooser.is_open and self.ask is None and not self.switch_mode
+                and self.attachment is None and self.auto is None and not self.composer.text
+                and self.selected_waiting() is None)
 
     def selected_waiting(self):
         """Where the selected entry's newest waiting message is in the line, or None."""
