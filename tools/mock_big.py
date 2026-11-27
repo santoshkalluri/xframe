@@ -13,117 +13,151 @@ from mock_card import CL, CX, SUP, Quit, Try
 from mock_phase2 import B, DIM, GREEN, RED, X, YELLOW, cut, vis
 
 JOB = "find security bugs in shop-backend"
+SMALL = "fix the typo on the login page"
 FILES = 2340
+FACT = "\x1b[97m"           # xframe's own lines: plain bright, no agent's colour
 
-# stage, what, who works, who checks
 STAGES = [
-    ("1", "map the code, list the risky parts", "Codex · sol", ""),
-    ("2", "hunt: login, sessions, passwords", "Claude · opus", "Codex checks"),
-    ("3", "hunt: payments, orders, refunds", "Codex · sol", "Claude checks"),
-    ("4", "hunt: file upload, admin pages", "Claude · sonnet", "Codex checks"),
+    ("1", "map the code, list the risky parts", "Codex · sol"),
+    ("2", "hunt: login, sessions, passwords", "Claude · opus"),
+    ("3", "hunt: payments, orders, refunds", "Codex · sol"),
+    ("4", "hunt: file upload, admin pages", "Claude · sonnet"),
 ]
 
-# what the panel shows at each moment: (state per stage, tasks done, of, sent back, files looked at)
+# what the panel shows at each moment: (state per stage, tasks done, of, sent back, blocked accepts)
 MOMENTS = [
     (["working", "waits", "waits", "waits"], 0, 19, 0, 0),
-    (["done", "working", "working", "working"], 5, 19, 0, 420),
-    (["done", "done", "needs you", "working"], 12, 19, 1, 1130),
-    (["done", "done", "working", "working"], 15, 19, 2, 1390),
-    (["done", "done", "done", "done"], 19, 19, 2, 1570),
+    (["done", "working", "waits", "waits"], 6, 19, 1, 1),
+    (["done", "done", "needs you", "waits"], 12, 19, 1, 1),
+    (["done", "done", "done", "working"], 16, 19, 2, 1),
+    (["done", "done", "done", "done"], 19, 19, 2, 1),
 ]
 
-PLAN_MENU = ["start", "edit: tell the supervisor what to change", "drop"]
-OFF_MENU = ["drop this claim", "let the worker try once more", "details"]
-END_MENU = ["accept", "reject: tell the supervisor what to fix", "details (check it yourself)"]
+MENUS = {
+    "plan": ("the supervisor's plan", ["start", "edit: tell the supervisor what to change",
+                                       "change who works and who checks", "drop"]),
+    "who": ("who works and who checks", ["the supervisor picks (as now)", "the other model checks every stage",
+                                         "I pick each worker myself"]),
+    "small": ("a small job", ["start with one agent", "use the team anyway", "drop"]),
+    "off": ("one thing needs you", ["keep it as an open lead", "let the worker try once more", "drop it", "details"]),
+    "end": ("the job: your call", ["accept", "reject: tell the supervisor what to fix", "details (check it yourself)"]),
+}
 
+# kind, where, what, why
 BUGS = [
-    ("ok", "login", "a password reset link works twice", "xframe ran proofs/reset_twice.py: it shows the bug"),
-    ("ok", "payments", "a refund can be bigger than the order", "xframe ran proofs/refund_over.py: it shows the bug"),
-    ("ok", "upload", "a file can be saved outside its folder", "xframe ran proofs/upload_path.py: it shows the bug"),
-    ("claim", "sessions", "an old login stays valid after logout", "the worker gave no proof that runs"),
-    ("gone", "orders", "SQL injection in the order search", "its proof failed 3 times when xframe ran it"),
+    ("yes", "payments", "a refund can be bigger than the order", "xframe ran the proof · pass rule by Claude, not the worker"),
+    ("yes", "login", "a password reset link works twice", "xframe ran the proof · pass rule by Codex, not the worker"),
+    ("seen", "upload", "a file can be saved outside its folder", "xframe saw it happen · not yet checked as a real bug"),
 ]
+MARK = {"yes": f"{GREEN}✓ confirmed {X}", "seen": f"{CL}◐ reproduced{X}", "lead": f"{YELLOW}◆ open lead {X}"}
 
-# folder, files looked at, files in it
-LOOKED = [
-    ("login/", 212, 212), ("payments/", 301, 380), ("upload/", 88, 96), ("admin/", 140, 290),
-    ("everything else", 829, 888), ("billing/legacy/", 0, 164), ("vendor/", 0, 310),
+# folder, files in it, opened, read by an agent, really tested
+PARTS = [
+    ("login/", 212, 212, 198, 150), ("payments/", 380, 301, 240, 210), ("upload/", 96, 88, 80, 60),
+    ("admin/", 290, 140, 90, 40), ("everything else", 888, 829, 410, 150),
+    ("billing/legacy/", 164, 0, 0, 0), ("vendor/", 310, 0, 0, 0),
 ]
-
-
-def bar(part, whole, width=10):
-    full = round(width * part / whole) if whole else 0
-    return "▰" * full + "▱" * (width - full)
 
 
 class Big(Try):
     def start(self):
-        self.chat = [("band", f"/team {JOB}", "team"),
-                     f"{SUP}◐ the supervisor is reading the code first …{X}  {DIM}({FILES:,} files){X}"]
+        self.chat = [f"{DIM}Two samples: a really big job, and a small one.{X}"]
         self.to = "Codex"
         self.typed = ""
         self.menu = None            # (which menu, selected row) or None
-        self.view = None            # "plan" | "off" | "end": a details page is open
+        self.view = None            # "off" | "end": a details page is open
         self.over = False
-        self.phase = "reading"      # reading, planned, running, off, end
+        self.phase = "choose"       # choose, reading, planned, running, off, end
+        self.big = True
         self.moment = 0
         self.extra = False          # billing/legacy was looked at after his reject
-        self.dropped = None         # what he did with the claim that was off
-        self.tip = "Press Enter: time passes."
+        self.lead = None            # what he did with the claim that was off: "lead", "again", "drop"
+        self.who = MENUS["who"][1][0]
+        self.tip = "Press 1 for the really big job, or 2 for the small job."
+
+    def begin(self, big):
+        self.big = big
+        job = JOB if big else SMALL
+        count = f"{FILES:,} files" if big else "it opens what the job needs"
+        self.chat = [("band", f"/team {job}", "team"),
+                     f"{SUP}◐ the supervisor is reading the code first …{X}  {DIM}({count}){X}"]
+        self.phase = "reading"
+        self.tip = "The supervisor looks at the code before it plans. Press Enter: time passes."
+
+    # ---- numbers (all from the sample "record") ----
+    def parts(self):
+        return [(n, a, a, a - 14, a - 74) if n == "billing/legacy/" and self.extra else (n, a, b, c, d)
+                for n, a, b, c, d in PARTS]
+
+    def bugs(self):
+        out = list(BUGS)
+        if self.extra:
+            out.append(("yes", "billing", "an old invoice page needs no login",
+                        "xframe ran the proof · pass rule by Codex, not the worker"))
+        if self.lead in ("lead", "again"):
+            out.append(("lead", "orders", "SQL injection in the order search",
+                        "signs in the code · the proof did not show it (3 runs)"))
+        return out
+
+    def counted(self):
+        bugs, parts = self.bugs(), self.parts()
+        kinds = [sum(b[0] == k for b in bugs) for k in ("yes", "seen", "lead")]
+        tested = sum(p[4] for p in parts)
+        never = ", ".join(p[0] for p in parts if p[2] == 0)
+        first = f"{kinds[0]} confirmed · {kinds[1]} reproduced · {kinds[2]} open lead{'s' if kinds[2] != 1 else ''}"
+        return first, f"really tested {tested:,} of {FILES:,} files · never opened: {never}"
 
     # ---- drawing ----
     def plan_box(self):
-        out = [f" {B}the supervisor's plan · {JOB}{X}"]
-        for number, what, who, check in STAGES:
-            out.append(f"   stage {number}  {what:<38} {who:<16} {DIM}{check}{X}")
-        out += [f"   {DIM}stages 2, 3 and 4 run side by side · each in its own copy of the code{X}",
-                f"   {DIM}rule: a bug counts only with a proof that xframe can run itself{X}"]
+        out = [f" {B}the supervisor's plan · {JOB}{X}   {DIM}(made after reading the code: {FILES:,} files, 14 parts){X}"]
+        for number, what, who in STAGES:
+            out.append(f"   stage {number}  {what:<38} {who}")
+        out += [f"   {DIM}who works and who checks: {self.who}{X}",
+                f"   {DIM}the supervisor accepts or rejects each task itself · xframe blocks an accept when a check failed{X}",
+                f"   {DIM}a bug counts only when xframe ran a proof whose pass rule was not written by the worker{X}"]
         return out
 
     def panel(self, wide):
-        states, done, of, back, looked = MOMENTS[self.moment]
-        if self.extra:
-            looked += 164
+        states, done, of, back, blocked = MOMENTS[self.moment]
         title = f" ─ team · {JOB} "
         right = f" {done} of {of} tasks · {done - back} accepted by the supervisor · {back} sent back ─"
         out = [f"{DIM}{title}{'─' * max(1, wide - vis(title) - vis(right))}{right}{X}"]
-        for (number, what, who, _), state in zip(STAGES, states):
-            if state == "needs you" and self.dropped:
+        for (number, what, who), state in zip(STAGES, states):
+            if state == "needs you" and self.lead:
                 state = "working"
             mark, colour = {"done": ("✓", GREEN), "working": ("◐", CL), "waits": ("·", DIM),
                             "needs you": ("⚠", YELLOW)}[state]
             said = {"done": "done · the supervisor accepted it", "working": "working", "waits": "waits its turn",
-                    "needs you": "one thing needs you · the rest goes on"}[state]
+                    "needs you": "one thing needs you · its other tasks go on"}[state]
             out.append(f"   {colour}{mark}{X} stage {number}  {what:<38} {who:<16} {colour}{said}{X}")
-        out.append(f"   {DIM}looked at {bar(looked, FILES)} {looked:,} of {FILES:,} files{X}")
+        if blocked:
+            out.append(f"   {FACT}▪ xframe{X} {DIM}blocked {blocked} accept: the check had failed → back to the worker{X}")
         return out
 
-    def details(self, wide):
+    def details(self):
         if self.view == "off":
             return [f" {B}details · the claim that is off{X}",
                     f"   the worker said      SQL injection in the order search (payments/orders/search.py)",
-                    f"   its proof            python3 proofs/order_sqli.py",
-                    f"   xframe ran it        3 times  →  {RED}failed 3 times{X}   {DIM}(the order list came back normal){X}",
-                    f"   Codex checked it     \"I could not make it work either\"",
-                    f"   the supervisor says  drop it"]
-        out = [f" {B}details · {JOB}{X}", f" {B}bugs{X}"]
-        for kind, where, what, why in BUGS:
-            if kind == "gone" and self.dropped != "drop":
-                continue
-            mark = {"ok": f"{GREEN}✓ proven    {X}", "claim": f"{YELLOW}◆ claim only{X}", "gone": f"{DIM}✗ dropped   {X}"}[kind]
-            out.append(f"   {mark}  {where:<9} {what:<40} {DIM}{why}{X}")
-        if self.extra:
-            out.append(f"   {GREEN}✓ proven    {X}  {'billing':<9} {'an old invoice page needs no login':<40} "
-                       f"{DIM}xframe ran proofs/invoice_open.py: it shows the bug{X}")
-        out.append(f" {B}looked at{X}  {DIM}(from xframe's own record, not from what the agents say){X}")
-        for folder, part, whole in LOOKED:
-            if folder == "billing/legacy/" and self.extra:
-                part = whole
-            never = f"   {RED}never opened{X}" if part == 0 else ""
-            out.append(f"   {folder:<16} {bar(part, whole)} {part:>4} of {whole:<4}{never}")
+                    f"   the proof            python3 proofs/order_sqli.py",
+                    f"   the pass rule        written by Claude, not by the worker",
+                    f"   xframe ran it        3 times  →  {RED}did not show it{X}   {DIM}(the order list came back normal){X}",
+                    f"   signs in the code    search.py line 88 builds the query from the typed text",
+                    f"   the supervisor says  keep it as an open lead"]
+        out = [f" {B}details · {JOB}{X}   {DIM}every number here is counted by xframe from its own record{X}",
+               f" {B}bugs{X}"]
+        for kind, where, what, why in self.bugs():
+            out.append(f"   {MARK[kind]}  {where:<9} {what:<40} {DIM}{why}{X}")
+        out.append(f" {B}files{X}                {'in it':>6} {'opened':>8} {'read by an agent':>18} {'really tested':>15}"
+                   f"   {DIM}(really tested = a test or a proof ran on it){X}")
+        for name, inside, opened, read, tested in self.parts():
+            never = f"   {RED}never opened{X}" if opened == 0 else ""
+            out.append(f"   {name:<19} {inside:>6} {opened:>8} {read:>18} {tested:>15}{never}")
         out += [f" {B}words against facts{X}",
                 f"   Claude · sonnet said \"I ran the tests\" 2 times · xframe saw a test run 1 time",
-                f" {DIM}used: 3 h 10 min · 4.1M tokens · 19 tasks: 17 accepted by the supervisor, 2 sent back{X}"]
+                f"   the supervisor tried to accept 1 task whose check had failed · xframe blocked it",
+                f" {B}used{X}   3 h 10 min · Claude 2.9M tokens (0.5M of it loading its setup) · Codex tokens: {YELLOW}unknown{X}",
+                f" {DIM}xframe can stop: an accept when a check failed, the job itself · "
+                f"xframe can only notice: commands run, files touched{X}"]
         return out
 
     def draw(self):
@@ -134,23 +168,20 @@ class Big(Try):
         for line in self.chat:
             body.append(self.band(line[1], line[2], wide) if isinstance(line, tuple) else " " + line)
         foot = []
-        if self.view == "plan":
-            foot += [""] + self.plan_box()
-        elif self.view:
-            foot += [""] + self.details(wide)
+        if self.view:
+            foot += [""] + self.details()
         elif self.menu is not None:
             which, row = self.menu
-            rows_, title = {"plan": (PLAN_MENU, "the supervisor's plan"), "off": (OFF_MENU, "one thing needs you"),
-                            "end": (END_MENU, "the job: your call")}[which]
-            if which == "plan":
+            title, labels = MENUS[which]
+            if which in ("plan", "who"):
                 foot += [""] + self.plan_box()
             foot += ["", f" {DIM}┌─ {title} {'─' * (47 - len(title))}┐{X}"]
-            for i, label in enumerate(rows_):
+            for i, label in enumerate(labels):
                 mark = f"{GREEN}❯{X}" if i == row else " "
                 look = B if i == row else ""
                 foot.append(f" {DIM}│{X} {mark} {look}{label:<44}{X}   {DIM}│{X}")
             foot.append(f" {DIM}└──────────────────────────────────────────────────┘{X}")
-        if self.phase in ("running", "off", "end") and not self.view:
+        if self.big and self.phase in ("running", "off", "end") and not self.view:
             foot += [""] + self.panel(wide)
         colour = SUP if self.to == "supervisor" else CX
         right = f"→ {self.to} "
@@ -164,49 +195,75 @@ class Big(Try):
         sys.stdout.flush()
 
     # ---- the story ----
-    def says(self, *lines, hint):
+    def says(self, *lines, hint, facts=()):
         self.chat += ["", f"{SUP}● Supervisor{X}   {lines[0]}"]
         self.chat += [f"               {line}" for line in lines[1:]]
+        for n, fact in enumerate(facts):
+            self.chat.append((f"{FACT}▪ xframe{X}       " if n == 0 else "               ") + fact)
         self.chat.append(f"   {DIM}Alt+T: {hint}{X}")
 
     def time_passes(self):
-        if self.phase == "reading":
+        if self.phase == "reading" and not self.big:
+            self.chat[1] = f"{DIM}● the supervisor read the code for 20 seconds · it opened 3 files{X}"
+            self.says("Boss, this is small: one word in one file.", "One agent is enough. No team needed.",
+                      hint="start it with one agent")
+            self.phase = "planned"
+            self.tip = "It did not split a small job. Alt+T to start it."
+        elif self.phase == "reading":
             self.chat[1] = f"{DIM}● the supervisor read the code for 4 minutes · {FILES:,} files in 14 parts{X}"
-            self.says("Plan ready boss: 4 stages, 3 workers side by side.", hint="see the plan and start it")
+            self.says("Plan ready boss: 4 stages.", hint="see the plan and start it")
             self.phase = "planned"
             self.tip = "Nothing popped up. Type anything (it goes to Codex), or Alt+T to see the plan."
+        elif self.phase == "running" and not self.big:
+            self.chat[-1] = f"{DIM}● Claude · sonnet worked for 40 seconds{X}"
+            self.phase = "end"
+            self.says("Done boss ✅ The typo is fixed.", hint="accept or reject",
+                      facts=["the check passed · 1 file changed: templates/login.html"])
+            self.tip = "The supervisor's words, then xframe's own facts. Alt+T: accept or reject."
         elif self.phase == "running":
             self.moment += 1
             if self.moment == 1:
-                self.tip = "Stage 1 is done. The supervisor accepted it. Nobody asked you. Enter: time passes."
+                self.tip = ("The supervisor wanted to accept a task whose check failed. xframe blocked it. "
+                            "Nobody asked you. Enter: time passes.")
             elif self.moment == 2:
-                self.says("Boss, one thing needs you. A worker says there is a bug in orders,",
-                          "but its proof failed 3 times when xframe ran it. I say drop it.",
-                          hint="drop it or let it try again")
+                self.says("Boss, one thing needs you. A worker says there is a bug in orders.",
+                          "The proof did not show it, but there are signs in the code. I say keep it as an open lead.",
+                          hint="keep it, try again or drop it")
                 self.phase = "off"
-                self.tip = "You are asked ONLY because something is off. The other work goes on. Press Alt+T."
+                self.tip = "You are asked ONLY because something is off. Press Alt+T."
             elif self.moment == 4:
                 self.end_message()
             else:
                 self.tip = "Still working. You can chat with Codex meanwhile. Enter: time passes."
         elif self.phase == "off":
-            self.tip = "This one waits for you. Press Alt+T. (The other stages keep working.)"
+            self.tip = "This one waits for you. Press Alt+T."
 
     def end_message(self):
         self.phase = "end"
-        proven = 4 if self.extra else 3
-        looked = 1570 + (164 if self.extra else 0)
-        missing = "vendor/." if self.extra else "billing/legacy/ and vendor/."
-        self.says(f"Done boss ✅ {proven} bugs are proven. 1 more is only a claim, with no proof.",
-                  f"We looked at {looked:,} of {FILES:,} files. Never opened: {missing}",
-                  hint="accept or reject")
-        self.tip = "One message for the whole job. Alt+T: accept, reject, or details."
+        words = ("I looked at billing/legacy too: one more bug there, confirmed." if self.extra else
+                 "Two parts were never opened, so I cannot say anything about them.")
+        self.says("Done boss ✅ The worst one is the refund bug in payments. I would fix that first.", words,
+                  hint="accept or reject", facts=self.counted())
+        self.tip = "One message for the whole job: the supervisor's words, then xframe's own numbers. Press Alt+T."
 
     def send(self):
         text = self.typed.strip()
         self.typed = ""
         if text == "/tasks":
             self.open_menu()
+            return
+        if self.phase == "choose":
+            if text in ("1", "2"):
+                self.begin(text == "1")
+            return
+        if self.to == "supervisor" and not self.big:
+            text = text or "a sample"
+            self.chat += [("band", text, "supervisor"), f"{SUP}● Supervisor{X}   On it boss.",
+                          f"{DIM}● Claude · sonnet worked for 15 seconds{X}"]
+            self.to = "Codex"
+            self.says("Fixed ✅ I changed it the way you said.", hint="accept or reject",
+                      facts=["the check passed · 1 file changed: templates/login.html"])
+            self.tip = "The supervisor told you again. Alt+T: accept or reject."
             return
         if self.to == "supervisor":
             text = text or "look at billing/legacy too"
@@ -217,16 +274,16 @@ class Big(Try):
             self.chat[-1] = f"{DIM}● a worker looked at billing/legacy/ for 22 minutes · 164 files{X}"
             self.extra, self.to = True, "Codex"
             self.end_message()
-            self.tip = "The supervisor told you again, with the new numbers. Alt+T: accept or reject."
+            self.tip = "The supervisor told you again, and xframe counted again. Alt+T: accept or reject."
             return
         if not text:
             self.time_passes()
             return
         self.chat += [("band", text, "Codex"), f"{CX}● Codex{X}   Sure boss 👍 (a sample answer)"]
-        self.tip = "That went to Codex. The big job goes on by itself. Enter (empty line): time passes."
+        self.tip = "That went to Codex. The job goes on by itself. Enter (empty line): time passes."
 
     def open_menu(self):
-        which = {"planned": "plan", "off": "off", "end": "end"}.get(self.phase)
+        which = {"planned": "plan" if self.big else "small", "off": "off", "end": "end"}.get(self.phase)
         if which is None:
             self.tip = "Nothing waits for you right now. Enter: time passes."
             return
@@ -235,26 +292,37 @@ class Big(Try):
 
     def pick(self, which, row):
         self.menu = None
-        if which == "plan":
-            if row == 0:
-                self.chat += [f"{GREEN}✓ plan started by you{X}"]
+        if which == "who":
+            self.who = MENUS["who"][1][row]
+            self.menu = ("plan", 2)
+            self.tip = "Changed (see the plan above). Now pick start."
+        elif which in ("plan", "small"):
+            label = MENUS[which][1][row]
+            if label.startswith("start"):
+                self.chat += [f"{GREEN}✓ started by you{X}"]
                 self.phase = "running"
+                if not self.big:
+                    self.chat.append(f"{CL}◐ Claude · sonnet is working …{X}")
                 self.tip = "It runs. You are free. Type to Codex, or press Enter: time passes."
-            elif row == 1:
-                self.chat += [f"{DIM}(sample: here you would tell the supervisor what to change in the plan){X}"]
-                self.tip = "Sample only. Alt+T opens the plan again."
-            else:
-                self.chat += [f"{DIM}plan dropped by you · nothing ran{X}"]
+            elif label.startswith("change who"):
+                self.menu = ("who", 0)
+                self.tip = "Three ways to pick models. ↑ ↓ and Enter."
+            elif label == "drop":
+                self.chat += [f"{DIM}dropped by you · nothing ran{X}"]
                 self.over = True
                 self.tip = "Dropped. Enter = start over · Ctrl+C = quit"
+            else:
+                self.chat += [f"{DIM}(sample only: this row is not played out here){X}"]
+                self.tip = "Sample only. Alt+T opens the menu again."
         elif which == "off":
-            if row == 2:
+            if row == 3:
                 self.view = "off"
                 self.tip = "This is what xframe saw. Any key goes back."
                 return
-            self.dropped = "drop" if row == 0 else "again"
-            self.chat += [f"{DIM}✗ claim dropped by you{X}" if row == 0 else
-                          f"{DIM}↻ the worker tries that proof once more (your call){X}"]
+            self.lead = ("lead", "again", "drop")[row]
+            self.chat += [(f"{DIM}◆ kept as an open lead by you (it stays in the end report){X}",
+                           f"{DIM}↻ the worker tries that proof once more (your call){X}",
+                           f"{DIM}✗ claim dropped by you{X}")[row]]
             self.phase = "running"
             self.tip = "Done. The job goes on. Enter: time passes."
         else:
@@ -264,10 +332,13 @@ class Big(Try):
                 self.tip = "Accepted. That is the whole thing. Enter = start over · Ctrl+C = quit"
             elif row == 1:
                 self.to = "supervisor"
-                self.tip = "Tell the supervisor what is missing, then Enter. (Enter alone: \"look at billing/legacy too\")"
-            else:
+                sample = "look at billing/legacy too" if self.big else "a sample"
+                self.tip = f"Tell the supervisor what is missing, then Enter. (Enter alone: \"{sample}\")"
+            elif self.big:
                 self.view = "end"
-                self.tip = "Only if you want to check: xframe's own facts. Any key goes back."
+                self.tip = "Only if you want to check: xframe's own record. Any key goes back."
+            else:
+                self.chat += [f"{DIM}(sample only: the small job has no details page here){X}"]
 
     def step(self, pressed):
         if pressed is None:
@@ -276,14 +347,18 @@ class Big(Try):
             if pressed == "enter":
                 self.start()
             return
+        if self.phase == "choose":
+            if pressed in ("1", "2"):
+                self.begin(pressed == "1")
+            return
         if self.view:
             which = self.view
-            self.view, self.menu = None, (which, 2)
+            self.view, self.menu = None, (which, len(MENUS[which][1]) - 1)
             self.tip = "↑ ↓ and Enter pick a row. Esc closes the menu (nothing is lost)."
             return
         if self.menu is not None:
             which, row = self.menu
-            count = 3
+            count = len(MENUS[which][1])
             if pressed == "up":
                 self.menu = (which, (row - 1) % count)
             elif pressed == "down":
@@ -291,7 +366,7 @@ class Big(Try):
             elif pressed == "enter":
                 self.pick(which, row)
             elif pressed in ("esc", "alt+t"):
-                self.menu = None
+                self.menu = ("plan", 2) if which == "who" else None
                 self.tip = "Menu closed. Nothing is lost. Alt+T opens it again."
             return
         if pressed == "alt+t":
