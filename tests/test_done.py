@@ -33,7 +33,7 @@ async def team_try(pilot, app, settle="Alt+T: accept or reject"):
 class SupervisorReports(unittest.TestCase):
     def test_its_short_report_is_shown_and_the_strict_lines_are_hidden_and_stored(self):
         script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"}}
-        with team_box(script, FAKE_ADVICE=ACCEPT) as box:
+        with team_box(script, [PLAN[0]], FAKE_ADVICE=ACCEPT) as box:        # one task: its report ends the job
             async def scenario(pilot, app):
                 await team_try(pilot, app)
                 return plain_screen(app), app.chooser.is_open, app.advice_of(app.jobs.newest_attempt(1))
@@ -50,7 +50,7 @@ class SupervisorReports(unittest.TestCase):
 
     def test_the_pending_line_is_replaced_when_the_reply_comes(self):
         script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"}}
-        with team_box(script, FAKE_ADVICE=ACCEPT, FAKE_ADVICE_DELAY="1.5") as box:
+        with team_box(script, [PLAN[0]], FAKE_ADVICE=ACCEPT, FAKE_ADVICE_DELAY="1.5") as box:
             async def scenario(pilot, app):
                 await start_team(pilot, app)
                 await pilot.press("enter")
@@ -61,34 +61,32 @@ class SupervisorReports(unittest.TestCase):
                 await pilot.pause(0.5)
                 return before, plain_screen(app)
             before, after = run(box, scenario, size=(146, 44))
-            self.assertIn("task 1 ended · the supervisor is looking at it …", before)
+            self.assertIn("◐ team job · task 1 of 1 · try 1 · the supervisor is looking at it …", before)
             self.assertNotIn("● Supervisor   Done", before)
             self.assertNotIn("the supervisor is looking", after)
             self.assertIn("● Supervisor   Done boss", after)
 
     def test_xframe_says_it_in_red_when_its_facts_disagree_with_an_accept(self):
-        cases = (
-            ({"build the login form": {"write": "form.html", "report": "yes,no,yes"}}, PLAN,
-             "xframe: the worker said it failed"),
-            ({"build the login form": {"report": "yes,yes,yes"}}, PLAN,            # no form.html: the check fails
-             "xframe: the check FAILED · the worker said it passed"),
+        cases = (                     # not blocking: accepted, named in red · blocking: xframe blocks it
+            ({"build the login form": {"write": "form.html", "report": "yes,no,yes"}},
+             "accepted by the supervisor   xframe: the worker said it failed", "accept"),     # the panel
+            ({"build the login form": {"report": "yes,yes,yes"}},                  # no form.html: the check fails
+             "accepts: the check failed → back to the worker", "accept anyway"),     # every try blocked
         )
-        for script, plan_tasks, red in cases:
-            with team_box(script, plan_tasks, FAKE_ADVICE=ACCEPT) as box:
+        for script, red, first in cases:
+            with team_box(script, [PLAN[0]], FAKE_ADVICE=ACCEPT) as box:
                 async def scenario(pilot, app):
                     await team_try(pilot, app)
                     await pilot.press("alt+t")
                     await pilot.pause(0.4)
                     return plain_screen(app), [c.cells[0][0] for c in app.chooser.matches]
                 screen, rows = run(box, scenario, size=(146, 44))
-                self.assertIn("● Supervisor   Done boss", screen, red)
                 self.assertIn(red, screen)
-                self.assertEqual(rows[0], "accept anyway", red)
+                self.assertEqual(rows[0], first, red)
 
     def test_no_usable_reply_gives_xframes_own_line_and_never_blocks(self):
-        for asked, check_ok, line in (("bad", True, "task 1 ended · xframe's check passed"),
-                                      ("bad", False, "⚠ task 1 ended · xframe's check FAILED"),
-                                      ("wait", True, "task 1 ended · xframe's check passed")):
+        line = "one thing needs you: the supervisor's advice on task 1 could not be read"
+        for asked, check_ok in (("bad", True), ("bad", False), ("wait", True)):
             script = {"build the login form": {**({"write": "form.html"} if check_ok else {}), "report": "yes,yes,yes"}}
             with team_box(script, FAKE_ADVICE=asked) as box:
                 async def scenario(pilot, app):
@@ -98,7 +96,7 @@ class SupervisorReports(unittest.TestCase):
                     await pilot.pause(0.4)
                     return plain_screen(app), app.chooser.picker.kind if app.chooser.is_open else None
                 screen, menu = run(box, scenario, size=(146, 44))
-                self.assertIn(line, screen, asked)
+                self.assertIn(line, " ".join(screen.split()), asked)
                 self.assertNotIn("the supervisor is looking", screen, asked)
                 self.assertEqual(menu, "job-review", asked)              # his call works as always
 
@@ -128,7 +126,7 @@ class ReportLook(unittest.TestCase):
     def test_a_long_report_wraps_under_its_own_column_at_146_and_80(self):
         script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"}}
         for width in (146, 80):
-            with team_box(script, FAKE_ADVICE=LONG) as box:
+            with team_box(script, [PLAN[0]], FAKE_ADVICE=LONG) as box:          # one task: its report ends the job
                 async def scenario(pilot, app):
                     await team_try(pilot, app)
                     return plain_screen(app)
@@ -138,7 +136,7 @@ class ReportLook(unittest.TestCase):
                 column = lines[first].index("Done boss")
                 rest = []
                 for line in lines[first + 1:]:
-                    if "Alt+T: accept or reject" in line:
+                    if "Alt+T: accept or reject" in line or "▪ xframe" in line or not line.strip(" │▕"):
                         break
                     rest.append(line)
                 self.assertTrue(rest, width)                                   # it did wrap
@@ -152,7 +150,8 @@ class ReportLook(unittest.TestCase):
 class TheMenu(unittest.TestCase):
     def test_reject_passes_his_words_to_the_worker_in_its_next_try(self):
         script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"}}
-        with team_box(script, FAKE_ADVICE=ACCEPT) as box:
+        # Try 1: its advice cannot be read, so he is asked; he rejects with his words. Try 2: accepted.
+        with team_box(script, [PLAN[0]], FAKE_ADVICE="bad", FAKE_ADVICE_LATER=ACCEPT) as box:
             async def scenario(pilot, app):
                 await team_try(pilot, app)
                 await pilot.press("alt+t")
@@ -162,7 +161,7 @@ class TheMenu(unittest.TestCase):
                 await pilot.pause(0.2)
                 app.composer.set_value("make the title blue")
                 await pilot.press("enter")
-                await until(pilot, lambda: app.jobs.tries_used(1) == 2 and ended(app), timeout=30)
+                await until(pilot, lambda: "1 task accepted" in " ".join(plain_screen(app).split()), timeout=30)
                 await pilot.pause(0.4)
                 return rows, plain_screen(app)
             rows, screen = run(box, scenario, size=(146, 44))
@@ -203,9 +202,8 @@ class TheMenu(unittest.TestCase):
                           "tests run: yes · all passed: no · done: yes",                # its three report lines
                           "does not match: Codex says not all passed; xframe saw exit 0",
                           "! changed a test: tests/test_form.py (its own check uses it)",
-                          "the supervisor's reply", "advises reject",                   # the reply, whole
-                          "The worker says not all tests passed, but xframe's check passed. I say reject.",
-                          "its note for the worker: run the tests again and say which one failed",
+                          "the supervisor's reply", "no advice",                       # its reply (none usable)
+                          "its answer was not in the asked form",
                           "supervisor: 41k tokens", "Codex · gpt-6.2-sol: ",              # tokens
                           "disk (free space", "biggest new files in the job folder",      # disk
                           "container web (docker): still running"):                     # left running
@@ -346,7 +344,7 @@ class CloseTheJob(unittest.TestCase):
             self.assertNotIn("Left as it is", after)
             self.assertNotIn("Job closed", after)
 
-    def test_closing_a_team_job_closes_its_supervisor(self):
+    def test_closing_a_team_job_keeps_his_own_supervisor_entry(self):
         script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"}}
         with team_box(script, FAKE_ADVICE=ACCEPT) as box:
             async def scenario(pilot, app):
@@ -357,9 +355,9 @@ class CloseTheJob(unittest.TestCase):
                 return open_before, "codex" in app.panes, plain_screen(app)
             before, after, screen = run(box, scenario, size=(146, 44))
             self.assertTrue(before)
-            self.assertFalse(after)
+            self.assertTrue(after)                    # his Codex entry was there before the job: it stays
             self.assertIn("Job closed by you. Nothing was deleted. It will not ask again.", screen)
-            self.assertEqual(self.closed(box), ("cancelled", ["cancelled", "cancelled"]))
+            self.assertEqual(self.closed(box), ("cancelled", ["completed", "completed"]))   # accepted ones stay
 
 
 if __name__ == "__main__":

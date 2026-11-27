@@ -96,7 +96,7 @@ class AfterATry(unittest.TestCase):
             screen = run(box, scenario, size=(146, 50))
             self.assertEqual(len(leftovers(box)), 1)
             self.assertFalse(any(alive(p) for p in leftovers(box)))
-            self.assertRegex(screen, r"Closed 1 leftover program: python[0-9.]*\.")
+            self.assertRegex(screen, r"closed 1 leftover program: python[0-9.]*")   # on the try's quiet line
             self.assertIsNone(other.poll())
 
 

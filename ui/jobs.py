@@ -144,6 +144,9 @@ class Jobs:
                 break
         if await self.show_waiting_card(job["id"], by_itself=True):
             self.set_timer(0.3, self.fit_welcome)
+        elif self.job_team(job) and self.all_accepted(job):
+            await self.job_end(job)                           # its end message comes back (no menu by itself)
+            self.set_timer(0.3, self.fit_welcome)
 
     def fit_welcome(self):
         """At start with a card under the welcome: the pixel logo is shown whole or not at all.
@@ -202,9 +205,14 @@ class Jobs:
             seconds = int(time.time() - attempt["started"]) if attempt else 0
             return "◐", WARN, f"working {seconds // 60}m {seconds % 60:02d}s", WARN
         if state == "awaiting_review":
+            attempt = self.jobs.newest_attempt(task["id"])
+            if attempt is not None and attempt["id"] in self.advice_pending:     # a team try: not his turn yet
+                return "◐", WARN, ("waiting for the supervisor" if task["job_id"] in self.supervisor_waits
+                                   else "the supervisor looks at it"), WARN
             return "◆", BOLD, "waits for you", BOLD
         if state == "completed":
-            return "✓", ACCENT, "accepted by you", ACCENT
+            by = self.jobs.accepted_by(task["id"])
+            return "✓", ACCENT, "accepted by the supervisor" if by == "supervisor" else "accepted by you", ACCENT
         if state == "interrupted":
             return "!", ERROR, "cut off, not restarted", ERROR
         if state == "failed" and self.needs_you(task):
@@ -274,9 +282,24 @@ class Jobs:
             used = self.jobs.tries_used(task["id"])
             if used > 1:
                 out.append(f"   try {used} of {task['max_tries']}", style=DIMMER)
+            if team:
+                back = sum(r["decision"] == "reject" for r in self.jobs.reviews(task["id"]))
+                if back:
+                    out.append(f"   sent back {back}×", style=DIMMER)
+                attempt = self.jobs.newest_attempt(task["id"]) if task["state"] == "completed" else None
+                red = self.try_verdict(task, attempt)[1] if attempt is not None else []
+                if red:                              # accepted, but xframe saw something he should know
+                    out.append(f"   xframe: {', '.join(red)}", style=ERROR)
         hidden = len(tasks) - len(shown)
         if hidden and self.size.height >= SHORT_SCREEN:
             out.append(f"\n   … {hidden} more", style=DIMMER)
+        reasons = self.jobs.blocked_reasons(job["id"]) if team else []
+        if reasons:
+            counts = {why: reasons.count(why) for why in reasons}
+            why = (reasons[0] if len(counts) == 1 else
+                   ", ".join(f"{why} ({n})" for why, n in counts.items()))
+            out.append(f"\n   ▪ xframe blocked {len(reasons)} accept{'s' if len(reasons) != 1 else ''}: {why} "
+                       f"→ back to the worker", style=ERROR)
         return out
 
     # -- the plan ----------------------------------------------------------------------------
@@ -298,7 +321,10 @@ class Jobs:
             shown = change["line"]
         outgoing = Outgoing(prompt, shown, None, None)
         outgoing.plan = {"text": text, "answer": "", "stream": "", "team": team}
-        self.plan_asked_at = time.time()          # his own /tasks line's keys do not count as busy
+        self.plan_asked_at = time.time()
+        if team:                                  # what the folder was before the supervisor looked at it
+            from controller.run import snapshot
+            outgoing.plan["before"] = await asyncio.to_thread(snapshot, folder)          # his own /tasks line's keys do not count as busy
         self.plan_wait = None
         await self.route(outgoing)
 
@@ -319,6 +345,8 @@ class Jobs:
             return
         self.plan_wait = {"text": plan["text"], "tasks": tasks, "answer": answer, "agent": pane.agent,
                           "team": team["team"] if team else None, "workers": team["workers"] if team else None}
+        if team:
+            self.plan_wait.update(await self.plan_looked(pane, plan))
         if self.owner_busy(since=self.plan_asked_at):         # he went on with something else meanwhile
             await self.plan_ready_line()                       # one line; the card only when he opens it
         else:
@@ -332,7 +360,8 @@ class Jobs:
         count = len(wait["tasks"])
         said = Text()
         said.append(f"● {who}   ", style=agent_style(wait["agent"]))
-        said.append(f"Plan ready: {count} task{'s' if count != 1 else ''}.")
+        said.append("Plan ready: one task. One agent is enough." if wait.get("team") and count == 1 else
+                    f"Plan ready: {count} task{'s' if count != 1 else ''}.")
         hint = Line("", Text("Alt+T: see the plan and start it", style=DIM), tight=True)
         line = Line("", said)
         await self.add(line)
@@ -410,10 +439,15 @@ class Jobs:
         The approved list is the authorisation; nothing else starts by itself."""
         job = self.jobs.job(job_id)
         self.refresh_panel()
+        if self.job_team(job) and self.all_accepted(job):
+            await self.job_end(job)                  # one message for the whole job; it waits for him
+            return
+        self.job_lines_update()
         if job["state"] == "done":
             tasks = self.jobs.tasks(job_id)
             accepted = sum(t["state"] == "completed" for t in tasks)
-            line = Text(f"✓ job done · {accepted} of {len(tasks)} accepted by you.", style=ACCENT + BOLD)
+            line = Text(f"✓ job done · accepted by you." if self.job_team(job) else
+                        f"✓ job done · {accepted} of {len(tasks)} accepted by you.", style=ACCENT + BOLD)
             line.append(f"  {self.job_tokens_words(job_id)}", style=DIM)
             await self.add(Line("", line))
             await self.close_supervisor(job)
@@ -427,6 +461,9 @@ class Jobs:
     async def run_job_task(self, task_id):
         store, g = self.jobs, self.glyphs
         task = store.task(task_id)
+        if self.job_team(store.job(task["job_id"])):
+            await self.run_quiet_task(task_id)     # a team job: one line per try, the chat stays quiet
+            return
         agent, name = task["agent"], agents.name(task["agent"])
         runner = TryRun(store, task_id)
         self.job_run = runner
@@ -504,6 +541,39 @@ class Jobs:
         if runner.outcome is not None:
             await self.show_card(task_id, by_itself=True)   # its choices never open by themselves
 
+    async def run_quiet_task(self, task_id):
+        """A team job's try: nothing of it in the chat but the job's ONE line, updated where it is
+        ("◐ team job · task 2 of 3 · try 1 · Claude Code · sonnet working 0m 12s"). The worker's
+        words are in details; what happened to each task is in the panel."""
+        store, g = self.jobs, self.glyphs
+        task = store.task(task_id)
+        job_id = task["job_id"]
+        runner = TryRun(store, task_id)
+        self.job_run = runner
+        await self.job_line(job_id)
+        stream = runner.events()
+        try:
+            async for event in stream:
+                if isinstance(event, events.Notice) and "leftover program" in event.text:
+                    self.job_closed.setdefault(job_id, []).append(event.text)    # on the job's line
+                if not isinstance(event, (events.TextDelta, events.Text)):
+                    self.job_lines_update()          # its try, its state, its seconds
+                self.refresh_status()
+        except Refused as exc:
+            await self.add(error_line(g, str(exc)))
+        except Exception as exc:          # keep the app alive; the try is ended by the runner
+            if not self.leaving:
+                await self.add(error_line(g, f"The try failed inside XFRAME: {exc.__class__.__name__}",
+                                          one_line(exc, 300)))
+        finally:
+            await stream.aclose()
+            self.job_run = None
+        if self.leaving:
+            return
+        self.refresh_panel()
+        if runner.outcome is not None:
+            await self.show_card(task_id, by_itself=True)
+
     def job_stop_now(self):
         """Leaving or Esc: stop the running try the way a turn is stopped. Returns its turn."""
         run = self.job_run
@@ -577,14 +647,13 @@ class Jobs:
             attempt = self.jobs.newest_attempt(task_id)
             team = self.job_team(self.jobs.job(task["job_id"]))
             advice = self.advice_of(attempt) if team else None
-            if team and advice and "verdict" in advice:
-                await self.say_advice(task, attempt)
+            if team and by_itself and advice and "asking" not in advice:
+                await self.act_on_advice(task, attempt)    # (again, after a restart) it decides, xframe limits
+                return
             elif team and advice is None and by_itself:
-                line = Line("", Text(f"task {self.position(task)} ended · the supervisor is looking at it …",
-                                     style=DIM))
-                await self.add(line)
-                self.waits = (key, [line])
-                self.advice_pending[attempt["id"]] = line
+                self.advice_pending[attempt["id"]] = True   # the advice is on its way: the job's line says it
+                self.job_lines_update()
+                self.refresh_panel()
                 await self.ask_advice(task, attempt)
             else:
                 await self.say_ended(task, attempt, team=bool(team))
@@ -915,7 +984,9 @@ class Jobs:
     async def job_picked(self, kind, value):
         store = self.jobs
         try:
-            if kind in ("job-review", "job-stopped") and value[0] == "machine":
+            if kind == "job-end":
+                await self.end_picked(value)
+            elif kind in ("job-review", "job-stopped") and value[0] == "machine":
                 await self.machine_choice(value)
             elif kind.startswith("team-"):
                 await self.team_picked(kind, value)
@@ -1011,7 +1082,13 @@ class Jobs:
     async def job_answered(self, ask, value):
         store = self.jobs
         try:
-            if ask.kind == "team-new":
+            if ask.kind == "job-end-reject":
+                if not value:
+                    await self.note("Nothing entered: the job still waits for you.")
+                    self.open_end_menu(ask.context)
+                else:
+                    await self.end_rejected(ask.context, value)
+            elif ask.kind == "team-new":
                 if value:
                     await self.start_team(value)
                 else:
@@ -1087,6 +1164,9 @@ class Jobs:
             self.panel_job = job["id"]
             self.refresh_panel()
             await self.show_waiting_card(job["id"])           # the card that waits comes back
+            return
+        if job is not None and self.job_run is None and self.job_team(job) and self.all_accepted(job):
+            await self.show_end(job["id"])                    # the whole job waits for him
             return
         self.open_chooser(self.jobs_picker())
 

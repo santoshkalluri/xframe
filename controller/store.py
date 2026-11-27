@@ -125,7 +125,8 @@ def initialize(db):
 
 
 TEAM_COLUMNS = {
-    "jobs": ("team",),                                     # {"supervisor": [agent, model], "workers": ...} or NULL
+    "jobs": ("team", "summary"),                           # {"supervisor": [agent, model], "workers": ...} or NULL;
+                                                           # a team job's end message (the supervisor's words)
     "job_tasks": ("model", "why", "check_files"),          # the worker's model, the reason, the check's files frozen
     "attempts": ("report", "tampered", "advice",           # the worker's report; tests it changed; the supervisor's advice
                  "machines", "disk"),                      # containers/VMs it left running; its disk use, new files
@@ -360,6 +361,9 @@ class Store:
         finally:
             self._refreshing = False
         states = [t["state"] for t in self.tasks(job_id)]
+        team = job["team"] if "team" in job.keys() else None
+        if team and states and all(s == "completed" for s in states):
+            return                                      # a team job ends when the owner accepts it (finish_job)
         if states and all(s in FINISHED for s in states):
             self.db.execute("UPDATE jobs SET state='done', changed=? WHERE id=?", (time.time(), job_id))
             self._event("job.done", "xframe", job_id)
@@ -434,12 +438,13 @@ class Store:
                 self.db.execute("UPDATE job_tasks SET check_files=? WHERE id=?",
                                 (json.dumps(files_named(folder, task["check_command"])), task["id"]))
 
-    def add_task(self, job_id, description, agent, after=(), check=None, criteria="", priority=0, by="user"):
-        """The owner adds a task to an open job. A check command added to an active job waits for
-        its own approval."""
+    def add_task(self, job_id, description, agent, after=(), check=None, criteria="", priority=0, by="user",
+                 model=None, why=None):
+        """The owner adds a task to an open job (or, for his words, the supervisor of a team job).
+        A check command added to an active job waits for its own approval."""
         with self._tx():
             job = self._open_job(job_id)
-            task_id = self._add_task(job_id, description, agent, check, criteria, priority, by)
+            task_id = self._add_task(job_id, description, agent, check, criteria, priority, by, model, why)
             for needs_id in after:
                 self._add_need(task_id, needs_id, by)
             if check and job["state"] == "active" and needs_user("run check"):
@@ -717,16 +722,61 @@ class Store:
                         "VALUES (?, ?, ?, ?, ?, ?)", stored((task_id, attempt_id, decision, note or "", by,
                                                             time.time())))
 
+    REVIEWERS = {"supervisor": "agent", "xframe": "xframe"}     # who else reviews (team jobs); anyone else: the owner
+
     def accept(self, task_id, attempt_id, by, note=""):
         with self._tx():
             self._review(task_id, attempt_id, "accept", by, note)
-            self._move(task_id, "completed", "user", by=by)
+            self._move(task_id, "completed", self.REVIEWERS.get(by, "user"), by=by)
 
     def reject(self, task_id, attempt_id, by, note=""):
         """Task failed (reason: rejected). It never starts a new try by itself (see again)."""
         with self._tx():
             self._review(task_id, attempt_id, "reject", by, note)
-            self._move(task_id, "failed", "user", reason="rejected", by=by, note=note or "")
+            self._move(task_id, "failed", self.REVIEWERS.get(by, "user"), reason="rejected", by=by, note=note or "")
+
+    def accepted_by(self, task_id):
+        """Who accepted a completed task ("supervisor", the owner's name...), or None."""
+        row = self.db.execute("SELECT \"by\" FROM reviews WHERE task_id=? AND decision='accept' ORDER BY id DESC "
+                              "LIMIT 1", (task_id,)).fetchone()
+        return row[0] if row else None
+
+    def block_accept(self, task_id, attempt_id, why):
+        """xframe refused the supervisor's accept (a hard fact said no)."""
+        with self._tx():
+            task = self._get_task(task_id)
+            self._event("accept.blocked", "xframe", task["job_id"], task_id, attempt_id, why=why)
+
+    def blocked_accepts(self, job_id, task_id=None):
+        return self.db.execute("SELECT COUNT(*) FROM job_events WHERE kind='accept.blocked' AND job_id=?"
+                               + (" AND task_id=?" if task_id else ""),
+                               (job_id, task_id) if task_id else (job_id,)).fetchone()[0]
+
+    def blocked_reasons(self, job_id):
+        """Why xframe blocked each accept of this job, in order."""
+        return [json.loads(p).get("why", "") for (p,) in self.db.execute(
+            "SELECT payload FROM job_events WHERE kind='accept.blocked' AND job_id=? ORDER BY id", (job_id,))]
+
+    def worked_seconds(self, job_id):
+        """How long the job's tries worked, added up (a running try up to now)."""
+        row = self.db.execute("SELECT COALESCE(SUM(COALESCE(a.finished, ?) - a.started), 0) FROM attempts a "
+                              "JOIN job_tasks t ON t.id = a.task_id WHERE t.job_id=?", (time.time(), job_id)).fetchone()
+        return int(row[0] or 0)
+
+    def finish_job(self, job_id, by):
+        """A team job whose tasks are all accepted is done when the owner accepts the job."""
+        with self._tx():
+            job = self._open_job(job_id)
+            if any(t["state"] != "completed" for t in self.tasks(job_id)):
+                raise Refused("Not every task of this job is accepted yet.")
+            self.db.execute("UPDATE jobs SET state='done', changed=? WHERE id=?", (time.time(), job_id))
+            self._event("job.done", "user", job_id, by=by)
+            return job
+
+    def set_summary(self, job_id, summary):
+        """A team job's end message: {"words": the supervisor's words or "", "tasks": how many tasks then}."""
+        with self._tx():
+            self.db.execute("UPDATE jobs SET summary=? WHERE id=?", (json.dumps(summary), job_id))
 
     def again(self, task_id, by):
         """A failed or interrupted task becomes ready again, if it has tries left. Needs who said so."""
@@ -741,8 +791,9 @@ class Store:
                 raise Refused(f"Task {task_id} is {task['state']}: only a failed or cut-off task goes again.")
             if self.tries_used(task_id) >= task["max_tries"]:
                 raise Refused(f"Task {task_id} has used all {task['max_tries']} tries.")
-            self._event("approval.given", "user", task["job_id"], task_id, what=what, by=by)
-            self._move(task_id, "ready", "user", by=by)
+            source = self.REVIEWERS.get(by, "user")
+            self._event("approval.given", source, task["job_id"], task_id, what=what, by=by)
+            self._move(task_id, "ready", source, by=by)
 
 
 # -- the lock a running try holds (another xframe running it is told apart from a dead one) -----

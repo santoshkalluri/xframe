@@ -4,8 +4,10 @@ check, and says when a try changed an existing test file a frozen check uses. Af
 supervisor gives one piece of advice (accept or reject, why, a note for the worker). The owner
 decides everything. Mixed into XframeApp, next to Jobs (ui/jobs.py)."""
 
+import asyncio
 import functools
 import json
+import time
 
 from rich.text import Text
 
@@ -145,7 +147,9 @@ class Team:
     async def run_team_plan(self, goal, team, allowed):
         """The plan turn goes to the supervisor's own entry (agent + model) in this chat."""
         agent, model = team["supervisor"]
+        before = set(self.panes)
         key = self.entry_with(agent, model)
+        team["opened"] = key not in before        # xframe opened this entry for the job: its end closes it
         self.select(key)
         await self.start_plan(goal, team={"team": team, "workers": allowed})
 
@@ -207,11 +211,41 @@ class Team:
                     card.append("\n" + line, style=PLAIN)
             else:
                 card.append("none", style=DIMMER)
+        steps, seconds = wait.get("looked") or (0, 0)
+        took = f"{seconds} s" if seconds < 120 else f"{seconds // 60} min"
+        if steps:
+            card.append(f"\n  made after looking at the folder: {steps} step{'s' if steps != 1 else ''} in {took}",
+                        style=DIM)
+        else:
+            card.append("\n  the supervisor opened nothing before planning", style=WARN)
+        if wait.get("changed"):
+            names = ", ".join(wait["changed"][:6]) + (f" and {len(wait['changed']) - 6} more"
+                                                       if len(wait["changed"]) > 6 else "")
+            card.append(f"\n  the supervisor changed files while planning: {names}", style=ERROR)
         checks = sum(1 for t in wait["tasks"] if t["check"])
         if checks:                               # the keys are on the menu's rows under the card
             card.append(f"\n  Enter also freezes the {checks} check{'s' if checks != 1 else ''}: a worker that changes "
                         f"an existing test file a check uses gets a \"changed a test\" line.", style=WARN)
         return card
+
+    async def plan_looked(self, pane, plan):
+        """What the supervisor did before it planned, from xframe's own record: tool steps and
+        seconds of its plan turn, and the files that changed in the folder meanwhile."""
+        from controller.run import changes, python_cache, snapshot
+        turn = pane.ws.turn_id
+        db = self.ws.db
+        steps = db.execute("SELECT COUNT(*) FROM turn_events WHERE turn_id=? AND kind='tool_start'",
+                           (turn,)).fetchone()[0] if turn else 0
+        row = db.execute("SELECT started, finished FROM turns WHERE id=?", (turn,)).fetchone() if turn else None
+        seconds = int((row[1] or time.time()) - row[0]) if row else 0
+        changed = []
+        before = plan.get("before")
+        if before and not before.get("error") and not before.get("over"):
+            after = await asyncio.to_thread(snapshot, self.ws.path)
+            if not after.get("error") and not after.get("over"):
+                found = await asyncio.to_thread(changes, before, after)
+                changed = [path for path in found or [] if not python_cache(path)]
+        return {"looked": (steps, seconds), "changed": changed}
 
     # -- the review card ----------------------------------------------------------------------------
     def team_facts(self, task, attempt):
@@ -273,13 +307,13 @@ class Team:
         """A team job is done: its supervisor's entry closes by itself (as /close does; its chat
         stays saved). Not while it answers, not when it is the only entry, never one it would make."""
         team = self.job_team(job)
-        if not team:
-            return
+        if not team or not team.get("opened"):
+            return                                   # it was his entry before the job: it stays
         agent, model = team["supervisor"]
         key = next((k for k, p in self.panes.items()
                     if p.agent == agent and (p.ws.entry_model or "") == (model or "")), None)
-        if key is None or len(self.panes) <= 1:
-            return
+        if key is None or len(self.panes) <= 1 or self.panes[key].he_chatted:
+            return                                   # he chatted with it: his entry now, it stays
         pane = self.panes[key]
         if pane.replying or pane.ws.busy or key in self.windows or any(a == key for a, _ in self.queue):
             await self.note(f"The supervisor ({self.entry_name(key)}) stays open: it is still busy. /close closes it.")
@@ -308,24 +342,37 @@ class Team:
         from ui.app import Outgoing
         team = self.job_team(self.jobs.job(task["job_id"]))
         key = self.supervisor_key(team)
-        pane = self.panes.get(key)
-        if pane is None or pane.replying or pane.ws.busy or pane.paused or key in self.windows \
-                or any(a == key for a, _ in self.queue):
-            self.jobs.set_advice(attempt["id"], {"none": "the supervisor was busy in this chat"})
-            await self.advice_done(attempt["id"])
-            return
         facts, words = self.advice_facts(task, attempt)
         outgoing = Outgoing(planning.advice_prompt(facts, words, asked=self.owner_asked(task, attempt)),
                             f"advice on task {self.position(task)} · try {attempt['number']}", None, None)
         outgoing.plan = {"text": "", "answer": "", "stream": "", "advice": attempt["id"]}
-        self.jobs.set_advice(attempt["id"], {"asking": True})
-        self.advice_waiting[attempt["id"]] = key
-        pane.pending = False
-        self.set_timer(self.advice_seconds, functools.partial(self.advice_late, attempt["id"]))
-        self.run_worker(self.run_advice(pane, outgoing, attempt["id"]), group=f"advice-{attempt['id']}")
+        self.run_worker(self.run_advice(key, outgoing, attempt["id"], task["job_id"]), group=f"advice-{attempt['id']}")
 
-    async def run_advice(self, pane, outgoing, attempt_id):
-        """The advice turn: nothing of it is drawn while it runs (the pending line says it)."""
+    def supervisor_busy(self, key):
+        """Its entry answers his chat (or has his messages waiting, its window open, its line paused)."""
+        pane = self.panes.get(key)
+        return pane is not None and (pane.replying or pane.ws.busy or pane.paused or key in self.windows
+                                     or any(a == key for a, _ in self.queue))
+
+    async def supervisor_free(self, key, job_id):
+        """A supervisor turn waits until its entry is free: he may be chatting with it. The job's
+        line says so meanwhile. Returns the entry's pane (None when it was closed)."""
+        if self.supervisor_busy(key):
+            self.supervisor_waits.add(job_id)
+            self.job_lines_update()
+            self.refresh_panel()
+            try:
+                while self.supervisor_busy(key) and not self.leaving:
+                    await asyncio.sleep(0.3)
+            finally:
+                self.supervisor_waits.discard(job_id)
+                self.job_lines_update()
+                self.refresh_panel()
+        return self.panes.get(key)
+
+    async def quiet_turn(self, pane, outgoing):
+        """A turn xframe asks of the supervisor in its own session, run quietly (nothing of it is
+        drawn): (its answer, its Done event or None, whether it ended cleanly)."""
         from agents import base as events
         answer, stream, done, clean = "", "", None, False
         try:
@@ -338,12 +385,31 @@ class Team:
                     done = event
                 elif isinstance(event, events.Exit):
                     clean = event.code == 0 and not event.interrupted and done is not None and done.ok
-        except Exception:                             # it never reached the agent, or broke: no advice
+        except Exception:                             # it never reached the agent, or broke
             clean = False
+        return (answer or stream).strip(), done, clean
+
+    @staticmethod
+    def turn_tokens(done):
+        return ((done.tokens_in or 0) + (done.tokens_out or 0)) if done and (done.tokens_in or done.tokens_out) else None
+
+    async def run_advice(self, key, outgoing, attempt_id, job_id):
+        """The advice turn, once the supervisor's entry is free: nothing of it is drawn while it runs
+        (the job's line says it)."""
+        pane = await self.supervisor_free(key, job_id)
+        if pane is None or self.leaving:
+            if not self.leaving:
+                self.jobs.set_advice(attempt_id, {"none": "the supervisor's entry was closed"})
+                await self.advice_done(attempt_id)
+            return
+        # No await between the wait above and the send: his next message cannot slip in between.
+        self.jobs.set_advice(attempt_id, {"asking": True})
+        self.advice_waiting[attempt_id] = key
+        pane.pending = False
+        self.set_timer(self.advice_seconds, functools.partial(self.advice_late, attempt_id))
+        text, done, clean = await self.quiet_turn(pane, outgoing)
         if self.advice_waiting.pop(attempt_id, None) is not None:     # not too late
-            tokens = ((done.tokens_in or 0) + (done.tokens_out or 0)) if done and (done.tokens_in or done.tokens_out) \
-                else None
-            text = (answer or stream).strip()
+            tokens = self.turn_tokens(done)
             parsed = planning.parse_advice(text) if clean else None
             self.jobs.set_advice(attempt_id, dict(parsed, tokens=tokens) if parsed else
                                  {"none": "its turn did not finish" if not clean else "its answer was not in the asked "
@@ -362,46 +428,374 @@ class Team:
         self.run_worker(self.advice_done(attempt_id))
 
     async def advice_done(self, attempt_id):
-        """The pending line becomes the supervisor's words, or xframe's own line when there is no
-        advice. The task's menu still opens only on his key."""
+        """The advice is in (or not): xframe acts on it (see act_on_advice)."""
         attempt = self.jobs.attempt(attempt_id)
         task = self.jobs.task(attempt["task_id"])
-        pending = self.advice_pending.pop(attempt_id, None)
+        self.advice_pending.pop(attempt_id, None)
+        self.job_lines_update()
         if task["state"] != "awaiting_review":
-            if pending is not None and pending.is_attached:
-                await pending.remove()                # he decided meanwhile: nothing to say any more
-            return
-        advice = self.advice_of(attempt) or {}
-        if "verdict" in advice:
-            await self.say_advice(task, attempt, after=pending)
-        else:
-            await self.say_ended(task, attempt, team=True, after=pending)
+            return                                    # he decided meanwhile: nothing to say any more
+        await self.act_on_advice(task, attempt)
 
-    async def say_advice(self, task, attempt, after=None):
-        """● Supervisor   <its short report>  · xframe's red line when the facts disagree · the hint."""
-        advice = self.advice_of(attempt)
-        agent, model = self.job_team(self.jobs.job(task["job_id"]))["supervisor"]
+    async def act_on_advice(self, task, attempt, after=None):
+        """The supervisor accepts or rejects the try itself; xframe's facts are the hard limit.
+        accept, nothing blocking: completed (by the supervisor), the job goes on. accept but the
+        check failed or a test file the check uses was changed: xframe blocks it, back to the
+        worker with that reason. reject: back to the worker with its note. He is asked only when
+        the tries are used up, or the advice could not be read. The chat gets one quiet line."""
+        store, n = self.jobs, self.position(task)
+        advice = self.advice_of(attempt) or {}
+        state, red = self.try_verdict(task, attempt)
+        _, _, tampered, _ = self.team_facts(task, attempt)
+        blocks = (["the check failed"] if state == "failed" else []) + \
+                 (["a test file the check uses was changed"] if tampered else [])
+        left = store.tries_used(task["id"]) < task["max_tries"]
+        verdict = advice.get("verdict")
+        if verdict == "accept" and not blocks:
+            store.accept(task["id"], attempt["id"], by="supervisor")    # the panel says it (and red facts)
+            await self.job_next(task["job_id"])
+            return
+        if verdict == "accept":
+            why = " and ".join(blocks)
+            store.block_accept(task["id"], attempt["id"], why)
+            note, by = f"xframe blocked the accept: {why}", "xframe"
+        elif verdict == "reject":
+            note, by = advice.get("note") or one_line(advice.get("reason") or "", 300) or "the supervisor sent it back", \
+                "supervisor"
+        else:
+            await self.needs_owner(task, attempt, f"the supervisor's advice on task {n} could not be read "
+                                                  f"({advice.get('none') or 'no answer'}).", after, by_xframe=True)
+            return
+        if left:
+            store.reject(task["id"], attempt["id"], by=by, note=note)   # the panel and details say it
+            store.again(task["id"], by=by)
+            await self.job_next(task["job_id"])
+            return
+        tries = store.tries_used(task["id"])
+        words = (f"Boss, one thing needs you. xframe blocked my accept of task {n} ({why}) and its {tries} tries are "
+                 f"used up." if by == "xframe" else
+                 f"Boss, one thing needs you. Task {n} is still not right after {tries} tries: {one_line(note, 200)}")
+        await self.needs_owner(task, attempt, words, after)
+
+    # -- the running job: ONE line in the chat, updated where it is ---------------------------------
+    @staticmethod
+    def took(seconds):
+        return f"{seconds} s" if seconds < 60 else f"{seconds // 60}m {seconds % 60:02d}s"
+
+    def job_line_text(self, job_id):
+        """"◐ team job · task 2 of 3 · try 1 · Claude Code · sonnet working 0m 12s" while it runs;
+        "● team job · 3 tasks · worked for 1m 40s" once every task is completed."""
+        store = self.jobs
+        job = store.job(job_id)
+        tasks = store.tasks(job_id)
+        team = self.job_team(job)
+        text = Text()
+        total = f"{len(tasks)} task{'s' if len(tasks) != 1 else ''}"
+        waits = " · waiting for the supervisor (busy in your chat)"
+        if job["state"] != "active" or self.all_accepted(job):
+            text.append("● ", style=agent_style(team["supervisor"][0]))
+            text.append(f"team job · {total} · worked for {self.took(store.worked_seconds(job_id))}", style=DIM)
+            if job_id in self.supervisor_waits:
+                text.append(waits, style=DIM)
+            elif job_id in self.end_writing:
+                text.append(" · the supervisor is writing its summary …", style=DIM)
+        else:
+            text.append("◐ ", style=WARN)
+            task = next((t for t in tasks if t["state"] in ("running", "awaiting_review", "interrupted", "failed")),
+                        None)
+            if task is None:
+                text.append(f"team job · {total}", style=DIM)
+            else:
+                attempt = store.newest_attempt(task["id"])
+                words = f"team job · task {self.position(task)} of {len(tasks)} · try {attempt['number'] if attempt else 1}"
+                if task["state"] == "running" and attempt is not None:
+                    seconds = int(time.time() - attempt["started"])
+                    words += f" · {self.task_worker(task)} working {seconds // 60}m {seconds % 60:02d}s"
+                elif task["state"] == "awaiting_review" and job_id in self.supervisor_waits:
+                    words += waits
+                elif task["state"] == "awaiting_review" and attempt is not None and attempt["id"] in self.advice_pending:
+                    words += " · the supervisor is looking at it …"
+                elif task["state"] == "awaiting_review":
+                    words += " · waits for you"
+                else:
+                    words += " · stopped"
+                text.append(words, style=DIM)
+        for words in self.job_closed.get(job_id, []):
+            text.append(f" · {words[0].lower() + words[1:].rstrip('.')}", style=DIM)
+        return text
+
+    async def job_line(self, job_id):
+        """The job's one line: made at the bottom the first time (and again for tasks added after
+        the job's end message), then updated where it is."""
+        line = self.job_lines.get(job_id)
+        if line is None or not line.is_attached:
+            line = Line("", self.job_line_text(job_id))
+            self.job_lines[job_id] = line
+            await self.add(line)
+            return
+        self.job_lines_update()
+
+    def job_lines_update(self):
+        from textual.widgets import Static
+        for job_id, line in list(self.job_lines.items()):
+            if not line.is_attached:
+                continue
+            try:
+                line.text = self.job_line_text(job_id)
+                line.query_one(".main", Static).update(line.text)
+            except Exception:
+                pass
+
+    def supervisor_said(self, agent, words):
+        """● Supervisor   <words>, wrapped under their own column (screen columns; the emoji
+        variation selector goes: "⚠️" is drawn one column wide by some terminals but counted two)."""
         from ui.jobs import card_line, wrap_cells
         head = "● Supervisor   "
         said = Text()
         said.append(head, style=agent_style(agent))
-        # Its words, wrapped under their own column (measured in screen columns). The emoji
-        # variation selector goes: "⚠️" is drawn one column wide by some terminals but counted two.
-        report = [line.strip() for line in (advice.get("reason") or "").replace("\ufe0f", "").splitlines()
-                  if line.strip()] or [f"I say {advice['verdict']}."]
+        report = [line.strip() for line in (words or "").replace("\ufe0f", "").splitlines() if line.strip()] or [""]
         room = max(20, (self.size.width or 100) - 6 - len(head))
         lines = [part for line in report for part in wrap_cells(line, room)]
         said.append(lines[0])
         for line in lines[1:]:
             said.append("\n" + " " * len(head) + line)
-        widgets = [card_line(said)]
-        state, red = self.try_verdict(task, attempt)
-        if advice["verdict"] == "accept" and (state == "failed" or red):
-            words = (["the check FAILED"] if state == "failed" else []) + red
-            widgets.append(Line("", Text("xframe: " + " · ".join(words), style=ERROR), tight=True))
+        return card_line(said)
+
+    def xframe_said(self, words, style=PLAIN):
+        """▪ xframe       <its own facts>, wrapped under their column."""
+        from ui.jobs import card_line, wrap_cells
+        head = "▪ xframe       "
+        line = Text()
+        line.append(head, style=BOLD)
+        room = max(20, (self.size.width or 100) - 6 - len(head))
+        parts = wrap_cells(words, room)
+        line.append(parts[0], style=style)
+        for part in parts[1:]:
+            line.append("\n" + " " * len(head) + part, style=style)
+        return card_line(line)
+
+    async def needs_owner(self, task, attempt, words, after=None, by_xframe=False):
+        """Something is off: he is asked (the task's menu opens on alt+t, as always)."""
+        agent, _ = self.job_team(self.jobs.job(task["job_id"]))["supervisor"]
+        widgets = [self.xframe_said(f"one thing needs you: {words}", style=WARN) if by_xframe
+                   else self.supervisor_said(agent, words)]
         widgets.append(Line("", Text("Alt+T: accept or reject", style=DIM), tight=True))
         await self.put(widgets, after)
         self.waits = (("task", task["id"]), widgets)
+        self.job_lines_update()
+
+    # -- the whole job: one message at the end ------------------------------------------------------
+    def all_accepted(self, job):
+        tasks = self.jobs.tasks(job["id"])
+        return bool(tasks) and job["state"] == "active" and all(t["state"] == "completed" for t in tasks)
+
+    def end_facts(self, job):
+        """(xframe's own numbers for the whole job, as one line; facts for the supervisor's turn)."""
+        store = self.jobs
+        tasks = store.tasks(job["id"])
+        passed = unchecked = failed = 0
+        files, unknown_files = set(), False
+        tries = 0
+        facts = []
+        for n, task in enumerate(tasks, 1):
+            tries += store.tries_used(task["id"])
+            attempt = store.newest_attempt(task["id"])
+            state, red = self.try_verdict(task, attempt) if attempt else ("none", [])
+            passed += state == "passed"
+            unchecked += state in ("none", "not approved")
+            failed += state == "failed"
+            for attempt_row in store.attempts(task["id"]):
+                rows = store.evidence(attempt_row["id"])
+                files |= {r["location"] for r in rows if r["kind"] == "file"}
+                unknown_files |= any(r["kind"] == "note" and ("not compared" in r["summary"] or "not listed"
+                                                              in r["summary"]) for r in rows)
+            by = store.accepted_by(task["id"])
+            facts.append(f"task {n}: {one_line(task['description'], 200)} · accepted by "
+                         f"{'the supervisor' if by == 'supervisor' else 'the owner'} · xframe's check "
+                         + {"passed": "passed", "failed": "failed", "none": "none (not checked)",
+                            "not approved": "not approved (not checked)"}[state]
+                         + (" · " + ", ".join(red) if red else "")
+                         + f" · tries {store.tries_used(task['id'])}")
+        blocked = store.blocked_accepts(job["id"])
+        checks = [f"{passed} check{'s' if passed != 1 else ''} passed"]
+        if unchecked:
+            checks.append(f"{unchecked} not checked")
+        if failed:
+            checks.append(f"{failed} failed (accepted by you)")
+        total, unknown = store.job_tokens(job["id"])
+        tokens = f"{total // 1000}k tokens" if total >= 1000 else f"{total} tokens"
+        if unknown:
+            tokens += f" (+ {unknown} unknown)"
+        words = " · ".join([f"{len(tasks)} task{'s' if len(tasks) != 1 else ''} accepted", ", ".join(checks),
+                            f"{tries} tr{'ies' if tries != 1 else 'y'}",
+                            f"{blocked} accept{'s' if blocked != 1 else ''} blocked",
+                            (f"{len(files)}+ files changed (some unknown)" if unknown_files and files else
+                             "files changed: unknown" if unknown_files else
+                             f"{len(files)} file{'s' if len(files) != 1 else ''} changed"),
+                            tokens])
+        facts.append(f"accepts xframe blocked: {blocked}")
+        return words, facts
+
+    async def job_end(self, job, by_itself=True):
+        """Every task accepted: one message for the whole job. One task: the supervisor's words
+        are that task's report. More: one quiet turn for its words. Its menu opens on alt+t."""
+        tasks = self.jobs.tasks(job["id"])
+        summary = json.loads(job["summary"]) if job["summary"] else None
+        if summary is None or summary.get("tasks") != len(tasks):
+            if len(tasks) == 1:
+                attempt = self.jobs.newest_attempt(tasks[0]["id"])
+                advice = (self.advice_of(attempt) or {}) if attempt else {}
+                summary = {"words": advice.get("reason", "") if "verdict" in advice else "", "tasks": 1}
+                self.jobs.set_summary(job["id"], summary)
+            else:
+                self.end_writing.add(job["id"])          # the job's line says it
+                self.job_lines_update()
+                self.run_worker(self.end_turn(job["id"]), group=f"end-{job['id']}")
+                return
+        self.job_lines_update()
+        await self.say_end(self.jobs.job(job["id"]))
+        if not by_itself:
+            self.open_end_menu(job["id"])
+
+    async def end_turn(self, job_id):
+        from ui.app import Outgoing
+        job = self.jobs.job(job_id)
+        key = self.supervisor_key(self.job_team(job))
+        pane = await self.supervisor_free(key, job_id)          # it waits while he chats with it
+        words = ""
+        if self.leaving:
+            return
+        if pane is not None:
+            _, facts = self.end_facts(job)
+            outgoing = Outgoing(planning.end_prompt(job["description"], facts), "the job's summary", None, None)
+            outgoing.plan = {"text": "", "answer": "", "stream": "", "advice": "end"}
+            try:                                     # never waits forever: the same limit as advice
+                text, done, clean = await asyncio.wait_for(self.quiet_turn(pane, outgoing), self.advice_seconds)
+            except asyncio.TimeoutError:
+                text, clean = "", False
+            if clean and text:
+                words = text[:planning.REPORT_CHARS]
+            await self.send_next()
+        self.jobs.set_summary(job_id, {"words": words, "tasks": len(self.jobs.tasks(job_id))})
+        self.end_writing.discard(job_id)
+        self.job_lines_update()
+        await self.say_end(self.jobs.job(job_id))
+
+    async def say_end(self, job, after=None):
+        summary = json.loads(job["summary"]) if job["summary"] else {}
+        agent, _ = self.job_team(job)["supervisor"]
+        numbers, _ = self.end_facts(job)
+        widgets = []
+        if summary.get("words"):
+            widgets.append(self.supervisor_said(agent, summary["words"]))
+        else:
+            numbers += " · the supervisor gave no summary"
+        widgets.append(self.xframe_said(numbers))
+        widgets.append(Line("", Text("Alt+T: accept or reject", style=DIM), tight=True))
+        await self.put(widgets, after)
+        self.waits = (("end", job["id"]), widgets)
+
+    def open_end_menu(self, job_id):
+        rows = [Choice(("end-accept", job_id), [("accept", PLAIN), ("a", DIMMER), ("the job is done; the supervisor "
+                                                                                   "is closed", DIM)]),
+                Choice(("end-reject", job_id), [("reject: tell the supervisor what to fix", PLAIN), ("r", DIMMER),
+                                                ("it adds tasks for your words", DIM)]),
+                Choice(("end-details", job_id), [("details (check it yourself)", PLAIN), ("v", DIMMER),
+                                                 ("each task's tries", DIM)])]
+        self.job_card = ("end", job_id)
+        self.open_chooser(Picker("job-end", "the job: your call", rows,
+                                 keys={"a": rows[0].value, "r": rows[1].value, "v": rows[2].value}))
+
+    async def show_end(self, job_id):
+        """/tasks or alt+t on a job whose tasks are all accepted: its end message and menu."""
+        if not self.still_last(("end", job_id)):
+            await self.job_end(self.jobs.job(job_id), by_itself=False)
+            return
+        self.open_end_menu(job_id)
+
+    async def end_picked(self, value):
+        action, job_id = value
+        store = self.jobs
+        if action == "end-accept":
+            job = store.finish_job(job_id, by="you")
+            self.job_card = None
+            await self.job_next(job_id)
+        elif action == "end-reject":
+            self.start_ask("job-end-reject", "What is wrong? One line; the supervisor adds tasks for it. esc brings "
+                                             "the menu back", job_id)
+        else:
+            rows = []
+            for n, task in enumerate(store.tasks(job_id), 1):
+                for attempt in store.attempts(task["id"]):
+                    rows.append(Choice(("view", task["id"], attempt["id"]),
+                                       [(f"task {n} · try {attempt['number']} · {one_line(task['description'], 60)}",
+                                         PLAIN), (attempt["outcome"], DIMMER)]))
+            self.open_chooser(Picker("job-tries", "details: which try?", rows))
+
+    async def end_rejected(self, job_id, said):
+        """His words on the whole job: one quiet supervisor turn answers with tasks to ADD; they run
+        the same way, then the end message comes again."""
+        from ui.app import Outgoing
+        store = self.jobs
+        job = store.job(job_id)
+        team = self.job_team(job)
+        key = self.supervisor_key(team)
+        allowed = [w for w in self.team_workers() if team["workers"] == "all"
+                   or [w["agent"], w["model"]] in team["workers"]]
+        done = [one_line(t["description"], 200) for t in store.tasks(job_id)]
+        pending = Line("", Text("the supervisor is adding tasks for your words …", style=DIM))
+        await self.add(pending)
+        if self.supervisor_busy(key):
+            pending.text = Text("the supervisor is adding tasks for your words … · waiting for the supervisor (busy "
+                                "in your chat)", style=DIM)
+            self.refresh_line(pending)
+        pane = await self.supervisor_free(key, job_id)            # it waits while he chats with it
+        if pane is None:
+            await self.put([Line("", Text("The supervisor's entry was closed: no task was added. The job still waits "
+                                          "for you (alt+t).", style=WARN))], pending)
+            return
+        pending.text = Text("the supervisor is adding tasks for your words …", style=DIM)
+        self.refresh_line(pending)
+        outgoing = Outgoing(planning.team_add_prompt(job["description"], said, done, allowed, self.ws.path),
+                            f"/team {said}", None, None)
+        outgoing.plan = {"text": "", "answer": "", "stream": ""}
+        text, _, clean = await self.quiet_turn(pane, outgoing)
+        await self.send_next()
+        try:
+            if not clean:
+                raise planning.PlanError("its turn did not finish.")
+            tasks = planning.parse_plan(text, agents.ids(), workers=allowed)
+        except planning.PlanError as exc:
+            await self.put([Line("", Text(f"The supervisor added no task for your words: {exc} The job still waits "
+                                          f"for you (alt+t).", style=WARN))], pending)
+            return
+        first = len(store.tasks(job_id))
+        ids = []
+        for task in tasks:
+            after = [ids[a] for a in task["after"] if a < len(ids)]
+            task_id = store.add_task(job_id, task["description"], task["agent"], after=after, check=task["check"],
+                                     by="supervisor", model=task.get("model"), why=task.get("why"))
+            if task["check"]:
+                store.approve_check(task_id, by="you")    # he asked for this work; its check is shown here
+            ids.append(task_id)
+        said_line = Text(f"added {len(ids)} task{'s' if len(ids) != 1 else ''} for your words", style=PLAIN)
+        for n, task in enumerate(tasks, first + 1):
+            said_line.append(f"\n   {n}  {one_line(task['description'], 120)} · ", style=PLAIN)
+            said_line.append("check: ", style=DIM)
+            said_line.append(task["check"] or "none", style=PLAIN if task["check"] else DIMMER)
+        from ui.jobs import card_line
+        await self.put([card_line(said_line)], pending)
+        self.refresh_panel()
+        self.job_lines.pop(job_id, None)          # the new tasks get a fresh job line under this
+        await self.job_next(job_id)
+
+    @staticmethod
+    def refresh_line(line):
+        from textual.widgets import Static
+        try:
+            line.query_one(".main", Static).update(line.text)
+        except Exception:
+            pass
 
     @staticmethod
     def uses(item):

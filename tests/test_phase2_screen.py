@@ -37,7 +37,8 @@ async def card(pilot, app, kind, task_id, timeout=40):
     """A task's card with its choices open. A card that arrives by itself never opens them (he may
     be chatting): once its try has ended, he opens them himself with alt+t, as here."""
     states = ("awaiting_review",) if kind == "review" else ("interrupted", "failed")
-    await until(pilot, lambda: app.job_run is None and app.jobs.task(task_id)["state"] in states, timeout=timeout)
+    await until(pilot, lambda: app.job_run is None and app.jobs.task(task_id)["state"] in states
+                and not app.advice_waiting and not app.advice_pending, timeout=timeout)   # (a team's advice is in)
     await pilot.pause(0.2)
     if not (app.chooser.is_open and app.job_card == (kind, task_id)):
         await pilot.press("alt+t")

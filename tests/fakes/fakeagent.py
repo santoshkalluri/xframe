@@ -61,13 +61,16 @@ FABLE_REFUSAL = ("API Error: Fable 5.2's safeguards flagged this message (https:
                  "req_000000000000000000000071 Message ID: msg_000000000000000000000072")
 
 
-def advice_mode():
+def advice_mode(prompt=""):
     """The supervisor's advice (team mode): FAKE_ADVICE = "verdict|its short report|note" (the
     report first, then the strict lines), "bad" (no advice line) or "wait" (never answers until
     stopped). FAKE_ADVICE_DELAY: seconds before it answers."""
     asked = os.environ.get("FAKE_ADVICE", "reject|The worker says not all tests passed, but xframe's check "
                                           "passed. I say reject.|run the tests again and say which one failed")
     time.sleep(float(os.environ.get("FAKE_ADVICE_DELAY", "0")))
+    try_number = re.search(r"try (\d+) of", prompt)
+    if os.environ.get("FAKE_ADVICE_LATER") and try_number and int(try_number.group(1)) > 1:
+        asked = os.environ["FAKE_ADVICE_LATER"]          # FAKE_ADVICE_LATER: its advice from try 2 on
     if asked == "wait":
         return "working"
     if asked == "bad":
@@ -95,13 +98,39 @@ def leave_one_running():
             handle.write(json.dumps({"agent": "leftover", "argv": ["leftover"], "pid": child.pid}) + "\n")
 
 
+def end_mode():
+    """The supervisor's words for a whole team job: FAKE_END = its words, "empty" (an empty answer)
+    or "wait" (never answers until stopped)."""
+    said = os.environ.get("FAKE_END", "Done boss ✅ The whole job is done and the checks passed. I say accept.")
+    if said == "wait":
+        return "working"
+    return "say|" + ("" if said == "empty" else said)
+
+
+def add_mode(prompt):
+    """Tasks to add for the owner's words on a whole team job: FAKE_ADD_PLAN (JSON) or one task for
+    the first allowed worker in the prompt."""
+    if os.environ.get("FAKE_ADD_PLAN"):
+        return "teamplan|```json\n" + os.environ["FAKE_ADD_PLAN"] + "\n```"
+    first = re.search(r'\{"agent": "([a-z]+)", "model": "([^"]*)"\}', prompt)
+    agent, model = first.groups() if first else ("codex", "default")
+    words = re.search(r'His words:\n"([^"]*)"', prompt)
+    task = {"task": f"do what the owner asked: {words.group(1) if words else 'his words'}", "agent": agent,
+            "model": model, "why": "his words", "after": [], "check": "true"}
+    return "teamplan|```json\n" + json.dumps([task]) + "\n```"
+
+
 def mode_for(prompt):
+    if (prompt or "").startswith("Sum up this job."):            # xframe's end prompt (controller/plan.py)
+        return end_mode()
+    if (prompt or "").startswith("Add tasks for the owner's words."):
+        return add_mode(prompt)
     if any(f"[fake:{m}]" in (prompt or "") for m in ("leftover", "leftover-hang", "leftover-linger")):
         leave_one_running()
         then = re.search(r"\[fake:leftover-?([a-z]*)\]", prompt).group(1)     # "", "hang" or "linger"
         return then or "normal"
     if (prompt or "").startswith("Advise on this try."):         # xframe's advice prompt (controller/plan.py)
-        return advice_mode()
+        return advice_mode(prompt)
     if (prompt or "").startswith("Plan this job"):              # xframe's plan prompt (controller/plan.py)
         if "[fake:badplan]" in prompt:
             return "badplan"
@@ -1158,6 +1187,10 @@ def appserver_turn(out, stop, thread, turn, mode):
                 return False
         return item("agentMessage", {"id": "msg_fake", "text": text})
 
+    if mode == "gate":                            # [fake:gate]: replies once the file FAKE_GATE exists
+        while not Path(os.environ["FAKE_GATE"]).exists():
+            time.sleep(0.05)
+        mode = "normal"
     if mode in ("normal", "slow", "garbage"):
         lines = fixture_lines("codex_appserver_turn.jsonl", {APPSERVER_THREAD: thread,
                                                              APPSERVER_WORKSPACE: os.getcwd()})
@@ -1217,6 +1250,15 @@ def appserver_turn(out, stop, thread, turn, mode):
         return completed()
     if mode.startswith(("teamplan|", "report|", "say|")):
         text = report_text(mode.split("|", 1)[1]) if mode.startswith("report|") else mode.split("|", 1)[1]
+        if mode.startswith("teamplan|"):          # FAKE_PLAN_LOOK=N: it looks at the folder first (N read steps)
+            for n in range(int(os.environ.get("FAKE_PLAN_LOOK", "0"))):
+                command = {"id": f"look_{n}", "command": f"/bin/bash -lc 'ls -la part{n}'", "aggregatedOutput": "",
+                           "exitCode": None, "status": "inProgress"}
+                item("commandExecution", command, started=True)
+                item("commandExecution", {**command, "status": "completed", "aggregatedOutput": "a.py\n",
+                                          "exitCode": 0})
+            if os.environ.get("FAKE_PLAN_WRITES"):  # a supervisor that changes a file while it plans
+                Path(os.environ["FAKE_PLAN_WRITES"]).write_text("changed while planning\n")
         if not message(text):
             return interrupted()
         note("thread/tokenUsage/updated", {"tokenUsage": {"last": {"inputTokens": 41000, "outputTokens": 180},

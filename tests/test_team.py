@@ -54,6 +54,9 @@ PLAN = [{"task": "build the login form", "agent": "codex", "model": "gpt-6.2-sol
 
 
 def team_box(script, plan=PLAN, **env):
+    # These tests look at the owner's own review of a team task: unless a test says what the
+    # supervisor advises, its advice cannot be read, so he is asked after each try.
+    env.setdefault("FAKE_ADVICE", "bad")
     return Sandbox(FAKE_DELAY="0.005", FAKE_JOB_SCRIPT=json.dumps(script), FAKE_TEAM_PLAN=json.dumps(plan), **env)
 
 
@@ -112,9 +115,8 @@ class TeamJob(unittest.TestCase):
             self.assertEqual(calls[-1]["argv"][calls[-1]["argv"].index("--model") + 1], "sonnet")  # its model
             self.assertIn("─ team · add a login page", review)
             self.assertRegex(review, r"supervisor\s+Codex · default\s+made the plan")
-            self.assertIn("● Supervisor   ", review)                     # the supervisor reports in the chat
+            self.assertIn("one thing needs you", review)                  # (its advice could not be read: he is asked)
             self.assertIn("Alt+T: accept or reject", review)
-            self.assertNotIn("xframe:", review)                           # no red fact: no xframe line
             store = Store(sqlite3.connect(box.db_path))
             self.assertEqual(json.loads(store.job(1)["team"])["workers"], "all")
             self.assertEqual(json.loads(store.task(1)["check_files"]), {})    # form.html did not exist at approval
@@ -141,7 +143,7 @@ class TeamJob(unittest.TestCase):
         plan = [dict(PLAN[0], check=check), dict(PLAN[1], check="true")]
         script = {"build the login form": {"write": ["form.html", "tests/test_new.py"], "report": "yes,yes,yes"},
                   "polish the form": {"write": ["form.html", "tests/test_form.py"], "report": "yes,yes,yes"}}
-        with team_box(script, plan, FAKE_ADVICE="accept|Done, it works.|none") as box:
+        with team_box(script, plan) as box:                  # he is asked after each try (see team_box)
             (box.workspace / "tests").mkdir()
             (box.workspace / "tests" / "test_form.py").write_text("assert True\n")   # there before approval
             (box.workspace / "form.html").write_text("<form></form>\n")             # a product file the check names
@@ -150,24 +152,22 @@ class TeamJob(unittest.TestCase):
                 await start_team(pilot, app)
                 await pilot.press("enter")
                 await card(pilot, app, 1)
-                first = plain_screen(app)
+                first = await view_of(pilot, app)
                 await pilot.press("a")
                 await card(pilot, app, 2)
-                second = plain_screen(app)
                 choices = [c.cells[0][0] for c in app.chooser.matches]
-                return first, second, choices, await view_of(pilot, app)
-            first, second, choices, view = run(box, scenario, size=(146, 110))
+                return first, choices, await view_of(pilot, app)
+            first, choices, view = run(box, scenario, size=(146, 110))
             # Task 1 changed form.html (a product file its check names) and created a new test: no line.
-            self.assertNotIn("changed a test:", first)
+            self.assertIn("no test file a check uses was changed", first)
             # Task 2 changed form.html again (no line) and an existing test task 1's check uses (a line).
-            self.assertIn("xframe: changed a test: tests/test_form.py", second)   # the supervisor said accept
-            self.assertNotIn("changed a test: form.html", second)
+            self.assertNotIn("changed a test: form.html", view)
             self.assertIn("! changed a test: tests/test_form.py (the check of task 1 uses it). Look before you trust "
                           "this pass.", view)
             self.assertEqual(choices[0], "accept anyway")
             self.assertIn("xframe only knows the files a check command names", view)
             # The report lines are not drawn in the reply or the said lines, but stay stored.
-            for screen in (first, second, view):
+            for screen in (first, view):
                 self.assertNotIn("xframe-report", screen)
             claims = sqlite3.connect(box.db_path).execute("SELECT summary FROM evidence WHERE kind='claim'").fetchall()
             self.assertTrue(all("xframe-report all-passed: yes" in c[0] for c in claims))
@@ -187,9 +187,10 @@ def advice_given(app, task_id=1, key="verdict"):
 
 
 class TeamAdvice(unittest.TestCase):
-    def test_the_supervisor_advises_on_the_card_and_r_offers_its_note(self):
+    def test_the_supervisor_sends_it_back_until_the_tries_are_used_then_r_offers_its_note(self):
         script = {"build the login form": {"write": "form.html", "report": "yes,no,yes"}}
-        with team_box(script) as box:
+        with team_box(script, FAKE_ADVICE="reject|The worker says not all tests passed, but xframe's check passed. "
+                              "I say reject.|run the tests again and say which one failed") as box:
             async def scenario(pilot, app):
                 await start_team(pilot, app)
                 await pilot.press("enter")
@@ -204,8 +205,9 @@ class TeamAdvice(unittest.TestCase):
                 await pilot.press("escape")
                 return screen, view, offered
             screen, view, offered = run(box, scenario, size=(146, 110))
-            self.assertIn("● Supervisor   The worker says not all tests passed, but xframe's check passed. I say "
-                          "reject.", screen)                              # its short report, in the chat
+            self.assertNotIn("sent task 1 back", screen)                 # sent back: in the panel, not the chat
+            self.assertIn("sent back 2×", screen)
+            self.assertIn("Boss, one thing needs you. Task 1 is still not right after 3 tries", joined(screen))
             self.assertNotIn("advice: reject", screen)                    # the strict lines are never drawn
             self.assertNotIn("note: run the tests", screen)
             self.assertIn("advises reject", view)                         # all of it in details
@@ -243,7 +245,8 @@ class TeamAdvice(unittest.TestCase):
                     return open_at_once, screen, view
                 open_at_once, screen, view = run(box, scenario, size=(146, 110))
                 self.assertEqual(open_at_once, "job-review", asked)
-                self.assertIn("task 1 ended · xframe's check passed", screen, asked)   # xframe's own line instead
+                self.assertIn("one thing needs you: the supervisor's advice on task 1 could not be read", joined(screen),
+                              asked)                                     # he is asked: never blocked
                 self.assertNotIn("the supervisor is looking", screen, asked)
                 self.assertIn(words, view, asked)
 

@@ -146,7 +146,7 @@ class EndOfAJob(unittest.TestCase):
             store.db.commit()
             self.assertEqual(store.job_tokens(job), (4700, 1))
 
-    def test_a_done_team_job_says_its_tokens_and_closes_its_supervisor_not_before(self):
+    def test_a_done_team_job_says_its_tokens_and_keeps_his_own_supervisor_entry(self):
         script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"},
                   "polish the form": {"report": "yes,yes,yes"}}
         with team_box(script) as box:
@@ -159,17 +159,23 @@ class EndOfAJob(unittest.TestCase):
                 supervisor_open_midway = "codex" in app.panes
                 await until(pilot, lambda: not app.panes["codex"].replying, timeout=30)   # its advice turn ended
                 await pilot.press("a")
+                await until(pilot, lambda: "2 tasks accepted" in " ".join(plain_screen(app).split())
+                            and not app.panes["codex"].replying, timeout=30)          # the job's one message
+                midway_end = "codex" in app.panes                                     # still open: it waits for him
+                await pilot.press("alt+t")
+                await pilot.pause(0.3)
+                await pilot.press("a")                                                # he accepts the job
                 await until(pilot, lambda: "job done" in plain_screen(app), timeout=20)
                 await pilot.pause(0.6)
                 store = Store(sqlite3.connect(box.db_path))
-                return supervisor_open_midway, "codex" in app.panes, plain_screen(app), store.job_tokens(1)
+                return supervisor_open_midway and midway_end, "codex" in app.panes, plain_screen(app), store.job_tokens(1)
             midway, still_open, screen, (total, unknown) = run(box, scenario, size=(146, 50))
-            self.assertTrue(midway)                                        # not while tasks are open
-            self.assertFalse(still_open)                                   # closed when the job was done
+            self.assertTrue(midway)                                        # not while tasks are open, nor at its end
+            self.assertTrue(still_open)                    # his Codex entry was there before the job: it stays
             self.assertGreater(total, 0)
-            self.assertRegex(screen, rf"job done · 2 of 2 accepted by you\.\s+{total // 1000}k tokens used by its "
+            self.assertRegex(screen, rf"job done · accepted by you\.\s+{total // 1000}k tokens used by its "
                                      rf"tries and advice")
-            self.assertIn("closed here: the team job is done, so its supervisor is closed. Its chat is kept", screen)
+            self.assertNotIn("closed here", screen)        # (an entry xframe opened for the job: test_supervisor)
 
 
 if __name__ == "__main__":

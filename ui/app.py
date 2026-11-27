@@ -512,6 +512,8 @@ class Pane:
         self.turn_over = True
         self.job_turn = False         # its running turn is xframe's (a plan or the supervisor's advice)
         self.tool_rows = {}
+        self.look_steps = set()       # a team plan turn's tool steps (counted, not drawn)
+        self.he_chatted = False       # he sent his own chat message to this entry
         self.block = None             # the ReplyBlock of its running reply
         self.running_line = None      # that block's last line while it runs
         self.turn_model = None        # (model, effort) the running reply started with
@@ -661,9 +663,27 @@ class RunningLine(OutsideSelection, Static):
         return text
 
 
+class LookLine(RunningLine):
+    """A team plan turn while it runs: "◐ the supervisor is looking at the folder first … · 9 steps
+    · 14 s". Its tool rows are not drawn; this one line counts them."""
+
+    def render(self):
+        pane = self.pane
+        seconds = int(time.monotonic() - pane.busy_since) if pane.busy_since is not None else 0
+        steps = len(pane.look_steps)
+        text = Text(" ", no_wrap=True, overflow="ellipsis")
+        text.append("◐ ", style=agent_style(pane.agent))
+        doing = ("the supervisor is writing the plan …" if pane.activity == "making the list" else
+                 "the supervisor is looking at the folder first …")
+        text.append(f"{doing} · {steps} step{'s' if steps != 1 else ''} · {seconds} s", style=DIM)
+        return text
+
+
 class Exchange:
     """One message and its agent's reply as this window shows them (the band and the block).
     While another agent is selected it can be folded to one line (its Fold)."""
+
+    quiet = False                     # a team plan turn: one line, never folded or moved
 
     def __init__(self, agent, band, block, pane):
         self.agent = agent
@@ -813,7 +833,11 @@ class XframeApp(Team, Jobs, Actions, App):
         self.current = first.agent if first.agent in self.panes else tab_order()[0]   # the selected agent
         # The window's one running reply (only one at a time) and its one queue.
         self.last_item = None
-        self.advice_pending, self.advice_waiting = {}, {}   # team mode: "the supervisor is looking" lines; turns asked
+        self.advice_pending, self.advice_waiting = {}, {}   # team mode: advice on its way; turns asked
+        self.job_lines = {}                  # team mode: job id -> its one line in the chat
+        self.supervisor_waits = set()        # job ids whose supervisor turn waits for his chat with it
+        self.end_writing = set()             # job ids whose supervisor writes the job's summary
+        self.job_closed = {}                 # job id -> the keeper's "closed N leftover programs" words
         self.owner_typed_at = self.owner_sent_at = 0.0       # when he last typed / sent a chat message
         self.idle_state = "ready"
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
@@ -1510,6 +1534,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.frame += 1
         if self.job_run is not None and self.frame % 12 == 0:
             self.refresh_panel()                       # its "working 2m 10s"
+            self.job_lines_update()                    # a team job's one line too
         if self.voice_chip == "listening" and self.frame % 6 == 0:
             self.refresh_agents_line()                 # its seconds
         if self.busy_since is not None:
@@ -1748,6 +1773,8 @@ class XframeApp(Team, Jobs, Actions, App):
             ex.running = False
             ex.state = state
             ex.finished = time.monotonic()
+            if ex.quiet:                             # a team plan turn: its one line stays where it is
+                return
         parts = [w for w in (pane.turn_user, pane.block)
                  if w is not None and w.is_attached and w.parent is transcript]
         shown = [w for w in parts if w is not pane.block or any(
@@ -1807,6 +1834,8 @@ class XframeApp(Team, Jobs, Actions, App):
         opened = []
         for ex in list(self.exchanges):
             mine = ex.agent == self.current or not active
+            if ex.quiet:
+                continue                             # a team plan turn's one line shows whoever is selected
             if ex.running:
                 if mine and ex.fold is not None:
                     self.drop_fold(ex)
@@ -2036,6 +2065,8 @@ class XframeApp(Team, Jobs, Actions, App):
             self.review_again(ask.context[0])       # Esc on "Why?": the card's choices are back
         elif ask is not None and ask.kind == "job-edit" and self.plan_wait is not None:
             self.open_plan_chooser()                # Esc on "What should change?": the plan's menu, plan kept
+        elif ask is not None and ask.kind == "job-end-reject":
+            self.open_end_menu(ask.context)         # Esc on "What is wrong?" (the whole job): its menu again
 
     def action_escape(self):
         self.finish_intro()
@@ -2999,6 +3030,7 @@ class XframeApp(Team, Jobs, Actions, App):
         pane = self.panes[agent]
         if getattr(text, "plan", None) is None:
             self.owner_sent_at = time.time()     # he is chatting: a card that arrives does not take the keys
+            pane.he_chatted = True               # his own entry now: a team job's end never closes it
         pane.pending = False                     # a message makes a not-yet-used entry real
         pane.last_used = time.monotonic()
         if self.attachment is not None:          # fixed now, at Enter
@@ -3044,9 +3076,13 @@ class XframeApp(Team, Jobs, Actions, App):
         # Everything the agent shows for this turn goes in one block with its colour bar.
         pane.block = ReplyBlock(agent, self.glyphs)
         await self.transcript.mount(pane.block)
-        pane.running_line = RunningLine(pane)
+        plan = getattr(text, "plan", None)
+        looking = bool(plan and plan.get("team") and plan.get("advice") is None)
+        pane.look_steps = set()
+        pane.running_line = LookLine(pane) if looking else RunningLine(pane)
         await pane.block.mount(pane.running_line)
         pane.exchange = Exchange(agent, pane.turn_user, pane.block, pane)
+        pane.exchange.quiet = looking
         self.exchanges.append(pane.exchange)
         self.run_turn(text, pane)
         self.refold()                                # not the selected agent's: one line at once
@@ -3078,6 +3114,7 @@ class XframeApp(Team, Jobs, Actions, App):
         add = functools.partial(self.add, in_turn=pane)
         plan = getattr(prompt, "plan", None)     # /tasks: the answer is a list, shown as the plan card
         pane.job_turn = plan is not None         # not a chat reply of his (a card may open meanwhile)
+        looking = pane.exchange is not None and pane.exchange.quiet     # a team plan turn: one line
 
         try:
             async for event in ws.send(prompt):
@@ -3123,6 +3160,9 @@ class XframeApp(Team, Jobs, Actions, App):
                         reply = await add(Reply(streaming=False))
                         await reply.finish(event.text)
                     pane.activity = "working"
+                elif isinstance(event, events.Tool) and looking:
+                    pane.look_steps.add(event.id)            # counted on its one line, not drawn
+                    pane.activity = "looking at the folder"
                 elif isinstance(event, events.Tool):
                     if reply is not None and reply.streaming:
                         await reply.finish()
@@ -3162,8 +3202,11 @@ class XframeApp(Team, Jobs, Actions, App):
                     for row in pane.tool_rows.values():
                         row.stop()
                     await self.drop_running_line(pane)
-                    await self.turn_footer(event, done, partial=reply is not None and done is None, pane=pane,
-                                           model=turn_model.partition(" · ")[0], context=turn_context)
+                    if looking:
+                        await add(self.looked_line(pane, event))
+                    else:
+                        await self.turn_footer(event, done, partial=reply is not None and done is None, pane=pane,
+                                               model=turn_model.partition(" · ")[0], context=turn_context)
                     clean_end = (event.code == 0 and not event.interrupted
                                  and done is not None and done.ok)
                     stopped = bool(event.interrupted)
@@ -3237,6 +3280,18 @@ class XframeApp(Team, Jobs, Actions, App):
             plan["done"] = done                          # its tokens (team advice shows them)
             await self.plan_answered(pane, plan, clean_end)
         await self.after_turn(clean_end, pane)
+
+    def looked_line(self, pane, exit_event):
+        """The end of a team plan turn: "● the supervisor looked at the folder for 14 s · 9 steps"."""
+        seconds = int(exit_event.seconds or (time.monotonic() - (pane.busy_since or time.monotonic())))
+        steps = len(pane.look_steps)
+        took = f"{seconds} s" if seconds < 120 else f"{seconds // 60} min"
+        line = Text()
+        line.append("● ", style=agent_style(pane.agent))
+        ok = exit_event.code == 0 and not exit_event.interrupted
+        line.append((f"the supervisor looked at the folder for {took}" if ok else
+                     f"the supervisor stopped after {took}") + f" · {steps} step{'s' if steps != 1 else ''}", style=DIM)
+        return Line("", line)
 
     def drop_user_band(self, pane):
         band, pane.turn_user = pane.turn_user, None

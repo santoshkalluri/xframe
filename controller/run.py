@@ -295,8 +295,9 @@ def task_text(store, job, task, number):
     if number > 1:
         previous = store.attempts(task["id"])[-2]
         review = next((r for r in reversed(store.reviews(task["id"])) if r["attempt_id"] == previous["id"]), None)
+        who = {"supervisor": "the supervisor", "xframe": "xframe"}.get(review["by"], "the user") if review else ""
         lines.append(f"This is try {number}. The previous try "
-                     + (f"was rejected by the user: {review['note'] or '(no note)'}" if review
+                     + (f"was rejected by {who}: {review['note'] or '(no note)'}" if review
                         and review["decision"] == "reject" else f"ended as: {previous['outcome']}."))
         check = next((e for e in store.evidence(previous["id"]) if e["kind"] == "check"), None)
         if check and not check["summary"].startswith("exit 0"):

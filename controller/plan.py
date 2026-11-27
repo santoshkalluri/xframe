@@ -44,6 +44,10 @@ def team_plan_prompt(description, workers, folder):
         f"any file: only plan.\n\n"
         f"Job: {description}\n"
         f"Folder: {folder}\n\n"
+        f"First look at the folder: list it and read what you need to understand the job. Read only; change "
+        f"nothing. Then plan.\n"
+        f"If one worker can do the job in one go, answer with ONE task. Never make a task for a step that is part "
+        f"of another task (creating a folder, for example).\n\n"
         f"The workers you may pick from (use exactly these agent and model values):\n{rows}\n\n"
         f"Pick for each task the worker that will do it well; cost matters only between workers that would do it "
         f"equally well.\n"
@@ -56,6 +60,39 @@ def team_plan_prompt(description, workers, folder):
         f'or an empty string"}}\n'
         + fewest_tasks()
     )
+
+
+def team_add_prompt(description, said, done, workers, folder):
+    """His words after the whole job: the supervisor answers with the tasks to ADD for them, in
+    the plan's own form. done: one line per task the job already has."""
+    plan = team_plan_prompt(description, workers, folder)
+    head, _, form = plan.partition("Answer with a JSON list and nothing else.")
+    return (f"{ADD_START} The owner looked at the finished job and is not happy yet. His words:\n\"{said}\"\n\n"
+            f"The job: {description}\nFolder: {folder}\nIts tasks so far (all accepted):\n"
+            + "\n".join(f"- {line}" for line in done)
+            + "\n\nFirst look at the folder as it is now (read only; change nothing). Then answer with only the tasks "
+              "to ADD for his words (one if one is enough; never repeat a task that is done), as a JSON list in the "
+              "same form as a plan:\n" + form.split("\n", 1)[-1]
+            + "\n\nThe workers you may pick from:\n" + head.split("The workers you may pick from (use exactly these "
+                                                             "agent and model values):\n", 1)[-1].split("\n\n")[0])
+
+
+def end_prompt(description, facts):
+    """The supervisor's words for the whole job, from xframe's facts: one to three short
+    sentences, honest, no numbers of its own (xframe shows its own)."""
+    return "\n".join([
+        END_START + " You are the supervisor of this team job; every task is now accepted. Tell the owner, in one to "
+        "three short sentences, how the job went and anything he should know. Plain words, no numbers (xframe shows "
+        "its own), no lists. Say only what the facts below show or what you looked at yourself.",
+        "",
+        f"The job: {description}",
+        "What xframe saw itself (facts):",
+        *[f"- {line}" for line in facts],
+    ])
+
+
+ADD_START = "Add tasks for the owner's words."
+END_START = "Sum up this job."
 
 
 def _json_part(text):
