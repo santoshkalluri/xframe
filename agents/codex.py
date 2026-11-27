@@ -27,7 +27,7 @@ import uuid
 import asyncio
 from pathlib import Path
 
-from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Done, Error, Exit, Model, Notice,
+from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Done, Error, Exit, Model, Notice, Steered,
                          ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, Context, die_with_parent,
                          closed_names, first_error_line, kept, model_options, neutral_folder, no, short_path, yes)
 from textsafe import clean, one_line
@@ -271,6 +271,37 @@ class AppServerTurn(Turn):
     server cannot start the turn."""
     via = "app-server"
 
+    _rpc = None            # the running app server's line, once its turn has started
+    _turn_id = None
+
+    async def steer(self, text):
+        """turn/steer on the running turn (measured, codex 0.167.0: answered with its turn id, then
+        the text comes back as a userMessage item: the moment Codex has it). False with
+        self.steer_refusal when it is refused, or not on the app server (codex exec)."""
+        self.steer_refusal = ""
+        rpc, turn_id = self._rpc, self._turn_id
+        if self.via != "app-server" or rpc is None or not turn_id or self.interrupted:
+            return False
+        self._steers = getattr(self, "_steers", 0) + 1
+        number = f"steer-{self._steers}"
+        answer = asyncio.get_running_loop().create_future()
+        self._steer_answers = {**getattr(self, "_steer_answers", {}), number: answer}
+        self.steered.append(text)                # before the answer: its userMessage may come first
+        rpc.send({"id": number, "method": "turn/steer", "params": {
+            "threadId": self.session_id, "expectedTurnId": turn_id, "input": [{"type": "text", "text": text}]}})
+        try:
+            reply = await asyncio.wait_for(answer, 10)
+        except asyncio.TimeoutError:
+            reply = {"error": {"message": "no answer to turn/steer"}}
+        finally:
+            self._steer_answers.pop(number, None)
+        if "error" in reply:
+            self.steer_refusal = one_line((reply["error"] or {}).get("message") or "turn/steer failed", 200)
+            if text in self.steered:
+                self.steered.remove(text)
+            return False
+        return True
+
     def interrupt(self):
         """Ask the app server first (turn/interrupt); the process group is killed after."""
         if self.via != "app-server":
@@ -312,6 +343,7 @@ class AppServerTurn(Turn):
         tokens_in = tokens_out = 0
         unreadable = 0
         replied = set()
+        open_text = {}                       # agentMessage id: its text so far, until it completes
         try:
             try:
                 # The stop flag is checked before every step: Esc before turn/start means
@@ -347,6 +379,7 @@ class AppServerTurn(Turn):
             try:
                 self.sent = True             # from here on Codex has the message
                 turn_id = ((await rpc.call("turn/start", params)).get("turn") or {}).get("id")
+                self._rpc, self._turn_id = rpc, turn_id      # steer() may add a message now
             except _RpcError as exc:
                 yield Error(f"{name} did not start the turn: {exc}")
                 yield Exit(None, time.monotonic() - started, tools=len(tools))
@@ -369,6 +402,11 @@ class AppServerTurn(Turn):
                     continue
                 method = message.get("method")
                 params = message.get("params") or {}
+                waiting = getattr(self, "_steer_answers", {}).get(message.get("id")) if not method else None
+                if waiting is not None:                   # the answer to a turn/steer of ours
+                    if not waiting.done():
+                        waiting.set_result(message)
+                    continue
                 if "id" in message and method:            # a request from the server (approval, input)
                     answer, notice = _answer_request(name, method, params)
                     rpc.send({"id": message["id"], **answer})
@@ -380,10 +418,28 @@ class AppServerTurn(Turn):
                         None, self.session_id):
                     continue
                 if method == "item/agentMessage/delta":
+                    if params.get("itemId"):
+                        open_text[params["itemId"]] = open_text.get(params["itemId"], "") + params.get("delta", "")
                     yield TextDelta(params.get("delta", ""))    # cleaned as a stream in Turn.events
                 elif method in ("item/started", "item/completed"):
                     item = params.get("item") or {}
-                    if item.get("type") == "agentMessage" and method == "item/completed":
+                    kind = item.get("type")
+                    if kind == "agentMessage" and method == "item/started":
+                        # Measured: a steered message makes Codex drop the answer it was writing
+                        # (that item never completes) and write a new one. What it had written
+                        # stays shown as it was; the new answer starts below it.
+                        for key in [k for k in open_text if k != item.get("id")]:
+                            partial = open_text.pop(key)
+                            if partial.strip():
+                                yield Text(clean(partial))
+                    if kind == "userMessage" and method == "item/completed":
+                        said = "".join(part.get("text", "") for part in item.get("content") or []
+                                       if isinstance(part, dict))
+                        if said in self.steered:                  # not the turn's first message
+                            self.steered.remove(said)
+                            yield Steered(said, "read")
+                    elif kind == "agentMessage" and method == "item/completed":
+                        open_text.pop(item.get("id"), None)
                         yield Text(clean(item.get("text", "")))
                     else:
                         tool = tool_from_item(item, self.workspace, method == "item/completed")
@@ -426,6 +482,7 @@ class AppServerTurn(Turn):
         except _Stopped:
             pass                             # Esc before the message was handed over
         finally:
+            self._rpc = None                 # no steer once the turn is over
             rpc.close()
             if self.interrupted:
                 self._signal(signal.SIGTERM)      # whatever the turn had started goes too
@@ -435,6 +492,8 @@ class AppServerTurn(Turn):
             await stderr_task
         except asyncio.CancelledError:
             pass
+        for item in self._lost():                # taken by turn/steer, but never shown as read
+            yield item
         seconds = time.monotonic() - started
         if self.interrupted:
             yield Exit(code, seconds, interrupted=True, tools=len(tools))

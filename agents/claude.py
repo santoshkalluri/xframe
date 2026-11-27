@@ -1,7 +1,13 @@
 """Claude Code behind the adapter interface. Everything Claude-specific is here.
 
 Interactive turn: claude -p --verbose --output-format stream-json --include-partial-messages
-                  [--model M] [--effort E] (--session-id | --resume) ID -- PROMPT
+                  --input-format stream-json --replay-user-messages
+                  [--model M] [--effort E] (--session-id | --resume) ID
+                  The message is one JSON user line on stdin, which stays open while the turn
+                  runs: one more such line is a message he sends mid-run (Turn.steer). Measured
+                  (claude 2.1.332): it is handed to the model when the running tool ends, its echo
+                  comes back as a user line then, and the turn's one result comes at the end.
+                  stdin is closed at that result, so the process ends as before.
 Native terminal:  claude (--session-id | --resume) ID
 Sessions: a new conversation is a UUID we choose; the first turn passes it with
 --session-id, later ones with --resume. If Claude says the id is missing, or already
@@ -17,8 +23,8 @@ import stat
 import subprocess
 import uuid
 
-from agents.base import (AgentAdapter, Capabilities, Context, Done, Error, Model, Notice, ProtocolMismatch, Text,
-                         TextDelta, Tool, Usage, first_error_line, model_options, neutral_folder, no, short_path,
+from agents.base import (AgentAdapter, Capabilities, Context, Done, Error, Model, Notice, ProtocolMismatch, Steered,
+                         Text, TextDelta, Tool, Usage, first_error_line, model_options, neutral_folder, no, short_path,
                          yes)
 from textsafe import clean, one_line
 import redact
@@ -115,7 +121,7 @@ class Parser:
         if kind == "assistant":
             return self._assistant(event)
         if kind == "user":
-            return self._tool_results(event)
+            return self._tool_results(event) + self._echo(event)
         if kind == "result":
             return self._result(event)
         if kind == "rate_limit_event":
@@ -175,6 +181,17 @@ class Parser:
                                 state="error" if block.get("is_error") else "ok",
                                 output=clean(result_text(block.get("content")))))
         return out
+
+    @staticmethod
+    def _echo(event):
+        """--replay-user-messages: a message of his shown again when Claude takes it (the first
+        one, and one steered mid-run). Turn tells them apart."""
+        content = (event.get("message") or {}).get("content")
+        if isinstance(content, str):
+            return [Steered(content, "echo")] if content else []
+        texts = [block.get("text") or "" for block in content if isinstance(block, dict)
+                 and block.get("type") == "text"] if isinstance(content, list) else []
+        return [Steered("".join(texts), "echo")] if any(texts) else []
 
     def _result(self, event):
         out = []
@@ -365,7 +382,8 @@ class Claude(AgentAdapter):
         return {"version": version.removesuffix(" (Claude Code)").strip(),
                 "sessions": "--session-id" in help_text and "--resume" in help_text,
                 "stream": all(flag in help_text for flag in ("stream-json", "--include-partial-messages",
-                                                             "--print")),
+                                                             "--print", "--input-format",
+                                                             "--replay-user-messages")),
                 **model_options(help_text)}
 
     @staticmethod
@@ -397,7 +415,7 @@ class Claude(AgentAdapter):
 
     def turn_argv(self, native_id, fresh, prompt, model=None, effort=None):
         argv = [self.executable, "-p", "--verbose", "--output-format", "stream-json",
-                "--include-partial-messages"]
+                "--include-partial-messages", "--input-format", "stream-json", "--replay-user-messages"]
         if model:
             argv += ["--model", model]
         if effort:
@@ -406,6 +424,11 @@ class Claude(AgentAdapter):
         return argv               # the prompt goes on stdin (`claude -p` reads it there)
 
     prompt_on_stdin = True
+    stdin_stream = True
+
+    def stdin_message(self, text):
+        return (json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+                + "\n").encode("utf-8", "surrogateescape")
     # Measured (claude 2.1.331, -p stream-json, SIGTERM mid-reply): the session record keeps
     # the user message but none of the streamed reply.
     keeps_partial_reply = False

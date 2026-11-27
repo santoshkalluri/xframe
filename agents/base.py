@@ -97,6 +97,15 @@ class Tool:
 
 
 @dataclass
+class Steered:
+    """A message he sent while this turn runs (Turn.steer). state: "read" (the agent's own stream
+    shows it was handed to the model), "lost" (it was never read: it goes after the reply). An
+    adapter's parser gives "echo" for every user message its stream shows again; Turn sorts them."""
+    text: str
+    state: str = "read"
+
+
+@dataclass
 class Notice:
     text: str
     level: str = "warn"      # warn, info, config (an agent's own configuration warning), xframe (XFRAME's
@@ -533,6 +542,12 @@ class AgentAdapter:
     native_commands = frozenset()      # slash commands that live in the agent's own terminal
     models_from = "--help"              # where the offered model names come from
     prompt_on_stdin = False             # True: turn_argv leaves the prompt out; it goes on stdin
+    stdin_stream = False                # True: stdin takes one message per line (stdin_message) and stays
+                                        # open while the turn runs, so Turn.steer can add one; closed at Done
+
+    def stdin_message(self, text):
+        """One message as the agent reads it on stdin when stdin_stream is on (bytes, one line)."""
+        raise NotImplementedError
     probe_timeout = 8                   # seconds a --version / --help may take
     keeps_partial_reply = None          # after an interrupt, does the agent keep the text it had
                                         # streamed? True/False when measured, None when unknown
@@ -720,6 +735,9 @@ class Turn:
         self.process = None
         self.interrupted = False
         self.sent = False            # the message was handed to the agent (stdin written, or turn/start)
+        self.steered = []            # messages handed over mid-run (steer) that the agent has not read yet
+        self._stdin_open = False     # stdin_stream: open for one more message
+        self._echoed = False         # stdin_stream: the agent's own echo of the first message was seen
         self._stop = asyncio.Event()
         self.reports = []            # its keepers' reports (agents/keeper.py)
 
@@ -732,6 +750,43 @@ class Turn:
     def _signal(self, number):
         if self.process is not None and self.process.returncode is None:
             kill_group(self.process.pid, number)
+
+    async def steer(self, text):
+        """Hand `text` to the agent while this turn runs: it reads it at its next step. False
+        when this agent, or this moment, cannot take it (then it goes after the reply)."""
+        if not self.adapter.stdin_stream or not self._stdin_open or not self.sent or self.interrupted \
+                or self.process is None or self.process.returncode is not None:
+            return False
+        try:
+            self.process.stdin.write(self.adapter.stdin_message(text))
+            self.steered.append(text)            # before the drain: its echo may come meanwhile
+            await self.process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, RuntimeError, AttributeError):
+            if text in self.steered:
+                self.steered.remove(text)
+            return False
+        return True
+
+    def _close_stdin(self):
+        self._stdin_open = False
+        try:
+            self.process.stdin.close()
+        except (BrokenPipeError, ConnectionResetError, RuntimeError, AttributeError):
+            pass
+
+    def _sorted_echo(self, item):
+        """The agent showed a user message again: the first message once (dropped), or a steered
+        one (now read). Anything else is dropped."""
+        if item.text in self.steered:
+            self.steered.remove(item.text)
+            return Steered(item.text, "read")
+        self._echoed = True
+        return None
+
+    def _lost(self):
+        """The steered messages the agent never read: they go after the reply."""
+        lost, self.steered = self.steered, []
+        return [Steered(text, "lost") for text in lost]
 
     async def events(self):
         started = time.monotonic()
@@ -807,10 +862,14 @@ class Turn:
             return
         if not on_stdin:
             self.sent = True             # the prompt is in its arguments
+        stream_in = on_stdin and self.adapter.stdin_stream
+        self.steered, self._echoed = [], False
         if on_stdin:
             # The prompt goes on stdin: no size limit from the argument list, and not
-            # visible to other users in `ps`.
-            asyncio.create_task(self._feed_stdin(self.prompt)).add_done_callback(
+            # visible to other users in `ps`. A stdin_stream agent keeps it open for steer().
+            self._stdin_open = stream_in
+            first = self.adapter.stdin_message(self.prompt) if stream_in else self.prompt
+            asyncio.create_task(self._feed_stdin(first, keep_open=stream_in)).add_done_callback(
                 lambda task: task.cancelled() or task.exception())
         stderr = bytearray()
         stderr_task = asyncio.create_task(self._drain(self.process.stderr, stderr))
@@ -865,10 +924,18 @@ class Turn:
                     garbage.append(f"{text[:200]} ({exc.__class__.__name__})")
                     continue
                 for item in parsed:
+                    if isinstance(item, Steered):
+                        item = self._sorted_echo(item)
+                        if item is None:
+                            continue
                     if isinstance(item, Tool):
                         tools.add(item.id)
                     if isinstance(item, Done):
                         done = item
+                        if self._stdin_open:
+                            # Its answer is complete: stdin closes so it ends as before. A message
+                            # steered too late is read now (its echo comes) or never (lost below).
+                            self._close_stdin()
                     if getattr(parser, "hold", False):
                         buffered.append(item)
                     else:
@@ -888,9 +955,13 @@ class Turn:
         if not self.interrupted:
             fresh = self.adapter.retry(parser, code, tail, self.fresh)
             if fresh is not None:
+                for item in self._lost():
+                    yield item
                 yield _Retry(fresh=fresh)
                 return
         for item in buffered:
+            yield item
+        for item in self._lost():
             yield item
 
         seconds = time.monotonic() - started
@@ -914,20 +985,19 @@ class Turn:
                          f"from {name}", level="info")
         yield Exit(code, seconds, tools=len(tools))
 
-    async def _feed_stdin(self, text):
+    async def _feed_stdin(self, text, keep_open=False):
         try:
             if self.interrupted:         # Esc came first: the message is never handed over
+                keep_open = False
                 return
-            self.process.stdin.write(text.encode("utf-8", "surrogateescape"))
+            self.process.stdin.write(text if isinstance(text, bytes) else text.encode("utf-8", "surrogateescape"))
             self.sent = True
             await self.process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            keep_open = False
         finally:
-            try:
-                self.process.stdin.close()
-            except (BrokenPipeError, ConnectionResetError, AttributeError):
-                pass
+            if not keep_open:
+                self._close_stdin()
 
     async def _exited(self, limit=None):
         """The exit status once the process has exited (not waiting for its pipes, which a

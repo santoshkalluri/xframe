@@ -287,6 +287,12 @@ def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None, la
                 said = advice_said if plan == "advice" else plan_said
                 items.append(info_line(g, said(data.get("text", ""))))
             continue
+        if kind == "user" and data.get("mid"):
+            # Sent while it worked (alt+s): where it was read, in the reply, as it was shown live.
+            read = Text(one_line(data.get("text", ""), 300))
+            read.append("  read", style=DIM)
+            items.append(Line("›", read))
+            continue
         if kind == "user":
             plan = "advice" if data.get("advice") else bool(data.get("plan"))
             items.append(UserMessage(data.get("shown", data.get("text", "")) if data.get("relay") else data.get("text", ""),
@@ -511,6 +517,7 @@ class Pane:
         self.activity = ""
         self.turn_over = True
         self.job_turn = False         # its running turn is xframe's (a plan or the supervisor's advice)
+        self.mid_sent = []            # alt+s: (text, the message, its line) sent mid-run, not read yet
         self.tool_rows = {}
         self.look_steps = set()       # a team plan turn's tool steps (counted, not drawn)
         self.he_chatted = False       # he sent his own chat message to this entry
@@ -812,6 +819,7 @@ class XframeApp(Team, Jobs, Actions, App):
         Binding("alt+r", "auto_relay", priority=True, show=False),
         Binding("alt+t", "open_waiting", priority=True, show=False),
         Binding("alt+x", "stop_and_hear", priority=True, show=False),
+        Binding("alt+s", "send_now", priority=True, show=False),
         Binding("ctrl+s", "simple", priority=True, show=False),
         Binding("escape", "escape", show=False, priority=True),
         Binding("pageup", "page(-1)", show=False, priority=True),
@@ -1651,10 +1659,12 @@ class XframeApp(Team, Jobs, Actions, App):
         target = self.stop_target() if self.running else None
         hear = [] if target is None or target.job_turn else [
             "alt+x stop it and send yours" if any(a == target.key for a, _ in self.queue) else "alt+x stop it"]
+        now = self.send_now_target() if self.running else None
+        send = ["alt+s send now"] if now is not None and now[1] is not None and not now[0].job_turn else []
         if self.running:
             if self.composer.text.strip():
-                return [f"{g.enter} queues", "esc interrupt", *hear]
-            return [esc, *hear, *switch, f"tab+{g.up_down} model"]
+                return [f"{g.enter} queues", "esc interrupt", *send, *hear]
+            return [esc, *send, *hear, *switch, f"tab+{g.up_down} model"]
         if self.queue:
             sendable = any(agent not in self.windows and not getattr(self.panes.get(agent), "needs", None)
                            for agent, _ in self.queue)     # not held by a window or by the owner
@@ -2917,6 +2927,7 @@ class XframeApp(Team, Jobs, Actions, App):
                       "while you type never takes your keys"),
             ("alt+x", "stop the selected agent's reply now; your message waiting for it goes at once (no reply: "
                       "stop the task)"),
+            ("alt+s", "send your message now; the model keeps working and reads it at its next step"),
             ("a  r  v", "on a task's review card: accept, reject and try again, view the work"),
             ("s  l", "on a cut-off or failed task: start it again, leave it"),
             ("e", "on a plan's menu: change the list (enter starts it, d drops it; esc only closes the menu)"),
@@ -3131,6 +3142,7 @@ class XframeApp(Team, Jobs, Actions, App):
         add = functools.partial(self.add, in_turn=pane)
         plan = getattr(prompt, "plan", None)     # /tasks: the answer is a list, shown as the plan card
         pane.job_turn = plan is not None         # not a chat reply of his (a card may open meanwhile)
+        pane.mid_sent = []
         looking = pane.exchange is not None and pane.exchange.quiet     # a team plan turn: one line
 
         try:
@@ -3207,6 +3219,8 @@ class XframeApp(Team, Jobs, Actions, App):
                         await self.note(event.text, in_turn=pane)
                 elif isinstance(event, events.Error):
                     await add(agent_error(self.glyphs, event.text, event.detail, turn_agent))
+                elif isinstance(event, events.Steered):
+                    await self.mid_message(pane, event)
                 elif isinstance(event, events.Done):
                     done = event
                 elif isinstance(event, events.Exit):
@@ -3666,6 +3680,84 @@ class XframeApp(Team, Jobs, Actions, App):
             target.ws.interrupt()
         elif self.job_run is not None:
             self.job_stop_now()
+
+    MID_SENT = "sent while it works · it reads it at its next step"
+
+    def send_now_target(self):
+        """(pane, what Alt+S sends, its place in the line or None) for the selected entry's
+        running chat reply; (pane, None, None) when nothing is there to send; None when no chat
+        reply of the selected entry runs."""
+        pane = self.panes.get(self.current)
+        if pane is None or not (pane.replying or pane.ws.busy):
+            return None
+        index = next((i for i, (a, t) in enumerate(self.queue) if a == pane.key
+                      and getattr(t, "plan", None) is None), None)
+        if index is not None:
+            return pane, self.queue[index][1], index
+        text = self.composer.text
+        return pane, (text if text.strip() else None), None
+
+    def action_send_now(self):
+        """alt+s: his message goes to the selected agent now, while its reply runs: the first
+        that waits for it, else what is in the input. The agent keeps working and reads it at its
+        next step. A menu or a question has his keys: nothing. Only a chat reply takes it."""
+        self.finish_intro()
+        if self.chooser.is_open or self.ask is not None:
+            return
+        found = self.send_now_target()
+        if found is None or found[0].job_turn:
+            if found is not None or self.job_run is not None:
+                self.run_worker(self.note("Alt+S works on a chat reply only."))
+            return
+        pane, text, index = found
+        if text is None:
+            return
+        if index is not None:
+            self.queue.pop(index)
+            self.show_queue()
+        else:
+            self.composer.set_value("")           # as Enter would
+        self.run_worker(self.send_now(pane, text))
+
+    async def send_now(self, pane, text):
+        ok, _ = await pane.ws.steer(str(text))
+        if not ok:
+            self.queue_first(pane.key, text)
+            await self.note(f"{self.entry_name(pane.key)} could not take it mid-run; it goes after this reply.")
+            return
+        said = Text(one_line(getattr(text, "shown", str(text)), 300))
+        said.append(f"  {self.MID_SENT}", style=DIM)
+        line = Line("›", said)
+        pane.mid_sent = getattr(pane, "mid_sent", []) + [(str(text), text, line)]
+        await self.add(line, in_turn=pane)
+
+    def queue_first(self, key, text):
+        """Back into the line, first of this entry's: it goes after the reply, as before."""
+        self.queue.insert(next((i for i, (a, _) in enumerate(self.queue) if a == key), len(self.queue)), (key, text))
+        self.show_queue()
+
+    async def mid_message(self, pane, event):
+        """The agent read a message sent mid-run (its line says so), or never did (back in the line)."""
+        sent = getattr(pane, "mid_sent", [])
+        found = next((entry for entry in sent if entry[0] == event.text), None)
+        if found is None:
+            return
+        text, item, line = found
+        if event.state == "read":
+            said = Text(one_line(getattr(item, "shown", text), 300))
+            said.append("  read", style=DIM)
+            try:
+                line.text = said
+                line.query_one(".main", Static).update(said)
+            except Exception:
+                pass
+            pane.mid_sent = [entry for entry in sent if entry is not found]
+            return
+        pane.mid_sent = [entry for entry in sent if entry is not found]
+        if line.is_attached:
+            await line.remove()
+        self.queue_first(pane.key, item)
+        await self.note(f"{self.entry_name(pane.key)} could not take it mid-run; it goes after this reply.")
 
     def action_open_waiting(self):
         """alt+t: the card (or plan) that waits for him, as /tasks does, without typing."""

@@ -33,7 +33,9 @@ def render(db, native_ids, since, colour=True):
                 continue
             tools = {}
             for kind, data in logged:
-                if kind == "user":
+                if kind == "user" and data.get("mid"):
+                    say("  > " + data.get("text", "") + "  (sent while it worked; read here)", "2")
+                elif kind == "user":
                     say("> " + data.get("text", ""), "1")
                 elif kind == "text":
                     say(data.get("text", ""))
