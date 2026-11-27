@@ -811,6 +811,7 @@ class XframeApp(Team, Jobs, Actions, App):
         Binding("ctrl+r", "relay", priority=True, show=False),
         Binding("alt+r", "auto_relay", priority=True, show=False),
         Binding("alt+t", "open_waiting", priority=True, show=False),
+        Binding("alt+x", "stop_and_hear", priority=True, show=False),
         Binding("ctrl+s", "simple", priority=True, show=False),
         Binding("escape", "escape", show=False, priority=True),
         Binding("pageup", "page(-1)", show=False, priority=True),
@@ -1647,10 +1648,13 @@ class XframeApp(Team, Jobs, Actions, App):
         take_back = self.selected_waiting() is not None and not self.composer.text.strip()
         esc = "esc take back last waiting" if take_back else "esc interrupt"
         stop = ["esc stop the task"] if self.esc_stops_task() else []
+        target = self.stop_target() if self.running else None
+        hear = [] if target is None or target.job_turn else [
+            "alt+x stop it and send yours" if any(a == target.key for a, _ in self.queue) else "alt+x stop it"]
         if self.running:
             if self.composer.text.strip():
-                return [f"{g.enter} queues", "esc interrupt"]
-            return [esc, *switch, f"tab+{g.up_down} model"]
+                return [f"{g.enter} queues", "esc interrupt", *hear]
+            return [esc, *hear, *switch, f"tab+{g.up_down} model"]
         if self.queue:
             sendable = any(agent not in self.windows and not getattr(self.panes.get(agent), "needs", None)
                            for agent, _ in self.queue)     # not held by a window or by the owner
@@ -2911,6 +2915,8 @@ class XframeApp(Team, Jobs, Actions, App):
             ("//text", "send a message that starts with /"),
             ("alt+t", "open the task card (or plan) that waits for you, as /tasks does; a card that arrives "
                       "while you type never takes your keys"),
+            ("alt+x", "stop the selected agent's reply now; your message waiting for it goes at once (no reply: "
+                      "stop the task)"),
             ("a  r  v", "on a task's review card: accept, reject and try again, view the work"),
             ("s  l", "on a cut-off or failed task: start it again, leave it"),
             ("e", "on a plan's menu: change the list (enter starts it, d drops it; esc only closes the menu)"),
@@ -3333,7 +3339,9 @@ class XframeApp(Team, Jobs, Actions, App):
         Esc takes them back); the other agent goes on."""
         await self.auto_after(pane, clean_end)
         waiting = [text for agent, text in self.queue if agent == pane.key]
-        if waiting and not clean_end and not pane.needs:
+        heard = pane.key in self.stop_and_hear           # stopped with alt+x: its next message goes now
+        self.stop_and_hear = self.stop_and_hear - {pane.key}
+        if waiting and not clean_end and not pane.needs and not heard:
             # (A message that waits for the owner's OK was never sent: nothing to pause for.)
             pane.paused = True
             count = len(waiting)
@@ -3634,6 +3642,30 @@ class XframeApp(Team, Jobs, Actions, App):
 
     # -- Alt+R: replies pass between the two agents by themselves ------------------------
     auto = None                    # {"keys": (one entry, the other), "done": passes so far, "max": the limit}
+
+    stop_and_hear = frozenset()    # entries stopped with alt+x: their waiting message goes at once
+
+    def stop_target(self):
+        """The reply alt+x stops: the selected entry's, else the only one running (Esc's rule)."""
+        running = self.replying_panes
+        chosen = [p for p in running if p.key == self.current]
+        return chosen[0] if chosen else (running[0] if len(running) == 1 else None)
+
+    def action_stop_and_hear(self):
+        """alt+x: stop that reply now; his waiting message for it goes out at once (no pause), text
+        in the input stays there. No reply running: a task's try stops, as Esc stops it. A menu or
+        a question has his keys: nothing. A team's supervisor turn is left alone (Alt+T stops a job)."""
+        self.finish_intro()
+        if self.chooser.is_open or self.ask is not None:
+            return
+        target = self.stop_target()
+        if target is not None and target.job_turn:
+            self.run_worker(self.note("The supervisor is working for the team job; Alt+T has its stop rows."))
+        elif target is not None:
+            self.stop_and_hear = self.stop_and_hear | {target.key}
+            target.ws.interrupt()
+        elif self.job_run is not None:
+            self.job_stop_now()
 
     def action_open_waiting(self):
         """alt+t: the card (or plan) that waits for him, as /tasks does, without typing."""
