@@ -697,6 +697,11 @@ def claude_turn(native_id, mode):
             block["is_error"] = True
         emit({"type": "user", "session_id": native_id, "message": {"role": "user", "content": [block]}})
 
+    if mode == "gate":                            # [fake:gate]: starts, then waits for the file FAKE_GATE
+        emit(recorded[0])
+        while not Path(os.environ["FAKE_GATE"]).exists():
+            time.sleep(0.05)
+        recorded, mode = recorded[1:], "normal"
     if mode in ("normal", "slow"):
         for line in recorded:
             emit(line, delay() * (8 if mode == "slow" else 1))

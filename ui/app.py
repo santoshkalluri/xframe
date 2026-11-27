@@ -838,6 +838,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.supervisor_waits = set()        # job ids whose supervisor turn waits for his chat with it
         self.end_writing = set()             # job ids whose supervisor writes the job's summary
         self.job_closed = {}                 # job id -> the keeper's "closed N leftover programs" words
+        self.owner_needs = {}                # task id -> (words, by xframe): "one thing needs you", in full
         self.owner_typed_at = self.owner_sent_at = 0.0       # when he last typed / sent a chat message
         self.idle_state = "ready"
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored

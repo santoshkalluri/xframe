@@ -264,5 +264,203 @@ class RelayPassesOnlyChat(unittest.TestCase):
             self.assertNotIn("advice:", after[0]["text"])
 
 
+# -- a team message waits for its turn (he is with someone else: another entry, busy, a window) --------
+ACCEPT = "accept|Done boss ✅ It works. I say accept.|none"
+ONE_TASK = [PLAN[0]]
+WRITES = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"}}
+
+
+def team_sandbox(plan=PLAN, script=None, **env):
+    env.setdefault("FAKE_DELAY", "0.03")
+    return Sandbox(FAKE_JOB_SCRIPT=json.dumps(script or {}), FAKE_TEAM_PLAN=json.dumps(plan), **env)
+
+
+def gated(box):
+    import os
+    gate = box.workspace.parent / "gate"
+    os.environ["FAKE_GATE"] = str(gate)          # the Sandbox puts the environment back
+    return gate
+
+
+async def team_asked(pilot, app):
+    """/team on Codex (the supervisor), all workers: its plan turn runs now."""
+    await to(pilot, app, "codex")
+    app.composer.set_value("/team add a login page")
+    await pilot.press("enter")
+    await pilot.pause(0.3)
+    await pilot.press("enter")
+    await pilot.pause(0.3)
+    await pilot.press("enter")
+
+
+async def plan_in(pilot, app):
+    await until(pilot, lambda: app.plan_wait is not None, timeout=30)
+    await pilot.pause(0.5)
+
+
+def last_shown(app):
+    shown = [w for w in app.transcript.children if w.display]
+    text = getattr(shown[-1], "text", None)
+    return text.plain if hasattr(text, "plain") else ""
+
+
+class TeamWaitsItsTurn(unittest.TestCase):
+    def test_1_he_tabs_away_types_nothing_and_the_plan_is_a_line(self):
+        with team_sandbox(FAKE_PLAN_LOOK="4") as box:
+            async def scenario(pilot, app):
+                await team_asked(pilot, app)
+                await to(pilot, app, "claude")                  # Tab only: nothing typed
+                app.owner_typed_at -= 120                       # a real plan takes minutes: the Tab is long ago
+                await plan_in(pilot, app)
+                arrived = (plain_screen(app), kind(app))
+                await pilot.press("alt+t")
+                await pilot.pause(0.4)
+                return arrived, (plain_screen(app), kind(app))
+            (screen, menu), (opened, opened_menu) = run(box, scenario, size=(146, 50))
+            self.assertIsNone(menu)
+            self.assertNotIn(CARD, screen)
+            self.assertIn("● Supervisor   Plan ready: 2 tasks.", screen)
+            self.assertIn("Alt+T: see the plan and start it", screen)
+            self.assertIn(CARD, opened)
+            self.assertEqual(opened_menu, "job-plan")
+
+    def test_2_a_plan_that_comes_while_his_reply_streams_waits_for_it(self):
+        with team_sandbox(FAKE_PLAN_LOOK="4") as box:
+            gate = gated(box)
+
+            async def scenario(pilot, app):
+                await team_asked(pilot, app)
+                await to(pilot, app, "claude")
+                await send(pilot, app, "[fake:gate] hello")    # his reply starts and waits
+                await plan_in(pilot, app)
+                during = (plain_screen(app), kind(app))
+                gate.write_text("go\n")
+                await until(pilot, lambda: not app.running, timeout=30)
+                await until(pilot, lambda: "Plan ready" in plain_screen(app), timeout=10)
+                await pilot.pause(0.4)
+                return during, plain_screen(app)
+            (during, menu), after = run(box, scenario, size=(146, 60))
+            self.assertIsNone(menu)
+            self.assertNotIn("Plan ready", during)                # nothing while his reply streams
+            self.assertNotIn(CARD, during)
+            self.assertGreater(after.index("● Supervisor   Plan ready: 2 tasks."), after.rindex("PLUM-204"))
+
+    def test_3_the_job_end_is_a_line_while_he_is_elsewhere_then_alt_t_shows_it(self):
+        for streaming in (False, True):
+            script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes", "mode": "slow"}}
+            with team_sandbox(ONE_TASK, script, FAKE_ADVICE=ACCEPT) as box:
+                gate = gated(box)
+
+                async def scenario(pilot, app):
+                    await team_asked(pilot, app)
+                    await plan_in(pilot, app)
+                    await pilot.press("enter")                    # start (he is idle on Codex: card + menu)
+                    await to(pilot, app, "claude")
+                    app.owner_typed_at -= 120                     # a real job takes minutes: the Tab is long ago
+                    if streaming:
+                        await send(pilot, app, "[fake:gate] hello")
+                    await until(pilot, lambda: app.jobs.task(1)["state"] == "completed", timeout=40)
+                    await pilot.pause(1.0)
+                    during = plain_screen(app)
+                    if streaming:
+                        gate.write_text("go\n")
+                        await until(pilot, lambda: not app.running, timeout=30)
+                    await until(pilot, lambda: "Job done" in plain_screen(app), timeout=10)
+                    await pilot.pause(0.4)
+                    line = plain_screen(app)
+                    await pilot.press("alt+t")
+                    await pilot.pause(0.4)
+                    opened = (plain_screen(app), kind(app), last_shown(app))
+                    await pilot.press("a")
+                    await until(pilot, lambda: "job done · accepted by you" in plain_screen(app), timeout=20)
+                    return during, line, opened, app.jobs.job(1)["state"]
+                during, line, (opened, menu, last), state = run(box, scenario, size=(146, 60))
+                self.assertNotIn("Done boss", during, streaming)
+                self.assertNotIn("Job done", during if streaming else "", streaming)
+                self.assertIn("● Supervisor   Job done: 1 task.", line, streaming)
+                self.assertIn("Alt+T: see it", line, streaming)
+                self.assertNotIn("Done boss", line, streaming)
+                if streaming:
+                    self.assertGreater(line.index("Job done"), line.rindex("PLUM-204"))
+                self.assertIn("● Supervisor   Done boss", opened, streaming)
+                self.assertEqual((menu, last), ("job-end", "Alt+T: accept or reject"), streaming)
+                self.assertEqual(state, "done", streaming)
+
+    def test_4_one_thing_needs_you_is_a_line_while_he_is_elsewhere(self):
+        for streaming in (False, True):
+            script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes", "mode": "slow"}}
+            with team_sandbox(ONE_TASK, script, FAKE_ADVICE="bad") as box:
+                gate = gated(box)
+
+                async def scenario(pilot, app):
+                    await team_asked(pilot, app)
+                    await plan_in(pilot, app)
+                    await pilot.press("enter")
+                    await to(pilot, app, "claude")
+                    app.owner_typed_at -= 120                     # a real job takes minutes: the Tab is long ago
+                    if streaming:
+                        await send(pilot, app, "[fake:gate] hello")
+                    await until(pilot, lambda: app.jobs.task(1)["state"] == "awaiting_review"
+                                and not app.advice_pending, timeout=40)
+                    await pilot.pause(1.0)
+                    during = plain_screen(app)
+                    if streaming:
+                        gate.write_text("go\n")
+                        await until(pilot, lambda: not app.running, timeout=30)
+                    await until(pilot, lambda: "One thing needs you." in plain_screen(app), timeout=10)
+                    await pilot.pause(0.4)
+                    line = plain_screen(app)
+                    await pilot.press("alt+t")
+                    await pilot.pause(0.4)
+                    return during, line, (plain_screen(app), kind(app), last_shown(app))
+                during, line, (opened, menu, last) = run(box, scenario, size=(146, 60))
+                self.assertNotIn("needs you", during if streaming else "", streaming)
+                self.assertIn("▪ xframe       One thing needs you.", line, streaming)
+                self.assertIn("Alt+T: see it", line, streaming)
+                self.assertNotIn("could not be read", line, streaming)
+                if streaming:
+                    self.assertGreater(line.index("One thing needs you."), line.rindex("PLUM-204"))
+                self.assertIn("one thing needs you: the supervisor's advice on task 1 could not be read",
+                              " ".join(opened.split()), streaming)
+                self.assertEqual((menu, last), ("job-review", "Alt+T: accept or reject"), streaming)
+
+    def test_5_idle_on_the_supervisor_it_all_comes_by_itself_as_before(self):
+        with team_sandbox(ONE_TASK, WRITES, FAKE_ADVICE=ACCEPT) as box:
+            async def scenario(pilot, app):
+                await team_asked(pilot, app)
+                await plan_in(pilot, app)
+                card = (plain_screen(app), kind(app))
+                await pilot.press("enter")
+                await until(pilot, lambda: "Alt+T: accept or reject" in plain_screen(app) and app.job_run is None,
+                            timeout=40)
+                await pilot.pause(0.4)
+                return card, (plain_screen(app), kind(app))
+            (card, card_menu), (end, end_menu) = run(box, scenario, size=(146, 50))
+            self.assertIn(CARD, card)
+            self.assertEqual(card_menu, "job-plan")
+            self.assertIn("● Supervisor   Done boss", end)
+            self.assertNotIn("Job done", end)
+            self.assertIsNone(end_menu)
+
+    def test_6_after_a_plan_edit_he_tabs_away_and_the_new_plan_is_a_line(self):
+        with team_sandbox(FAKE_PLAN_LOOK="4") as box:
+            async def scenario(pilot, app):
+                await team_asked(pilot, app)
+                await plan_in(pilot, app)
+                await pilot.press("e")
+                await pilot.pause(0.3)
+                app.composer.set_value("make it one task")
+                await pilot.press("enter")                        # the edit goes to the supervisor
+                await until(pilot, lambda: app.plan_wait is None, timeout=10)
+                await to(pilot, app, "claude")                    # Tab only
+                app.owner_typed_at -= 120                         # (the new plan takes minutes for real)
+                await plan_in(pilot, app)
+                return plain_screen(app), kind(app)
+            screen, menu = run(box, scenario, size=(146, 60))
+            self.assertIsNone(menu)
+            self.assertEqual(screen.count(CARD), 1)               # only the first card; the new plan is a line
+            self.assertIn("● Supervisor   Plan ready: 2 tasks.", screen)
+
+
 if __name__ == "__main__":
     unittest.main()

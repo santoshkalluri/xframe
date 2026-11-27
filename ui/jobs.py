@@ -347,6 +347,15 @@ class Jobs:
                           "team": team["team"] if team else None, "workers": team["workers"] if team else None}
         if team:
             self.plan_wait.update(await self.plan_looked(pane, plan))
+            wait = self.plan_wait
+
+            async def card():
+                await self.show_plan_card()
+                self.open_plan_chooser()
+            await self.tell(pane.key, card, self.plan_ready_line, since=self.plan_asked_at,
+                            still=lambda: self.plan_wait is wait and not self.still_last(("plan", "card"))
+                            and not (self.chooser.is_open and self.chooser.picker.kind == "job-plan"))
+            return
         if self.owner_busy(since=self.plan_asked_at):         # he went on with something else meanwhile
             await self.plan_ready_line()                       # one line; the card only when he opens it
         else:
@@ -602,6 +611,26 @@ class Jobs:
         last = max(self.owner_typed_at, self.owner_sent_at)
         return last >= since and time.time() - last < BUSY_SECONDS
 
+    def with_someone_else(self, key, since=0.0):
+        """He is with someone else: busy (owner_busy), another entry selected than `key` (the
+        supervisor's), or an agent's own window open. Then a team message waits for its turn."""
+        return self.owner_busy(since) or self.current != key or bool(self.windows)
+
+    async def tell(self, key, full, short, since=0.0, still=lambda: True):
+        """The one place a team message (a plan, the job's end, "one thing needs you") is said.
+        He is not with someone else: full() now. He is: short() (one line + "Alt+T: see it"), but
+        only after his chat reply that streams has ended, and only if it is still needed then."""
+        if not self.with_someone_else(key, since):
+            await full()
+            return
+
+        async def later():
+            while any(p.replying and not p.job_turn for p in self.panes.values()) and not self.leaving:
+                await asyncio.sleep(0.2)               # never inside his exchange with the other model
+            if not self.leaving and still():
+                await short()
+        self.run_worker(later(), group="tell")
+
     def still_last(self, key):
         """What was said for `key` (its lines) is still what the chat shows last: its menu opens
         right under it with no second copy. Anything shown below it (a reply, a running one too)
@@ -621,7 +650,9 @@ class Jobs:
         waits = getattr(self, "waits", None)
         if waits is None or not (kind == "job-plan" and waits[0] == ("plan", "card") or
                                  kind in ("job-review", "job-stopped") and self.job_card is not None
-                                 and waits[0] == ("task", self.job_card[1])):
+                                 and waits[0] == ("task", self.job_card[1]) or
+                                 kind == "job-end" and self.job_card is not None
+                                 and waits[0] == ("end", self.job_card[1])):
             return
         transcript = self.transcript
         if not all(w.is_attached and w.parent is transcript for w in waits[1]):
@@ -655,6 +686,8 @@ class Jobs:
                 self.job_lines_update()
                 self.refresh_panel()
                 await self.ask_advice(task, attempt)
+            elif team and not by_itself and task_id in self.owner_needs:
+                await self.show_needs(task)                # "one thing needs you" in full, above its menu
             else:
                 await self.say_ended(task, attempt, team=bool(team))
         elif task["state"] in ("interrupted", "failed"):

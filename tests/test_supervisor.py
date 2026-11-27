@@ -337,7 +337,7 @@ class QuietWhileHeChats(unittest.TestCase):
                 await send(pilot, app, "hello")
                 await until(pilot, lambda: app.turns_finished > finished, timeout=30)
                 during = plain_screen(app)
-                await ends(pilot, app)
+                await ends(pilot, app, "Alt+T: see it")        # he is with Claude: the end is one line
                 await pilot.press("alt+t")
                 await pilot.pause(0.3)
                 first = kind(app)
@@ -449,7 +449,7 @@ class OneLineInTheChat(unittest.TestCase):
                 finished = app.turns_finished
                 await send(pilot, app, "first")
                 await until(pilot, lambda: app.turns_finished > finished, timeout=30)
-                await ends(pilot, app)
+                await ends(pilot, app, "Alt+T: see it")        # he is with Claude: the end is one line
                 finished = app.turns_finished
                 await send(pilot, app, "second")
                 await until(pilot, lambda: app.turns_finished > finished and not app.running, timeout=30)
@@ -463,11 +463,10 @@ class OneLineInTheChat(unittest.TestCase):
                         kids.index(bands[0]) < kids.index(bands[-1]), isinstance(between[0], Line))
             between, is_job_line, ordered, _ = run(box, scenario, size=(146, 60))
             self.assertTrue(is_job_line and ordered)
-            self.assertEqual(len(between), 4, between)                # the job line + the end message (3 lines)
+            self.assertEqual(len(between), 3, between)                # the job line + the end's one line + its hint
             self.assertRegex(between[0], r"^● team job · 3 tasks · worked for \d+ s$")
-            self.assertTrue(between[1].startswith("● Supervisor   Done boss"))
-            self.assertTrue(between[2].startswith("▪ xframe       3 tasks accepted"))
-            self.assertEqual(between[3], "Alt+T: accept or reject")
+            self.assertEqual(between[1], "● Supervisor   Job done: 3 tasks.")
+            self.assertEqual(between[2], "Alt+T: see it")
 
     def test_the_panel_names_why_xframe_blocked(self):
         script = {"build the login form": {"write": "form.html", "on_try": 2, "report": "yes,yes,yes"}}
@@ -500,7 +499,7 @@ class OneLineInTheChat(unittest.TestCase):
                 during = plain_screen(app)
                 asked_during = [c for c in box.turn_calls() if c["argv"][-1].startswith("Advise on this try.")]
                 gate.write_text("go\n")
-                await ends(pilot, app)
+                await ends(pilot, app, "Alt+T: see it")        # he chatted with it just now: one line
                 return during, asked_during, plain_screen(app)
             during, asked_during, after = run(box, scenario, size=(146, 32))
             self.assertRegex(during, r"◐ team job · task 1 of 1 · try 1 · waiting for the supervisor \(busy in your chat\)")
@@ -510,7 +509,7 @@ class OneLineInTheChat(unittest.TestCase):
                 self.assertNotIn("needs you", screen)
             store = store_of(box)
             self.assertEqual(store.accepted_by(1), "supervisor")
-            self.assertIn("● Supervisor   Done boss", after)
+            self.assertIn("● Supervisor   Job done: 1 task.", after)
 
     def test_only_an_entry_xframe_opened_is_closed_at_the_end(self):
         async def accept_job(pilot, app, chat=False):

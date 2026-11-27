@@ -453,6 +453,7 @@ class Team:
         worker with that reason. reject: back to the worker with its note. He is asked only when
         the tries are used up, or the advice could not be read. The chat gets one quiet line."""
         store, n = self.jobs, self.position(task)
+        self.owner_needs.pop(task["id"], None)
         advice = self.advice_of(attempt) or {}
         state, red = self.try_verdict(task, attempt)
         _, _, tampered, _ = self.team_facts(task, attempt)
@@ -584,14 +585,52 @@ class Team:
         return card_line(line)
 
     async def needs_owner(self, task, attempt, words, after=None, by_xframe=False):
-        """Something is off: he is asked (the task's menu opens on alt+t, as always)."""
+        """Something is off: he is asked (the task's menu opens on alt+t, as always). With someone
+        else: one line waits for its turn (see tell); Alt+T shows it in full above its menu."""
+        self.owner_needs[task["id"]] = (words, by_xframe)
+        self.job_lines_update()
+        team = self.job_team(self.jobs.job(task["job_id"]))
+        task_id = task["id"]
+
+        async def full():
+            await self.show_needs(self.jobs.task(task_id), after)
+
+        async def short():
+            await self.short_line(team, "One thing needs you.", ("task", task_id, "line"), by_xframe)
+        since = self.jobs.job(task["job_id"])["created"]      # what he typed before the job does not count
+        await self.tell(self.supervisor_entry(team), full, short, since=since,
+                        still=lambda: self.jobs.task(task_id)["state"] == "awaiting_review"
+                        and task_id in self.owner_needs and not self.still_last(("task", task_id))
+                        and not (self.chooser.is_open and self.job_card == ("review", task_id)))
+
+    async def show_needs(self, task, after=None):
+        words, by_xframe = self.owner_needs[task["id"]]
         agent, _ = self.job_team(self.jobs.job(task["job_id"]))["supervisor"]
         widgets = [self.xframe_said(f"one thing needs you: {words}", style=WARN) if by_xframe
                    else self.supervisor_said(agent, words)]
         widgets.append(Line("", Text("Alt+T: accept or reject", style=DIM), tight=True))
         await self.put(widgets, after)
         self.waits = (("task", task["id"]), widgets)
-        self.job_lines_update()
+
+    async def short_line(self, team, words, key, by_xframe=False):
+        """● Supervisor   Job done: 2 tasks. / ▪ xframe       One thing needs you. + Alt+T: see it."""
+        said = Text()
+        if by_xframe:
+            said.append("▪ xframe       ", style=BOLD)
+        else:
+            said.append("● Supervisor   ", style=agent_style(team["supervisor"][0]))
+        said.append(words)
+        line = Line("", said)
+        hint = Line("", Text("Alt+T: see it", style=DIM), tight=True)
+        await self.add(line)
+        await self.add(hint)
+        self.waits = (key, [line, hint])
+
+    def supervisor_entry(self, team):
+        """The supervisor's entry in this chat (never made here), or None."""
+        agent, model = team["supervisor"]
+        return next((k for k, p in self.panes.items()
+                     if p.agent == agent and (p.ws.entry_model or "") == (model or "")), None)
 
     # -- the whole job: one message at the end ------------------------------------------------------
     def all_accepted(self, job):
@@ -662,9 +701,26 @@ class Team:
                 self.run_worker(self.end_turn(job["id"]), group=f"end-{job['id']}")
                 return
         self.job_lines_update()
-        await self.say_end(self.jobs.job(job["id"]))
         if not by_itself:
+            await self.say_end(self.jobs.job(job["id"]))
             self.open_end_menu(job["id"])
+            return
+        await self.tell_end(job["id"])
+
+    async def tell_end(self, job_id):
+        """The job's end message, or (he is with someone else) one line that waits for its turn."""
+        team = self.job_team(self.jobs.job(job_id))
+        count = len(self.jobs.tasks(job_id))
+
+        async def full():
+            await self.say_end(self.jobs.job(job_id))
+
+        async def short():
+            await self.short_line(team, f"Job done: {count} task{'s' if count != 1 else ''}.", ("end", job_id, "line"))
+        since = self.jobs.job(job_id)["created"]               # what he typed before the job does not count
+        await self.tell(self.supervisor_entry(team), full, short, since=since,
+                        still=lambda: self.all_accepted(self.jobs.job(job_id)) and not self.still_last(("end", job_id))
+                        and not (self.chooser.is_open and self.job_card == ("end", job_id)))
 
     async def end_turn(self, job_id):
         from ui.app import Outgoing
@@ -688,7 +744,7 @@ class Team:
         self.jobs.set_summary(job_id, {"words": words, "tasks": len(self.jobs.tasks(job_id))})
         self.end_writing.discard(job_id)
         self.job_lines_update()
-        await self.say_end(self.jobs.job(job_id))
+        await self.tell_end(job_id)
 
     async def say_end(self, job, after=None):
         summary = json.loads(job["summary"]) if job["summary"] else {}
