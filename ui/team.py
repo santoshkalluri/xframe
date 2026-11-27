@@ -234,8 +234,9 @@ class Team:
         from controller.run import changes, python_cache, snapshot
         turn = pane.ws.turn_id
         db = self.ws.db
-        steps = db.execute("SELECT COUNT(*) FROM turn_events WHERE turn_id=? AND kind='tool_start'",
-                           (turn,)).fetchone()[0] if turn else 0
+        # One step per tool: Claude logs two tool_start rows for one tool (its id, then its summary).
+        steps = db.execute("SELECT COUNT(DISTINCT json_extract(payload, '$.id')) FROM turn_events WHERE turn_id=? "
+                           "AND kind='tool_start'", (turn,)).fetchone()[0] if turn else 0
         row = db.execute("SELECT started, finished FROM turns WHERE id=?", (turn,)).fetchone() if turn else None
         seconds = int((row[1] or time.time()) - row[0]) if row else 0
         changed = []
@@ -303,17 +304,25 @@ class Team:
             facts.append(f"does not match: {mismatch}")
         return facts, claim
 
-    async def close_supervisor(self, job):
-        """A team job is done: its supervisor's entry closes by itself (as /close does; its chat
-        stays saved). Not while it answers, not when it is the only entry, never one it would make."""
+    def closing_key(self, job):
+        """The supervisor's entry the job's end closes, or None: only one xframe opened for the job,
+        that he never sent his own message to, and not the only entry."""
         team = self.job_team(job)
         if not team or not team.get("opened"):
-            return                                   # it was his entry before the job: it stays
+            return None                              # it was his entry before the job: it stays
         agent, model = team["supervisor"]
         key = next((k for k, p in self.panes.items()
                     if p.agent == agent and (p.ws.entry_model or "") == (model or "")), None)
         if key is None or len(self.panes) <= 1 or self.panes[key].he_chatted:
-            return                                   # he chatted with it: his entry now, it stays
+            return None                              # he chatted with it: his entry now, it stays
+        return key
+
+    async def close_supervisor(self, job):
+        """A team job is done: its supervisor's entry closes by itself (as /close does; its chat
+        stays saved) when closing_key names one. Not while it answers."""
+        key = self.closing_key(job)
+        if key is None:
+            return
         pane = self.panes[key]
         if pane.replying or pane.ws.busy or key in self.windows or any(a == key for a, _ in self.queue):
             await self.note(f"The supervisor ({self.entry_name(key)}) stays open: it is still busy. /close closes it.")
@@ -696,8 +705,10 @@ class Team:
         self.waits = (("end", job["id"]), widgets)
 
     def open_end_menu(self, job_id):
-        rows = [Choice(("end-accept", job_id), [("accept", PLAIN), ("a", DIMMER), ("the job is done; the supervisor "
-                                                                                   "is closed", DIM)]),
+        closes = self.closing_key(self.jobs.job(job_id)) is not None
+        rows = [Choice(("end-accept", job_id), [("accept", PLAIN), ("a", DIMMER),
+                                                ("the job is done; the supervisor is closed" if closes else
+                                                 "the job is done", DIM)]),
                 Choice(("end-reject", job_id), [("reject: tell the supervisor what to fix", PLAIN), ("r", DIMMER),
                                                 ("it adds tasks for your words", DIM)]),
                 Choice(("end-details", job_id), [("details (check it yourself)", PLAIN), ("v", DIMMER),

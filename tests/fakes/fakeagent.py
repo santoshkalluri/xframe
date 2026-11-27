@@ -730,6 +730,10 @@ def claude_turn(native_id, mode):
         result(AUTO_TEXT[mode])
     elif mode.startswith(("teamplan|", "report|", "say|")):
         text = report_text(mode.split("|", 1)[1]) if mode.startswith("report|") else mode.split("|", 1)[1]
+        if mode.startswith("teamplan|"):          # FAKE_PLAN_LOOK=N: N reads first (each sent twice, as Claude does)
+            for n in range(int(os.environ.get("FAKE_PLAN_LOOK", "0"))):
+                tool(f"toolu_fake_look_{n}", "Read", {"file_path": os.path.join(os.getcwd(), f"part{n}")},
+                     "1\ta = 1", False)
         stream_text(text)
         result(text)
     elif mode == "markdown":

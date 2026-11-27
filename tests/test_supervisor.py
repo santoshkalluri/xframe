@@ -72,6 +72,27 @@ class LooksFirst(unittest.TestCase):
             self.assertIn("If one worker can do the job in one go, answer with ONE task.", asked)
             self.assertIn("creating a folder, for example", asked)
 
+    def test_a_claude_supervisor_counts_each_tool_once(self):
+        with team(FAKE_PLAN_LOOK="3") as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "claude")
+                app.composer.set_value("/team add a login page")
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+                await pilot.press("enter")                            # the supervisor: Claude Code (selected)
+                await pilot.pause(0.3)
+                await pilot.press("enter")
+                await until(pilot, lambda: app.plan_wait is not None, timeout=30)
+                await pilot.pause(0.4)
+                return plain_screen(app)
+            screen = run(box, scenario, size=(146, 50))
+            rows = sqlite3.connect(box.db_path).execute(
+                "SELECT json_extract(payload, '$.id') FROM turn_events WHERE kind='tool_start'").fetchall()
+            self.assertEqual(len(rows), 6)                    # Claude logs each tool twice under one id
+            self.assertEqual(len(set(rows)), 3)
+            self.assertRegex(screen, r"● the supervisor looked at the folder for \d+ s · 3 steps")
+            self.assertIn("made after looking at the folder: 3 steps in", screen)   # the card: the same number
+
     def test_a_one_task_plan_that_waits_says_one_agent_is_enough(self):
         with team(FAKE_DELAY="0.03") as box:
             async def scenario(pilot, app):
@@ -242,11 +263,13 @@ class OneMessage(unittest.TestCase):
                 await pilot.press("alt+t")
                 await pilot.pause(0.3)
                 rows = [c.cells[0][0] for c in app.chooser.matches]
+                said = app.chooser.matches[0].cells[2][0]
                 await pilot.press("a")
                 await pilot.pause(0.6)
-                return rows, plain_screen(app), "codex" in app.panes
-            rows, screen, supervisor = run(box, scenario, size=(146, 50))
+                return rows, said, plain_screen(app), "codex" in app.panes
+            rows, said, screen, supervisor = run(box, scenario, size=(146, 50))
             self.assertEqual(rows, ["accept", "reject: tell the supervisor what to fix", "details (check it yourself)"])
+            self.assertEqual(said, "the job is done")             # his own entry: nothing is closed
             self.assertIn("✓ job done · accepted by you.", screen)
             self.assertTrue(supervisor)                       # his Codex entry was there before the job: it stays
             self.assertNotIn("closed here", screen)
@@ -498,9 +521,11 @@ class OneLineInTheChat(unittest.TestCase):
                 await until(pilot, lambda: app.turns_finished > finished and not app.running, timeout=30)
             await pilot.press("alt+t")
             await pilot.pause(0.3)
+            said = app.chooser.matches[0].cells[2][0]
             await pilot.press("a")
             await until(pilot, lambda: "job done" in plain_screen(app), timeout=20)
             await pilot.pause(0.6)
+            return said
 
         async def made_supervisor(pilot, app, chat):
             await to(pilot, app, "codex")
@@ -518,15 +543,16 @@ class OneLineInTheChat(unittest.TestCase):
             await pilot.pause(0.4)
             made = [k for k, p in app.panes.items() if p.ws.entry_model == "gpt-6.2-sol"]
             await pilot.press("enter")
-            await accept_job(pilot, app, chat)
-            return made, list(app.panes), plain_screen(app)
+            said = await accept_job(pilot, app, chat)
+            return made, list(app.panes), plain_screen(app), said
 
         for chat in (False, True):
             with team() as box:
                 async def scenario(pilot, app):
                     return await made_supervisor(pilot, app, chat)
-                made, panes, screen = run(box, scenario, size=(146, 50))
+                made, panes, screen, said = run(box, scenario, size=(146, 50))
                 self.assertEqual(len(made), 1)
+                self.assertEqual(said, "the job is done" if chat else "the job is done; the supervisor is closed")
                 self.assertIn("codex", panes)                     # his own Codex entry stays either way
                 if chat:
                     self.assertIn(made[0], panes)                 # he chatted with it: his now, it stays
