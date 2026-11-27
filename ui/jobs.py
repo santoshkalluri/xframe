@@ -589,6 +589,10 @@ class Jobs:
         self.refresh_panel()
         self.job_lines_update()                   # "stopped" (or what comes next), no step, no clock
         self.refresh_status()                     # its "esc stop the task" hint goes
+        if job_id in self.closing_jobs:           # "stop the whole job": closed now, no card
+            self.closing_jobs = self.closing_jobs - {job_id}
+            await self.close_job_now(job_id)
+            return
         if runner.outcome is not None:
             await self.show_card(task_id, by_itself=True)
 
@@ -951,6 +955,7 @@ class Jobs:
             self.panel_job = None
             self.refresh_panel()
         await self.add(Line("", Text("Job closed by you. Nothing was deleted. It will not ask again.", style=DIM)))
+        self.job_lines_update()                   # "● team job · … · closed by you"
         await self.close_supervisor(job)
 
     async def view_work(self, task_id, attempt_id):
@@ -1263,6 +1268,8 @@ class Jobs:
             self.toggle_watch(value[1])
         elif value[0] == "stop":
             self.job_stop_now()                   # as Esc does
+        elif value[0] == "stopjob":
+            await self.stop_whole_job(value[1])
 
     def job_actions(self, job):
         rows = []
@@ -1309,6 +1316,8 @@ class Jobs:
             self.toggle_watch(value[1])
         elif action == "stop":
             self.job_stop_now()                   # as Esc does
+        elif action == "stopjob":
+            await self.stop_whole_job(value[1])
         elif action == "card":
             await self.show_card(value[1])
         elif action == "next":

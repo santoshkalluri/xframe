@@ -422,6 +422,8 @@ class Team:
                 self.jobs.set_advice(attempt_id, {"none": "the supervisor's entry was closed"})
                 await self.advice_done(attempt_id)
             return
+        if self.jobs.job(job_id)["state"] != "active":
+            return                                    # he closed the job meanwhile: no advice turn
         # No await between the wait above and the send: his next message cannot slip in between.
         self.jobs.set_advice(attempt_id, {"asking": True})
         self.advice_waiting[attempt_id] = key
@@ -513,7 +515,10 @@ class Team:
         text = Text()
         total = f"{len(tasks)} task{'s' if len(tasks) != 1 else ''}"
         waits = " · waiting for the supervisor (busy in your chat)"
-        if job["state"] != "active" or self.all_accepted(job):
+        if job["state"] == "cancelled":
+            text.append("● ", style=agent_style(team["supervisor"][0]))
+            text.append(f"team job · {total} · closed by you", style=DIM)
+        elif job["state"] != "active" or self.all_accepted(job):
             text.append("● ", style=agent_style(team["supervisor"][0]))
             text.append(f"team job · {total} · worked for {self.took(store.worked_seconds(job_id))}", style=DIM)
             if job_id in self.supervisor_waits:
@@ -577,8 +582,8 @@ class Team:
 
     def with_watch_row(self, picker, job_id=None):
         """Alt+T or /tasks while a team try runs: "watch the worker" (or "stop watching") is the
-        menu's first row (w), "stop the task" the second (s, as Esc). job_id: a job's own menu,
-        only for the running job."""
+        menu's first row (w), "stop the task" the second (s, as Esc), "stop the whole job" the
+        third (x). job_id: a job's own menu, only for the running job."""
         run = self.job_run
         if run is None:
             return picker
@@ -593,9 +598,32 @@ class Team:
         stop = Choice(("stop", job["id"]), [("stop the task", PLAIN), ("s", DIMMER),
                                             ("the worker is cut off; you can start it again or close the job", DIM)]
                       + tail)
-        picker.choices[0:0] = [row, stop]
-        picker.keys = {**picker.keys, "w": row.value, "s": stop.value}
+        whole = Choice(("stopjob", job["id"]), [("stop the whole job", PLAIN), ("x", DIMMER),
+                                                ("the worker is cut off and the job is closed; nothing is deleted",
+                                                 DIM)] + tail)
+        picker.choices[0:0] = [row, stop, whole]
+        picker.keys = {**picker.keys, "w": row.value, "s": stop.value, "x": whole.value}
         return picker
+
+    closing_jobs = frozenset()   # jobs to close as soon as their running try has ended
+
+    async def stop_whole_job(self, job_id):
+        """"stop the whole job": its running try is cut off and, once that try has ended,
+        run_quiet_task closes the job as "close this job" does (no cut-off card). A supervisor's
+        advice turn for it is stopped; a late answer is not used (its task is cancelled then)."""
+        for attempt_id, key in list(self.advice_waiting.items()):
+            if self.jobs.task(self.jobs.attempt(attempt_id)["task_id"])["job_id"] == job_id:
+                self.advice_waiting.pop(attempt_id, None)
+                self.advice_pending.pop(attempt_id, None)
+                pane = self.panes.get(key)
+                if pane is not None and pane.ws.busy:
+                    pane.ws.interrupt()
+        run = self.job_run
+        if run is not None and self.jobs.task(run.task_id)["job_id"] == job_id:
+            self.closing_jobs = self.closing_jobs | {job_id}
+            self.job_stop_now()
+            return
+        await self.close_job_now(job_id)
 
     def toggle_watch(self, job_id):
         """On: the panel shows the worker's last steps under its task row for the rest of the job
