@@ -904,5 +904,74 @@ class StopTheTask(unittest.TestCase):
         self.assertEqual((seen["esc typed"], seen["esc reply"]), (False, False))
 
 
+CLOSED = "Job closed by you. Nothing was deleted. It will not ask again."
+
+
+class StopTheWholeJob(unittest.TestCase):
+    def closed_facts(self, box, app):
+        store = store_of(box)
+        return {"job": store.job(1)["state"], "tasks": [t["state"] for t in store.tasks(1)],
+                "task 2 tries": len(store.attempts(2)), "accepted": store.accepted_by(1),
+                "line": app.job_lines[1].text.plain, "screen": plain_screen(app), "menu": kind(app),
+                "advice asked": len([c for c in box.turn_calls() if c["argv"][-1].startswith("Advise on this try.")])}
+
+    def assert_closed(self, seen):
+        self.assertEqual((seen["job"], seen["tasks"], seen["task 2 tries"], seen["accepted"]),
+                         ("cancelled", ["cancelled", "cancelled"], 0, None))       # nothing else started
+        self.assertEqual(seen["line"], "● team job · 2 tasks · closed by you")
+        self.assertEqual(seen["screen"].count(CLOSED), 1)
+        self.assertNotIn("Alt+T: start it again", seen["screen"])                  # no card left waiting
+        self.assertNotIn("Alt+T: accept or reject", seen["screen"])               # no end message
+        self.assertIsNone(seen["menu"])
+
+    def test_the_row_stops_the_try_and_closes_the_job_in_one_step(self):
+        with long_try() as box:
+            async def scenario(pilot, app):
+                await started(pilot, app)
+                await until(pilot, lambda: app.try_steps, timeout=30)
+                await pilot.press("alt+t")
+                await pilot.pause(0.4)
+                third = [c[0] for c in app.chooser.matches[2].cells]
+                await pilot.press("x")
+                await until(pilot, lambda: app.jobs.job(1)["state"] == "cancelled", timeout=20)
+                await pilot.pause(2.0)                               # nothing comes after it
+                return third, self.closed_facts(box, app)
+            third, seen = run(box, scenario, size=(146, 40))
+        self.assertEqual(third, ["stop the whole job", "x",
+                                 "the worker is cut off and the job is closed; nothing is deleted", ""])
+        self.assert_closed(seen)
+        self.assertEqual(seen["advice asked"], 0)
+
+    def test_while_the_advice_turn_runs_the_late_answer_is_not_used(self):
+        with team(TWO, WRITES, FAKE_WORK_STEPS="3", FAKE_STEP_GAP="0.4", FAKE_ADVICE_DELAY="3") as box:
+            async def scenario(pilot, app):
+                await started(pilot, app)
+                await until(pilot, lambda: app.try_steps, timeout=30)
+                await pilot.press("alt+t")                           # the menu, opened while the worker ran
+                await pilot.pause(0.3)
+                await until(pilot, lambda: app.job_run is None and app.advice_waiting, timeout=30)
+                running = (kind(app), bool(app.advice_waiting))
+                await pilot.press("x")                               # the supervisor's advice turn runs now
+                await until(pilot, lambda: app.jobs.job(1)["state"] == "cancelled", timeout=20)
+                await pilot.pause(4.5)                               # past the moment its answer would come
+                return running, self.closed_facts(box, app)
+            running, seen = run(box, scenario, size=(146, 40))
+        self.assertEqual(running, ("jobs", True))
+        self.assert_closed(seen)                                     # its accept was not used: no task 2
+
+    def test_a_plain_close_after_a_cut_off_updates_the_job_line(self):
+        with long_try() as box:
+            async def scenario(pilot, app):
+                await started(pilot, app)
+                await until(pilot, lambda: app.try_steps, timeout=30)
+                await pilot.press("escape")
+                await cut_off(pilot, app)
+                await pilot.press("c")                               # close this job
+                await until(pilot, lambda: app.jobs.job(1)["state"] == "cancelled", timeout=20)
+                await pilot.pause(0.5)
+                return app.job_lines[1].text.plain
+            self.assertEqual(run(box, scenario, size=(146, 40)), "● team job · 2 tasks · closed by you")
+
+
 if __name__ == "__main__":
     unittest.main()
