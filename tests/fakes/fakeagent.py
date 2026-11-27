@@ -236,6 +236,21 @@ def delay():
     return float(os.environ.get("FAKE_DELAY", "0.02"))
 
 
+def work_steps():
+    """FAKE_WORK_STEPS=N: a worker's try (a report turn) makes N tool steps before its report, each
+    running FAKE_STEP_GAP seconds (default 0.3): enough to watch them."""
+    return int(os.environ.get("FAKE_WORK_STEPS", "0"))
+
+
+def step_gap():
+    return float(os.environ.get("FAKE_STEP_GAP", "0.3"))
+
+
+def step_name(n):
+    """The file step n reads: FAKE_STEP_NAME with {n} in it (default step{n}.txt)."""
+    return os.environ.get("FAKE_STEP_NAME", "step{n}.txt").replace("{n}", str(n))
+
+
 def emit(obj, pause=None):
     line = obj if isinstance(obj, str) else json.dumps(obj)
     sys.stdout.write(line + "\n")
@@ -685,13 +700,14 @@ def claude_turn(native_id, mode):
               "message": {"id": "msg_fake_text", "role": "assistant",
                           "content": [{"type": "text", "text": text}]}})
 
-    def tool(tool_id, name, data, output, is_error):
+    def tool(tool_id, name, data, output, is_error, wait=0.0):
         emit({"type": "stream_event", "session_id": native_id,
               "event": {"type": "content_block_start", "index": 1,
                         "content_block": {"type": "tool_use", "id": tool_id, "name": name, "input": {}}}})
         emit({"type": "assistant", "session_id": native_id,
               "message": {"id": "msg_fake_tool", "role": "assistant",
                           "content": [{"type": "tool_use", "id": tool_id, "name": name, "input": data}]}}, 0.4)
+        time.sleep(wait)                         # the step is running meanwhile
         block = {"type": "tool_result", "tool_use_id": tool_id, "content": output}
         if is_error:
             block["is_error"] = True
@@ -739,6 +755,10 @@ def claude_turn(native_id, mode):
             for n in range(int(os.environ.get("FAKE_PLAN_LOOK", "0"))):
                 tool(f"toolu_fake_look_{n}", "Read", {"file_path": os.path.join(os.getcwd(), f"part{n}")},
                      "1\ta = 1", False)
+        if mode.startswith("report|"):            # a worker's try: FAKE_WORK_STEPS reads first (see work_steps)
+            for n in range(work_steps()):
+                tool(f"toolu_fake_step_{n}", "Read", {"file_path": os.path.join(os.getcwd(), step_name(n))},
+                     "1\tx", False, wait=step_gap())
         stream_text(text)
         result(text)
     elif mode == "markdown":
@@ -1268,6 +1288,14 @@ def appserver_turn(out, stop, thread, turn, mode):
                                           "exitCode": 0})
             if os.environ.get("FAKE_PLAN_WRITES"):  # a supervisor that changes a file while it plans
                 Path(os.environ["FAKE_PLAN_WRITES"]).write_text("changed while planning\n")
+        if mode.startswith("report|"):            # a worker's try: FAKE_WORK_STEPS commands first
+            for n in range(work_steps()):
+                command = {"id": f"step_{n}", "command": f"/bin/bash -lc 'cat {step_name(n)}'", "aggregatedOutput": "",
+                           "exitCode": None, "status": "inProgress"}
+                item("commandExecution", command, started=True)
+                time.sleep(step_gap())               # the step is running meanwhile
+                item("commandExecution", {**command, "status": "completed", "aggregatedOutput": "x\n",
+                                          "exitCode": 0})
         if not message(text):
             return interrupted()
         note("thread/tokenUsage/updated", {"tokenUsage": {"last": {"inputTokens": 41000, "outputTokens": 180},

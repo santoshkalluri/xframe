@@ -56,8 +56,10 @@ def team_plan_prompt(description, workers, folder):
         f'   "agent": the worker\'s agent, "model": the worker\'s model (both from the list above),\n'
         f'   "why": "one line: why this worker for this task",\n'
         f'   "after": [numbers of the tasks (1 = the first) that must be accepted before this one starts],\n'
-        f'   "check": "one shell command, run in the folder, whose exit code shows the task is done, '
-        f'or an empty string"}}\n'
+        f'   "check": "one shell command, run in the folder, whose exit code shows the task is done"}}\n'
+        f"Give every task a check: xframe runs it after the task. For example: test -s site/index.html, or "
+        f"python3 -m pytest -q tests/test_x.py, or grep -q hello hello.txt. Leave the check empty only when no "
+        f"command can show the task is done.\n"
         + fewest_tasks()
     )
 

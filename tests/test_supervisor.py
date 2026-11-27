@@ -578,5 +578,239 @@ class NormalJobUnchanged(unittest.TestCase):
             self.assertIsNone(store_of(box).accepted_by(1))
 
 
+def folder_of(box):
+    from textsafe import path_from_key
+    return path_from_key(store_of(box).job(1)["workspace"])
+
+
+def flat(screen):
+    from test_team import joined
+    return joined(screen)
+
+
+class EveryTaskACheck(unittest.TestCase):
+    def test_the_plan_prompts_ask_for_a_check_for_every_task(self):
+        from controller import plan as planning
+        from test_team import WORKERS
+        asked = planning.team_plan_prompt("make a site", WORKERS, "/f")
+        added = planning.team_add_prompt("make a site", "more", ["task one"], WORKERS, "/f")
+        for prompt in (asked, added):
+            self.assertIn("Give every task a check: xframe runs it after the task.", prompt)
+            self.assertIn("test -s site/index.html", prompt)
+            self.assertIn("python3 -m pytest -q tests/test_x.py", prompt)
+            self.assertIn("grep -q hello hello.txt", prompt)
+            self.assertIn("Leave the check empty only when no command can show the task is done.", prompt)
+
+    def test_a_task_without_a_check_is_warned_on_the_card(self):
+        from ui.theme import WARN
+        with team([ONE[0], dict(TWO[1], check="")]) as box:
+            async def scenario(pilot, app):
+                await start_team(pilot, app)
+                card = app.plan_card()
+                warned = [card.plain[s.start:s.end] for s in card.spans if s.style == WARN]
+                return plain_screen(app), warned
+            screen, warned = run(box, scenario, size=(146, 50))
+            self.assertIn("check: test -f form.html", screen)
+            self.assertIn("check: none · xframe will not test this task", screen)
+            self.assertEqual(screen.count("xframe will not test this task"), 1)     # only the task with none
+            self.assertIn("none · xframe will not test this task", warned)
+
+    def test_the_plan_ready_line_counts_the_tasks_without_a_check(self):
+        for plan, line in (([ONE[0], dict(TWO[1], check="")], "● Supervisor   Plan ready: 2 tasks. 1 without a check."),
+                           ([dict(ONE[0], check="")], "● Supervisor   Plan ready: one task. One agent is enough. "
+                                                      "It has no check."),
+                           (TWO, "● Supervisor   Plan ready: 2 tasks.\n")):
+            with team(plan, FAKE_DELAY="0.03") as box:
+                async def scenario(pilot, app):
+                    await to(pilot, app, "codex")
+                    app.composer.set_value("/team add a login page")
+                    await pilot.press("enter")
+                    await pilot.pause(0.3)
+                    await pilot.press("enter")
+                    await pilot.pause(0.3)
+                    await pilot.press("enter")
+                    await to(pilot, app, "claude")
+                    await send(pilot, app, "hello")                   # busy: the one line
+                    await until(pilot, lambda: app.plan_wait is not None and not app.running, timeout=30)
+                    await pilot.pause(0.3)
+                    return "\n".join(row.rstrip() for row in plain_screen(app).splitlines()) + "\n"
+                screen = run(box, scenario, (146, 44))
+                self.assertIn(line, screen, line)
+                self.assertNotIn("check: ", screen, line)            # the line, not the card
+
+
+class EndSaysWhereTheFilesAre(unittest.TestCase):
+    def end_screen(self, script, plan=ONE):
+        with team(plan, script) as box:
+            async def scenario(pilot, app):
+                await started(pilot, app)
+                await ends(pilot, app)
+                return plain_screen(app)
+            return flat(run(box, scenario, size=(146, 50))), folder_of(box)
+
+    def test_one_file(self):
+        screen, folder = self.end_screen(WRITES)
+        self.assertIn(f"1 file changed · ", screen)
+        self.assertIn(f"▪ xframe files in {folder}: form.html Alt+T: accept or reject", screen)
+
+    def test_more_than_four_files_are_sorted_and_counted_and_python_cache_is_left_out(self):
+        script = {"build the login form": {"write": ["form.html", "site/index.html", "app.css", "b.js", "a.js",
+                                                     "__pycache__/x.cpython-312.pyc"], "report": "yes,yes,yes"}}
+        screen, folder = self.end_screen(script)
+        self.assertIn(f"▪ xframe files in {folder}: a.js, app.css, b.js, form.html and 1 more Alt+T", screen)
+        self.assertNotIn(".pyc", screen)
+
+    def test_no_file_no_line(self):
+        screen, _ = self.end_screen({"build the login form": {"report": "yes,yes,yes"}}, [dict(ONE[0], check="true")])
+        self.assertIn("0 files changed", screen)
+        self.assertNotIn("files in", screen)
+
+    def test_a_folder_in_the_record_is_shown_with_a_slash(self):
+        with team() as box:
+            async def scenario(pilot, app):
+                await started(pilot, app)
+                await ends(pilot, app)
+                attempt = app.jobs.newest_attempt(1)["id"]          # as run.describe records an untracked folder
+                app.jobs.add_evidence(attempt, "file", "xframe_saw", "folder: new or changed (git does not track it; "
+                                      "its files are not listed)", location="about-codex-site")
+                return app.end_facts(app.jobs.job(1))[2]
+            line = run(box, scenario, size=(146, 50))
+            self.assertEqual(line, f"files in {folder_of(box)}: about-codex-site/, form.html")
+
+    def test_unknown_files_are_never_named(self):
+        from ui.team import files_line
+        self.assertEqual(files_line("/h", set(), True), "files in /h: unknown")
+        self.assertEqual(files_line("/h", {"a.txt"}, True), "files in /h: a.txt (some files unknown)")
+        self.assertIsNone(files_line("/h", {"__pycache__/a.pyc", "b.pyc"}, False))
+
+    def test_the_line_is_said_again_on_alt_t_and_after_a_restart(self):
+        with team(TWO) as box:
+            async def scenario(pilot, app):
+                await started(pilot, app)
+                await ends(pilot, app)
+                await to(pilot, app, "claude")
+                finished = app.turns_finished
+                await send(pilot, app, "hello")                       # the end message is no longer last
+                await until(pilot, lambda: app.turns_finished > finished and not app.running, timeout=30)
+                await to(pilot, app, "codex")
+                await pilot.press("alt+t")
+                await pilot.pause(0.5)
+                return plain_screen(app), kind(app)
+            screen, menu = run(box, scenario, size=(146, 80))
+            folder = folder_of(box)
+            line = f"▪ xframe files in {folder}: README.md, form.html"
+            self.assertEqual(menu, "job-end")
+            self.assertEqual(flat(screen).count(line), 2)                # said at the end, and again on alt+t
+
+            async def again(pilot, app):
+                await until(pilot, lambda: "Alt+T: accept or reject" in plain_screen(app), timeout=10)
+                await pilot.pause(0.5)
+                return plain_screen(app)
+            self.assertIn(line, flat(run(box, again, size=(146, 50))))
+
+
+LONG_STEP = "a/very/long/folder/name/that/goes/on/and/on/and/on/and/on/step{n}.txt"
+CLAUDE_FIRST = [dict(TWO[0], agent="claude", model="sonnet"), TWO[1]]
+
+
+def step_rows(app, width=146):
+    """The panel's step rows (under a task row), as he sees them."""
+    return [line.strip() for line in app.panel_with_steps(width).plain.split("\n") if line.startswith(" " * 10)]
+
+
+async def watch_key(pilot, app):
+    """alt+t, then w: returns the first row's words before w."""
+    await pilot.press("alt+t")
+    await pilot.pause(0.4)
+    first = [cell[0] for cell in app.chooser.matches[0].cells] if app.chooser.is_open else None
+    await pilot.press("w")
+    await pilot.pause(0.4)
+    return first
+
+
+class WatchTheWorker(unittest.TestCase):
+    def test_the_job_line_names_the_step_on_one_line_and_not_after_the_try(self):
+        from textual.widgets import Static
+        for width in (100, 146):
+            with team(FAKE_WORK_STEPS="3", FAKE_STEP_GAP="0.8", FAKE_STEP_NAME=LONG_STEP) as box:
+                async def scenario(pilot, app):
+                    await started(pilot, app)
+                    await until(pilot, lambda: app.try_steps, timeout=30)
+                    await pilot.pause(0.4)
+                    line = app.job_lines[1]
+                    during = (line.text.plain, line.query_one(".main", Static).size.height, plain_screen(app))
+                    await until(pilot, lambda: app.jobs.task(1)["state"] != "running", timeout=30)
+                    await pilot.pause(0.3)
+                    return during, line.text.plain
+                (text, height, screen), after = run(box, scenario, size=(width, 40))
+                self.assertRegex(text, r"working \dm \d\ds · Shell cat a/very/.*…$", width)
+                self.assertEqual(height, 1, width)                         # one line, never wrapped
+                self.assertIn(text, screen, width)
+                self.assertNotIn("Shell", after, width)                    # gone when the try ends
+        with team(FAKE_WORK_STEPS="0") as box:                             # no step yet: nothing added
+            async def plain(pilot, app):
+                await started(pilot, app)
+                await until(pilot, lambda: app.jobs.task(1)["state"] == "running", timeout=30)
+                return app.job_lines[1].text.plain
+            self.assertRegex(run(box, plain, size=(146, 40)), r"working \dm \d\ds$")
+
+    def test_off_by_default_w_turns_it_on_and_off_and_it_stays_on_for_the_next_task(self):
+        with team(CLAUDE_FIRST, WRITES, FAKE_WORK_STEPS="4", FAKE_STEP_GAP="0.7") as box:
+            async def scenario(pilot, app):
+                seen = {}
+                await started(pilot, app)
+                await until(pilot, lambda: app.try_steps, timeout=30)
+                seen["off"] = step_rows(app)
+                chat = len(app.transcript.children)
+                seen["row"] = await watch_key(pilot, app)
+                seen["menu"] = kind(app)
+                seen["on"] = step_rows(app)
+                await until(pilot, lambda: len(app.try_steps) >= 3, timeout=30)
+                await pilot.pause(0.2)
+                seen["later"] = step_rows(app)
+                seen["screen"] = plain_screen(app)
+                seen["chat"] = len(app.transcript.children) - chat
+                seen["stop row"] = await watch_key(pilot, app)
+                seen["stopped"] = step_rows(app)
+                await watch_key(pilot, app)                            # on again, for the next task
+                await until(pilot, lambda: app.jobs.task(2)["state"] == "running" and app.try_steps, timeout=60)
+                await pilot.pause(0.3)
+                seen["next"] = app.panel_with_steps(146).plain
+                return seen
+            seen = run(box, scenario, size=(146, 50))
+        self.assertEqual(seen["off"], [])                                  # off by default
+        self.assertEqual(seen["row"], ["watch the worker", "w", "its steps, live, in the panel", ""])
+        self.assertIsNone(seen["menu"])                                    # w closed the menu
+        self.assertTrue(seen["on"])                                        # the steps so far, at once
+        self.assertEqual(seen["later"][:2], ["✓ Read  step0.txt", "✓ Read  step1.txt"])   # live
+        later = " ".join(seen["later"])
+        for n in range(len(seen["later"])):                                # Claude's doubled starts: one row each
+            self.assertEqual(later.count(f"step{n}.txt"), 1, seen["later"])
+        self.assertIn("          ✓ Read  step0.txt", seen["screen"])     # in the panel, on the screen
+        self.assertEqual(seen["chat"], 0)                                  # nothing new in the chat
+        self.assertEqual(seen["stop row"][:2], ["stop watching", "w"])
+        self.assertEqual(seen["stopped"], [])
+        rows = seen["next"].split("\n")
+        at = next(i for i, line in enumerate(rows) if line.startswith("   ◐ 2  "))
+        self.assertRegex(rows[at + 1], r"^ {10}[✓◐] Shell  cat step0\.txt")     # task 2's own steps
+
+    def test_the_panel_never_pushes_the_input_off(self):
+        many = [dict(ONE[0], task=f"task number {n}", check="true") for n in range(1, 8)]
+        reports = dict(WRITES3, **{f"task number {n}": {"report": "yes,yes,yes"} for n in range(1, 8)})
+        for plan, shown in ((THREE, 5), (many, 3)):
+            with team(plan, reports, FAKE_WORK_STEPS="7", FAKE_STEP_GAP="0.3") as box:
+                async def scenario(pilot, app):
+                    await started(pilot, app)
+                    await until(pilot, lambda: app.try_steps, timeout=30)
+                    await watch_key(pilot, app)
+                    await until(pilot, lambda: len(app.try_steps) >= 6, timeout=30)
+                    await pilot.pause(0.3)
+                    return step_rows(app), plain_screen(app)
+                rows, screen = run(box, scenario, size=(146, 32))
+                self.assertEqual(len(rows), shown, rows)                   # fewer on a tall panel, never under 2
+                self.assertIn("❯ Message Codex", screen)                   # the input is still there
+                self.assertIn("◐ team job · task 1 of", screen)           # and the chat's job line
+
+
 if __name__ == "__main__":
     unittest.main()
