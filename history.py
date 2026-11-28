@@ -145,6 +145,23 @@ def load_conversation(db, conversation, max_turns=40):
     return result, max(0, total - len(rows))
 
 
+def received(db, native_id, item):
+    """Whether the session native_id was already given the reply `item` (by Ctrl+R or an auto
+    pass): a message of that session carried it (its turn id, or for older records its text)."""
+    for (payload,) in db.execute("SELECT e.payload FROM turn_events e JOIN turns t ON t.id = e.turn_id "
+                                 "WHERE t.native_id=? AND e.kind='user'", (native_id,)):
+        try:
+            asked = json.loads(payload)
+        except ValueError:
+            continue
+        if not asked.get("relay"):
+            continue
+        if asked.get("relay_turn") == item["id"] or ("relay_turn" not in asked and item["text"]
+                                                      and item["text"] in textsafe.stored(asked.get("text", ""))):
+            return True
+    return False
+
+
 def finished_replies(db, conversation, limit=20, chat_only=False):
     """The last `limit` finished (completed) replies of a conversation, newest first:
     [{"id", "agent", "model", "text", "finished"}], the text being only the agent's words (no

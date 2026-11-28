@@ -552,6 +552,7 @@ class Pane:
         self.tool_rows = {}
         self.look_steps = set()       # a team plan turn's tool steps (counted, not drawn)
         self.shown_seconds = None     # the whole seconds its running line / fold show now
+        self.turn_prompt = None       # the message its running (or last) reply answers (alt+r: the ball?)
         self.he_chatted = False       # he sent his own chat message to this entry
         self.block = None             # the ReplyBlock of its running reply
         self.running_line = None      # that block's last line while it runs
@@ -3167,6 +3168,9 @@ class XframeApp(Team, Jobs, Actions, App):
         await pane.block.mount(pane.running_line)
         pane.exchange = Exchange(agent, pane.turn_user, pane.block, pane)
         pane.exchange.quiet = looking
+        pane.turn_prompt = text
+        if self.auto is not None and text is self.auto.get("ball"):
+            self.auto["done"] += 1                   # a pass counts when it is sent, never while it waits
         self.exchanges.append(pane.exchange)
         self.run_turn(text, pane)
         self.refold()                                # not the selected agent's: one line at once
@@ -3844,20 +3848,43 @@ class XframeApp(Team, Jobs, Actions, App):
             return 6
 
     async def start_auto(self):
-        """The newest finished reply of the other agent goes to the selected one (as ctrl+r and
-        enter would send it); from then on each cleanly finished reply of one of the two goes to
-        the other, up to auto.passes (6)."""
+        """The selected entry and the other one pass ONE ball: the newest finished chat reply of
+        either that the other has not been given yet (by ctrl+r or an earlier pass) goes to the
+        other; from then on only the answer to the pass goes on, up to auto.passes (6). Nothing
+        unseen but one of them answering now: that reply is the first pass, when it ends."""
         target = self.current
-        found = self.relay_candidates()
-        item = found[0] if found else None
-        source = next((k for k, p in self.panes.items() if item and p.ws.session == item["session"]), None)
-        if source is None or source == target:
+        conversation = getattr(self.thread, "id", None)
+        replies = [r for r in history.finished_replies(self.ws.db, conversation, self.RELAY_LIMIT, chat_only=True)
+                   ] if conversation else []
+        key_of = {p.ws.session: k for k, p in self.panes.items() if p.ws.session}
+        source = next((key_of.get(r["session"]) for r in replies
+                       if key_of.get(r["session"]) not in (None, target)), None)
+        if source is None:                       # no finished reply of another entry: one answering now
+            source = next((k for k, p in self.panes.items() if k != target and p.replying and not p.job_turn), None)
+        if source is None:
             await self.note("Nothing to pass yet: no finished reply from another agent in this chat. Auto stays off.")
             return
-        self.auto = {"keys": (source, target), "done": 0, "max": self.auto_limit(), "proposal": None}
-        await self.note(f"Auto on: {self.entry_name(source)} and {self.entry_name(target)} pass their replies to each "
-                        f"other until both agree they are done (safety limit {self.auto['max']} passes). esc stops it.")
-        await self.auto_pass(item, target)
+        pair = {source: target, target: source}
+        unseen = next(((r, pair[key_of[r["session"]]]) for r in replies if key_of.get(r["session"]) in pair
+                       and not (self.panes[pair[key_of[r["session"]]]].ws.session and history.received(
+                           self.ws.db, self.panes[pair[key_of[r["session"]]]].ws.session, r))), None)
+        running = next((k for k in (source, target) if self.panes[k].replying and not self.panes[k].job_turn), None)
+        if unseen is None and running is None:
+            await self.note("Nothing to pass yet: each of the two already has the other's newest reply. "
+                            "Auto stays off.")
+            return
+        self.auto = {"keys": (source, target), "done": 0, "max": self.auto_limit(), "proposal": None, "ball": None}
+        names = f"{self.entry_name(source)} and {self.entry_name(target)}"
+        if unseen is None:
+            # Its running reply (to your own message) is the ball: it goes on when it ends.
+            self.auto["ball"] = self.panes[running].turn_prompt
+            await self.note(f"Auto on: {names} pass their replies to each other until both agree they are done "
+                            f"(safety limit {self.auto['max']} passes). The first pass is {self.entry_name(running)}'s "
+                            f"reply that is running now, when it ends. esc stops it.")
+            return
+        await self.note(f"Auto on: {names} pass their replies to each other until both agree they are done "
+                        f"(safety limit {self.auto['max']} passes). esc stops it.")
+        await self.auto_pass(*unseen)
 
     AUTO_NOTE = ("(xframe auto: you are working on this with {other}. Question its work, push back, ask what is "
                  "missing. When you think nothing is left to do, end your reply with a line `[done?] <why>`. If {other} "
@@ -3877,9 +3904,10 @@ class XframeApp(Team, Jobs, Actions, App):
                                 + m.group(2), text)
 
     async def auto_pass(self, item, target):
-        self.auto["done"] += 1
+        """The ball: the one pass in flight (it waits in the line or is being answered)."""
         other = self.relay_name(item)
         text = Outgoing(relay_prompt("", item) + "\n\n" + self.AUTO_NOTE.format(other=other), "", other, item)
+        self.auto["ball"] = text
         pane = self.panes[target]
         if pane.replying or pane.ws.busy or pane.paused or target in self.windows or pane.needs \
                 or any(a == target for a, _ in self.queue):
@@ -3893,7 +3921,10 @@ class XframeApp(Team, Jobs, Actions, App):
     def stop_auto(self, why):
         if self.auto is None:
             return
-        done, self.auto = self.auto["done"], None
+        done, ball, self.auto = self.auto["done"], self.auto.get("ball"), None
+        if any(text is ball for _, text in self.queue):    # a pass still waiting is dropped (never counted)
+            self.queue = [(key, text) for key, text in self.queue if text is not ball]
+            self.show_queue()
         self.refresh_status()
         self.run_worker(self.note(f"Auto stopped after {done} pass{'es' if done != 1 else ''}: {why}."))
 
@@ -3901,8 +3932,9 @@ class XframeApp(Team, Jobs, Actions, App):
         auto = self.auto
         if auto is None or pane.key not in auto["keys"]:
             return
-        if pane.job_turn:
-            return                                   # a plan xframe asked for is not a reply to pass
+        if pane.job_turn or pane.turn_prompt is not auto.get("ball"):
+            return          # only the answer to the pass goes on: never his own message's, ctrl+r's, a job's
+        auto["ball"] = None
         if not clean_end:
             self.stop_auto(f"{self.entry_name(pane.key)}'s reply failed or was stopped")
             return

@@ -514,8 +514,10 @@ class Workspace:
         advice = plan and prompt.plan.get("advice") is not None
         style = "" if plan and not advice else simple_line(self.db)
         # What is stored as your message is your own words; the added style line is kept apart.
+        item = getattr(prompt, "item", None)          # the attached reply: which turn it was (never sent twice)
         log.event("user", text=getattr(prompt, "shown", str(prompt)) if plan else str(prompt),
                   **({"shown": prompt.shown, "relay": relay} if relay else {}),
+                  **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
                   **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
                   **({"style": style} if style else {}))
         sent = f"{prompt}\n\n{style}" if style else prompt
