@@ -688,9 +688,9 @@ class ToolRow(Item):
             self.refresh_view()
 
     def tick(self, frame):
-        if self.state == "running":
-            self.frame = frame
-            self.glyph_cell.update(Text(self.glyphs.spin(frame), style=ACCENT))
+        if self.state == "running" and self.glyphs.spin(frame) != self.glyphs.spin(self.frame):
+            self.frame = frame                   # one cell, its size never changes: no layout
+            self.glyph_cell.update(Text(self.glyphs.spin(frame), style=ACCENT), layout=False)
 
     def refresh_view(self):
         g = self.glyphs

@@ -551,6 +551,7 @@ class Pane:
         self.mid_sent = []            # alt+s: (text, the message, its line) sent mid-run, not read yet
         self.tool_rows = {}
         self.look_steps = set()       # a team plan turn's tool steps (counted, not drawn)
+        self.shown_seconds = None     # the whole seconds its running line / fold show now
         self.he_chatted = False       # he sent his own chat message to this entry
         self.block = None             # the ReplyBlock of its running reply
         self.running_line = None      # that block's last line while it runs
@@ -580,6 +581,7 @@ class AgentsLine(OutsideSelection, Static):
     in its colour (bold for the selected one), its model in violet and, while working, the
     seconds. One chip per ENTRY (an agent + a model + its own session); always one line."""
     DEFAULT_CSS = "AgentsLine { height: auto; width: 1fr; }"
+    shown = None                                  # what it showed last (see refresh_agents_line)
 
     def chips(self, level=0, names=None):
         """One chip per entry, in line order. level 1: no effort; 2: model names shortened
@@ -897,6 +899,8 @@ class XframeApp(Team, Jobs, Actions, App):
         self.attachment = None           # Ctrl+R: another agent's finished reply for the next message
         self.voice_failed_said = False
         self._welcome = None
+        self.welcome_models = None       # the models the welcome last named (refresh_status)
+        self.busy_seconds = ()           # the running replies' whole seconds the agents line shows
         self.glyphs = Glyphs(unicode_ok())
         self.frame = 0
         self.exit_armed = 0.0
@@ -1584,15 +1588,26 @@ class XframeApp(Team, Jobs, Actions, App):
                     if not pane.replying:
                         continue
                     for row in pane.tool_rows.values():
-                        row.tick(self.frame)
-                    if pane.running_line is not None and pane.running_line.is_attached:
-                        pane.running_line.refresh()
-                    if pane.exchange is not None and pane.exchange.fold is not None:
-                        pane.exchange.fold.refresh()
+                        row.tick(self.frame)             # its spinner cell only, when its frame changes
+                    # The running line and a fold show whole seconds: redrawn once a second.
+                    seconds = int(time.monotonic() - pane.busy_since)
+                    if seconds != pane.shown_seconds:
+                        pane.shown_seconds = seconds
+                        if pane.running_line is not None and pane.running_line.is_attached:
+                            pane.running_line.refresh()
+                        if pane.exchange is not None and pane.exchange.fold is not None:
+                            pane.exchange.fold.refresh()
             # A streaming reply grows without new widgets: start following once it overflows.
             # (If the user scrolled up, Textual has released the anchor and this leaves it alone.)
             self.transcript.follow()
-            self.refresh_status()
+            # The spinner turns every tick; the agents line (and the welcome) only when a reply's
+            # whole seconds change: anything else that changes them calls refresh_status itself.
+            seconds = tuple(int(time.monotonic() - p.busy_since) for p in self.panes.values() if p.replying)
+            if seconds != self.busy_seconds:
+                self.busy_seconds = seconds
+                self.refresh_status()
+            else:
+                self.query_one(StatusLine).refresh()
         elif self.exit_armed and time.monotonic() - self.exit_armed > 2:
             self.exit_armed = 0.0
             self.refresh_status()
@@ -1603,9 +1618,13 @@ class XframeApp(Team, Jobs, Actions, App):
     def refresh_status(self):
         try:
             self.query_one(StatusLine).refresh()
-            self.query_one(AgentsLine).refresh(layout=True)
+            self.refresh_agents_line()
             if self.welcome is not None and self.welcome.is_attached:
-                self.welcome.refresh()           # its agents line names the next message's model too
+                # Its agents line names the next message's model: redrawn when that changes.
+                models = tuple(self.shown_model(key) for key in self.panes)
+                if models != self.welcome_models:
+                    self.welcome_models = models
+                    self.welcome.refresh()
         except NoMatches:
             pass            # the screen is gone (leaving while a late check finished): nothing to draw
 
@@ -1920,10 +1939,16 @@ class XframeApp(Team, Jobs, Actions, App):
         return sum(1 for ex in self.exchanges if ex.agent == key and ex.unread)
 
     def refresh_agents_line(self):
+        """Redrawn only when what it shows changed (it is always one line high: no layout)."""
         try:
-            self.query_one(AgentsLine).refresh(layout=True)
+            line = self.query_one(AgentsLine)
         except NoMatches:
-            pass
+            return
+        shown = line.lines(line.size.width or self.size.width)[0]
+        key = (shown.plain, tuple(shown.spans))
+        if key != line.shown:
+            line.shown = key
+            line.refresh()
 
     async def note(self, text, tight=False, in_turn=None):
         await self.add(info_line(self.glyphs, text, tight), in_turn=in_turn)
