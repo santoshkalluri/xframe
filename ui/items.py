@@ -660,6 +660,9 @@ class Reply(Item):
             tail.room = rows(shown) + self.RAW_SPARE
             tail.styles.height = tail.room
         tail.update(shown)
+        follow = getattr(getattr(self.app, "transcript", None), "follow", None)
+        if follow is not None:                               # taller now: the view follows it at once
+            self.app.transcript.call_after_refresh(follow)
 
     def shown(self, text):
         if len(text) <= self.LIMIT:
@@ -939,9 +942,10 @@ LOGO_STOPS = ("#ff8c3d", "#d7e03d", "#5fd75f", "#3dd7c0", "#5f8fff", "#b46bff") 
 def rainbow_subtitle(glyphs):
     """AGENT ORCHESTRATION FRAMEWORK under the big logo in the logo's rainbow, bold, one colour per
     letter (blended between the stops; each kept readable on the reported background). Plain
-    without colour, without fancy glyphs, or when the big logo is not shown in colour."""
+    without colour, without fancy glyphs, when the big logo is not shown in colour, or when the
+    terminal did not report its colours (then no colour can be made sure to be readable)."""
     from ui import opening, theme
-    if "NO_COLOR" in os.environ or not glyphs.fancy or opening.mode(glyphs) != "logo":
+    if "NO_COLOR" in os.environ or not glyphs.fancy or opening.mode(glyphs) != "logo" or not theme.KNOWN:
         return Text(SUBTITLE, style=PLAIN)
     out = Text()
     last = max(1, len(SUBTITLE) - 1)
@@ -949,8 +953,7 @@ def rainbow_subtitle(glyphs):
         spot = index / last * (len(LOGO_STOPS) - 1)
         low = min(int(spot), len(LOGO_STOPS) - 2)
         colour = theme.mix(LOGO_STOPS[low], LOGO_STOPS[low + 1], spot - low)
-        if theme.KNOWN:
-            colour = theme.readable(colour, theme.REPORTED["fg"], theme.REPORTED["bg"])
+        colour = theme.readable(colour, theme.REPORTED["fg"], theme.REPORTED["bg"])
         out.append(ch, style=Style(color=colour, bold=True))
     return out
 

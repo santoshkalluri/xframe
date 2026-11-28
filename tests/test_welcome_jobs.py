@@ -125,18 +125,22 @@ class NeedsYouRule(unittest.TestCase):
 class Subtitle(unittest.TestCase):
     def test_the_logo_rainbow_bold_in_logo_mode_plain_without_colour(self):
         fancy = Glyphs(True)
-        with mock.patch("ui.opening.mode", return_value="logo"), mock.patch.dict(os.environ):
+        reported = {"fg": "#d0d0d0", "bg": "#1e1e1e"}                 # the terminal told its colours
+        with mock.patch("ui.opening.mode", return_value="logo"), mock.patch.dict(os.environ), \
+                mock.patch("ui.theme.KNOWN", True), mock.patch.dict("ui.theme.REPORTED", reported):
             os.environ.pop("NO_COLOR", None)
             coloured = rainbow_subtitle(fancy)
             os.environ["NO_COLOR"] = "1"
             plain = rainbow_subtitle(fancy)
+        with mock.patch("ui.opening.mode", return_value="logo"), mock.patch("ui.theme.KNOWN", False):
+            unreported = rainbow_subtitle(fancy)                        # no colour it could keep readable
         with mock.patch("ui.opening.mode", return_value="mark"):
             no_logo = rainbow_subtitle(fancy)
         self.assertEqual(coloured.plain, SUBTITLE)
         colours = {str(s.style.color) for s in coloured.spans}
         self.assertGreater(len(colours), 3)
         self.assertTrue(all(s.style.bold for s in coloured.spans))
-        for text in (plain, no_logo, rainbow_subtitle(Glyphs(False))):
+        for text in (plain, unreported, no_logo, rainbow_subtitle(Glyphs(False))):
             self.assertEqual(text.plain, SUBTITLE)
             self.assertFalse([s for s in text.spans if getattr(s.style, "color", None)])
 

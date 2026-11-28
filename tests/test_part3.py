@@ -111,7 +111,8 @@ class AutoPassing(unittest.TestCase):
                 await pilot.press("alt+r")
                 await until(pilot, lambda: app.auto is not None, timeout=5)
                 await pilot.press("escape")
-                await pilot.pause(0.4)
+                # (its note shows once the view has followed the reply that still runs)
+                await until(pilot, lambda: app.auto is None and "Auto stopped" in plain_screen(app), timeout=5)
                 stopped = (app.auto, plain_screen(app))
                 await until(pilot, lambda: not app.running, timeout=30)
                 os.environ["FAKE_MODE"] = "exit"                      # the next reply fails
