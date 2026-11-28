@@ -2757,9 +2757,16 @@ class XframeApp(Team, Jobs, Actions, App):
         widgets = [w for group in groups[split:] for w in group]
         await self.transcript.mount_all(widgets)
         self.last_item = widgets[-1] if widgets else None
-        self.older = (groups[:split], widgets[0]) if split else None
         self.transcript.scroll_end(animate=False)
-        self.transcript.call_after_refresh(self.transcript.follow, True)
+        older = (groups[:split], widgets[0]) if split else None
+
+        def settled():
+            # Laid out: pinned to the end now. Only from here may the older ones wait for him:
+            # before it the view is still at 0, which is not "he scrolled to the top".
+            self.transcript.follow(True)
+            if widgets and widgets[0].is_attached:
+                self.older = older
+        self.transcript.call_after_refresh(settled)
 
     def older_wanted(self):
         """Older exchanges wait and the view is at the top of what is shown (or all of it fits)."""
@@ -2787,8 +2794,8 @@ class XframeApp(Team, Jobs, Actions, App):
             transcript.call_after_refresh(lambda: painted.done() or painted.set_result(None))
             await painted                                     # laid out: its height is known now
             if bottom:
-                transcript.scroll_end(animate=False)
-            else:
+                transcript.follow(True)                       # pinned to the end again (when tall)
+            else:                                             # (he scrolled up: no pin to keep)
                 transcript.scroll_to(y=y + transcript.virtual_size.height - height, animate=False)
         finally:
             self.loading_older = False
