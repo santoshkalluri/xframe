@@ -80,6 +80,11 @@ class HistoryTest(unittest.TestCase):
                 await pilot.press("enter")
                 await pilot.press(*session[:8], "enter")
                 await pilot.pause(0.4)
+                for _ in range(200):                       # older turns go in when he scrolls up to them
+                    if app.older is None:
+                        break
+                    app.transcript.scroll_home(animate=False)
+                    await pilot.pause(0.1)
                 notes = " ".join(str(line.text) for line in items(app, Line))
                 return plain_screen(app) + notes, items(app, UserMessage), items(app, ToolRow)
             screen, users, rows = run_app(box, (120, 60), second)
@@ -157,7 +162,7 @@ class TaskTest(unittest.TestCase):
                 return plain_screen(app)
             screen = run_app(box, (120, 34), scenario)
             self.assertIn("awaiting review", screen)
-            self.assertIn("1 open", screen)
+            self.assertIn("1 old card", screen)              # the welcome's jobs line
 
 
 class BenchmarkTest(unittest.TestCase):

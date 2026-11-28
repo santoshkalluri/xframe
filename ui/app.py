@@ -82,6 +82,7 @@ def retired_hint(word):
     return (f"{word} is gone: switch agents with " + " or ".join(agent_commands()) +
             " (the palette shows each with its state).")
 HISTORY_TURNS = 40
+REPLAY_FIRST = 3          # a reopened chat: its newest exchanges are mounted at once, older ones on scrolling up
 
 safe_output.install()      # every character drawn passes ui/safe_output.py
 
@@ -1578,6 +1579,9 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def _tick(self):
         self.frame += 1
+        if self.older is not None and self.older_wanted():
+            self.loading_older = True                         # one at a time (the worker starts later)
+            self.run_worker(self.load_older(), group="older")
         if self.job_run is not None and self.frame % 12 == 0:
             self.refresh_panel()                       # its "working 2m 10s"
             self.job_lines_update()                    # a team job's one line too
@@ -1968,6 +1972,7 @@ class XframeApp(Team, Jobs, Actions, App):
         await self.drop_welcome()
         await self.transcript.query("ReplyBlock, Item, UserMessage, Fold").remove()
         self.last_item = None
+        self.older = None
         self.exchanges = []
         for pane in self.panes.values():
             pane.block = pane.running_line = None
@@ -2745,11 +2750,48 @@ class XframeApp(Team, Jobs, Actions, App):
             elif said:
                 exchange.append(ReplyBlock(row["agent"], g, *said))     # the agent's bar down its side
             pieces.append((row["finished"] or row["started"], exchange))
-        widgets = [w for _, group in sorted(pieces, key=lambda piece: piece[0]) for w in group]
+        groups = [group for _, group in sorted(pieces, key=lambda piece: piece[0]) if group]
+        # Only the newest exchanges are mounted now (what is on screen): the chat is usable at
+        # once. The older ones go in above them one at a time when he scrolls up to them (tick).
+        split = max(0, len(groups) - REPLAY_FIRST)
+        widgets = [w for group in groups[split:] for w in group]
         await self.transcript.mount_all(widgets)
         self.last_item = widgets[-1] if widgets else None
+        self.older = (groups[:split], widgets[0]) if split else None
         self.transcript.scroll_end(animate=False)
         self.transcript.call_after_refresh(self.transcript.follow, True)
+
+    def older_wanted(self):
+        """Older exchanges wait and the view is at the top of what is shown (or all of it fits)."""
+        if self.older is None or self.loading_older:
+            return False
+        return self.transcript.scroll_y <= 2
+
+    async def load_older(self):
+        """The next older exchange goes in above the shown ones. The view keeps its lines: at the
+        bottom it stays there; scrolled up, it shows the same lines as before."""
+        try:
+            if self.older is None:
+                return
+            groups, anchor = self.older
+            transcript = self.transcript
+            if not anchor.is_attached or anchor.parent is not transcript:
+                self.older = None                             # another chat was opened meanwhile
+                return
+            group = groups.pop()
+            bottom = transcript.scroll_y >= transcript.max_scroll_y - 1
+            y, height = transcript.scroll_y, transcript.virtual_size.height
+            await transcript.mount_all(group, before=anchor)
+            self.older = (groups, group[0]) if groups else None
+            painted = asyncio.get_running_loop().create_future()
+            transcript.call_after_refresh(lambda: painted.done() or painted.set_result(None))
+            await painted                                     # laid out: its height is known now
+            if bottom:
+                transcript.scroll_end(animate=False)
+            else:
+                transcript.scroll_to(y=y + transcript.virtual_size.height - height, animate=False)
+        finally:
+            self.loading_older = False
 
     def is_command(self, word):
         """Only an exact known command (or one of the agent's own, which gets a hint) is
@@ -3716,6 +3758,8 @@ class XframeApp(Team, Jobs, Actions, App):
 
     # -- Alt+R: replies pass between the two agents by themselves ------------------------
     auto = None                    # {"keys": (one entry, the other), "done": passes so far, "max": the limit}
+    older = None                   # a reopened chat's older exchanges not mounted yet: ([groups], above this)
+    loading_older = False
 
     stop_and_hear = frozenset()    # entries stopped with alt+x: their waiting message goes at once
 
