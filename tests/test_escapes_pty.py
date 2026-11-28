@@ -16,6 +16,7 @@ raw stored events, the exit printout, and line mode.
 import fcntl
 import json
 import os
+import re
 import pty
 import select
 import sqlite3
@@ -66,9 +67,12 @@ class Pty:
                 self.data += chunk
 
     def wait_for(self, marker, seconds=15):
+        """The marker as the screen shows it: also when each letter has its own colour (the
+        subtitle under the logo is the logo's rainbow, one colour per letter)."""
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if marker.encode() in self.data:
+            if marker.encode() in self.data or marker.encode() in re.sub(rb"\x1b\[[0-9;:?]*[@-~]", b"",
+                                                                          bytes(self.data)):
                 return True
             self.pump(0.1)
         return False

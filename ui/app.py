@@ -3353,7 +3353,8 @@ class XframeApp(Team, Jobs, Actions, App):
                     if event.delivered is False:
                         self.give_back(prompt, pane.key)      # the agent never had it: it is yours again
                         self.drop_user_band(pane)
-                self.refresh_status()
+                if not isinstance(event, events.TextDelta):
+                    self.refresh_status()        # (a delta changes nothing there: the tick redraws it)
         except ProtocolError as exc:
             # Nothing ran: say why, and give the message back so it is not lost. It was not
             # sent, so its band goes: it is shown when the message really goes out.

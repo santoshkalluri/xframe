@@ -8,6 +8,7 @@ Each item can describe itself as a history record and be rebuilt from one.
 import io
 import os
 import re
+import time
 
 from pygments.token import Token
 from rich.segment import Segment, Segments
@@ -356,6 +357,7 @@ class Item(Horizontal):
     Item { height: auto; margin-top: 1; }
     Item.tight { margin-top: 0; }
     Item > .body { width: 1fr; height: auto; }
+    Item > .raw > Static { width: 1fr; height: auto; }
     """
 
 
@@ -592,12 +594,22 @@ class Reply(Item):
     """
     LIMIT = 200_000
 
+    RAW_EVERY = 0.1                # while it streams, the plain text is redrawn at most this often (s)
+    RAW_PIECE = 1200               # finished lines are kept in pieces of about this many characters
+    RAW_SPARE = 10                 # spare rows under the growing tail (each new height is a layout)
+
     def __init__(self, streaming):
         super().__init__()
         self.streaming = streaming     # opened by deltas, waiting for its final text
         self.source = ""
         self.markdown = QuietMarkdown(open_links=False, classes="body", parser_factory=parser)
-        self.stream = None
+        # While the text arrives it is shown plain (Markdown re-parsed on every delta is what
+        # made typing lag); when the segment is finished it becomes Markdown (finish).
+        # Finished lines go into pieces that are never redrawn; only the growing tail is.
+        self.raw = Vertical(Static(""), classes="body raw") if streaming else None
+        self.raw_done = 0              # characters of source already in the fixed pieces
+        self.raw_at = 0.0
+        self.raw_timer = None
 
     def on_mount(self):
         if not self.app.glyphs.fancy:
@@ -606,16 +618,48 @@ class Reply(Item):
 
     def compose(self):
         yield Gutter("")
-        yield self.markdown
+        yield self.raw if self.raw is not None else self.markdown
 
     async def write(self, delta):
         before = len(self.source)
         self.source += delta
-        if before >= self.LIMIT:
+        if before >= self.LIMIT or self.raw is None:
             return
-        if self.stream is None:
-            self.stream = Markdown.get_stream(self.markdown)
-        await self.stream.write(delta[: self.LIMIT - before])
+        wait = self.RAW_EVERY - (time.monotonic() - self.raw_at)
+        if wait <= 0:
+            self.show_raw()
+        elif self.raw_timer is None:
+            self.raw_timer = self.set_timer(wait, self.show_raw)
+
+    def show_raw(self):
+        """The text so far, plain (the raw characters), wrapped under the same gutter: finished
+        lines in fixed pieces, the growing tail in the last one."""
+        self.raw_timer = None
+        self.raw_at = time.monotonic()
+        raw = self.raw
+        if raw is None or not raw.is_attached or not raw.children:
+            return
+        text = self.source[: self.LIMIT]
+        tail = raw.children[-1]
+        width = tail.size.width
+
+        def rows(shown):
+            return len(shown.wrap(self.app.console, width)) if width else 0
+        shown = Text(text[self.raw_done:])
+        if width and rows(shown) <= getattr(tail, "room", 0):
+            tail.update(shown, layout=False)                 # most updates: a repaint, no layout
+            return
+        # A new height: a layout of the whole chat (what made typing lag). Done once for many
+        # updates: finished lines go into a fixed piece, and the tail gets spare rows again.
+        cut = text.rfind("\n", self.raw_done)
+        if cut - self.raw_done >= self.RAW_PIECE:
+            raw.mount(Static(Text(text[self.raw_done:cut])), before=tail)
+            self.raw_done = cut + 1
+            shown = Text(text[self.raw_done:])
+        if width:
+            tail.room = rows(shown) + self.RAW_SPARE
+            tail.styles.height = tail.room
+        tail.update(shown)
 
     def shown(self, text):
         if len(text) <= self.LIMIT:
@@ -624,10 +668,22 @@ class Reply(Item):
         return text[: self.LIMIT] + f"\n\n*… {hidden:,} more characters not shown here*\n"
 
     async def finish(self, text=None):
-        """Flush the stream; the final text, when given, is authoritative."""
-        if self.stream is not None:
-            await self.stream.stop()
-            self.stream = None
+        """The segment is finished: its plain text becomes Markdown (the final text, when given,
+        is authoritative)."""
+        if self.raw_timer is not None:
+            self.raw_timer.stop()
+            self.raw_timer = None
+        raw, self.raw = self.raw, None
+        if raw is not None and raw.is_attached:
+            # The Markdown goes in under the plain text and is filled before the plain text
+            # goes: the reply never shrinks to nothing in between (no jump).
+            await self.mount(self.markdown, after=raw)
+            await self.markdown.update(self.shown(text if text is not None else self.source))
+            if text is not None:
+                self.source = text
+            await raw.remove()
+            self.streaming = False
+            return
         if text is not None and text != self.source:
             self.source = text
             await self.markdown.update(self.shown(text))
