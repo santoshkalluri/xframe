@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -24,7 +25,7 @@ import redact
 import sessions
 from controller import machines
 from controller.policy import needs_user
-from controller.store import file_hash, hold_try_lock, is_test_file, limit
+from controller.store import file_hash, hold_folder_lock, hold_try_lock, is_test_file, limit
 from sessions import ProtocolError
 from textsafe import path_from_key
 from workspace import NeedsTrust, SessionStarted, StoppedBeforeStart, Workspace
@@ -73,12 +74,15 @@ class TryRun:
         store = self.store
         task = store.task(self.task_id)
         job = store.job(task["job_id"])
-        folder = path_from_key(job["workspace"])
-        with store._tx():
-            self.attempt_id = attempt_id = store.start_try(self.task_id)
-            lock = hold_try_lock(store.db, attempt_id)  # visible to recovery only once ownership is established
+        folder = Path(path_from_key(job["workspace"])).resolve()
+        folder_lock = hold_folder_lock(folder)
+        lock = None
         ended, broke = False, ("interrupted", "the run was abandoned")
         try:
+            with store._tx():
+                attempt_id = store.start_try(self.task_id)
+                lock = hold_try_lock(store.db, attempt_id)
+            self.attempt_id = attempt_id
             before, machines_before, free_before = await asyncio.gather(   # at the same time: no extra wait
                 asyncio.to_thread(snapshot, folder), asyncio.to_thread(machines.running),
                 asyncio.to_thread(free_space, folder))
@@ -145,16 +149,18 @@ class TryRun:
                 # A retry must compare its own verifier with the approved version, even
                 # when a previous attempt made the change. A missing hash cannot prove a change.
                 unknown_hash = any(owner == self.task_id and digest is None for _, owner, digest in tests.values())
-                tampered = [{"file": path, "task": position, "own": owner == task["id"]}
-                            for path, (position, owner, digest) in tests.items()
-                            if tests_after[path] != tests_before[path] or
-                            (owner == task["id"] and digest is not None and tests_after[path] != digest)]
+                tampered = changed_tests(task["id"], tests, tests_before, tests_after)
                 if unknown_hash and not tampered:
                     tampered = None
                     store.add_evidence(attempt_id, "note", "xframe_saw", "A test file has no approved hash.")
             if outcome == "ended" and not self._stopping and not unknown_hash and not any(
                     item["own"] for item in tampered or []):
-                await self._run_check(folder)
+                ran = await self._run_check(folder)
+                if ran and job["team"] and tests:
+                    tests_checked = await asyncio.to_thread(hash_all, folder, tests)
+                    for item in changed_tests(task["id"], tests, tests_after, tests_checked):
+                        if item not in tampered:
+                            tampered.append(item)
             if self._stopping:
                 outcome = "interrupted"
             tokens = None
@@ -168,13 +174,15 @@ class TryRun:
             broke = ("failed", f"xframe could not finish the try: {exc}")
             raise
         finally:
-            if not ended:                 # the caller stopped listening, or something broke
+            if self.attempt_id is not None and not ended:  # the caller stopped listening, or something broke
                 try:
                     store.end_try(attempt_id, broke[0], turn_id=self.ws.turn_id if self.ws else None, why=broke[1])
                     self.outcome = broke[0]
                 except Exception:
                     pass                  # recovery at the next start deals with it
-            lock.close()
+            if lock is not None:
+                lock.close()
+            folder_lock.close()
 
     async def _file_evidence(self, folder, before, last, outcome):
         store, attempt_id = self.store, self.attempt_id
@@ -222,10 +230,11 @@ class TryRun:
             code, output, timed_out = await run_check(task["check_command"], folder, seconds, self._check_started)
         finally:
             self._check_process = None
-        head = "interrupted" if self._stopping else f"timed out after {seconds} s" if timed_out else f"exit {code}"
+        checked = await asyncio.to_thread(workspace_fingerprint, *check_folder(self.store, folder))
         self.store.add_evidence(self.attempt_id, "check", "xframe_saw",
-                                head + ("\n" + redact.text(output) if output else ""),
-                                location=task["check_command"])
+                                check_summary(code, output, timed_out, seconds, self._stopping),
+                                location=task["check_command"], checked_workspace=checked)
+        return True
 
 
 REPORT_ASK = ("End your final message with exactly these three lines (fill in each value):\n"
@@ -297,6 +306,12 @@ def hash_all(folder, paths):
     return {path: file_hash(Path(folder) / path) for path in paths}
 
 
+def changed_tests(task_id, tests, before, after):
+    return [{"file": path, "task": position, "own": owner == task_id}
+            for path, (position, owner, digest) in tests.items()
+            if before[path] != after[path] or (owner == task_id and digest is not None and after[path] != digest)]
+
+
 def task_text(store, job, task, number):
     """What the agent is sent: the job, this task, its criteria, how it will be checked, and
     that its own word is a claim. A later try adds why the previous one did not count."""
@@ -319,7 +334,7 @@ def task_text(store, job, task, number):
         lines.append(f"This is try {number}. The previous try "
                      + (f"was rejected by {who}: {review['note'] or '(no note)'}" if review
                         and review["decision"] == "reject" else f"ended as: {previous['outcome']}."))
-        check = next((e for e in store.evidence(previous["id"]) if e["kind"] == "check"), None)
+        check = store.newest_check(previous["id"])
         if check and not check["summary"].startswith("exit 0"):
             lines.append(f"Its check failed:\n{check['summary'][-4000:]}")
     return "\n".join(lines)
@@ -349,41 +364,65 @@ def _git(folder, *args, deadline=None):
     return result.stdout if result.returncode == 0 else None
 
 
-def _stat(path):
+def _stat(path, strict=False):
     try:
         info = os.lstat(path)
+        if strict:
+            values = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_mode)
+            if stat.S_ISLNK(info.st_mode):
+                values += (os.readlink(path),)
+            return values
         return (info.st_size, info.st_mtime_ns)
     except OSError:
         return None
 
 
-def snapshot(folder):
+def snapshot(folder, ignored=None):
     """The job folder's files now; only that folder counts, paths relative to it. First every
     file's size and time (exact; files git ignores too), up to FOLDER_FILES files and WALK_SECONDS.
-    Over that, inside a git repository: what `git status -- .` lists for the folder (coarse:
+    For the check's look (ignored paths supplied), stop at the walk's limit.
+    Otherwise, over the limit inside a git repository: what `git status -- .` lists for the folder (coarse:
     untracked folders as the folder only, "name/"), {"coarse": True}. Over and no repository:
     {"over": True}. Too slow or a git error: {"error": why}. Never raises."""
     started = time.monotonic()
     try:
-        walked = _walk(folder, started + WALK_SECONDS)
+        walked = _walk(folder, started + WALK_SECONDS, ignored)
         if walked is not None:
             return walked
+        if ignored is not None:  # the coarse git look cannot establish that files stayed the same
+            return {"kind": "none", "root": str(folder), "files": {}, "over": True}
         return _git_look(folder, started + SNAPSHOT_SECONDS)
     except FolderLook as exc:
         return {"kind": "none", "root": str(folder), "files": {}, "error": str(exc)}
 
 
-def _walk(folder, deadline):
+def _walk(folder, deadline, ignored=None):
     """Every file under the folder, or None when there are too many or it takes too long."""
+    def unreadable(error):
+        raise FolderLook(f"xframe could not look at the folder: {error.strerror or error}")
+
+    strict = ignored is not None
     files = {}
-    for base, dirs, names in os.walk(folder):
+    for base, dirs, names in os.walk(folder, onerror=unreadable if strict else None):
         if time.monotonic() > deadline:
             return None
+        base = Path(base)
         dirs[:] = [d for d in dirs if d != ".git"]
+        if strict:
+            dirs[:] = [d for d in dirs if base / d not in ignored and not python_cache(d)]
+            # Record links as entries. Real files in the workspace are visited at their own paths.
+            links = {d for d in dirs if (base / d).is_symlink()}
+            dirs[:] = [d for d in dirs if d not in links]
+            names.extend(links)
         for name in names:
-            full = Path(base) / name
-            files[str(full.relative_to(folder))] = _stat(full)
-            if len(files) > FOLDER_FILES:
+            full = base / name
+            if strict and (full in ignored or python_cache(name) or name == ".git"):
+                continue
+            value = _stat(full, strict)
+            if strict and value is None:
+                return None
+            files[str(full.relative_to(folder))] = value
+            if len(files) > FOLDER_FILES or time.monotonic() > deadline:
                 return None
     return {"kind": "walk", "root": str(folder), "files": files}
 
@@ -464,6 +503,55 @@ def describe(path):
     except OSError as exc:
         return f"changed, could not be read: {exc.strerror or exc}", None
     return f"changed, {size} bytes", digest.hexdigest()
+
+
+def check_folder(store, folder):
+    """The resolved workspace and xframe's paths to leave out of the check's look."""
+    database = store.db.execute("PRAGMA database_list").fetchone()[2]
+    ignored = {sessions.state_dir().resolve()}
+    if database:
+        path = Path(database).resolve()
+        ignored.update(path.with_name(path.name + suffix) for suffix in ("", "-shm", "-wal", "-journal", ".locks"))
+    return Path(folder).resolve(), ignored
+
+
+def workspace_fingerprint(folder, ignored):
+    look = snapshot(folder, ignored)
+    if look["kind"] != "walk":
+        return None
+    data = json.dumps([look["root"], look["files"]], ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
+async def recheck(store, task, folder, ignored, checked):
+    """Run the approved check on a finished try, with the same runner and test protection."""
+    job = store.job(task["job_id"])
+    tests = frozen_tests(store, job, task["id"])
+    before = await asyncio.to_thread(hash_all, folder, tests)
+    tampered = changed_tests(task["id"], tests, before, before)
+    unknown = any(owner == task["id"] and digest is None for _, owner, digest in tests.values())
+    if tampered or unknown:
+        summary = "not run: a test file the check uses was changed" if tampered else (
+            "not run: a test file has no approved hash")
+    else:
+        seconds = limit(store.db, "check_seconds")
+        try:
+            code, output, timed_out = await run_check(task["check_command"], folder, seconds)
+        except OSError as exc:
+            return "could not run the re-check\n" + redact.text(str(exc)), []
+        summary = check_summary(code, output, timed_out, seconds)
+        after = await asyncio.to_thread(hash_all, folder, tests)
+        tampered = changed_tests(task["id"], tests, before, after)
+        if code == 0 and checked:
+            fresh = await asyncio.to_thread(workspace_fingerprint, folder, ignored)
+            if fresh != checked:
+                summary = "files changed during the re-check\n" + summary
+    return summary, tampered
+
+
+def check_summary(code, output, timed_out, seconds, interrupted=False):
+    head = "interrupted" if interrupted else f"timed out after {seconds} s" if timed_out else f"exit {code}"
+    return head + ("\n" + redact.text(output) if output else "")
 
 
 # -- the check command -------------------------------------------------------------------

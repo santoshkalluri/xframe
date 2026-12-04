@@ -18,8 +18,9 @@ from ui.theme import ACCENT, DIM, WARN, Glyphs
 FOLDER = "/w"
 
 
-def job(state="active", needs=False):
-    return {"state": state, "description": "a job", "total": 1, "accepted": 0, "needs": needs}
+def job(state="active", needs=False, running=False):
+    return {"state": state, "description": "a job", "total": 1, "accepted": 0, "needs": needs,
+            "running": running}
 
 
 def welcome(jobs, cards=0, width=146):
@@ -47,7 +48,7 @@ class JobsLine(unittest.TestCase):
         self.assertEqual(span_style(line, "0 needs you"), DIM)
 
     def test_a_working_job_and_one_that_needs_him(self):
-        body, line = welcome([job(), job(needs=True), job("done"), job("done")], cards=2)
+        body, line = welcome([job(running=True), job(needs=True), job("done"), job("done")], cards=2)
         self.assertIn("jobs       1 working · 1 needs you · 2 done · 2 old cards   alt+t: all jobs", body.plain)
         self.assertEqual(span_style(line, "1 working"), ACCENT)
         self.assertEqual(span_style(line, "1 needs you"), WARN)

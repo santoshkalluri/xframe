@@ -46,12 +46,13 @@ def _result(store, task):
         return []
     status, reason = store.team_verification(task, attempt)
     line = f"Try #{attempt['id']} {attempt['outcome']}. Check {status}"
-    if reason:
+    if reason and status == "passed":
+        line += f" {reason}"
+    elif reason:
         line += f" ({reason})"
-    checks = store._rows("SELECT id FROM evidence WHERE attempt_id=? AND kind='check' AND source='xframe_saw' "
-                         "ORDER BY id", (attempt["id"],))
-    if checks:
-        line += " · " + ", ".join(f"evidence #{row['id']}" for row in checks)
+    check = store.newest_check(attempt["id"])
+    if check:
+        line += f" · evidence #{check['id']}"
     files = store._rows("SELECT * FROM evidence WHERE attempt_id=? AND kind='file' AND source='xframe_saw' "
                         "ORDER BY id LIMIT 5", (attempt["id"],))
     if files:

@@ -14,7 +14,7 @@ from rich.text import Text
 import agents
 import sessions
 from controller import plan as planning
-from controller.store import evidence_integrity
+from controller.store import Refused, VerificationRefused, evidence_integrity, hold_try_lock
 from textsafe import one_line, path_from_key
 from ui.chooser import Choice, Picker
 from ui.items import Line
@@ -268,8 +268,7 @@ class Team:
         """(report or None, mismatch text or "", tampered list or None, tokens) for a team try."""
         report = json.loads(attempt["report"]) if attempt["report"] else None
         tampered = json.loads(attempt["tampered"]) if attempt["tampered"] else None
-        check = next((e for e in self.jobs.evidence(attempt["id"])
-                      if e["kind"] == "check" and e["source"] == "xframe_saw"), None)
+        check = self.jobs.newest_check(attempt["id"])
         mismatch = ""
         if (report and not report.get("missing") and check is not None and evidence_integrity(check) == "matches"
                 and report.get("all_passed") in ("yes", "no")):
@@ -444,18 +443,30 @@ class Team:
             return
         if self.jobs.job(job_id)["state"] != "active":
             return                                    # he closed the job meanwhile: no advice turn
-        # No await between the wait above and the send: his next message cannot slip in between.
-        self.jobs.set_advice(attempt_id, {"asking": True})
-        self.advice_waiting[attempt_id] = key
-        pane.pending = False
-        self.set_timer(self.advice_seconds, functools.partial(self.advice_late, attempt_id))
-        text, done, clean = await self.quiet_turn(pane, outgoing)
-        if self.advice_waiting.pop(attempt_id, None) is not None:     # not too late
-            tokens = self.turn_tokens(done)
-            parsed = planning.parse_advice(text) if clean else None
-            self.jobs.set_advice(attempt_id, dict(parsed, tokens=tokens) if parsed else
-                                 {"none": "its turn did not finish" if not clean else "its answer was not in the asked "
-                                  "form", "tokens": tokens})
+        # Keep ownership of the advice record even before and after the send's session lock.
+        try:
+            lock = hold_try_lock(self.jobs.db, attempt_id)
+        except BlockingIOError:
+            self.advice_pending.pop(attempt_id, None)
+            return
+        with lock:
+            if self.jobs.attempt(attempt_id)["advice"] is not None:
+                self.advice_pending.pop(attempt_id, None)
+                return
+            # No await between the wait above and the send: his next message cannot slip in between.
+            self.jobs.set_advice(attempt_id, {"asking": True})
+            self.advice_waiting[attempt_id] = key
+            pane.pending = False
+            self.set_timer(self.advice_seconds, functools.partial(self.advice_late, attempt_id))
+            text, done, clean = await self.quiet_turn(pane, outgoing)
+            answered = self.advice_waiting.pop(attempt_id, None) is not None
+            if answered:
+                tokens = self.turn_tokens(done)
+                parsed = planning.parse_advice(text) if clean else None
+                self.jobs.set_advice(attempt_id, dict(parsed, tokens=tokens) if parsed else
+                                     {"none": "its turn did not finish" if not clean else "its answer was not in the "
+                                      "asked form", "tokens": tokens})
+        if answered:
             await self.advice_done(attempt_id)
         await self.send_next()                        # messages that waited for the supervisor go now
 
@@ -488,17 +499,25 @@ class Team:
         store, n = self.jobs, self.position(task)
         self.owner_needs.pop(task["id"], None)
         advice = self.advice_of(attempt) or {}
-        status, why = store.supervisor_gate(task, attempt)
-        left = store.tries_used(task["id"]) < task["max_tries"]
         verdict = advice.get("verdict")
-        if verdict == "accept" and status == "unverified":
-            await self.needs_owner(task, attempt, f"Task {n} needs your review: {why}.", after, by_xframe=True)
-            return
-        if verdict == "accept" and status == "passed":
-            store.accept(task["id"], attempt["id"], by="supervisor")    # the panel says it (and red facts)
-            await self.job_next(task["job_id"])
-            return
         if verdict == "accept":
+            try:
+                await store.accept_async(task["id"], attempt["id"], by="supervisor")
+            except VerificationRefused as exc:
+                why = exc.reason
+                if exc.status == "unverified":
+                    await self.needs_owner(task, attempt, f"Task {n} needs your review: {why}.", after, by_xframe=True)
+                    return
+            except Refused as exc:
+                task = store.task(task["id"])
+                if task["state"] == "awaiting_review" and store.newest_attempt(task["id"])["id"] == attempt["id"]:
+                    await self.needs_owner(task, attempt, str(exc), after, by_xframe=True)
+                elif task["state"] == "completed":
+                    await self.job_next(task["job_id"])  # an owner accept during the re-check may have freed work
+                return
+            else:
+                await self.job_next(task["job_id"])
+                return
             store.block_accept(task["id"], attempt["id"], why)
             note, by = f"xframe blocked the accept: {why}", "xframe"
         elif verdict == "reject":
@@ -508,7 +527,7 @@ class Team:
             await self.needs_owner(task, attempt, f"the supervisor's advice on task {n} could not be read "
                                                   f"({advice.get('none') or 'no answer'}).", after, by_xframe=True)
             return
-        if left:
+        if store.tries_used(task["id"]) < task["max_tries"]:
             store.reject(task["id"], attempt["id"], by=by, note=note)   # the panel and details say it
             store.again(task["id"], by=by)
             await self.job_next(task["job_id"])
@@ -787,7 +806,7 @@ class Team:
         tasks = self.jobs.tasks(job["id"])
         return bool(tasks) and job["state"] == "active" and all(t["state"] == "completed" for t in tasks)
 
-    def end_facts(self, job):
+    def end_facts(self, job, current=...):
         """(xframe's own numbers for the whole job, as one line; facts for the supervisor's turn;
         the line naming the files the tries changed, or None)."""
         from controller.run import FOLDER_MARK
@@ -801,9 +820,9 @@ class Team:
             attempts = store.attempts(task["id"])
             tries += len(attempts)
             attempt = attempts[-1] if attempts else None
-            state, reason = store.team_verification(task, attempt)
+            state, reason = store.team_verification(task, attempt, current)
             passed += state == "passed"
-            unchecked += state == "unverified"
+            unchecked += state in ("unverified", "stale")
             failed += state == "failed"
             tampered += state == "tampered"
             progress = task["state"].replace("_", " ")
@@ -814,8 +833,9 @@ class Team:
                     who = {"supervisor": "the supervisor", "you": "the owner", "owner": "the owner",
                            "user": "the owner"}.get(reviewer, reviewer)
                     progress = f"accepted by {who}"
-            facts.append(f"task {n}: {one_line(task['description'], 200)} · {progress} · verification {state}"
-                         + (f" ({one_line(reason, 300)})" if reason else ""))
+            verification = f"{state} {reason}" if state == "passed" else (
+                f"{state} ({one_line(reason, 300)})" if reason else state)
+            facts.append(f"task {n}: {one_line(task['description'], 200)} · {progress} · verification {verification}")
             for attempt_row in attempts:
                 rows = store.evidence(attempt_row["id"])
                 unknown_files |= any(r["kind"] == "file" and evidence_integrity(r) != "matches" for r in rows)
@@ -824,7 +844,8 @@ class Team:
                           and evidence_integrity(r) == "matches"}
                 unknown_files |= (not attempt_row["disk"] or any(r["kind"] == "note" and (
                     "not compared" in r["summary"] or "not listed" in r["summary"]) for r in rows))
-                recorded = [f"check #{r['id']} {one_line(r['location'] or '(command unknown)', 300)}"
+                recorded = [f"{'re-check' if r['recheck'] else 'check'} #{r['id']} "
+                            f"{one_line(r['location'] or '(command unknown)', 300)}"
                             + (f" → {one_line(r['summary'].partition(chr(10))[0], 100)}"
                                if evidence_integrity(r) == "matches" else f" · unverified ({evidence_integrity(r)})")
                             for r in rows if r["kind"] == "check" and r["source"] == "xframe_saw"]
@@ -853,7 +874,7 @@ class Team:
         facts.append(f"accepts xframe blocked: {blocked}")
         return words, facts, files_line(path_from_key(job["workspace"]), files, unknown_files)
 
-    async def job_end(self, job, by_itself=True):
+    async def job_end(self, job, by_itself=True, *, at_start=False):
         """Every task accepted: one message for the whole job. One task: the supervisor's words
         are that task's report. More: one quiet turn for its words. Its menu opens on alt+t."""
         tasks = self.jobs.tasks(job["id"])
@@ -873,8 +894,11 @@ class Team:
         if not by_itself:
             await self.say_end(self.jobs.job(job["id"]), reviewing=True)
             self.open_end_menu(job["id"])
-            return
-        await self.tell_end(job["id"])
+        elif at_start and not self.owner_busy(job["created"]):
+            # The saved card reopens even when the supervisor's entry isn't in this window.
+            await self.say_end(self.jobs.job(job["id"]))
+        else:
+            await self.tell_end(job["id"])
 
     async def tell_end(self, job_id):
         """The job's end message, or (he is with someone else) one line that waits for its turn."""
@@ -1089,9 +1113,8 @@ class Team:
             "SELECT a.id, a.report, a.tampered, t.agent, t.model FROM attempts a JOIN job_tasks t ON t.id = a.task_id "
             "JOIN jobs j ON j.id = t.job_id WHERE j.team IS NOT NULL AND a.outcome != 'running'").fetchall()
         for attempt_id, report, tampered, agent, model in rows:
-            checks = self.jobs._rows("SELECT * FROM evidence WHERE attempt_id=? AND kind='check' "
-                                     "AND source='xframe_saw'", (attempt_id,))
-            if len(checks) != 1 or evidence_integrity(checks[0]) != "matches":
+            check = self.jobs.newest_check(attempt_id)
+            if check is None or evidence_integrity(check) != "matches":
                 continue                                  # only tries xframe checked count
             entry = counts.setdefault((agent, model or ""), {"tries": 0, "matched": 0, "not": 0, "tampered": 0,
                                                              "none": 0})
@@ -1102,7 +1125,7 @@ class Team:
             if not report or report.get("missing") or report["all_passed"] not in ("yes", "no"):
                 entry["none"] += 1
                 continue
-            passed = checks[0]["summary"].partition("\n")[0] == "exit 0"
+            passed = check["summary"].partition("\n")[0] == "exit 0"
             entry["matched" if (report["all_passed"] == "yes") == passed else "not"] += 1
         out = Text()
         out.append("the workers' reports against what xframe saw", style=BOLD)

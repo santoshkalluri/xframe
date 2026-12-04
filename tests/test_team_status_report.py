@@ -6,6 +6,7 @@ from contextlib import closing
 from types import SimpleNamespace
 
 from helpers import Sandbox
+from controller.run import check_folder, workspace_fingerprint
 from controller.store import Store, open_store
 from ui.jobs import Jobs
 from ui.team import Team
@@ -43,7 +44,9 @@ class TeamStatusReport(unittest.TestCase):
             store.approve_job(job, by="you")
             create, format_id, publish, inspect, _ = [t["id"] for t in store.tasks(job)]
             attempt = store.start_try(create)
-            store.add_evidence(attempt, "check", "xframe_saw", "exit 0", location="test -s output")
+            checked = workspace_fingerprint(*check_folder(store, box.workspace))
+            store.add_evidence(attempt, "check", "xframe_saw", "exit 0", location="test -s output",
+                               checked_workspace=checked)
             store.end_try(attempt, "ended", tokens=7, tampered=[])
             store.accept(create, attempt, by="you")
             attempt = store.start_try(format_id)
@@ -63,6 +66,7 @@ class TeamStatusReport(unittest.TestCase):
                 self.assertIn("1 of 5 tasks accepted", text)
                 self.assertIn("1 check passed", text)
                 self.assertIn("create · accepted by the owner", text)
+                self.assertIn("passed when it was accepted", text)
                 self.assertIn("format · failed", text)
                 self.assertIn("crashed", text)
                 self.assertIn("publish · interrupted", text)

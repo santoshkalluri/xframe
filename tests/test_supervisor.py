@@ -386,7 +386,11 @@ class Restart(unittest.TestCase):
             async def again(pilot, app):
                 await until(pilot, lambda: "Alt+T: accept or reject" in plain_screen(app), timeout=10)
                 await pilot.pause(0.5)
-                return plain_screen(app), kind(app)
+                screen, menu = plain_screen(app), kind(app)
+                await pilot.press("alt+t")
+                await until(pilot, lambda: kind(app) == "job-end")
+                self.assertIn("I did the task.", plain_screen(app))
+                return screen, menu
             screen, menu = run(box, again, size=(146, 50))
             self.assertIn("▪ xframe       2 tasks accepted", screen)
             self.assertIn("The whole job is done", screen)                   # its stored words, no new turn
@@ -523,7 +527,7 @@ class OneLineInTheChat(unittest.TestCase):
             self.assertEqual(asked_during, [])                     # nothing was asked of it while it answered him
             self.assertNotIn("waits for you", during)                # the panel: not his turn either
             for screen in (during, after):
-                self.assertNotIn("needs you", screen)
+                self.assertNotRegex(screen, r"(?i)\bone thing needs you\b")
             store = store_of(box)
             self.assertEqual(store.accepted_by(1), "supervisor")
             self.assertIn("● Supervisor   Job done: 1 task.", after)
@@ -668,13 +672,15 @@ class EndSaysWhereTheFilesAre(unittest.TestCase):
     def test_one_file(self):
         screen, folder = self.end_screen(WRITES)
         self.assertIn(f"1 file changed · ", screen)
-        self.assertIn(f"▪ xframe files in {folder}: form.html Alt+T: accept or reject", screen)
+        self.assertIn(f"▪ xframe files in {folder}: form.html Worker · Codex · gpt-6.2-sol "
+                      "I did the task. Alt+T: accept or reject", screen)
 
     def test_more_than_four_files_are_sorted_and_counted_and_python_cache_is_left_out(self):
         script = {"build the login form": {"write": ["form.html", "site/index.html", "app.css", "b.js", "a.js",
                                                      "__pycache__/x.cpython-312.pyc"], "report": "yes,yes,yes"}}
         screen, folder = self.end_screen(script)
-        self.assertIn(f"▪ xframe files in {folder}: a.js, app.css, b.js, form.html and 1 more Alt+T", screen)
+        self.assertIn(f"▪ xframe files in {folder}: a.js, app.css, b.js, form.html and 1 more ", screen)
+        self.assertIn("I did the task. Alt+T: accept or reject", screen)
         self.assertNotIn(".pyc", screen)
 
     def test_no_file_no_line(self):

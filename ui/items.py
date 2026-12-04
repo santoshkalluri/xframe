@@ -1200,18 +1200,23 @@ class Welcome(Static):
         return out
 
     def jobs_line(self, jobs, cards, avail):
-        """"0 working · 0 needs you · 5 done · 2 old cards   alt+t: all jobs": every open job is
-        working or needs you (it waits for him); never wraps, cut from the right."""
+        """Summarize running, waiting, and finished jobs on one line."""
         needs = sum(j["state"] == "active" and bool(j.get("needs")) for j in jobs)
-        working = sum(j["state"] == "active" for j in jobs) - needs
+        working = sum(j["state"] == "active" and bool(j.get("running")) for j in jobs)
+        waiting = sum(j["state"] == "active" for j in jobs) - working - needs
         done = sum(j["state"] == "done" for j in jobs)
         line = Text(no_wrap=True)
         line.append(f"{working} working", style=ACCENT if working else DIM)
+        if waiting:
+            line.append(f" {self.glyphs.dot} {waiting} waiting", style=DIM)
         line.append(f" {self.glyphs.dot} ", style=DIM)
         line.append(f"{needs} needs you", style=WARN if needs else DIM)
         line.append(f" {self.glyphs.dot} {done} done {self.glyphs.dot} {cards} old card{'s' if cards != 1 else ''}",
                     style=DIM)
-        line.append("   alt+t: all jobs", style=DIMMER)
+        shortcut = "   alt+t: all jobs"
+        if waiting and line.cell_len + len(shortcut) > avail:
+            shortcut = " alt+t"
+        line.append(shortcut, style=DIMMER)
         if line.cell_len > avail:
             ellipsis = self.glyphs.ellipsis
             line.truncate(max(0, avail - cells(ellipsis)))

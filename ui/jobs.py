@@ -125,7 +125,14 @@ class Jobs:
         """At start: the store (a try left running by an xframe that is gone is cut off now),
         then this folder's open job: its panel and the card that waits, if any."""
         self.jobs = open_store(self.ws.db)
-        self.jobs.listen(lambda heard: self.refresh_panel())
+        self.refresh_job_facts()               # recovery can change what the welcome should say
+
+        def update(heard):
+            self.refresh_panel()
+            if any(event["kind"].startswith(("task.", "job.")) for event in heard):
+                self.refresh_job_facts()
+
+        self.jobs.listen(update)
         self.run_worker(self.jobs_at_start(), group="jobs-start")
 
     async def jobs_at_start(self):
@@ -145,7 +152,7 @@ class Jobs:
         if await self.show_waiting_card(job["id"], by_itself=True):
             self.set_timer(0.3, self.fit_welcome)
         elif self.job_team(job) and self.all_accepted(job):
-            await self.job_end(job)                           # its end message comes back (no menu by itself)
+            await self.job_end(job, at_start=True)
             self.set_timer(0.3, self.fit_welcome)
 
     def fit_welcome(self):
@@ -697,7 +704,7 @@ class Jobs:
         task = self.jobs.task(task_id)
         key = ("task", task_id)
         if not by_itself and self.still_last(key):
-            self.open_task_menu(task)
+            await self.open_task_menu(task)
             return
         if task["state"] == "awaiting_review":
             attempt = self.jobs.newest_attempt(task_id)
@@ -724,15 +731,15 @@ class Jobs:
         else:
             return
         if not by_itself:
-            self.open_task_menu(task)
+            await self.open_task_menu(task)
 
-    def open_task_menu(self, task):
+    async def open_task_menu(self, task):
         if task["state"] == "awaiting_review":
-            self.open_review_chooser(task)
+            await self.open_review_chooser(task)
         elif task["state"] in ("interrupted", "failed"):
             self.open_stopped_chooser(task)
 
-    def try_verdict(self, task, attempt):
+    def try_verdict(self, task, attempt, current=...):
         """xframe's own facts about a try (never the worker's words): (check, red). check is
         "passed", "failed", "none" or "not approved"; red names what else is wrong."""
         claim, check, not_run, files, more = self.try_facts(attempt)
@@ -742,6 +749,10 @@ class Jobs:
             state = "unverified"
         else:
             state = "passed" if check["summary"].partition("\n")[0] == "exit 0" else "failed"
+        if state == "passed" and task["state"] == "awaiting_review":
+            state, _ = self.jobs.check_freshness(attempt, check, current)
+            if state == "unverified":
+                state = "unknown workspace"
         red = []
         if self.job_team(self.jobs.job(task["job_id"])):
             report, mismatch, tampered, _ = self.team_facts(task, attempt)
@@ -755,14 +766,16 @@ class Jobs:
                        else f"a {' and a '.join(kinds)} left running")
         return state, sorted(red, key=len)
 
-    def ended_line(self, task, attempt, marks=True, hint=True):
+    def ended_line(self, task, attempt, marks=True, hint=True, current=...):
         """✅ task 1 ended · xframe's check passed · Alt+T: accept or reject (and its red facts)."""
-        state, red = self.try_verdict(task, attempt)
+        state, red = self.try_verdict(task, attempt, current)
         bad = state == "failed" or bool(red)
         mark = ("⚠ " if bad else "✅ " if state == "passed" else "◆ ") if marks else ("⚠ " if bad else "")
         line = Text(f"{mark}task {self.position(task)} ended · ")
         words = {"passed": "xframe's check passed", "failed": "xframe's check FAILED",
                  "unverified": "check record integrity unverified",
+                 "stale": "the files changed after the check",
+                 "unknown workspace": "xframe could not tell whether the files changed after the check",
                  "none": "not checked (no check command)",
                  "not approved": "not checked (the check command was not approved)"}[state]
         line.append(words, style=ERROR if state == "failed" else PLAIN)
@@ -791,11 +804,12 @@ class Jobs:
 
     async def say_ended(self, task, attempt, team=False, after=None):
         """A normal job (or a team job without the supervisor's words): one xframe line."""
+        current = await self.review_workspace(attempt)
         if team:                                         # the supervisor did not answer: xframe says it
-            widgets = [Line("", self.ended_line(task, attempt, marks=False, hint=False)),
+            widgets = [Line("", self.ended_line(task, attempt, marks=False, hint=False, current=current)),
                        Line("", Text("Alt+T: accept or reject", style=DIM), tight=True)]
         else:
-            widgets = [Line("", self.ended_line(task, attempt))]
+            widgets = [Line("", self.ended_line(task, attempt, current=current))]
         await self.put_task_review(task, attempt, widgets, after)
 
     async def put(self, widgets, after=None):
@@ -813,7 +827,7 @@ class Jobs:
     def try_facts(self, attempt):
         rows = self.jobs.evidence(attempt["id"])
         claim = next((r["summary"] for r in rows if r["kind"] == "claim"), "")
-        check = next((r for r in rows if r["kind"] == "check" and r["source"] == "xframe_saw"), None)
+        check = self.jobs.newest_check(attempt["id"])
         not_run = any(r["kind"] == "note" and "was not run" in r["summary"] for r in rows)
         files = [r["location"] for r in rows if r["kind"] == "file"]
         more = next((r["summary"] for r in rows if r["kind"] == "note" and "more changed files" in r["summary"]), "")
@@ -823,17 +837,27 @@ class Jobs:
         """The card's choices again, when its task still waits for you."""
         task = self.jobs.task(task_id)
         if task is not None and task["state"] == "awaiting_review":
-            self.open_review_chooser(task)
+            self.run_worker(self.open_review_chooser(task))
 
-    def open_review_chooser(self, task):
+    async def review_workspace(self, attempt):
+        check = self.jobs.newest_check(attempt["id"])
+        if check and check["checked_workspace"] and check["summary"].partition("\n")[0] == "exit 0":
+            return await self.jobs.look_at_workspace(attempt["workspace"])
+        return None
+
+    async def open_review_chooser(self, task):
         """accept (anyway) · reject: tell … what to fix · details (check it yourself) · the rest."""
         used, most = self.jobs.tries_used(task["id"]), task["max_tries"]
         attempt = self.jobs.newest_attempt(task["id"])
         team = self.job_team(self.jobs.job(task["job_id"]))
-        state, red = self.try_verdict(task, attempt)
+        current = await self.review_workspace(attempt)
+        if self.jobs.task(task["id"])["state"] != "awaiting_review" or (
+                self.jobs.newest_attempt(task["id"])["id"] != attempt["id"]):
+            return
+        state, red = self.try_verdict(task, attempt, current)
         advice = (self.advice_of(attempt) or {}) if team else {}
-        anyway = (state == "failed" or bool(red) or advice.get("verdict") == "reject"
-                  or (team and self.jobs.supervisor_gate(task, attempt)[0] != "passed"))
+        anyway = (state in ("failed", "stale", "unknown workspace") or bool(red) or advice.get("verdict") == "reject"
+                  or (team and self.jobs.supervisor_gate(task, attempt, recorded=True)[0] != "passed"))
         who = "the supervisor" if team else "it"
         reject = ([(f"reject: tell {who} what to fix", PLAIN), ("r", DIMMER), (f"try {used + 1} of {most}", DIM)]
                   if used < most else [("reject: no tries left, it is marked failed", PLAIN), ("r", DIMMER), ("", DIM)])
@@ -848,7 +872,9 @@ class Jobs:
                                [(f"details of try {earlier['number']}", PLAIN), (earlier["outcome"], DIMMER), ("", DIM)]))
         rows.append(Choice(("door",), [("all jobs", DIM), ("/tasks list", DIMMER), ("", DIM)]))
         self.job_card = ("review", task["id"])
-        self.open_chooser(Picker("job-review", f"task {self.position(task)}: your call", rows,
+        warning = {"stale": " · the files changed after the check",
+                   "unknown workspace": " · xframe could not tell whether the files changed after the check"}
+        self.open_chooser(Picker("job-review", f"task {self.position(task)}: your call{warning.get(state, '')}", rows,
                                  keys={"a": rows[0].value, "r": rows[1].value, "v": rows[2].value},
                                  on_escape=("leave",)))
 
@@ -953,7 +979,7 @@ class Jobs:
             await self.add(info_line(self.glyphs, words) if ok else warn_line(self.glyphs, words))
         task = store.task(task_id)
         if task["state"] == "awaiting_review":
-            self.open_review_chooser(task)
+            await self.open_review_chooser(task)
         elif task["state"] in ("interrupted", "failed"):
             self.open_stopped_chooser(task)
 
@@ -1030,8 +1056,14 @@ class Jobs:
             out.append(f"   {check['location'] or 'command not recorded'}")
             lines = check["summary"].splitlines() or ["No recorded output"]
             integrity = evidence_integrity(check)
-            out.append(f"\n   {lines[0]} · record #{check['id']} · SHA-256 {integrity}",
+            kind = "re-check" if check["recheck"] else "record"
+            out.append(f"\n   {lines[0]} · {kind} #{check['id']} · SHA-256 {integrity}",
                        style=ACCENT if lines[0] == "exit 0" and integrity == "matches" else WARN)
+            if lines[0] == "exit 0" and integrity == "matches" and task["state"] == "awaiting_review":
+                current = await self.review_workspace(attempt)
+                _, reason = self.jobs.check_freshness(attempt, check, current)
+                if reason:
+                    out.append(f"\n   {reason}", style=WARN)
             for line in lines[1:][-12:]:
                 out.append(f"\n   {one_line(line, 200)}", style=DIM)
         else:
@@ -1056,7 +1088,7 @@ class Jobs:
             out.append(f"\n   {line}", style=PLAIN if lines else DIM)
         await self.add(Line("", out))
         if task["state"] == "awaiting_review":
-            self.open_review_chooser(task)
+            await self.open_review_chooser(task)
         elif task["state"] in ("interrupted", "failed"):
             self.open_stopped_chooser(task)
 
@@ -1078,7 +1110,7 @@ class Jobs:
                     self.open_chooser(self.jobs_picker())
                 elif action == "accept":
                     task = store.task(value[1])
-                    store.accept(value[1], value[2], by=BY)
+                    await store.accept_async(value[1], value[2], by=BY)
                     self.job_card = None
                     await self.add(Line("", Text(f"✓ task {self.position(task)} accepted by you.", style=ACCENT)))
                     await self.job_next(task["job_id"])
@@ -1434,7 +1466,9 @@ class Jobs:
             await self.add(Line("", out))
         elif action == "report":
             job = self.jobs.job(value[1])
-            counts, facts, where = self.end_facts(job)
+            current = (await self.jobs.look_at_workspace(job["workspace"])
+                       if any(task["state"] == "awaiting_review" for task in self.jobs.tasks(job["id"])) else None)
+            counts, facts, where = self.end_facts(job, current)
             text = Text(f"Job {job['id']} · {one_line(job['description'], 200)} · {job['state']}", style=BOLD)
             text.append(f"\n{counts}", style=PLAIN)
             for fact in facts:

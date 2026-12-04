@@ -5,9 +5,11 @@ hear about changes after the commit, never inside it. Nothing here starts an age
 The Phase 1 job cards (table `tasks`) are not touched.
 """
 
+import asyncio
 import fcntl
 import hashlib
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -92,11 +94,17 @@ LIMITS = {"tries": ("jobs.tries_per_task", 3), "seconds": ("jobs.seconds_per_try
 
 
 class Refused(Exception):
-    """A change that is not allowed. Nothing was written. The text says why, plainly."""
+    """A change that is not allowed. The text says why, plainly."""
 
 
 class AlreadyRunning(Refused):
-    """The database refused a second running try (same task, or same folder)."""
+    """A try already holds the task or folder."""
+
+
+class VerificationRefused(Refused):
+    def __init__(self, task_id, status, reason):
+        super().__init__(f"Task {task_id} needs review: {reason}.")
+        self.status, self.reason = status, reason
 
 
 def limit(db, name):
@@ -131,7 +139,8 @@ def initialize(db):
 
 
 TEAM_COLUMNS = {
-    "evidence": ("record_digest",),
+    "evidence": ("record_digest", "checked_workspace", "recheck"),
+    "reviews": ("verification",),
     "jobs": ("team", "summary", "archived"),
     "job_tasks": ("model", "why", "check_files"),          # the worker's model, the reason, the check's files frozen
     "attempts": ("report", "tampered", "advice",           # the worker's report; tests it changed; the supervisor's advice
@@ -141,7 +150,10 @@ TEAM_COLUMNS = {
 
 def evidence_digest(row):
     fields = ("id", "job_id", "task_id", "attempt_id", "stamp", "kind", "source", "summary", "location", "hash")
-    data = json.dumps([row[key] for key in fields], ensure_ascii=True, separators=(",", ":"))
+    values = [row[key] for key in fields]
+    if row["checked_workspace"] is not None or row["recheck"] is not None:
+        values.extend((row["checked_workspace"], row["recheck"]))
+    data = json.dumps(values, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(data.encode("ascii")).hexdigest()
 
 
@@ -792,25 +804,31 @@ class Store:
             self._move(task["id"], to, "xframe", outcome=outcome, **({"why": why} if why else {}),
                        **({"needs": needs} if needs else {}))
 
-    def add_evidence(self, attempt_id, kind, source, summary, location=None, hash=None):
+    def add_evidence(self, attempt_id, kind, source, summary, location=None, hash=None, *,
+                     checked_workspace=None, recheck=False, ran=True):
         """One evidence row and its event (check.ran for a check), together."""
         with self._tx():
             attempt = self.attempt(attempt_id)
             task = self.task(attempt["task_id"])
             evidence_id = self.db.execute(
-                "INSERT INTO evidence(job_id, task_id, attempt_id, stamp, kind, source, summary, location, hash) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO evidence(job_id, task_id, attempt_id, stamp, kind, source, summary, location, hash, "
+                "checked_workspace, recheck) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 stored((task["job_id"], task["id"], attempt_id, time.time(), kind, source, summary,
-                        location, hash))).lastrowid
+                        location, hash, checked_workspace, "yes" if recheck else None))).lastrowid
             row = self._row("SELECT * FROM evidence WHERE id=?", (evidence_id,))
             self.db.execute("UPDATE evidence SET record_digest=? WHERE id=?", (evidence_digest(row), evidence_id))
-            self._event("check.ran" if kind == "check" else "evidence.added", "xframe", task["job_id"],
-                        task["id"], attempt_id, evidence=evidence_id, what=kind, said_by=source)
+            event = ("check.ran" if ran else "check.skipped") if kind == "check" else "evidence.added"
+            self._event(event, "xframe", task["job_id"], task["id"], attempt_id,
+                        evidence=evidence_id, what=kind, said_by=source, **({"recheck": True} if recheck else {}))
         return evidence_id
 
     # -- reviews ---------------------------------------------------------------------------
-    def team_verification(self, task, attempt):
-        """What XFRAME can establish for the current requirements from this try's own records."""
+    def newest_check(self, attempt_id):
+        return self._row("SELECT * FROM evidence WHERE attempt_id=? AND kind='check' AND source='xframe_saw' "
+                         "ORDER BY id DESC LIMIT 1", (attempt_id,))
+
+    def _recorded_verification(self, task, attempt):
+        """What the latest check establishes from the records alone."""
         if attempt is None or attempt["task_id"] != task["id"] or attempt["outcome"] != "ended":
             return "unverified", "there is no normally finished try for this task"
         if not self.check_is_approved(task):
@@ -827,48 +845,138 @@ class Store:
                 "json_type(payload,'$.fields.criteria') IS NOT NULL) LIMIT 1",
                 (task["id"], attempt["id"])).fetchone():
             return "unverified", "the task requirements changed after this try started"
-        checks = [row for row in self.evidence(attempt["id"])
-                  if row["kind"] == "check" and row["source"] == "xframe_saw"]
-        if len(checks) != 1 or checks[0]["location"] != task["check_approved"]:
+        check = self.newest_check(attempt["id"])
+        if check is None or check["location"] != task["check_approved"]:
             return "unverified", "this try has no matching execution of the approved check"
-        integrity = evidence_integrity(checks[0])
+        integrity = evidence_integrity(check)
         if integrity != "matches":
-            return "unverified", f"check #{checks[0]['id']} integrity: {integrity}"
-        if checks[0]["summary"].partition("\n")[0] != "exit 0":
-            return "failed", "the check failed"
+            return "unverified", f"check #{check['id']} integrity: {integrity}"
+        head = check["summary"].partition("\n")[0]
+        if head.startswith("not run: "):
+            return "unverified", head.removeprefix("not run: ")
+        if head == "files changed during the re-check":
+            return "failed", "the files changed during the re-check"
+        if head == "could not run the re-check":
+            return "failed", "xframe could not run the re-check"
+        if head != "exit 0":
+            return "failed", ("the check failed on re-check" if check["recheck"] else "the check failed")
         return "passed", ""
 
-    def supervisor_gate(self, task, attempt):
-        status, reason = self.team_verification(task, attempt)
+    def check_freshness(self, attempt, check, current=...):
+        from controller.run import check_folder, workspace_fingerprint
+        recorded = check["checked_workspace"]
+        if recorded and current is ...:
+            current = workspace_fingerprint(*check_folder(self, path_from_key(attempt["workspace"])))
+        if not recorded or current is None:
+            return "unverified", "xframe could not tell whether the files changed after the check"
+        if recorded != current:
+            return "stale", "the files changed after the check"
+        return "passed", ""
+
+    async def look_at_workspace(self, workspace):
+        from controller.run import check_folder, workspace_fingerprint
+        return await asyncio.to_thread(workspace_fingerprint, *check_folder(self, path_from_key(workspace)))
+
+    def team_verification(self, task, attempt, current=...):
+        status, reason = self._recorded_verification(task, attempt)
+        if status != "passed":
+            return status, reason
+        if task["state"] == "completed":
+            review = self._row('SELECT verification FROM reviews WHERE task_id=? AND attempt_id=? '
+                               "AND decision='accept' ORDER BY id DESC LIMIT 1", (task["id"], attempt["id"]))
+            return tuple(json.loads(review["verification"])) if review and review["verification"] else (
+                "passed", "on its try")
+        return self.check_freshness(attempt, self.newest_check(attempt["id"]), current)
+
+    def supervisor_gate(self, task, attempt, *, recorded=False):
+        status, reason = (self._recorded_verification(task, attempt) if recorded else
+                          self.team_verification(task, attempt))
         if status == "passed":
             report = json.loads(attempt["report"] or "{}")
             if report.get("done") == "no" or report.get("all_passed") == "no":
                 return "unverified", "the check passed but the worker reported incomplete or failing work"
         return status, reason
 
-    def _review(self, task_id, attempt_id, decision, by, note):
-        if needs_user("accept") and not by:
-            raise Refused("A review needs the name of who gave it.")
+    def _review_target(self, task_id, attempt_id):
         task = self._get_task(task_id)
         if task["state"] != "awaiting_review":
             raise Refused(f"Task {task_id} is {task['state']}, not waiting for a review.")
         newest = self.newest_attempt(task_id)
         if newest is None or newest["id"] != attempt_id:
             raise Refused(f"Try {attempt_id} is not the newest try of task {task_id}.")
-        if decision == "accept" and by in self.REVIEWERS:
-            status, reason = self.supervisor_gate(task, newest)
-            if status != "passed":
-                raise Refused(f"Task {task_id} needs review: {reason}.")
-        self.db.execute('INSERT INTO reviews(task_id, attempt_id, decision, note, "by", stamp) '
-                        "VALUES (?, ?, ?, ?, ?, ?)", stored((task_id, attempt_id, decision, note or "", by,
-                                                            time.time())))
+        return task, newest
+
+    def _review(self, task_id, attempt_id, decision, by, note, verification=None):
+        if needs_user("accept") and not by:
+            raise Refused("A review needs the name of who gave it.")
+        self._review_target(task_id, attempt_id)
+        self.db.execute('INSERT INTO reviews(task_id, attempt_id, decision, note, "by", stamp, verification) '
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)", stored((task_id, attempt_id, decision, note or "", by,
+                                                               time.time(), verification)))
 
     REVIEWERS = {"supervisor": "agent", "xframe": "xframe"}     # who else reviews (team jobs); anyone else: the owner
 
     def accept(self, task_id, attempt_id, by, note=""):
+        """Synchronous entry point for tools. The screen awaits accept_async."""
+        if by in self.REVIEWERS:
+            asyncio.run(self.accept_async(task_id, attempt_id, by, note))
+        else:
+            from controller.run import check_folder, workspace_fingerprint
+            _, attempt = self._review_target(task_id, attempt_id)
+            check = self.newest_check(attempt_id)
+            current = (workspace_fingerprint(*check_folder(self, path_from_key(attempt["workspace"])))
+                       if check and check["checked_workspace"] else None)
+            self._accept_owner(task_id, attempt_id, by, note, current)
+
+    async def accept_async(self, task_id, attempt_id, by, note=""):
+        from controller.run import check_folder, recheck, workspace_fingerprint
+        task, attempt = self._review_target(task_id, attempt_id)
+        check = self.newest_check(attempt_id)
+        if by not in self.REVIEWERS:
+            current = (await self.look_at_workspace(attempt["workspace"])
+                       if check and check["checked_workspace"] else None)
+            self._accept_owner(task_id, attempt_id, by, note, current)
+            return
+
+        status, reason = self.supervisor_gate(task, attempt, recorded=True)
+        if status != "passed":
+            raise VerificationRefused(task_id, status, reason)
+        if self.db.in_transaction:
+            raise Refused("Automatic review needs to run outside a database transaction.")
+        folder, ignored = check_folder(self, path_from_key(attempt["workspace"]))
+        with hold_folder_lock(folder):
+            current = await asyncio.to_thread(workspace_fingerprint, folder, ignored)
+            freshness, _ = self.check_freshness(attempt, check, current)
+            rechecked = None
+            if freshness != "passed":
+                rechecked = await recheck(self, task, folder, ignored, current)
+            with self._tx():
+                latest_task, attempt = self._review_target(task_id, attempt_id)
+                if latest_task != task or self.newest_check(attempt_id) != check:
+                    raise Refused(f"Task {task_id} changed while xframe checked it. Review it again.")
+                if rechecked is not None:
+                    summary, tampered = rechecked
+                    self.db.execute("UPDATE attempts SET tampered=? WHERE id=?", (json.dumps(tampered), attempt_id))
+                    self.add_evidence(attempt_id, "check", "xframe_saw", summary, location=task["check_command"],
+                                      checked_workspace=current, recheck=True,
+                                      ran=not summary.startswith(("not run: ", "could not run the re-check")))
+                status, reason = self.supervisor_gate(task, self.attempt(attempt_id), recorded=True)
+                if status == "passed":
+                    self._accept_review(task_id, attempt_id, by, note, ("passed", "when it was accepted"))
+            if status != "passed":
+                raise VerificationRefused(task_id, status, reason)
+
+    def _accept_owner(self, task_id, attempt_id, by, note, current):
         with self._tx():
-            self._review(task_id, attempt_id, "accept", by, note)
-            self._move(task_id, "completed", self.REVIEWERS.get(by, "user"), by=by)
+            task, attempt = self._review_target(task_id, attempt_id)
+            self._accept_review(task_id, attempt_id, by, note, self.team_verification(task, attempt, current))
+
+    def _accept_review(self, task_id, attempt_id, by, note, verification):
+        status, reason = verification
+        if status == "passed":
+            reason = "when it was accepted"
+        self._review(task_id, attempt_id, "accept", by, note, json.dumps((status, reason)))
+        self._move(task_id, "completed", self.REVIEWERS.get(by, "user"), by=by)
 
     def reject(self, task_id, attempt_id, by, note=""):
         """Task failed (reason: rejected). It never starts a new try by itself (see again)."""
@@ -938,6 +1046,25 @@ class Store:
 
 
 # -- the lock a running try holds (another xframe running it is told apart from a dead one) -----
+def hold_folder_lock(folder):
+    """The running job's folder lock, shared by databases in this state directory."""
+    key = hashlib.sha256(os.fsencode(Path(folder).resolve())).hexdigest()
+    directory = sessions.state_dir() / "job-folder-locks"
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        handle = (directory / key).open("a")
+    except OSError as exc:
+        raise Refused(f"Cannot create the job folder lock in {directory}: {exc.strerror or exc}.") from None
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        if isinstance(exc, BlockingIOError):
+            raise AlreadyRunning("Another task is running in this folder.") from None
+        raise Refused(f"Cannot lock the job folder in {directory}: {exc.strerror or exc}.") from None
+    return handle
+
+
 def try_lock_path(db, attempt_id):
     database = Path(db.execute("PRAGMA database_list").fetchone()[2])
     return database.parent / (database.name + ".locks") / f"try-{attempt_id}"
@@ -947,7 +1074,11 @@ def hold_try_lock(db, attempt_id):
     path = try_lock_path(db, attempt_id)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     handle = path.open("a")
-    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise
     return handle
 
 
@@ -965,20 +1096,47 @@ def try_lock_held(db, attempt_id):
 
 
 def recover(store):
-    """Once when a database is opened: a try still marked running that no process holds (neither
-    its try lock nor its session lock) is interrupted, and so is its task. Nothing restarts."""
+    """Interrupt dead tries and turns when a database is opened. Nothing restarts here."""
     found = []
-    for attempt in store._rows("SELECT * FROM attempts WHERE outcome='running'"):
-        if try_lock_held(store.db, attempt["id"]):
-            continue                      # another xframe is running it
-        if attempt["native_id"] and sessions.is_locked(attempt["native_id"]):
-            continue
-        turn = store.db.execute("SELECT id FROM turns WHERE native_id=? AND started >= ? ORDER BY id DESC LIMIT 1",
-                                (attempt["native_id"], attempt["started"] - 1)).fetchone() \
-            if attempt["native_id"] else None
-        store.end_try(attempt["id"], "interrupted", turn_id=turn[0] if turn else None,
-                      why="xframe stopped while it ran")
-        found.append(attempt["id"])
+    for row in store._rows("SELECT id FROM attempts WHERE outcome='running'"):
+        with store._tx():
+            attempt = store.attempt(row["id"])
+            if attempt["outcome"] != "running" or try_lock_held(store.db, attempt["id"]):
+                continue                  # already recovered, or another xframe is running it
+            if attempt["native_id"] and sessions.is_locked(attempt["native_id"]):
+                continue
+            turn_id = attempt["turn_id"]
+            if turn_id is None and attempt["native_id"]:
+                turn = store.db.execute(
+                    "SELECT id FROM turns WHERE native_id=? AND started >= ? ORDER BY id DESC LIMIT 1",
+                    (attempt["native_id"], attempt["started"])).fetchone()
+                turn_id = turn[0] if turn else None
+            store.end_try(attempt["id"], "interrupted", turn_id=turn_id, why="xframe stopped while it ran")
+            history.interrupt_running_turn(store.db, turn_id, store.attempt(attempt["id"])["finished"])
+            found.append(attempt["id"])
+    with store._tx():
+        finished = time.time()
+        for turn in store._rows("SELECT id, native_id FROM turns WHERE outcome='running'"):
+            # Workspace holds the session lock from before it records the turn until after it finishes it.
+            if not sessions.is_locked(turn["native_id"]):
+                history.interrupt_running_turn(store.db, turn["id"], finished)
+        for attempt in store._rows(
+                "SELECT a.id, a.workspace, a.finished, a.number, t.position FROM attempts a "
+                "JOIN job_tasks t ON a.task_id=t.id "
+                "WHERE CASE WHEN json_valid(a.advice) THEN json_extract(a.advice, '$.asking') END"):
+            if try_lock_held(store.db, attempt["id"]):
+                continue
+            # Older windows didn't hold a try lock for advice. Honour their live session too.
+            shown = f"advice on task {attempt['position']} · try {attempt['number']}"
+            live = store._rows(
+                "SELECT DISTINCT u.native_id FROM turns u JOIN agent_sessions s ON s.native_id=u.native_id "
+                "JOIN turn_events e ON e.turn_id=u.id AND e.kind='user' "
+                "WHERE u.outcome='running' AND s.workspace=? AND u.started>=? AND "
+                "CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, '$.advice')=1 "
+                "AND json_extract(e.payload, '$.text')=? END",
+                (attempt["workspace"], attempt["finished"], shown))
+            if not any(sessions.is_locked(turn["native_id"]) for turn in live):
+                store.set_advice(attempt["id"], {"none": "xframe was closed before it came"})
     return found
 
 

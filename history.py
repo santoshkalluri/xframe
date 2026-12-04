@@ -112,6 +112,13 @@ class TurnLog:
             self.db.execute(f"UPDATE turns SET {columns} WHERE id=?", (*textsafe.stored(values), self.turn_id))
 
 
+def interrupt_running_turn(db, turn_id, finished):
+    """Close a linked turn during recovery, inside the caller's transaction."""
+    if turn_id is not None:
+        db.execute("UPDATE turns SET outcome='interrupted', finished=? WHERE id=? AND outcome='running'",
+                   (finished, turn_id))
+
+
 def load(db, native_id, max_turns=40):
     """The last max_turns turns: [(turn row, [(kind, payload)])], and how many older ones were left out."""
     total = db.execute("SELECT count(*) FROM turns WHERE native_id=?", (native_id,)).fetchone()[0]

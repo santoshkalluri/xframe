@@ -246,15 +246,18 @@ def window_closed(name, model="", ran=None):
 
 def jobs_here(db, folder):
     """This folder's jobs for the welcome, open ones first, newest first: [{state, description,
-    accepted, total, needs}] ([] before the jobs' tables exist). needs: see job_needs_you."""
+    accepted, total, running, needs}] ([] before the jobs' tables exist)."""
     try:
         rows = db.execute("SELECT j.id, j.state, j.description, (SELECT COUNT(*) FROM job_tasks t WHERE "
                           "t.job_id=j.id), (SELECT COUNT(*) FROM job_tasks t WHERE t.job_id=j.id AND "
-                          "t.state='completed'), j.team FROM jobs j WHERE j.workspace=? AND j.state IN "
+                          "t.state='completed'), j.team, EXISTS (SELECT 1 FROM job_tasks t JOIN attempts a "
+                          "ON a.task_id=t.id WHERE t.job_id=j.id AND a.outcome='running') "
+                          "FROM jobs j WHERE j.workspace=? AND j.state IN "
                           "('active', 'done') ORDER BY j.state != 'active', j.id DESC",
                           (textsafe.path_key(folder),)).fetchall()
         return [{"state": r[1], "description": r[2], "total": r[3], "accepted": r[4],
-                 "needs": r[1] == "active" and job_needs_you(db, r[0], bool(r[5]))} for r in rows]
+                 "running": bool(r[6]), "needs": r[1] == "active" and not r[6]
+                 and job_needs_you(db, r[0], bool(r[5]))} for r in rows]
     except sqlite3.Error:
         return []
 
@@ -1510,6 +1513,13 @@ class XframeApp(Team, Jobs, Actions, App):
                 "tasks": tasks.summary(self.ws.db, self.ws.path), "recent_tasks": recent_tasks,
                 "chats": len([c for c in sessions.list_conversations(self.ws.db, self.ws.path)
                               if any(agents.known(a) for a in c["agents"])])}
+
+    def refresh_job_facts(self):
+        welcome = self.welcome
+        if welcome.is_attached:
+            jobs = jobs_here(self.ws.db, self.ws.path)
+            if jobs != welcome.facts.get("jobs"):
+                welcome.set_facts({**welcome.facts, "jobs": jobs})
 
     @work(group="probe")
     async def check_agents(self, keys=None, again=False):

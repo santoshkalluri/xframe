@@ -19,7 +19,9 @@ class TeamVerification(unittest.TestCase):
             record = store.add_evidence(attempt, "check", "xframe_saw", "exit 0\nready", location="echo ready")
             store.end_try(attempt, "ended", tampered=[])
             self.assertEqual(evidence_integrity(store.evidence_record(job, record)), "matches")
-            self.assertEqual(store.team_verification(task, store.attempt(attempt))[0], "passed")
+            status, reason = store.team_verification(task, store.attempt(attempt))
+            self.assertEqual(status, "unverified")
+            self.assertIn("could not tell whether the files changed", reason)
             for sql, reason in (("summary='exit 0'", "mismatch"), ("record_digest=NULL", "no stored digest")):
                 box.db.execute(f"UPDATE evidence SET {sql} WHERE id=?", (record,))
                 with self.assertRaisesRegex(Refused, reason):
