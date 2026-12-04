@@ -20,7 +20,7 @@ from controller.run import TryRun
 from controller.store import Refused, evidence_integrity, open_store
 from textsafe import one_line, path_from_key
 from ui.chooser import Choice, Picker, cell_pad
-from ui.items import Line, OutsideSelection, Reply, ReplyBlock, ToolRow, agent_error, error_line, info_line, warn_line
+from ui.items import Line, OutsideSelection, Reply, ReplyBlock, ReplyText, ToolState, item_row, agent_error, error_line, info_line, warn_line
 from ui.theme import ACCENT, BOLD, DIM, DIMMER, ERROR, PLAIN, WARN, agent_style
 
 BY = "you"                      # who approves, reviews and says "again" at this screen
@@ -349,8 +349,9 @@ class Jobs:
         except planning.PlanError as exc:
             await self.add(error_line(self.glyphs, f"That is not a task list I can use: {exc} Nothing was created."))
             reply = Reply(streaming=False)
-            await self.add(reply)
+            await self.add(reply, mutable=True)
             await reply.finish(answer or "(no answer)")
+            self.transcript.archive(reply, item_row(reply))
             return
         self.plan_wait = {"text": plan["text"], "tasks": tasks, "answer": answer, "agent": pane.agent,
                           "team": team["team"] if team else None, "workers": team["workers"] if team else None}
@@ -385,14 +386,14 @@ class Jobs:
             said.append(" It has no check." if count == 1 else f" {unchecked} without a check.", style=WARN)
         hint = Line("", Text("Alt+T: see the plan and start it", style=DIM), tight=True)
         line = Line("", said)
-        await self.add(line)
-        await self.add(hint)
-        self.waits = (("plan", "line"), [line, hint])
+        await self.add(line, mutable=True)
+        await self.add(hint, mutable=True)
+        self.remember_waits(("plan", "line"), [line, hint])
 
     async def show_plan_card(self):
         line = card_line(self.plan_card())
-        await self.add(line)
-        self.waits = (("plan", "card"), [line])
+        await self.add(line, mutable=True)
+        self.remember_waits(("plan", "card"), [line])
 
     async def open_waiting(self):
         """/tasks or alt+t: the plan that waits, else the card that waits, else the jobs. The plan
@@ -515,8 +516,8 @@ class Jobs:
             async for event in stream:
                 if isinstance(event, events.TextDelta):
                     if reply is None or not reply.streaming:
-                        reply = Reply(streaming=True)
-                        await block.mount(reply)
+                        reply = ReplyText(streaming=True)
+                        block.insert_row(reply.row)
                     await reply.write(event.text)
                 elif isinstance(event, events.Text):
                     if reply is not None and reply.streaming and event.text.startswith(reply.source[:40]):
@@ -524,21 +525,21 @@ class Jobs:
                     else:
                         if reply is not None and reply.streaming:
                             await reply.finish(drawn(reply.source))
-                        reply = Reply(streaming=False)
-                        await block.mount(reply)
-                        await reply.finish(drawn(event.text))
+                        reply = ReplyText(source=drawn(event.text))
+                        block.insert_row(reply.row)
                 elif isinstance(event, events.Tool):
                     if reply is not None and reply.streaming:
                         await reply.finish(drawn(reply.source))
                     row = rows.get(event.id)
                     if row is None:
-                        row = rows[event.id] = ToolRow(event, g)
-                        await block.mount(row)
+                        row = rows[event.id] = ToolState(event, g)
+                        block.insert_row(row.row)
                     row.apply(event)
+                    block.refresh(layout=True)
                 elif isinstance(event, events.Error):
-                    await block.mount(agent_error(g, event.text, event.detail, agent))
+                    await block.add_item(agent_error(g, event.text, event.detail, agent))
                 elif isinstance(event, events.Notice):
-                    await block.mount(warn_line(g, event.text) if event.level == "warn" else info_line(g, event.text))
+                    await block.add_item(warn_line(g, event.text) if event.level == "warn" else info_line(g, event.text))
                 elif isinstance(event, events.Model):
                     model = one_line(event.name, 60)
                 elif isinstance(event, events.Done):
@@ -547,12 +548,12 @@ class Jobs:
                     if reply is not None and reply.streaming:
                         await reply.finish(drawn(reply.source))
                     for row in rows.values():
-                        row.stop()
+                        row.seal()
                     from ui.app import turn_end
                     line = turn_end(g, name, event.seconds, event.tools, event.interrupted, done, agent=agent,
                                     model=model, failed=event.code not in (0, None))
                     if line is not None:
-                        await block.mount(line)
+                        await block.add_item(line)
                 self.transcript.call_after_refresh(self.transcript.follow)
                 self.refresh_status()
         except Refused as exc:
@@ -566,8 +567,11 @@ class Jobs:
             self.job_run = None
         if self.leaving:
             return
-        if block.is_attached and not block.children:
-            await block.remove()
+        if block.is_attached:
+            if block.rows.entries:
+                self.transcript.archive(block, block.archive_row())
+            else:
+                await self.transcript.discard(block)
         self.refresh_panel()
         if runner.outcome is not None:
             await self.show_card(task_id, by_itself=True)   # its choices never open by themselves
@@ -663,6 +667,14 @@ class Jobs:
                 await short()
         self.run_worker(later(), group="tell")
 
+    def remember_waits(self, key, widgets):
+        previous = getattr(self, "waits", None)
+        if previous is not None:
+            for widget in previous[1]:
+                if widget not in widgets and widget.parent is self.transcript:
+                    self.transcript.archive(widget, item_row(widget))
+        self.waits = (key, widgets)
+
     def still_last(self, key):
         """What was said for `key` (its lines) is still what the chat shows last: its menu opens
         right under it with no second copy. Anything shown below it (a reply, a running one too)
@@ -670,8 +682,7 @@ class Jobs:
         waits = getattr(self, "waits", None)
         if waits is None or waits[0] != key or not all(w.is_attached for w in waits[1]):
             return False
-        shown = [w for w in self.transcript.children if w.display]
-        return bool(shown) and shown[-1] is waits[1][-1]
+        return self.transcript.last_visible_widget() is waits[1][-1]
 
     def keep_waiting_last(self):
         """While a plan's or a task's menu is open, nothing comes between it and what it is about:
@@ -689,11 +700,10 @@ class Jobs:
         transcript = self.transcript
         if not all(w.is_attached and w.parent is transcript for w in waits[1]):
             return
-        shown = [w for w in transcript.children if w.display]
-        if shown and shown[-1] is waits[1][-1]:
+        if transcript.last_visible_widget() is waits[1][-1]:
             return
         for widget in waits[1]:
-            transcript.move_child(widget, after=list(transcript.children)[-1])
+            transcript.move_to_end(transcript.rows.mounted[widget])
         transcript.call_after_refresh(lambda: (transcript.scroll_end(animate=False), transcript.follow(True)))
 
     async def show_card(self, task_id, by_itself=False):
@@ -725,9 +735,9 @@ class Jobs:
         elif task["state"] in ("interrupted", "failed"):
             card = card_line(self.stopped_card(task))
             hint = Line("", Text("Alt+T: start it again or close this job", style=DIM), tight=True)
-            await self.add(card)
-            await self.add(hint)
-            self.waits = (key, [card, hint])
+            await self.add(card, mutable=True)
+            await self.add(hint, mutable=True)
+            self.remember_waits(key, [card, hint])
         else:
             return
         if not by_itself:
@@ -800,7 +810,7 @@ class Jobs:
         """Show the worker's saved answer before the review decision and controls."""
         widgets = [self.worker_answer(task, attempt), *widgets]
         await self.put(widgets, after)
-        self.waits = (("task", task["id"]), widgets)
+        self.remember_waits(("task", task["id"]), widgets)
 
     async def say_ended(self, task, attempt, team=False, after=None):
         """A normal job (or a team job without the supervisor's words): one xframe line."""
@@ -816,7 +826,7 @@ class Jobs:
         """Add widgets to the chat, at the end or in place of `after` (which goes)."""
         if after is None or not after.is_attached:
             for widget in widgets:
-                await self.add(widget)
+                await self.add(widget, mutable=True)
             return
         await self.transcript.mount_all(widgets, after=after)
         if self.last_item is after:

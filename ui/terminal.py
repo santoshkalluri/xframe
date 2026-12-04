@@ -68,12 +68,12 @@ class CommandOutput(Vertical):
     CommandOutput > .end { height: 1; width: 1fr; }
     """
 
-    def __init__(self, glyphs, text="", end=None):
+    def __init__(self, glyphs, text="", end=None, cut=False):
         """end: (state, seconds, code) of a stored command; None while it runs."""
         super().__init__()
         self.glyphs = glyphs
         self.lines = text.split("\n") if text else []
-        self.cut = False
+        self.cut = cut
         self.partial = ""
         self.started = time.monotonic()
         self.stored_end = end

@@ -39,6 +39,8 @@ class AtTheSameTime(unittest.TestCase):
                 await until(pilot, lambda: app.panes["codex"].replying, timeout=5)
                 both = (app.panes["claude"].replying, list(app.queue), plain_screen(app))
                 await all_done(pilot, app, 2)
+                await to(pilot, app, "claude")        # read its folded reply before inspecting the footer
+                await pilot.pause(.3)
                 blocks = [(b.agent, [w.glyph.plain + w.text.plain for w in b.query("Line")][-1])
                           for b in app.query(ReplyBlock)]
                 return both, blocks
@@ -136,6 +138,8 @@ class AtTheSameTime(unittest.TestCase):
                 await to(pilot, app, "codex")
                 await send(pilot, app, "hi")
                 await all_done(pilot, app, 2)
+                await to(pilot, app, "claude")
+                await pilot.pause(.3)
                 from test_step19 import meta_lines
                 return meta_lines(app)
 
@@ -158,8 +162,17 @@ class AtTheSameTime(unittest.TestCase):
 
 def exchanges(app):
     """The chat's exchanges in screen order: (agent, the user's text)."""
+    from functools import partial
     from ui.items import UserMessage
-    return [(w.agent, w.text) for w in app.transcript.children if isinstance(w, UserMessage)]
+
+    result = []
+    for row in app.transcript.rows.entries:
+        if isinstance(row.widget, UserMessage):
+            result.append((row.widget.agent, row.widget.text))
+        elif isinstance(row.make, partial) and row.make.func is UserMessage:
+            text, _, agent, *_ = row.make.args
+            result.append((agent, text))
+    return result
 
 
 class NoMessageIsLost(unittest.TestCase):
@@ -252,6 +265,8 @@ class FinishedGoesToTheBottom(unittest.TestCase):
                 await pilot.pause(0.3)
                 during = (exchanges(app), app.panes["codex"].replying)
                 await all_done(pilot, app, 3)
+                await to(pilot, app, "codex")        # open the unread answer at the end
+                await pilot.pause(.3)
                 blocks = [b.agent for b in app.transcript.children if isinstance(b, ReplyBlock)]
                 at_bottom = app.transcript.scroll_y >= app.transcript.max_scroll_y - 1
                 return during, exchanges(app), blocks, at_bottom
@@ -469,7 +484,9 @@ class OtherAgentsFold(unittest.TestCase):
                     at = line.plain.index("●")
                     return any(span.style == red and span.start <= at < span.end for span in line.spans)
                 failed = [circle_red(line) for line in lines]
-                return ([l.plain for l in lines], failed, [f.has_class("tight") for f in shown],
+                adjacent = [False] + [left.region.bottom == right.region.y
+                                      for left, right in zip(shown, shown[1:])]
+                return ([l.plain for l in lines], failed, adjacent,
                         app.unread_count("claude"), screen_rows(app)[-5])
             lines, red, tight, unread, agents_line = run(box, scenario, size=(146, 32))
         self.assertEqual(len(lines), 2)

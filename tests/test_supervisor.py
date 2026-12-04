@@ -476,8 +476,9 @@ class OneLineInTheChat(unittest.TestCase):
                 await until(pilot, lambda: app.turns_finished > finished and not app.running, timeout=30)
                 await pilot.pause(0.4)
                 kids = [w for w in app.transcript.children if w.display]
-                his = {w for ex in app.exchanges if ex.agent == "claude" for w in (ex.band, ex.block, ex.fold)}
-                bands = [ex.band for ex in app.exchanges if ex.agent == "claude"]
+                from ui.items import ReplyBlock, UserMessage
+                his = {w for w in kids if isinstance(w, (UserMessage, ReplyBlock)) and w.agent == "claude"}
+                bands = [w for w in kids if w in his and isinstance(w, UserMessage)]
                 start = next(i for i, w in enumerate(kids) if "You approved the list" in said(w))
                 between = [w for w in kids[start + 1:kids.index(bands[-1])] if w not in his]
                 return ([said(w) for w in between], between[0] is app.job_lines.get(1),

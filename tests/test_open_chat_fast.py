@@ -1,6 +1,4 @@
-"""A reopened chat is usable at once: its newest exchanges are mounted now, the older ones go in
-above them when he scrolls up to them, in the same order, and the view keeps its lines while they
-go in. Stand-in agents only."""
+"""A reopened chat opens at the end and can page through older turns in both directions."""
 
 import unittest
 
@@ -17,7 +15,6 @@ def bands(app):
 
 class OpenChatFast(unittest.TestCase):
     def test_newest_first_then_the_older_ones_in_order_as_he_scrolls_up(self):
-        from ui.app import REPLAY_FIRST
         with Sandbox(FAKE_DELAY="0.002") as box:
             async def chat(pilot, app):
                 for n in range(8):
@@ -30,26 +27,28 @@ class OpenChatFast(unittest.TestCase):
             async def reopen(pilot, app):
                 await app.resume_conversation(conversation)
                 await pilot.pause(1.0)
-                first = (bands(app), app.older is not None, plain_screen(app))
-                await pilot.pause(1.0)
-                idle = bands(app)                                 # nothing more goes in by itself
-                app.transcript.scroll_home(animate=False)
-                await until(pilot, lambda: len(bands(app)) > len(idle), timeout=10)
+                first = (bands(app), plain_screen(app))
                 await pilot.pause(0.3)
-                top = app.transcript.scroll_y
-                for _ in range(100):
-                    if app.older is None:
+                self.assertEqual(bands(app), first[0])
+                visited = set(bands(app))
+                for _ in range(25):
+                    if app.transcript.scroll_y == 0:
                         break
-                    app.transcript.scroll_home(animate=False)
-                    await pilot.pause(0.1)
-                return first, idle, top, bands(app)
-            (shown, waiting, screen), idle, top, everything = run(box, reopen, size=(146, 32))
-            self.assertTrue(REPLAY_FIRST <= len(shown) < 8, shown)         # (more only while the screen is not full)
-            self.assertTrue(waiting)
-            self.assertIn("message number 7", screen)                       # the newest, on screen at once
-            self.assertEqual(idle, shown)
-            self.assertGreater(top, 2)                                      # the view kept its lines
-            self.assertEqual(everything, [f"message number {n}" for n in range(8)])   # all, in order
+                    await pilot.press("pageup")
+                    await pilot.pause(0.3)
+                    visited.update(bands(app))
+                self.assertEqual(app.transcript.scroll_y, 0)
+                top = bands(app)
+                await pilot.press("ctrl+end")
+                await pilot.pause(0.4)
+                return first, visited, top, bands(app)
+            (shown, screen), visited, top, after = run(box, reopen, size=(146, 32))
+            self.assertLess(len(shown), 8)
+            self.assertIn("message number 7", screen)
+            self.assertEqual(visited, {f"message number {n}" for n in range(8)})
+            self.assertIn("message number 0", top)
+            self.assertNotIn("message number 7", top)
+            self.assertEqual(after, shown)
 
 
     def at_end_after_reopening(self, make):
@@ -67,7 +66,7 @@ class OpenChatFast(unittest.TestCase):
                 await app.resume_conversation(conversation)
                 await pilot.pause(1.0)
                 t = app.transcript
-                opened = (t.scroll_y, t.max_scroll_y, app.older is not None, len(bands(app)))
+                opened = (t.scroll_y, t.max_scroll_y, len(bands(app)))
                 await pilot.pause(1.0)
                 later = (t.scroll_y, t.max_scroll_y)
                 finished = app.turns_finished
@@ -78,8 +77,7 @@ class OpenChatFast(unittest.TestCase):
             return run(box, reopen, size=(146, 32))
 
     def check_at_end(self, results):
-        (y, top, waiting, _), (y2, top2), (y3, top3) = results
-        self.assertTrue(waiting)                                     # older turns still wait to load
+        (y, top, _), (y2, top2), (y3, top3) = results
         self.assertGreater(top, 0)
         self.assertEqual(y, top)                                      # opened at its very end
         self.assertEqual(y2, top2)                                    # and stays there
@@ -91,10 +89,9 @@ class OpenChatFast(unittest.TestCase):
                 finished = app.turns_finished
                 await send(pilot, app, text)
                 await until(pilot, lambda: app.turns_finished > finished and not app.running, timeout=30)
-        from ui.app import REPLAY_FIRST
         results = self.at_end_after_reopening(long)
         self.check_at_end(results)
-        self.assertEqual(results[0][3], REPLAY_FIRST)                 # tall enough: no older turn went in
+        self.assertLess(results[0][2], 6)                  # distant user bands have no mounted widgets
 
     def test_it_opens_at_the_end_when_two_turns_ran_side_by_side_and_were_stopped(self):
         async def side_by_side(pilot, app):

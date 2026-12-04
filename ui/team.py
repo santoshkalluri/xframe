@@ -711,7 +711,7 @@ class Team:
         if line is None or not line.is_attached:
             line = Line("", self.job_line_text(job_id))
             self.job_lines[job_id] = line
-            await self.add(line)
+            await self.add(line, mutable=True)
             return
         self.job_lines_update()
 
@@ -791,9 +791,9 @@ class Team:
         said.append(words)
         line = Line("", said)
         hint = Line("", Text("Alt+T: see it", style=DIM), tight=True)
-        await self.add(line)
-        await self.add(hint)
-        self.waits = (key, [line, hint])
+        await self.add(line, mutable=True)
+        await self.add(hint, mutable=True)
+        self.remember_waits(key, [line, hint])
 
     def supervisor_entry(self, team):
         """The supervisor's entry in this chat (never made here), or None."""
@@ -961,7 +961,7 @@ class Team:
             widgets.append(self.end_worker_answer(tasks))
         widgets.append(Line("", Text("Alt+T: accept or reject", style=DIM), tight=True))
         await self.put(widgets, after)
-        self.waits = (("end", job["id"]), widgets)
+        self.remember_waits(("end", job["id"]), widgets)
 
     def open_end_menu(self, job_id):
         closes = self.closing_key(self.jobs.job(job_id)) is not None
@@ -1020,7 +1020,7 @@ class Team:
                    or [w["agent"], w["model"]] in team["workers"]]
         done = [one_line(t["description"], 200) for t in store.tasks(job_id)]
         pending = Line("", Text("the supervisor is adding tasks for your words …", style=DIM))
-        await self.add(pending)
+        await self.add(pending, mutable=True)
         if self.supervisor_busy(key):
             pending.text = Text("the supervisor is adding tasks for your words … · waiting for the supervisor (busy "
                                 "in your chat)", style=DIM)

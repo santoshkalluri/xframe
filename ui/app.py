@@ -19,6 +19,7 @@ from textual.app import App
 from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.containers import Horizontal
+from textual.widget import Widget
 from textual.widgets import Static
 
 import agents
@@ -37,9 +38,10 @@ from ui.composer import Composer
 from ui.actions import Actions
 from ui.jobs import JobPanel, Jobs
 from ui.team import Team
-from ui.items import (OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Reply, Rule, ToolRow, Transcript,
-                      ReplyBlock, UserMessage, Welcome, agent_error, config_line, cut, error_line, footer_line, reply_from_text,
+from ui.items import (OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Rule, ToolRow, Transcript,
+                      ReplyBlock, ReplyText, ToolState, UserMessage, Welcome, block_row, item_row, agent_error, config_line, cut, error_line, footer_line,
                       info_line, warn_line)
+from ui.transcript_window import Row, Rows
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, LINE, PLAIN, THEME, WARN, Glyphs, agent_style,
                       unicode_ok)
 from workspace import SIMPLE_LINE, SessionStarted, Workspace, relative_time, simple_on, tilde
@@ -82,8 +84,6 @@ def retired_hint(word):
     """The one line for a command that no longer exists, naming the new ones."""
     return (f"{word} is gone: switch agents with " + " or ".join(agent_commands()) +
             " (the palette shows each with its state).")
-HISTORY_TURNS = 40
-REPLAY_FIRST = 3          # a reopened chat: its newest exchanges are mounted at once, older ones on scrolling up
 
 safe_output.install()      # every character drawn passes ui/safe_output.py
 
@@ -335,19 +335,16 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
                                      g, row["agent"] if agents.known(row["agent"]) else None,
                                      relay=data.get("relay"), label=label))
         elif kind == "text":
-            items.append(reply_from_text(data.get("text", "")))
+            items.append(ReplyText(source=data.get("text", "")).row)
         elif kind in ("tool_start", "tool_end"):
             tool = events.Tool(data.get("id", ""), data.get("name", ""), data.get("summary", ""),
                                  data.get("state", "running"), data.get("output", ""))
             if tool.id not in tools:
-                tools[tool.id] = ToolRow(tool, g)
-                items.append(tools[tool.id])
-            row_widget = tools[tool.id]
-            row_widget.tool_name = tool.name or row_widget.tool_name
-            row_widget.summary = tool.summary or row_widget.summary
-            row_widget.output = tool.output or row_widget.output
-            if not (row_widget.state == "denied" and tool.state != "denied"):
-                row_widget.state = tool.state
+                model = tools[tool.id] = ToolState(tool, g)
+                if items and isinstance(getattr(items[-1], "data", None), ToolState):
+                    model.row.top = 0
+                items.append(model.row)
+            tools[tool.id].apply(tool)
         elif kind == "notice":
             level = data.get("level")
             if level != "xframe" and data.get("text", "") in seen:
@@ -364,9 +361,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             end = data
         elif kind == "context" and data.get("used") and data.get("size"):
             reading = (data["used"], data["size"])            # that reply's own reading
-    for widget in tools.values():
-        if widget.state == "running":
-            widget.state = "stopped"
+    for tool in tools.values():
+        tool.seal()
     seconds = (row["finished"] or row["started"]) - row["started"]
     if end is not None:
         line = turn_end(g, name, seconds, len(tools), end.get("interrupted"), done, show_cost,
@@ -555,6 +551,8 @@ class Pane:
         self.job_turn = False         # its running turn is xframe's (a plan or the supervisor's advice)
         self.mid_sent = []            # alt+s: (text, the message, its line) sent mid-run, not read yet
         self.tool_rows = {}
+        self.running_tools = {}
+        self.band_label = None
         self.look_steps = set()       # a team plan turn's tool steps (counted, not drawn)
         self.shown_seconds = None     # the whole seconds its running line / fold show now
         self.turn_prompt = None       # the message its running (or last) reply answers (alt+r: the ball?)
@@ -725,6 +723,18 @@ class LookLine(RunningLine):
         return text
 
 
+class EntryLabel:
+    """Live bands share an entry name. Closing the entry freezes its old bands."""
+
+    def __init__(self, app, key):
+        self.app = app
+        self.key = key
+        self.closed_name = None
+
+    def __call__(self):
+        return self.closed_name or self.app.entry_name(self.key)
+
+
 class Exchange:
     """One message and its agent's reply as this window shows them (the band and the block).
     While another agent is selected it can be folded to one line (its Fold)."""
@@ -736,9 +746,11 @@ class Exchange:
         self.band = band
         self.block = block
         self.pane = pane
-        self.fold = None              # its one line while folded
+        self.fold = None              # its one line while running and folded
+        self.fold_row = None
+        self.saved_parts = ()
+        self.finished_text = ""
         self.running = True
-        self.unread = False           # finished while another agent was selected: not opened yet
         self.state = ""               # replied / failed / stopped, once finished
         self.finished = 0.0
 
@@ -747,16 +759,7 @@ class Exchange:
 
     def reply_text(self):
         """What the reply said, in full (what the folded line quotes and counts)."""
-        from ui.items import Reply
-        block = self.block
-        if block is None or not block.is_attached:
-            return ""
-        said = [r.source for r in block.query(Reply) if r.source.strip()]
-        if said:
-            return "\n\n".join(said)
-        lines = [w.text.plain for w in block.children
-                 if isinstance(w, Line) and not getattr(w, "meta", False)]
-        return "\n".join(lines)
+        return self.block.reply_text() if self.block is not None else self.finished_text
 
 
 def plain_words(text):
@@ -774,10 +777,8 @@ class Fold(OutsideSelection, Static):
     """An exchange of an agent that is not selected, as one line. Finished:
     "▸ ●  Codex replied  "Found it. The test…"  14 lines   tab to read"; running:
     "▸ ●  Codex working 48s  "find the bug in the tests"" (the seconds live)."""
-    DEFAULT_CSS = """
-    Fold { height: 1; width: 1fr; margin-top: 1; }
-    Fold.tight { margin-top: 0; }
-    """
+    DEFAULT_CSS = "Fold { height: 1; width: 1fr; margin-top: 1; }"
+    join_previous = "fold"
 
     def __init__(self, exchange):
         super().__init__()
@@ -895,7 +896,9 @@ class XframeApp(Team, Jobs, Actions, App):
         self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
         self.takeback_hinted = False     # "Clear the input to take back..." said once
         self.unseen_reply = None         # an answer finished below the view: "↓ Codex replied"
-        self.exchanges = []              # this sitting's exchanges, in the order they started
+        self.exchanges = []              # currently running exchanges
+        self.unread_exchanges = {}       # entry key -> finished exchanges waiting to be read
+        self.exchange_agents = set()     # entries that have sent a message in this sitting
         self.closed_names = {}           # entry key -> the name it had when /close ended it
         self.copied_at = 0.0             # a selection was copied: "copied" on the footer a moment
         self.voice = None                # the hidden Claude Code session for voice (voice.Hidden)
@@ -1592,9 +1595,6 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def _tick(self):
         self.frame += 1
-        if self.older is not None and self.older_wanted():
-            self.loading_older = True                         # one at a time (the worker starts later)
-            self.run_worker(self.load_older(), group="older")
         if self.job_run is not None and self.frame % 12 == 0:
             self.refresh_panel()                       # its "working 2m 10s"
             self.job_lines_update()                    # a team job's one line too
@@ -1605,8 +1605,8 @@ class XframeApp(Team, Jobs, Actions, App):
                 for pane in self.panes.values():
                     if not pane.replying:
                         continue
-                    for row in pane.tool_rows.values():
-                        row.tick(self.frame)             # its spinner cell only, when its frame changes
+                    for row in pane.running_tools.values():
+                        row.tick(self.frame)
                     # The running line and a fold show whole seconds: redrawn once a second.
                     seconds = int(time.monotonic() - pane.busy_since)
                     if seconds != pane.shown_seconds:
@@ -1819,7 +1819,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.refresh_status()
 
     # -- transcript -----------------------------------------------------------
-    async def add(self, widget, in_turn=None):
+    async def add(self, widget, in_turn=None, *, mutable=False):
         """Into the window's transcript. Only a running reply's own output (in_turn: its agent's
         Pane) goes into its block; anything else said meanwhile (a command's output, a note)
         goes after the blocks."""
@@ -1829,17 +1829,18 @@ class XframeApp(Team, Jobs, Actions, App):
         pane = in_turn if isinstance(in_turn, Pane) else None
         inside = pane is not None and pane.block is not None and pane.block.is_attached
         target = pane.block if inside else transcript
-        if getattr(widget, "note", False) and getattr(self.last_item, "note", False) \
-                and self.last_item.parent is target and target.children and target.children[-1] is self.last_item:
-            widget.add_class("tight")             # notes in a row sit on consecutive lines
+        if getattr(widget, "note", False) and getattr(self.last_item, "note", False) and target.rows.entries:
+            previous = target.rows.entries[-1]
+            if previous.widget is self.last_item or previous.data is self.last_item.text:
+                widget.add_class("tight")         # notes in a row sit on consecutive lines
         if inside:
             line = pane.running_line
-            if line is not None and line.parent is pane.block:
-                await pane.block.mount(widget, before=line)     # the running line stays last
-            else:
-                await pane.block.mount(widget)
+            before = line if line is not None and line.parent is pane.block else None
+            await pane.block.add_item(widget, before=before, mutable=mutable)
         else:
             await transcript.mount(widget)
+            if not mutable:
+                transcript.archive(widget, item_row(widget))
         self.last_item = widget
         transcript.call_after_refresh(transcript.follow)
         return widget
@@ -1858,11 +1859,11 @@ class XframeApp(Team, Jobs, Actions, App):
             ex.state = state
             ex.finished = time.monotonic()
             if ex.quiet:                             # a team plan turn: its one line stays where it is
+                self.archive_exchange(ex)
                 return
         parts = [w for w in (pane.turn_user, pane.block)
                  if w is not None and w.is_attached and w.parent is transcript]
-        shown = [w for w in parts if w is not pane.block or any(
-            c is not pane.running_line for c in w.children)]
+        shown = [w for w in parts if w is not pane.block or bool(w.rows.entries)]
         if ex is not None and (not shown or ex not in self.exchanges):
             self.drop_fold(ex)                       # nothing of it is left to show
             if ex in self.exchanges:
@@ -1872,39 +1873,62 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         at_bottom = transcript.scroll_y >= transcript.max_scroll_y - 1
         if ex is not None and self.collapsing() and ex.agent != self.current:
-            ex.unread = True
             self.drop_fold(ex)
-            for widget in parts:
-                widget.display = False
-                transcript.move_child(widget, after=list(transcript.children)[-1])
-            ex.fold = Fold(ex)
-            transcript.mount(ex.fold, before=parts[0])
-            self.retighten()
+            ex.finished_text = ex.reply_text()
+            ex.saved_parts = self.archive_exchange(ex)
+            for row in ex.saved_parts:
+                row.hidden = True
+                row.widget.display = False
+                transcript.move_to_end(row)
+            ex.band = ex.block = ex.pane = None
+            self.unread_exchanges.setdefault(ex.agent, []).append(ex)
+            ex.fold_row = Row(make=functools.partial(Fold, ex), join_previous=Fold.join_previous)
+            transcript.append_rows([ex.fold_row])
             if at_bottom:
-                transcript.call_after_refresh(lambda: (transcript.scroll_end(animate=False), transcript.follow(True)))
+                transcript.call_after_refresh(transcript.to_end)
             self.refresh_agents_line()
-            self.keep_waiting_last()                  # an open plan/task menu keeps its lines right above it
+            self.keep_waiting_last()
             return
-        children = list(transcript.children)
-        if children and children[-1] is parts[-1]:
-            return                                   # nothing came after it
-        for widget in parts:
-            transcript.move_child(widget, after=list(transcript.children)[-1])
-        if at_bottom:
-            transcript.call_after_refresh(lambda: (transcript.scroll_end(animate=False), transcript.follow(True)))
-        else:
-            self.unseen_reply = self.entry_name(pane.key)
-            self.refresh_status()
-        self.keep_waiting_last()                      # an open plan/task menu keeps its lines right above it
+        if transcript.rows.entries[-1].widget is not parts[-1]:
+            for widget in parts:
+                transcript.move_to_end(transcript.rows.mounted[widget])
+            if at_bottom:
+                transcript.call_after_refresh(transcript.to_end)
+            else:
+                self.unseen_reply = self.entry_name(pane.key)
+                self.refresh_status()
+            self.keep_waiting_last()
+        if ex is not None:
+            self.archive_exchange(ex)
+
+    def archive_exchange(self, ex):
+        records = []
+        for widget in ex.parts():
+            row = widget.archive_row() if isinstance(widget, ReplyBlock) else item_row(widget)
+            records.append(self.transcript.archive(widget, row))
+        if ex in self.exchanges:
+            self.exchanges.remove(ex)
+        return records
+
+    def open_exchange(self, ex, *, move):
+        transcript = self.transcript
+        transcript.remove_row(ex.fold_row)
+        for row in ex.saved_parts:
+            row.hidden = False
+            if row.widget is not None:
+                row.widget.display = True
+            if move:
+                transcript.move_to_end(row)
+        transcript.refresh(layout=True)
 
     def collapsing(self):
         """Other agents' exchanges fold only while two or more agents are in use here."""
-        return len({ex.agent for ex in self.exchanges}) >= 2
+        return len(self.exchange_agents) >= 2
 
     def drop_fold(self, ex):
         fold, ex.fold = ex.fold, None
         if fold is not None and fold.is_attached:
-            fold.remove()
+            self.transcript.discard(fold)
 
     def refold(self):
         """The selected agent's exchanges show in full (its unread replies open at the bottom, in
@@ -1915,46 +1939,32 @@ class XframeApp(Team, Jobs, Actions, App):
         except NoMatches:
             return
         active = self.collapsing()
-        opened = []
-        for ex in list(self.exchanges):
-            mine = ex.agent == self.current or not active
+        for ex in self.exchanges:
             if ex.quiet:
-                continue                             # a team plan turn's one line shows whoever is selected
-            if ex.running:
-                if mine and ex.fold is not None:
-                    self.drop_fold(ex)
-                    for widget in ex.parts():
-                        widget.display = True
-                elif not mine and ex.fold is None and ex.parts():
-                    ex.fold = Fold(ex)
-                    transcript.mount(ex.fold, before=ex.parts()[0])
-                    for widget in ex.parts():
-                        widget.display = False
-            elif ex.unread and mine:
-                opened.append(ex)
+                continue                             # the team plan's quiet line stays open
+            mine = ex.agent == self.current or not active
+            if mine and ex.fold is not None:
+                self.drop_fold(ex)
+                for widget in ex.parts():
+                    widget.display = True
+            elif not mine and ex.fold is None and ex.parts():
+                ex.fold = Fold(ex)
+                transcript.mount(ex.fold, before=ex.parts()[0])
+                for widget in ex.parts():
+                    widget.display = False
+        if active:
+            opened = self.unread_exchanges.pop(self.current, ())
+        else:
+            opened = [ex for group in self.unread_exchanges.values() for ex in group]
+            self.unread_exchanges.clear()
         for ex in sorted(opened, key=lambda e: e.finished):
-            ex.unread = False
-            self.drop_fold(ex)
-            for widget in ex.parts():
-                widget.display = True
-                transcript.move_child(widget, after=list(transcript.children)[-1])
-        self.retighten()
+            self.open_exchange(ex, move=True)
         if opened:
-            transcript.call_after_refresh(lambda: (transcript.scroll_end(animate=False), transcript.follow(True)))
+            transcript.call_after_refresh(transcript.to_end)
         self.refresh_agents_line()
 
-    def retighten(self):
-        """Folded lines in a row sit on consecutive lines (one blank line above the first)."""
-        before = None
-        for widget in self.transcript.children:
-            if not widget.display:
-                continue
-            if isinstance(widget, Fold):
-                widget.set_class(isinstance(before, Fold), "tight")
-            before = widget
-
     def unread_count(self, key):
-        return sum(1 for ex in self.exchanges if ex.agent == key and ex.unread)
+        return len(self.unread_exchanges.get(key, ()))
 
     def refresh_agents_line(self):
         """Redrawn only when what it shows changed (it is always one line high: no layout)."""
@@ -1983,10 +1993,13 @@ class XframeApp(Team, Jobs, Actions, App):
         """Empty the window (another conversation). welcome=True: a new, empty conversation,
         so the welcome comes back; otherwise it is gone too."""
         await self.drop_welcome()
-        await self.transcript.query("ReplyBlock, Item, UserMessage, Fold").remove()
+        transcript = self.transcript
+        transcript.rows = Rows()
+        await transcript.remove_children()
         self.last_item = None
-        self.older = None
-        self.exchanges = []
+        self.exchanges.clear()
+        self.unread_exchanges.clear()
+        self.exchange_agents.clear()
         for pane in self.panes.values():
             pane.block = pane.running_line = None
         if welcome:
@@ -2301,8 +2314,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def action_to_bottom(self):
         self.finish_intro()
-        self.transcript.scroll_end(animate=False)
-        self.transcript.follow(force=True)
+        self.transcript.to_end()
 
     # -- commands and pickers -------------------------------------------------
     def palette(self):
@@ -2483,11 +2495,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.current = key
         if not self.switch_mode:
             self.drop_unused(keep=key)       # (while Tab is down a tap may still be taken back)
-        try:
-            for band in self.query(UserMessage):       # "→ Codex" or "→ Codex gpt-6.2-sol": as now
-                band.refresh(layout=True)
-        except NoMatches:
-            pass
+        self.transcript.refresh_band_labels()
         sessions.set_setting(self.ws.db, "last_agent", self.agent_of(key))
         self.exit_armed = 0.0
         if self.attachment is not None and self.attachment.get("session") == self.ws.session and not self.switch_mode:
@@ -2714,11 +2722,9 @@ class XframeApp(Team, Jobs, Actions, App):
         return self.ws.thread
 
     async def replay(self, conversation):
-        turns, hidden = history.load_conversation(self.ws.db, conversation, HISTORY_TURNS)
+        turns = history.conversation_turns(self.ws.db, conversation)
         commands = sessions.terminal_runs(self.ws.db, conversation)
         g = self.glyphs
-        if hidden:
-            await self.note(f"{hidden} earlier turn{'s' if hidden != 1 else ''} not shown")
         if not turns and not commands:
             row = next((c for c in sessions.list_conversations(self.ws.db) if c["id"] == conversation), None)
             since = float(sessions.setting(self.ws.db, "history-since") or 0)
@@ -2728,7 +2734,8 @@ class XframeApp(Team, Jobs, Actions, App):
             else:
                 await self.note("No turns recorded by XFRAME for this conversation yet.")
             return
-        pieces = [(run["finished"], self.stored_terminal_widgets(run)) for run in commands]
+        pieces = [(run["finished"], [item_row(w) for w in self.stored_terminal_widgets(run)])
+                  for run in commands]
         billed = {}
         try:
             rows = self.first_ws.db.execute("SELECT native_id, agent, model FROM agent_sessions WHERE conversation=?",
@@ -2737,7 +2744,8 @@ class XframeApp(Team, Jobs, Actions, App):
             rows = []
         chat_sessions = [(r[1], r[2]) for r in rows]
         sessions_models = {r[0]: r[2] for r in rows}
-        for row, logged in turns:
+        for row in turns:
+            logged = history.turn_events(self.ws.db, row["id"])
             if row["agent"] not in billed:
                 status = self.ws.status(row["agent"]) if agents.known(row["agent"]) else None
                 billed[row["agent"]] = bool(status and (status.account or {}).get("billed") is True)
@@ -2754,66 +2762,20 @@ class XframeApp(Team, Jobs, Actions, App):
                     label = f"{agents.name(row['agent'])} {adapter.display_model(model) if model else 'default'}"
             items = render_turn(g, row, logged, billed[row["agent"]],
                                 seen=self.seen_notices, label=label)
-            for previous, widget in zip(items, items[1:]):
-                if isinstance(widget, ToolRow) and isinstance(previous, ToolRow):
-                    widget.add_class("tight")
-            asked = [w for w in items if isinstance(w, UserMessage)]
-            said = [w for w in items if not isinstance(w, UserMessage)]
-            exchange = list(asked)
+            asked = [item_row(w) for w in items if isinstance(w, UserMessage)]
+            said = [item_row(w) if isinstance(w, Widget) else w for w in items
+                    if not isinstance(w, UserMessage)]
             if said and row["outcome"] == "native":
-                exchange += said                    # a window visit is a note, not a reply: no bar
+                asked += said                       # a window visit has no reply bar
             elif said:
-                exchange.append(ReplyBlock(row["agent"], g, *said))     # the agent's bar down its side
-            pieces.append((row["finished"] or row["started"], exchange))
-        groups = [group for _, group in sorted(pieces, key=lambda piece: piece[0]) if group]
-        # Only the newest exchanges are mounted now (what is on screen): the chat is usable at
-        # once. The older ones go in above them one at a time when he scrolls up to them (tick).
-        split = max(0, len(groups) - REPLAY_FIRST)
-        widgets = [w for group in groups[split:] for w in group]
-        await self.transcript.mount_all(widgets)
-        self.last_item = widgets[-1] if widgets else None
-        self.transcript.scroll_end(animate=False)
-        older = (groups[:split], widgets[0]) if split else None
-
-        def settled():
-            # Laid out: pinned to the end now. Only from here may the older ones wait for him:
-            # before it the view is still at 0, which is not "he scrolled to the top".
-            self.transcript.follow(True)
-            if widgets and widgets[0].is_attached:
-                self.older = older
-        self.transcript.call_after_refresh(settled)
-
-    def older_wanted(self):
-        """Older exchanges wait and the view is at the top of what is shown (or all of it fits)."""
-        if self.older is None or self.loading_older:
-            return False
-        return self.transcript.scroll_y <= 2
-
-    async def load_older(self):
-        """The next older exchange goes in above the shown ones. The view keeps its lines: at the
-        bottom it stays there; scrolled up, it shows the same lines as before."""
-        try:
-            if self.older is None:
-                return
-            groups, anchor = self.older
-            transcript = self.transcript
-            if not anchor.is_attached or anchor.parent is not transcript:
-                self.older = None                             # another chat was opened meanwhile
-                return
-            group = groups.pop()
-            bottom = transcript.scroll_y >= transcript.max_scroll_y - 1
-            y, height = transcript.scroll_y, transcript.virtual_size.height
-            await transcript.mount_all(group, before=anchor)
-            self.older = (groups, group[0]) if groups else None
-            painted = asyncio.get_running_loop().create_future()
-            transcript.call_after_refresh(lambda: painted.done() or painted.set_result(None))
-            await painted                                     # laid out: its height is known now
-            if bottom:
-                transcript.follow(True)                       # pinned to the end again (when tall)
-            else:                                             # (he scrolled up: no pin to keep)
-                transcript.scroll_to(y=y + transcript.virtual_size.height - height, animate=False)
-        finally:
-            self.loading_older = False
+                rows = Rows(first_tight=True)
+                rows.register(said)
+                asked.append(block_row(row["agent"], g, rows))
+            pieces.append((row["finished"] or row["started"], asked))
+        transcript = self.transcript
+        transcript.initial_end = True
+        transcript.append_rows([row for _, group in sorted(pieces, key=lambda piece: piece[0])
+                                for row in group])
 
     def is_command(self, word):
         """Only an exact known command (or one of the agent's own, which gets a hint) is
@@ -3224,25 +3186,29 @@ class XframeApp(Team, Jobs, Actions, App):
         self.transcript.follow(force=True)
         pane.block = None
         # A new exchange goes at the very bottom, under the ones still running.
+        if pane.band_label is None:
+            pane.band_label = EntryLabel(self, agent)
         pane.turn_user = UserMessage(getattr(text, "shown", text), self.glyphs, pane.agent,
-                                     relay=getattr(text, "relay", None),
-                                     label=functools.partial(self.entry_name, agent))
-        await self.transcript.mount(pane.turn_user)
+                                     relay=getattr(text, "relay", None), label=pane.band_label)
+        # Textual registers the widgets immediately. Keep the pane reserved
+        # before yielding, including when a message just left the queue.
+        self.transcript.mount(pane.turn_user)
         self.last_item = pane.turn_user
         # Everything the agent shows for this turn goes in one block with its colour bar.
         pane.block = ReplyBlock(agent, self.glyphs)
-        await self.transcript.mount(pane.block)
+        self.transcript.mount(pane.block)
         plan = getattr(text, "plan", None)
         looking = bool(plan and plan.get("team") and plan.get("advice") is None)
         pane.look_steps = set()
         pane.running_line = LookLine(pane) if looking else RunningLine(pane)
-        await pane.block.mount(pane.running_line)
+        pane.block.mount(pane.running_line)
         pane.exchange = Exchange(agent, pane.turn_user, pane.block, pane)
         pane.exchange.quiet = looking
         pane.turn_prompt = text
         if self.auto is not None and text is self.auto.get("ball"):
             self.auto["done"] += 1                   # a pass counts when it is sent, never while it waits
         self.exchanges.append(pane.exchange)
+        self.exchange_agents.add(agent)
         self.run_turn(text, pane)
         self.refold()                                # not the selected agent's: one line at once
         self.keep_waiting_last()                     # a new turn (an Alt+R pass) never sits between a card and its menu
@@ -3262,6 +3228,7 @@ class XframeApp(Team, Jobs, Actions, App):
         pane.activity = "starting"           # until the agent says anything
         pane.turn_over = False               # set when the agent's process has ended
         pane.tool_rows = {}
+        pane.running_tools = {}
         self.model_changed.pop(pane.key, None)
         self.update_placeholder()
         self.refresh_status()
@@ -3306,7 +3273,9 @@ class XframeApp(Team, Jobs, Actions, App):
                     turn_context = (event.used, event.size)
                 elif isinstance(event, events.TextDelta):
                     if reply is None or not reply.streaming:
-                        reply = await add(Reply(streaming=True))
+                        reply = ReplyText(streaming=True)
+                        pane.block.insert_row(reply.row, pane.running_line)
+                        self.last_item = reply
                     pane.activity = "writing"
                     await reply.write(event.text)
                 elif isinstance(event, events.Text):
@@ -3318,8 +3287,9 @@ class XframeApp(Team, Jobs, Actions, App):
                     else:
                         if reply is not None and reply.streaming:
                             await reply.finish()
-                        reply = await add(Reply(streaming=False))
-                        await reply.finish(event.text)
+                        reply = ReplyText(source=event.text)
+                        pane.block.insert_row(reply.row, pane.running_line)
+                        self.last_item = reply
                     pane.activity = "working"
                 elif isinstance(event, events.Tool) and looking:
                     pane.look_steps.add(event.id)            # counted on its one line, not drawn
@@ -3329,14 +3299,21 @@ class XframeApp(Team, Jobs, Actions, App):
                         await reply.finish()
                     row = pane.tool_rows.get(event.id)
                     if row is None:
-                        row = ToolRow(event, self.glyphs)
-                        if isinstance(self.last_item, ToolRow):
-                            row.add_class("tight")
+                        row = ToolState(event, self.glyphs)
+                        if isinstance(self.last_item, (ToolRow, ToolState)):
+                            row.row.top = 0
                         pane.tool_rows[event.id] = row
-                        await add(row)
+                        pane.block.insert_row(row.row, pane.running_line)
+                        self.last_item = row
+                    previous_height = row.state == "error" and row.output
                     row.apply(event)
-                    running = [r.tool_name for r in pane.tool_rows.values() if r.state == "running"]
-                    pane.activity = running[-1] if running else "working"
+                    if row.row.widget is None and previous_height != (row.state == "error" and row.output):
+                        pane.block.refresh(layout=True)
+                    if row.state == "running":
+                        pane.running_tools[event.id] = row
+                    else:
+                        pane.running_tools.pop(event.id, None)
+                    pane.activity = next(reversed(pane.running_tools.values())).tool_name if pane.running_tools else "working"
                 elif isinstance(event, events.Notice):
                     # An agent notice repeated word for word is shown once per conversation
                     # (XFRAME's own notes about this turn are always shown).
@@ -3363,7 +3340,8 @@ class XframeApp(Team, Jobs, Actions, App):
                         auto = self.auto is not None and pane.key in self.auto["keys"]
                         await (reply.finish(self.auto_shown(reply.source)) if auto else reply.finish())
                     for row in pane.tool_rows.values():
-                        row.stop()
+                        row.seal()
+                    pane.running_tools.clear()
                     await self.drop_running_line(pane)
                     if looking:
                         await add(self.looked_line(pane, event))
@@ -3411,9 +3389,12 @@ class XframeApp(Team, Jobs, Actions, App):
                 except Exception:            # a widget already gone: nothing to move
                     pass
             block, pane.block = pane.block, None
-            if block is not None and block.is_attached and not block.children:
+            if block is not None and block.is_attached and not block.rows.entries:
                 block.remove()                     # nothing was shown for this turn
             pane.busy_since = None
+            pane.turn_user = None
+            pane.tool_rows.clear()
+            pane.running_tools.clear()
             pane.turn_model = None
             self.turns_finished += 1
             self.idle_state = "ready"
@@ -3526,7 +3507,7 @@ class XframeApp(Team, Jobs, Actions, App):
     async def drop_running_line(self, pane):
         line, pane.running_line = pane.running_line, None
         if line is not None and line.is_attached:
-            await line.remove()
+            await pane.block.discard(line)
 
     async def turn_footer(self, exit_event, done, partial=False, pane=None, model="", context=None):
         pane = pane or self.pane
@@ -3709,11 +3690,8 @@ class XframeApp(Team, Jobs, Actions, App):
             sessions.set_setting(pane.ws.db, f"closed:{pane.ws.session}", "1")   # not an entry again
         # Its bands keep the name it had ("→ Claude Code custom-1"), never its key.
         self.closed_names[key] = name
-        for band in self.query(UserMessage):
-            label = band.label
-            if isinstance(label, functools.partial) and label.args == (key,):
-                band.label = name
-                band.refresh(layout=True)
+        if pane.band_label is not None:
+            pane.band_label.closed_name = name
         # Next: another entry of the same agent (its messages are back in the input and are
         # meant for that agent), else the first entry on the line.
         others = [k for k in self.panes if k != key]
@@ -3738,22 +3716,19 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def unfold_entry(self, key):
         """A closed entry's exchanges stay in the chat as they are, in full."""
+        for ex in self.unread_exchanges.pop(key, ()):
+            self.open_exchange(ex, move=False)
         for ex in [e for e in self.exchanges if e.agent == key]:
             self.drop_fold(ex)
             for widget in ex.parts():
                 widget.display = True
-            ex.unread = False
-            self.exchanges.remove(ex)
-        self.retighten()
+            self.archive_exchange(ex)
+        self.exchange_agents.discard(key)
 
     def select_refresh(self):
         """After the selection changed without select(): the same refreshes."""
         sessions.set_setting(self.ws.db, "last_agent", self.agent_of(self.current))
-        try:
-            for band in self.query(UserMessage):
-                band.refresh(layout=True)
-        except NoMatches:
-            pass
+        self.transcript.refresh_band_labels()
         self.refold()
         self.update_placeholder()
         self.refresh_status()
@@ -3807,8 +3782,6 @@ class XframeApp(Team, Jobs, Actions, App):
 
     # -- Alt+R: replies pass between the two agents by themselves ------------------------
     auto = None                    # {"keys": (one entry, the other), "done": passes so far, "max": the limit}
-    older = None                   # a reopened chat's older exchanges not mounted yet: ([groups], above this)
-    loading_older = False
 
     stop_and_hear = frozenset()    # entries stopped with alt+x: their waiting message goes at once
 
@@ -3882,7 +3855,7 @@ class XframeApp(Team, Jobs, Actions, App):
         said.append(f"  {self.MID_SENT}", style=DIM)
         line = Line("›", said)
         pane.mid_sent = getattr(pane, "mid_sent", []) + [(str(text), text, line)]
-        await self.add(line, in_turn=pane)
+        await self.add(line, in_turn=pane, mutable=True)
 
     def queue_first(self, key, text):
         """Back into the line, first of this entry's: it goes after the reply, as before."""
@@ -3902,6 +3875,8 @@ class XframeApp(Team, Jobs, Actions, App):
             try:
                 line.text = said
                 line.query_one(".main", Static).update(said)
+                if line.parent is pane.block:
+                    pane.block.archive(line, item_row(line))
             except Exception:
                 pass
             pane.mid_sent = [entry for entry in sent if entry is not found]
@@ -4307,6 +4282,8 @@ class XframeApp(Team, Jobs, Actions, App):
                 self.terminal_run = None
         seconds = time.time() - run.started
         run.output.show_end(state, seconds, code)
+        run.output.stored_end = (state, seconds, code)
+        self.transcript.archive(run.output, item_row(run.output))
         if self.thread.id is None:
             import uuid
             self.thread.id = str(uuid.uuid4())       # a chat with only commands so far: its id now

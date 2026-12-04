@@ -5,7 +5,9 @@ always wrapped in rich Text objects, so markup in it is never interpreted.
 Each item can describe itself as a history record and be rebuilt from one.
 """
 
+import asyncio
 import io
+from functools import partial
 import os
 import re
 import time
@@ -15,16 +17,17 @@ from rich.segment import Segment, Segments
 from rich.style import Style
 from rich.text import Text
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.geometry import Region
+from textual.geometry import Offset, Region, Size
 from textual.highlight import HighlightTheme
-from textual.layout import DockArrangeResult
 from textual.scrollbar import ScrollBarRender
+from textual.selection import SelectEnd, Selection
 from textual.widget import Widget
 from textual.widgets import Markdown, Static
 from textual.widgets._markdown import MarkdownFence
 
 from textsafe import clean, one_line
 from terminal_ui import SUBTITLE
+from ui.transcript_window import Row, Rows, WindowColumn
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, LINE, PLAIN, QUIET_STRING, WARN,
                       WARN_BOLD, WARN_DIM)
 from version import VERSION
@@ -358,6 +361,7 @@ class Gutter(Static):
 
 class Item(Horizontal):
     """Base: gutter glyph + body."""
+    tight_first = True
     DEFAULT_CSS = """
     Item { height: auto; margin-top: 1; }
     Item.tight { margin-top: 0; }
@@ -366,19 +370,58 @@ class Item(Horizontal):
     """
 
 
-class ReplyBlock(Vertical):
+class ReplyBlock(WindowColumn, Vertical):
     """Everything one agent turn shows (replies, tools, notes, its footer), with a thin bar in
     the agent's own colour down its left edge."""
     DEFAULT_CSS = """
     ReplyBlock { height: auto; width: 1fr; margin-top: 1; }
-    ReplyBlock > Item:first-child { margin-top: 0; }
     """
 
-    def __init__(self, agent, glyphs, *children):
-        super().__init__(*children)
+    def __init__(self, agent, glyphs, *, rows=None):
+        super().__init__(rows=rows if rows is not None else Rows(first_tight=True))
         from ui.theme import agent_css
         self.agent = agent
+        self.glyphs = glyphs
         self.styles.border_left = ("wide" if glyphs.fancy else "ascii", agent_css(agent))
+
+    def get_content_height(self, container, viewport, width):
+        self.rows.measure(self, Size(width, container.height))
+        return self.rows.height
+
+    def arrange(self, size, optimal=False):
+        result = super().arrange(size, optimal)
+        transcript = self.parent
+        if not isinstance(transcript, Transcript) or optimal or transcript.paint_range is None:
+            return result
+        row = transcript.rows.mounted.get(self)
+        if row in transcript.rows.positions:
+            start, end = transcript.paint_range
+            top = transcript.rows.positions[row]
+            return transcript.limit_placements(result, Region(0, start - top, size.width, end - start))
+        return result
+
+    def archive_row(self):
+        return block_row(self.agent, self.glyphs, self.rows)
+
+    def insert_row(self, row, before=None):
+        transcript = self.parent
+        draw = (isinstance(transcript, Transcript) and transcript.pinned and self.display
+                and transcript.last_visible_widget() is self)
+        return super().insert_row(row, before, draw=draw)
+
+    async def add_item(self, widget, before=None, *, mutable=False):
+        record = item_row(widget) if not mutable else None
+        if record is None or record.make is None:
+            await self.mount(widget, before=before)
+        else:
+            self.insert_row(record, before)
+
+    def reply_text(self):
+        said = [row.data.source for row in self.rows.entries
+                if isinstance(row.data, ReplyText) and row.data.source.strip()]
+        if said:
+            return "\n\n".join(said)
+        return "\n".join(row.data.plain for row in self.rows.entries if isinstance(row.data, Text))
 
 
 class UserMessage(Widget):
@@ -449,6 +492,7 @@ class UserMessage(Widget):
                     name_style = Style(color=theme.readable(colour, theme.REPORTED["fg"], self.band_colour()))
                 name_style = name_style + looks[0]
             label = self.label() if callable(self.label) else self.label     # live: names follow the entries
+            self.shown_label = label
             tag.append(label or agents.name(self.agent), style=name_style)
             tag.append(" ", style=looks[0] if looks else PLAIN)
         console = Console(width=width, file=io.StringIO(), legacy_windows=False)
@@ -617,6 +661,8 @@ class Reply(Item):
         self.raw_timer = None
 
     def on_mount(self):
+        if self.source and self.streaming:
+            self.call_after_refresh(self.show_raw)
         if not self.app.glyphs.fancy:
             self.markdown.BULLETS = QuietMarkdown.ASCII_BULLETS
             self.markdown.add_class("ascii")
@@ -700,6 +746,80 @@ class Reply(Item):
         self.streaming = False
 
 
+TOOL_OUTPUT_CONTROLS = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+
+
+class ToolState:
+    """The part of a tool event the transcript can display, even while its row is away."""
+
+    def __init__(self, event, glyphs):
+        self.glyphs = glyphs
+        self.tool_id = event.id
+        self.tool_name = event.name or "tool"
+        self.summary = event.summary
+        self.state = "running"
+        self.output = ""
+        self.frame = 0
+        self.row = Row(make=self.make_widget, estimate=self.height_at, tight_first=True, data=self)
+
+    def make_widget(self):
+        return ToolRow(None, self.glyphs, model=self)
+
+    def seal(self):
+        self.stop()
+        if self.state != "error":
+            self.output = ""
+
+    def apply(self, event):
+        self.tool_name = event.name or self.tool_name
+        self.summary = event.summary or self.summary
+        if event.output:
+            self.output = self.preview(event.output)
+        # A denial is final; a late error result cannot undo it.
+        if self.state != "denied" or event.state == "denied":
+            self.state = event.state
+        self.changed()
+
+    def preview(self, output):
+        shown, count = [], 0
+        text = clean(output) if TOOL_OUTPUT_CONTROLS.search(output) else output
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            count += 1
+            if count <= 3:
+                # Combining marks can add characters without taking terminal cells.
+                shown.append(cut(line.rstrip()[:4096], 400, self.glyphs.ellipsis))
+        if count > 3:
+            extra = count - 3
+            shown.append(f"{self.glyphs.ellipsis} {extra} more line{'s' if extra > 1 else ''}")
+        return "\n".join(shown)
+
+    def height_at(self, width):
+        if self.state != "error" or not self.output:
+            return 1
+        from rich.console import Console
+        # Reply gutter, error border and its padding.
+        room = max(1, width - 4)
+        return 1 + len(Text(self.output).wrap(Console(width=room), room))
+
+    def changed(self):
+        self.row.invalid = True
+        if self.row.widget is not None:
+            self.row.widget.refresh_view()
+
+    def stop(self):
+        if self.state == "running":
+            self.state = "stopped"
+            self.changed()
+
+    def tick(self, frame):
+        if self.row.widget is not None and self.state == "running":
+            self.row.widget.tick(frame)
+        else:
+            self.frame = frame
+
+
 class ToolRow(Item):
     """name  summary   with a live state glyph; failed calls show their first output lines."""
     DEFAULT_CSS = """
@@ -709,63 +829,124 @@ class ToolRow(Item):
     ToolRow.ascii .output { border-left: ascii $xf-muted; }
     """
 
-    def __init__(self, event, glyphs):
+    def __init__(self, event, glyphs, *, model=None):
+        self.model = model if model is not None else ToolState(event, glyphs)
+        self.compact = model is not None and self.state != "error"
+        self.composed = False
         super().__init__()
-        self.glyphs = glyphs
-        self.tool_id = event.id
-        self.tool_name = event.name or "tool"
-        self.summary = event.summary
-        self.state = "running"
-        self.output = ""
-        self.frame = 0
+        if self.model.row.top == 0:
+            self.add_class("tight")
+        self.output_cell = None
+        if self.compact:
+            self.styles.height = 1
+            self.styles.text_wrap = "nowrap"
+            self.styles.text_overflow = "ellipsis"
+        else:
+            self.make_cells()
+        if not glyphs.fancy:
+            self.add_class("ascii")
+
+    def make_cells(self):
         self.glyph_cell = Gutter()
         self.head_cell = Static(classes="head")
         self.output_cell = Static(classes="output")
         self.output_cell.display = False
-        if not glyphs.fancy:
-            self.add_class("ascii")
+
+    @property
+    def is_container(self):
+        return not self.compact and super().is_container
+
+    @property
+    def is_scrollable(self):
+        return not self.compact and super().is_scrollable
+
+    def render(self):
+        if not self.compact:
+            return super().render()
+        glyph, head = self.caption()
+        glyph.append(" ")
+        glyph.append_text(head)
+        return glyph
+
+    @property
+    def text_selection(self):
+        selection = super().text_selection
+        if self.compact and selection is not None:
+            return self.without_gutter(selection)
+        return selection
+
+    def get_selection(self, selection):
+        if self.compact:
+            return self.without_gutter(selection).extract(self.render().plain), "\n"
+        return super().get_selection(selection)
+
+    @staticmethod
+    def without_gutter(selection):
+        start = selection.start or Offset(0, 0)
+        return Selection(Offset(max(2, start.x), start.y), selection.end)
+
+    @property
+    def glyphs(self):
+        return self.model.glyphs
+
+    @property
+    def tool_id(self):
+        return self.model.tool_id
+
+    @property
+    def tool_name(self):
+        return self.model.tool_name
+
+    @property
+    def summary(self):
+        return self.model.summary
+
+    @property
+    def state(self):
+        return self.model.state
+
+    @property
+    def output(self):
+        return self.model.output
 
     def compose(self):
-        yield self.glyph_cell
-        with Vertical():
-            yield self.head_cell
-            yield self.output_cell
+        self.composed = True
+        if not self.compact:
+            yield self.glyph_cell
+            with Vertical():
+                yield self.head_cell
+                yield self.output_cell
 
     def on_mount(self):
-        self.refresh_view()
+        if not self.compact:
+            self.refresh_view()
 
     def apply(self, event):
-        if event.name:
-            self.tool_name = event.name
-        if event.summary:
-            self.summary = event.summary
-        if event.output:
-            self.output = event.output
-        # A denial is final; a late "error" result for the same call must not undo it.
-        if not (self.state == "denied" and event.state != "denied"):
-            self.state = event.state
-        self.refresh_view()
+        self.model.apply(event)
+        if self.model.row.widget is not self:
+            self.refresh_view()
 
     def stop(self):
-        if self.state == "running":
-            self.state = "stopped"
+        self.model.stop()
+        if self.model.row.widget is not self:
             self.refresh_view()
 
     def tick(self, frame):
-        if self.state == "running" and self.glyphs.spin(frame) != self.glyphs.spin(self.frame):
-            self.frame = frame                   # one cell, its size never changes: no layout
-            self.glyph_cell.update(Text(self.glyphs.spin(frame), style=ACCENT), layout=False)
-
-    def refresh_view(self):
         g = self.glyphs
-        glyph = {"running": Text(g.spin(self.frame), style=ACCENT),
-                 "ok": Text(g.ok, style=DIM),           # one level above the grey text, below red
+        if self.state == "running" and g.spin(frame) != g.spin(self.model.frame):
+            self.model.frame = frame
+            if self.compact:
+                self.refresh()
+            else:
+                self.glyph_cell.update(Text(g.spin(frame), style=ACCENT), layout=False)
+
+    def caption(self):
+        g = self.glyphs
+        glyph = {"running": Text(g.spin(self.model.frame), style=ACCENT),
+                 "ok": Text(g.ok, style=DIM),
                  "error": Text(g.fail, style=ERROR_BOLD),
                  "denied": Text(g.denied, style=WARN_BOLD),
                  "stopped": Text(g.stop, style=DIMMER)}[self.state]
-        # Both cells have a fixed height and width. A status change only repaints
-        # them; the optional error output below still participates in layout.
-        self.glyph_cell.update(glyph, layout=False)
         head = Text()
         head.append(clean(self.tool_name), style=BOLD if self.state != "ok" else PLAIN)
         if self.summary:
@@ -775,22 +956,26 @@ class ToolRow(Item):
             head.append("  permission denied", style=WARN)
         elif self.state == "stopped":
             head.append("  stopped", style=DIMMER)
+        return glyph, head
+
+    def refresh_view(self):
+        show = self.state == "error" and bool(self.output)
+        if self.compact:
+            if not show:
+                self.refresh()
+                return
+            # Grow the same row if a result needs an error body.
+            self.compact = False
+            self.styles.height = "auto"
+            self.make_cells()
+            if self.composed:
+                self.mount(self.glyph_cell, Vertical(self.head_cell, self.output_cell))
+        glyph, head = self.caption()
+        self.glyph_cell.update(glyph, layout=False)
         self.head_cell.update(head, layout=False)
-        show = self.state == "error" and self.output.strip()
         if show:
-            lines = [line.rstrip() for line in clean(self.output).splitlines() if line.strip()]
-            extra = len(lines) - 3
-            shown = lines[:3]
-            if extra > 0:
-                shown.append(f"{g.ellipsis} {extra} more line{'s' if extra > 1 else ''}")
-            text = Text()
-            # The bar is the cell's left border, so wrapped lines keep it too.
-            for index, line in enumerate(shown):
-                if index:
-                    text.append("\n")
-                text.append(cut(line, 400, g.ellipsis), style=DIM)
-            self.output_cell.update(text)
-        self.output_cell.display = bool(show)
+            self.output_cell.update(Text(self.output, style=DIM))
+        self.output_cell.display = show
 
 
 class Line(Item):
@@ -804,10 +989,12 @@ class Line(Item):
     """
 
     def __init__(self, glyph, text, *, glyph_style=PLAIN, style=PLAIN, detail="", tight=False,
-                 single=False, body=None):
+                 single=False, body=None, meta=False, note=False, extra_classes=()):
         classes = " ".join(c for c in ("tight" if tight else "", "single" if single else "") if c)
-        super().__init__(classes=classes)
-        self.glyph = Text(glyph, style=glyph_style)
+        super().__init__(classes=" ".join((classes, *extra_classes)).strip())
+        self.glyph = glyph if isinstance(glyph, Text) else Text(glyph, style=glyph_style)
+        self.meta = meta
+        self.note = note
         self.text = text if isinstance(text, Text) else plain(text, style)
         self.body = body          # a laid-out version (columns that wrap in place), if any
         self.detail = detail
@@ -1252,27 +1439,145 @@ class AsciiScrollBar(QuietScrollBar):
     GLYPH = "|"
 
 
-class Transcript(VerticalScroll):
-    """Scrolls; stays pinned to the bottom while output arrives unless the user scrolled up.
+class Transcript(WindowColumn, VerticalScroll):
+    """Scroll the complete transcript while mounting a small window around the view."""
 
-    Textual's anchor pins short content to the bottom edge, so the pin is only
-    set once the content is taller than the view.
-    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.window_pending = False
+        self.initial_end = False
+        self.paint_range = None
 
     def arrange(self, size, optimal=False):
+        y = round(self.scroll_y)
+        anchor = None
+        if not self.pinned and (row := self.rows.at(y)) is not None:
+            nested = row.nested
+            if row.widget is not None and isinstance(row.widget, ReplyBlock):
+                nested = row.widget.rows
+            offset = y - self.rows.positions[row]
+            item = nested.at(offset) if nested is not None and offset >= 0 else None
+            anchor = (row, item, offset - (nested.positions[item] if item is not None else 0))
         full = super().arrange(size, optimal)
-        if optimal or not self.is_anchored or self._anchor_released or not size.height:
+        if anchor is not None:
+            row, item, offset = anchor
+            if row in self.rows.positions:
+                nested = row.widget.rows if isinstance(row.widget, ReplyBlock) else row.nested
+                new_y = self.rows.positions[row] + offset
+                if item is not None and nested is not None:
+                    new_y += nested.positions.get(item, 0)
+                new_y = min(max(0, new_y), max(0, self.rows.height - size.height))
+                if new_y != y:
+                    # The compositor reads this offset as soon as arrange returns.
+                    self.set_reactive(Widget.scroll_y, new_y)
+                    self.set_reactive(Widget.scroll_target_y, new_y)
+                    self.vertical_scrollbar.position = new_y
+        self.request_window()
+        if optimal or self.screen._selecting or self.screen.selections:
+            self.paint_range = None
             return full
-        # A tool row arriving at the bottom triggers a full screen layout. Textual
-        # would visit every descendant of every old reply, including its Markdown.
-        # Keep the complete spatial map for scroll geometry and scroll queries, but
-        # lay out only the bottom two screens while following the latest output.
-        bottom = full.total_region.bottom
-        if bottom <= 2 * size.height:
-            return full
-        window = Region(0, bottom - 2 * size.height, size.width, 2 * size.height)
-        return DockArrangeResult(full.get_visible_placements(window), full.widgets,
-                                 full.scroll_spacing, full.spatial_map)
+        if self.pinned:
+            y = max(0, self.rows.height - size.height)
+        else:
+            y = round(self.scroll_y)
+        start, end = max(0, y - 3), y + size.height + 3
+        self.paint_range = (start, end)
+        return self.limit_placements(full, Region(0, start, size.width, end - start))
+
+    @staticmethod
+    def limit_placements(full, region):
+        # Keep virtual geometry for scrolling. The compositor only needs to walk
+        # descendants that can paint into the viewport.
+        return type(full)(full.get_visible_placements(region), full.widgets,
+                          full.scroll_spacing, full.spatial_map)
+
+    @property
+    def pinned(self):
+        return self.initial_end or (self.is_anchored and not self._anchor_released)
+
+    def request_window(self):
+        if not self.window_pending and self.is_attached and not self._pruning and not self._closing:
+            self.window_pending = True
+            self.call_after_refresh(self.update_window)
+
+    async def update_window(self):
+        try:
+            await self._update_window()
+        finally:
+            self.window_pending = False
+
+    async def _update_window(self):
+        area = self.scrollable_content_region
+        height = area.height
+        if height < 1:
+            return
+        y = max(0, self.rows.height - height) if self.pinned else round(self.scroll_y)
+        extra = height
+        # Keep one page on either side so ordinary wheel and page movement has content ready.
+        start, end = y - extra - max(2, height // 4), y + height + extra
+        selected = set(self.screen.selections)
+        # Textual selection is keyed by widget. Keep the endpoints and selected rows
+        # until the gesture has been copied.
+        selection = self.screen._select_state
+        drag = selection is not None and self.screen._selecting
+        if drag:
+            start_widget = selection.start.content_widget or selection.start.container
+            if self in start_widget.ancestors:
+                selected.add(start_widget)
+                anchor = y + selection.start.pointer_start_offset.y - area.y
+                start = min(start, anchor)
+                end = max(end, anchor + 1)
+        protected = set(selected)
+        for widget in selected:
+            protected.update(widget.ancestors)
+        want = set(self.rows.near(start, end))
+        with self.app.batch_update():
+            mounted = self.show_rows(want, protected)
+            for widget, row in list(self.rows.mounted.items()):
+                if isinstance(widget, ReplyBlock):
+                    offset = self.rows.positions.get(row)
+                    near = set(widget.rows.near(start - offset, end - offset)) if offset is not None else set()
+                    mounted.extend(widget.show_rows(near, protected))
+            if mounted and not self.pinned:
+                # One frame after all the widgets for this window have composed.
+                await asyncio.gather(*mounted)
+        if drag:
+            self.call_after_refresh(self.refresh_drag_end)
+        if self.initial_end:
+            self.initial_end = False
+            self.call_after_refresh(self.to_end)
+
+    def refresh_drag_end(self):
+        # Textual's edge-scroll timer moves the rows under the pointer. Resolve
+        # the endpoint again after painting the new window.
+        screen = self.screen
+        state = screen._select_state
+        if state is None or state.end is None or not screen._selecting:
+            return
+        pointer = state.screen_offset
+        if pointer not in self.scrollable_content_region:
+            return
+        start = state.start.content_widget or state.start.container
+        if self not in start.ancestors:
+            return
+        widget, offset = screen.get_widget_and_offset_at(*pointer)
+        if widget is not None:
+            end = SelectEnd(widget.parent, widget, offset) if offset is not None else SelectEnd(widget, None, None)
+            screen._select_state = state.update_end(pointer, end)
+
+    def to_end(self):
+        self.scroll_end(animate=False, immediate=True)
+        self.follow(True)
+
+    def last_visible_widget(self):
+        return next((row.widget for row in reversed(self.rows.entries)
+                     if not row.hidden and (row.widget is None or row.widget.display)), None)
+
+    def refresh_band_labels(self):
+        for widget in self.rows.mounted:
+            if isinstance(widget, UserMessage) and callable(widget.label):
+                if widget.label() != getattr(widget, "shown_label", None):
+                    widget.refresh(layout=True)
 
     def follow(self, force=False):
         welcome_only = getattr(self.app, "welcome_only", None)
@@ -1304,6 +1609,7 @@ class Transcript(VerticalScroll):
 
     def watch_scroll_y(self, old_value, new_value):
         super().watch_scroll_y(old_value, new_value)
+        self.request_window()
         if getattr(self.app, "unseen_reply", None):
             self.app.refresh_status()             # "↓ Codex replied" goes once the bottom is reached
 
@@ -1330,6 +1636,81 @@ class Rule(OutsideSelection, Widget):
 
     def render(self):
         return Text(self.glyph * self.size.width, style=DIMMER)
+
+
+def block_row(agent, glyphs, rows):
+    def estimate(width):
+        return rows.estimate(max(1, width - 1))
+
+    return Row(make=partial(ReplyBlock, agent, glyphs, rows=rows), estimate=estimate, nested=rows)
+
+
+class ReplyText:
+    """The source of a reply segment, independent of its Markdown widget."""
+
+    def __init__(self, streaming=False, source=""):
+        self.streaming = streaming
+        self.source = source
+        self.row = Row(make=self.make_widget, estimate=self.height_at, tight_first=True, data=self)
+
+    def height_at(self, width):
+        lines = self.source[:Reply.LIMIT].splitlines()
+        return max(1, sum(max(1, (len(line) + width - 3) // max(1, width - 2)) for line in lines))
+
+    def make_widget(self):
+        if not self.streaming:
+            return reply_from_text(self.source)
+        widget = Reply(streaming=True)
+        widget.source = self.source
+        return widget
+
+    async def write(self, delta):
+        self.source += delta
+        widget = self.row.widget
+        if widget is not None:
+            await widget.write(delta)
+        else:
+            self.row.invalid = True
+
+    async def finish(self, text=None):
+        if text is not None:
+            self.source = text
+        self.streaming = False
+        self.row.invalid = True
+        widget = self.row.widget
+        if widget is not None:
+            self.row.busy = True
+            try:
+                await widget.finish(self.source)
+            finally:
+                self.row.busy = False
+
+
+def item_row(widget):
+    """Keep the immutable inputs needed to redraw a transcript item."""
+    top = 0 if widget.has_class("tight") else 1
+    if isinstance(widget, ToolRow):
+        row = widget.model.row
+        row.top = top
+        return row
+    if isinstance(widget, Reply):
+        row = ReplyText(widget.streaming, widget.source).row
+        row.top = top
+        return row
+    if isinstance(widget, UserMessage):
+        make = partial(UserMessage, widget.text, widget.glyphs, widget.agent, widget.terminal,
+                       widget.relay, widget.label)
+        return Row(make=make, top=top)
+    from ui.terminal import CommandOutput
+    if isinstance(widget, CommandOutput) and widget.stored_end is not None:
+        return Row(make=partial(CommandOutput, widget.glyphs, widget.output_text(),
+                                end=widget.stored_end, cut=widget.cut), top=top)
+    if type(widget) is Line:
+        make = partial(Line, glyph=widget.glyph, text=widget.text, detail=widget.detail,
+                       extra_classes=tuple(widget.classes), body=widget.body, meta=widget.meta,
+                       note=widget.note)
+        return Row(make=make, top=top, tight_first=True, data=None if widget.meta else widget.text)
+    return Row(widget=widget)
 
 
 def columns(sections, label_width=12):

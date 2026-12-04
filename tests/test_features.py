@@ -62,7 +62,7 @@ class HistoryTest(unittest.TestCase):
     async def _drain(self, ws, prompt):
         return [e async for e in ws.send(prompt)]
 
-    def test_replay_after_restart_native_marker_and_cap(self):
+    def test_replay_after_restart_native_marker_and_old_history(self):
         with Sandbox() as box:
             async def first(pilot, app):
                 await send(pilot, app, "remember the word MAPLE [fake:toolfail]")
@@ -80,13 +80,13 @@ class HistoryTest(unittest.TestCase):
                 await pilot.press("enter")
                 await pilot.press(*session[:8], "enter")
                 await pilot.pause(0.4)
-                for _ in range(200):                       # older turns go in when he scrolls up to them
-                    if app.older is None:
-                        break
-                    app.transcript.scroll_home(animate=False)
-                    await pilot.pause(0.1)
+                screen = plain_screen(app)
+                users, tools = list(items(app, UserMessage)), list(items(app, ToolRow))
+                app.transcript.scroll_home(animate=False)
+                await pilot.pause(0.4)
                 notes = " ".join(str(line.text) for line in items(app, Line))
-                return plain_screen(app) + notes, items(app, UserMessage), items(app, ToolRow)
+                users = list(dict.fromkeys([w.text for w in users + list(items(app, UserMessage))]))
+                return screen + plain_screen(app) + notes, users, tools + list(items(app, ToolRow))
             screen, users, rows = run_app(box, (120, 60), second)
             self.assertIn("remember the word MAPLE", screen)
             self.assertRegex(screen, r"Claude Code( \([^)]+\))? window closed\.")   # a visit, in short
@@ -94,12 +94,12 @@ class HistoryTest(unittest.TestCase):
             self.assertIn("●  Claude Code  ", screen)    # the last line rebuilt from the logged result
             self.assertEqual(len(users), 3)
             self.assertIn("error", [r.state for r in rows])
-            # cap: only the last turns load, and the screen says so
+            # Older turns are still reachable after the saved chat grows past forty turns.
             for number in range(45):
                 history.TurnLog(box.db, session, "claude").event("user", text=f"old {number}")
             screen, users, _ = run_app(box, (120, 60), second)
-            self.assertIn("earlier turns not shown", screen)
-            self.assertEqual(len(users), 40)
+            self.assertIn("old 44", screen)
+            self.assertIn("remember the word MAPLE", screen)
 
 
 class TaskTest(unittest.TestCase):

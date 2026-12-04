@@ -133,23 +133,29 @@ def load(db, native_id, max_turns=40):
     return result, max(0, total - len(rows))
 
 
-def load_conversation(db, conversation, max_turns=40):
-    """As load, for every session of a conversation, merged in time order."""
-    # A turn written without a conversation (by an older XFRAME on the same file) still belongs
-    # to its session's conversation.
+def turn_events(db, turn_id):
+    # A database from before storage cleaning may hold escapes.
+    return [(kind, textsafe.stored(json.loads(payload))) for kind, payload in db.execute(
+        "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (turn_id,))]
+
+
+def conversation_turns(db, conversation, max_turns=None):
+    """Turn headers in the order replies finished, including older session-linked rows."""
     where = ("(conversation=? OR (conversation IS NULL AND native_id IN "
              "(SELECT native_id FROM agent_sessions WHERE conversation=?)))")
-    total = db.execute(f"SELECT count(*) FROM turns WHERE {where}", (conversation, conversation)).fetchone()[0]
-    # In the order the replies FINISHED: what the window showed (a running exchange stays at
-    # the bottom until it ends).
-    rows = db.execute(f"SELECT * FROM turns WHERE {where} ORDER BY COALESCE(finished, started) DESC, id DESC "
-                      "LIMIT ?", (conversation, conversation, max_turns)).fetchall()[::-1]
-    result = []
-    for row in rows:
-        events = [(kind, textsafe.stored(json.loads(payload))) for kind, payload in db.execute(
-            "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (row["id"],))]
-        result.append((row, events))
-    return result, max(0, total - len(rows))
+    query = f"SELECT * FROM turns WHERE {where}"
+    if max_turns is None:
+        return db.execute(query + " ORDER BY COALESCE(finished, started), id",
+                          (conversation, conversation)).fetchall()
+    return db.execute(query + " ORDER BY COALESCE(finished, started) DESC, id DESC LIMIT ?",
+                      (conversation, conversation, max_turns)).fetchall()[::-1]
+
+
+def load_conversation(db, conversation, max_turns=40):
+    """As load, for every session of a conversation, merged in time order."""
+    rows = conversation_turns(db, conversation, max_turns)
+    total = len(conversation_turns(db, conversation)) if len(rows) == max_turns else len(rows)
+    return [(row, turn_events(db, row["id"])) for row in rows], total - len(rows)
 
 
 def received(db, native_id, item):
