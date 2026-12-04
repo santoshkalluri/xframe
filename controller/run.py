@@ -25,7 +25,7 @@ import redact
 import sessions
 from controller import machines
 from controller.policy import needs_user
-from controller.store import file_hash, hold_folder_lock, hold_try_lock, is_test_file, limit
+from controller.store import checkpoint_worker_usage, file_hash, hold_folder_lock, hold_try_lock, is_test_file, limit
 from sessions import ProtocolError
 from textsafe import path_from_key
 from workspace import NeedsTrust, SessionStarted, StoppedBeforeStart, Workspace
@@ -37,6 +37,7 @@ CLAIM_CHARS = 20000
 CHECK_OUTPUT = 20000           # the tail of a check's output that is kept
 JOB_THREAD = sessions.JOB_THREAD
 HOME_HIDDEN = " Hidden folders at the top of your home folder are left out: they are other programs' own (.codex, ...)."
+TOKEN_STOP_GRACE = .05          # give a completion already arriving after the last usage reading priority
 
 
 class TryRun:
@@ -78,10 +79,47 @@ class TryRun:
         folder_lock = hold_folder_lock(folder)
         lock = None
         ended, broke = False, ("interrupted", "the run was abandoned")
+        token_stop = False
+        live_tokens = None
+        stop_timer = None
+        budget_version = None
+        remaining = None
+
+        def stop_at_limit():
+            nonlocal token_stop, stop_timer
+            stop_timer = None
+            turn = ws.turn
+            if (self._stopping or self._timed_out or turn is None or turn.interrupted
+                    or turn.protocol_finished or turn.process is None or turn.process.returncode is not None):
+                return
+            token_stop = store.record_worker_limit_hit(job["id"], self.task_id, attempt_id, ws.turn_id, live_tokens)
+            if token_stop:
+                turn.interrupt_at_token_limit()
+
+        def read_usage(tokens):
+            nonlocal live_tokens, budget_version, remaining, stop_timer
+            if not events.valid_token_count(tokens):
+                return
+            if tokens != live_tokens:
+                checkpoint_worker_usage(lock, ws.turn_id, tokens)
+            live_tokens = tokens
+            if token_stop or stop_timer is not None:
+                return
+            # The usual reading only checks this job's indexed event id, with no writes or history scan.
+            version = store.job_version(job["id"])
+            if version != budget_version:
+                cap = store.worker_limit(job["id"])
+                remaining = None if cap is None else cap - store.job_tokens(job["id"])[0]
+                budget_version = version
+            if remaining is not None and tokens >= remaining:
+                stop_timer = asyncio.get_running_loop().call_later(TOKEN_STOP_GRACE, stop_at_limit)
+
         try:
             with store._tx():
                 attempt_id = store.start_try(self.task_id)
                 lock = hold_try_lock(store.db, attempt_id)
+                # A restored database can reuse a try ID and still have its old lock file.
+                os.ftruncate(lock.fileno(), 0)
             self.attempt_id = attempt_id
             before, machines_before, free_before = await asyncio.gather(   # at the same time: no extra wait
                 asyncio.to_thread(snapshot, folder), asyncio.to_thread(machines.running),
@@ -99,7 +137,7 @@ class TryRun:
             said, last, model, done, exit_event, why, needs = "", "", None, None, None, "", ""
             watchdog = asyncio.create_task(self._time_limit(task["max_seconds"]))
             try:
-                async for event in ws.send(prompt):
+                async for event in ws.send(prompt, token_usage=read_usage):
                     if isinstance(event, SessionStarted):
                         store.session_started(attempt_id, event.native_id)
                     elif isinstance(event, events.TextDelta):
@@ -112,6 +150,8 @@ class TryRun:
                         model = event.name
                     elif isinstance(event, events.Done):
                         done = event
+                        if stop_timer is not None:
+                            stop_timer.cancel()
                     elif isinstance(event, events.Exit):
                         exit_event = event
                     yield event
@@ -126,8 +166,12 @@ class TryRun:
                     needs = "login"
             finally:
                 watchdog.cancel()
+                if stop_timer is not None:
+                    stop_timer.cancel()
             last = said if said.strip() else last
-            if self._timed_out:
+            if token_stop and not (done and done.ok):
+                outcome, why = "interrupted", "worker token limit"
+            elif self._timed_out:
                 outcome = "timeout"
             elif self._stopping or (exit_event and exit_event.interrupted):
                 outcome = "interrupted"
@@ -163,9 +207,9 @@ class TryRun:
                             tampered.append(item)
             if self._stopping:
                 outcome = "interrupted"
-            tokens = None
-            if done and (done.tokens_in is not None or done.tokens_out is not None):
-                tokens = (done.tokens_in or 0) + (done.tokens_out or 0)
+            tokens = events.token_total(done.tokens_in, done.tokens_out) if done else None
+            if tokens is None or (token_stop and live_tokens is not None and live_tokens > tokens):
+                tokens = live_tokens
             store.end_try(attempt_id, outcome, turn_id=ws.turn_id, model=model, tokens=tokens,
                           cost=done.cost if done else None, why=why, needs=needs, report=report, tampered=tampered,
                           machines=started, disk=disk)
@@ -176,7 +220,10 @@ class TryRun:
         finally:
             if self.attempt_id is not None and not ended:  # the caller stopped listening, or something broke
                 try:
-                    store.end_try(attempt_id, broke[0], turn_id=self.ws.turn_id if self.ws else None, why=broke[1])
+                    if token_stop:
+                        broke = ("interrupted", "worker token limit")
+                    store.end_try(attempt_id, broke[0], turn_id=self.ws.turn_id if self.ws else None, why=broke[1],
+                                  tokens=live_tokens)
                     self.outcome = broke[0]
                 except Exception:
                     pass                  # recovery at the next start deals with it
@@ -329,6 +376,10 @@ def task_text(store, job, task, number):
         lines.append(REPORT_ASK)
     if number > 1:
         previous = store.attempts(task["id"])[-2]
+        if previous["outcome"] == "interrupted" and store.worker_limit_hit(job["id"], previous["id"]):
+            lines.append("Xframe stopped your previous turn at the worker token limit. Continue the work "
+                         "from where you left off in this session.")
+            return "\n".join(lines)
         review = next((r for r in reversed(store.reviews(task["id"])) if r["attempt_id"] == previous["id"]), None)
         who = {"supervisor": "the supervisor", "xframe": "xframe"}.get(review["by"], "the user") if review else ""
         lines.append(f"This is try {number}. The previous try "

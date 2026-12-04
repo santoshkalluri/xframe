@@ -29,7 +29,8 @@ from pathlib import Path
 
 from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Done, Error, Exit, Model, Notice, Steered,
                          ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, Context, die_with_parent,
-                         closed_names, first_error_line, kept, model_options, neutral_folder, no, short_path, yes)
+                         closed_names, first_error_line, kept, model_options, neutral_folder, no, short_path,
+                         token_counts, token_total, valid_token_count, yes)
 from textsafe import clean, one_line
 import redact
 import trust
@@ -188,9 +189,8 @@ class Parser:
             message = error.get("message") if isinstance(error, dict) else error
             return [Error(one_line(message or "The turn failed.", 600)), Done(ok=False)]
         if kind == "turn.completed":
-            counts = event.get("usage") or {}
-            return [Done(ok=True, tokens_in=counts.get("input_tokens"),
-                         tokens_out=counts.get("output_tokens"))]
+            tokens_in, tokens_out = token_counts(event.get("usage"), ("input_tokens",), "output_tokens")
+            return [Done(ok=True, tokens_in=tokens_in, tokens_out=tokens_out)]
         if kind in ("item.started", "item.updated", "item.completed"):
             return self._item(event.get("item") or {}, kind == "item.completed")
         return []
@@ -339,7 +339,7 @@ class AppServerTurn(Turn):
                 return
             self.via = "exec --json"
             self.adapter.turns_via = f"codex exec --json (last turn: app-server unavailable, {reason})"
-            yield Notice(f"Streaming is unavailable ({reason}); this turn runs through codex exec.", "info")
+            yield Notice("Codex is using its fallback mode for this try.", "info")
             async for event in super()._attempt(started, tools):
                 yield event
 
@@ -360,6 +360,7 @@ class AppServerTurn(Turn):
         turn_id = None
         done = None
         tokens_in = tokens_out = None
+        thread_start = None
         unreadable = 0
         replied = set()
         open_text = {}                       # agentMessage id: its text so far, until it completes
@@ -411,8 +412,13 @@ class AppServerTurn(Turn):
                     rpc.send({"id": "interrupt", "method": "turn/interrupt",
                               "params": {"threadId": self.session_id, "turnId": turn_id}})
                     deadline = time.monotonic() + 1.5
-                message = await rpc.next(None if interrupt_sent else self._stop,
-                                         None if not interrupt_sent else max(0.05, deadline - time.monotonic()))
+                # The keeper has its own fixed stop timer for a token stop. Read what is
+                # reported until it ends the process, regardless of how busy the stream is.
+                timeout = None
+                if interrupt_sent and not self.token_stop_requested:
+                    timeout = max(.05, deadline - time.monotonic())
+                message = await rpc.next(None if interrupt_sent else self._stop, timeout,
+                                         closed_is_end=self.token_stop_requested)
                 if message is None:
                     if interrupt_sent:
                         break        # no turn/completed in time: the group kill below finishes it
@@ -468,14 +474,39 @@ class AppServerTurn(Turn):
                             tools.add(tool.id)
                             yield tool
                 elif method == "thread/tokenUsage/updated":
-                    usage_now = params.get("tokenUsage") or {}
-                    last = usage_now.get("last") or {}
-                    if last.get("inputTokens") is not None:
-                        tokens_in = (tokens_in or 0) + last["inputTokens"]
-                    if last.get("outputTokens") is not None:
-                        tokens_out = (tokens_out or 0) + last["outputTokens"]
-                    if isinstance(usage_now.get("modelContextWindow"), int) and last.get("inputTokens"):
-                        yield Context(last["inputTokens"], usage_now["modelContextWindow"])
+                    if params.get("turnId") not in (None, turn_id) or params.get("threadId") not in (
+                            None, self.session_id):
+                        continue
+                    usage_now = params.get("tokenUsage")
+                    if not isinstance(usage_now, dict):
+                        continue
+                    last_in, last_out = token_counts(usage_now.get("last"), ("inputTokens",), "outputTokens")
+                    if last_in is None and last_out is None:
+                        continue
+                    turn_in, turn_out = (tokens_in or 0) + (last_in or 0), (tokens_out or 0) + (last_out or 0)
+                    if "total" in usage_now:
+                        total_in, total_out = token_counts(usage_now["total"], ("inputTokens",), "outputTokens")
+                        if total_in is None and total_out is None:
+                            continue
+                        total_in, total_out = total_in or 0, total_out or 0
+                        if thread_start is None:
+                            # The thread total includes older turns. The first reading gives
+                            # both the cumulative count and what this turn just added.
+                            if total_in < turn_in or total_out < turn_out:
+                                continue
+                            thread_start = total_in - turn_in, total_out - turn_out
+                        turn_in, turn_out = total_in - thread_start[0], total_out - thread_start[1]
+                    if turn_in < (tokens_in or 0) or turn_out < (tokens_out or 0):
+                        continue
+                    total = token_total(turn_in, turn_out)
+                    if total is None:
+                        continue
+                    tokens_in, tokens_out = turn_in, turn_out
+                    if self.token_usage is not None:
+                        self.token_usage(total)
+                    window = usage_now.get("modelContextWindow")
+                    if last_in and valid_token_count(window) and window > 0:
+                        yield Context(last_in, window)
                 elif method == "account/rateLimits/updated":
                     observations = usage_from(params.get("rateLimits"))
                     if observations:
@@ -489,6 +520,9 @@ class AppServerTurn(Turn):
                     yield Notice(one_line(text, 600), "config")
                 elif method == "turn/completed":
                     turn = params.get("turn") or {}
+                    if turn.get("id") not in (None, turn_id):
+                        continue
+                    self.protocol_finished = True
                     status = turn.get("status")
                     error = turn.get("error") or {}
                     if status == "failed":
@@ -500,6 +534,10 @@ class AppServerTurn(Turn):
                     if status == "interrupted":
                         self.interrupted = True
                     else:
+                        if status == "completed" and self.token_stop_requested:
+                            # If Codex completed before it could apply the budget interrupt,
+                            # close the server as usual and keep the successful result.
+                            self.interrupted = False
                         yield done
                     break
         except _Stopped:
@@ -645,13 +683,15 @@ class _Rpc:
                 self.pending.append(message)
         raise _RpcError(f"no answer to {method}")
 
-    async def next(self, stop, timeout=None):
+    async def next(self, stop, timeout=None, *, closed_is_end=False):
         """The next server message, or None when stop is set or the timeout passes."""
         if self.pending:
             return self.pending.pop(0)
         try:
             return await self._read(timeout, stop)
         except _RpcError:
+            if closed_is_end:
+                return None
             return {"method": "turn/completed", "params": {"turn": {"status": "failed",
                     "error": {"message": "the app server closed before the turn finished"}}}}
 
@@ -674,6 +714,7 @@ class Codex(AgentAdapter):
     colour_slot = 6
     tab_position = 0         # the left tab
     executable = "codex"
+    worker_usage = "Codex: checked while it works. In fallback mode, checked when the try ends"
 
     def short_model(self, model):
         """"gpt-6.2-astra" -> "6.2-astra"."""
@@ -841,7 +882,7 @@ class Codex(AgentAdapter):
                 size = info.get("model_context_window")
             except (ValueError, AttributeError):
                 continue
-            if event.get("type") == "event_msg" and isinstance(used, int) and isinstance(size, int) and size > 0:
+            if event.get("type") == "event_msg" and valid_token_count(used) and valid_token_count(size) and size > 0:
                 return used, size
         return None
 

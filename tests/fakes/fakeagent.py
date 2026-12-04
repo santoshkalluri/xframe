@@ -1056,6 +1056,8 @@ CODEX_RECORDED_ID = "01a00000-0000-7000-8000-000000000002"
 
 
 def codex(argv):
+    while argv[:1] == ["-c"] and len(argv) > 1:
+        argv = argv[2:]           # provider profiles pass their local settings before the subcommand
     if argv[:3] == ["exec", "resume", "--json"] and argv[-1:] == ["-"]:
         argv = stdin_prompt(argv[:-1], len(argv) - 1)
     log("codex", argv)
@@ -1333,6 +1335,26 @@ def appserver_turn(out, stop, thread, turn, mode):
             if not note("item/agentMessage/delta", {"itemId": key, "delta": text[start:start + size]}):
                 return False
         return item("agentMessage", {"id": key, "text": text})
+
+    if mode in ("tokensteps", "tokenrace", "tokenfinish"):
+        def counts(input_tokens, output_tokens):
+            return {"inputTokens": input_tokens, "outputTokens": output_tokens,
+                    "cachedInputTokens": input_tokens // 2}
+
+        if mode == "tokensteps":
+            leave_one_running()
+        for number, (inp, outp, total_in, total_out) in enumerate(((8, 3, 8, 3), (15, 4, 23, 7)), 1):
+            out({"method": "thread/tokenUsage/updated", "params": {"threadId": thread, "turnId": turn,
+                 "tokenUsage": {"last": counts(inp, outp), "total": counts(total_in, total_out),
+                                "modelContextWindow": 1000}}})
+            if (mode == "tokensteps" or number == 1) and stop.wait(float(os.getenv("FAKE_TOKEN_PAUSE", ".3"))):
+                return interrupted()
+        if mode == "tokenfinish":
+            stop.wait(.3)    # completion already won even if the app server now sees turn/interrupt
+        Path("worker-finished").touch()
+        if mode == "tokensteps":
+            note("thread/tokenUsage/updated", {"tokenUsage": {"last": counts(10, 2), "total": counts(33, 9)}})
+        return completed()
 
     if mode == "writing":
         # [fake:writing]: it writes its answer slowly. A steered message makes it drop that answer
