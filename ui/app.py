@@ -68,7 +68,7 @@ COMMANDS = [
     ("/trust", "What this folder would load and whether each agent trusts it; it changes nothing",
      "hooks mcp project trusted"),
     ("/simple", "A line asking the agents for short, plain answers (ctrl+s: on/off)", "style plain short words"),
-    ("/autosend", SEND_NOW_OPTION, "automatic queue alt+s"),
+    ("/autosend", SEND_NOW_OPTION, "automatic alt+s push"),
     ("/shortcuts", "Every key, one per line", "keys hotkeys"),
     ("/auto", "How many passes alt+r makes between the agents; /auto <1-50> sets it", "relay passes limit"),
     ("/help", "Keys and commands", "keys shortcuts"),
