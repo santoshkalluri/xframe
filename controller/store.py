@@ -1066,8 +1066,7 @@ def hold_folder_lock(folder):
 
 
 def try_lock_path(db, attempt_id):
-    database = Path(db.execute("PRAGMA database_list").fetchone()[2])
-    return database.parent / (database.name + ".locks") / f"try-{attempt_id}"
+    return sessions.database_lock_dir(db) / f"try-{attempt_id}"
 
 
 def hold_try_lock(db, attempt_id):
@@ -1103,7 +1102,8 @@ def recover(store):
             attempt = store.attempt(row["id"])
             if attempt["outcome"] != "running" or try_lock_held(store.db, attempt["id"]):
                 continue                  # already recovered, or another xframe is running it
-            if attempt["native_id"] and sessions.is_locked(attempt["native_id"]):
+            session_held = sessions.database_lock_held(store.db, attempt["native_id"])
+            if session_held is True:
                 continue
             turn_id = attempt["turn_id"]
             if turn_id is None and attempt["native_id"]:
@@ -1112,13 +1112,14 @@ def recover(store):
                     (attempt["native_id"], attempt["started"])).fetchone()
                 turn_id = turn[0] if turn else None
             store.end_try(attempt["id"], "interrupted", turn_id=turn_id, why="xframe stopped while it ran")
-            history.interrupt_running_turn(store.db, turn_id, store.attempt(attempt["id"])["finished"])
+            if session_held is False:
+                history.interrupt_running_turn(store.db, turn_id, store.attempt(attempt["id"])["finished"])
             found.append(attempt["id"])
     with store._tx():
         finished = time.time()
         for turn in store._rows("SELECT id, native_id FROM turns WHERE outcome='running'"):
-            # Workspace holds the session lock from before it records the turn until after it finishes it.
-            if not sessions.is_locked(turn["native_id"]):
+            # Workspace holds this lock from before recording the turn until after finishing it.
+            if sessions.database_lock_held(store.db, turn["native_id"]) is False:
                 history.interrupt_running_turn(store.db, turn["id"], finished)
         for attempt in store._rows(
                 "SELECT a.id, a.workspace, a.finished, a.number, t.position FROM attempts a "
@@ -1126,16 +1127,17 @@ def recover(store):
                 "WHERE CASE WHEN json_valid(a.advice) THEN json_extract(a.advice, '$.asking') END"):
             if try_lock_held(store.db, attempt["id"]):
                 continue
-            # Older windows didn't hold a try lock for advice. Honour their live session too.
+            # Older windows didn't hold a try lock for advice. Any matching turn still running
+            # after the session lock check might belong to a live window.
             shown = f"advice on task {attempt['position']} · try {attempt['number']}"
-            live = store._rows(
-                "SELECT DISTINCT u.native_id FROM turns u JOIN agent_sessions s ON s.native_id=u.native_id "
+            live = store.db.execute(
+                "SELECT 1 FROM turns u JOIN agent_sessions s ON s.native_id=u.native_id "
                 "JOIN turn_events e ON e.turn_id=u.id AND e.kind='user' "
                 "WHERE u.outcome='running' AND s.workspace=? AND u.started>=? AND "
                 "CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, '$.advice')=1 "
                 "AND json_extract(e.payload, '$.text')=? END",
-                (attempt["workspace"], attempt["finished"], shown))
-            if not any(sessions.is_locked(turn["native_id"]) for turn in live):
+                (attempt["workspace"], attempt["finished"], shown)).fetchone()
+            if live is None:
                 store.set_advice(attempt["id"], {"none": "xframe was closed before it came"})
     return found
 

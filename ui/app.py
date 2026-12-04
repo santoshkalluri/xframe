@@ -301,7 +301,7 @@ def plan_said(text):
     return f"Task list proposed: {count} task{'s' if count != 1 else ''} (its jobs are in /tasks)."
 
 
-def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None, label=None):
+def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
     """Transcript items for one logged turn (history replay). seen: the agent notices already
     shown in this conversation (one repeated word for word is shown once). label: the entry's
     name on the band when it is more than the agent's ("Codex gpt-6.2-sol")."""
@@ -375,7 +375,7 @@ def render_turn(g, row, logged, locked_now=False, show_cost=False, seen=None, la
                         failed=end.get("code") not in (0, None))
         if line is not None:
             items.append(line)
-    elif row["outcome"] == "running" and not locked_now:
+    elif row["outcome"] == "interrupted":
         items.append(warn_line(g, "This turn never finished: XFRAME stopped while it ran."))
     return items
 
@@ -2752,7 +2752,7 @@ class XframeApp(Team, Jobs, Actions, App):
                     model = sessions_models.get(row["native_id"]) or (row["model"] or "").partition(" · ")[0]
                     adapter = agents.get(row["agent"])
                     label = f"{agents.name(row['agent'])} {adapter.display_model(model) if model else 'default'}"
-            items = render_turn(g, row, logged, sessions.is_locked(row["native_id"]), billed[row["agent"]],
+            items = render_turn(g, row, logged, billed[row["agent"]],
                                 seen=self.seen_notices, label=label)
             for previous, widget in zip(items, items[1:]):
                 if isinstance(widget, ToolRow) and isinstance(previous, ToolRow):

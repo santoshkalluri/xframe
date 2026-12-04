@@ -306,7 +306,10 @@ class WorkerRecovery(unittest.TestCase):
             self.assertGreaterEqual(turn["finished"], attempt["started"])
 
 
-def recovery_window(mode, db, folder):
+CRASH_MARKER = "This turn never finished: XFRAME stopped while it ran."
+
+
+def recovery_window(mode, db, folder, conversation="", native_id=""):
     """Run a window with the normal app startup in a separate xframe process."""
     from pathlib import Path
     from ui.app import XframeApp
@@ -321,6 +324,19 @@ def recovery_window(mode, db, folder):
                 if mode == "observe":
                     await until(pilot, lambda: app.panel_job == 1)
                     await pilot.pause(.5)
+                    print(plain_screen(app))
+                    return
+                if mode == "reopen":
+                    if conversation.startswith("job:"):
+                        # Job chats are hidden from /sessions. Open their saved transcript directly.
+                        await app.clear_transcript()
+                        await app.replay(conversation)
+                    else:
+                        app.composer.set_value("/sessions")
+                        await pilot.press("enter")
+                        await pilot.press(*native_id[:8], "enter")
+                        await until(pilot, lambda: app.thread.id == conversation)
+                    await pilot.pause(.2)
                     print(plain_screen(app))
                     return
                 await app.job_next(1)
@@ -340,10 +356,10 @@ def recovery_window(mode, db, folder):
 
 
 class WindowRecovery(unittest.TestCase):
-    def window(self, box, mode):
+    def window(self, box, mode, *args):
         return [sys.executable, "-c",
                 "import sys; from test_phase2_closeout import recovery_window; recovery_window(*sys.argv[1:])",
-                mode, str(box.db_path), str(box.workspace)]
+                mode, str(box.db_path), str(box.workspace), *args]
 
     @contextmanager
     def owner(self, box, mode):
@@ -359,7 +375,13 @@ class WindowRecovery(unittest.TestCase):
                     self.fail(f"Owner window stopped early: {output}")
 
     def observe(self, box):
-        result = subprocess.run(self.window(box, "observe"), text=True, capture_output=True, timeout=15)
+        return self.read_window(box, "observe")
+
+    def read_window(self, box, mode, *args, state_dir=None):
+        env = dict(os.environ)
+        if state_dir is not None:
+            env["XFRAME_STATE_DIR"] = str(state_dir)
+        result = subprocess.run(self.window(box, mode, *args), env=env, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
@@ -432,6 +454,86 @@ class WindowRecovery(unittest.TestCase):
             self.assertEqual(advice, {"none": "xframe was closed before it came"})
             self.assertIn("1 needs you", screen)
             self.assertIn("waits for you", screen)
+
+    @contextmanager
+    def live_turns(self, mode):
+        scripts = json.dumps({"write note": {"report": "yes,yes,yes"}})
+        advice = mode.endswith("advice")
+        with Sandbox(FAKE_JOB_SCRIPT=scripts, FAKE_ADVICE="wait") as box:
+            os.environ["FAKE_GATE"] = str(box.dir / "gate")
+            if advice:
+                approved(box.db, box.workspace, [{"agent": "claude", "description": "write note", "check": "true"}],
+                         team={"supervisor": ["codex", ""], "workers": "all"})
+            else:
+                approved(box.db, box.workspace, [{"agent": "claude", "description": "[fake:gate] job task"}])
+            with self.owner(box, mode) as process:
+                def recorded():
+                    rows = box.db.execute(
+                        "SELECT t.id, t.agent, t.conversation, t.native_id FROM turns t "
+                        "JOIN turn_events e ON e.turn_id=t.id AND e.kind='user' "
+                        "WHERE t.outcome='running' ORDER BY t.id").fetchall()
+                    if {row["agent"] for row in rows} == ({"codex"} if advice else {"claude", "codex"}):
+                        return rows
+                yield box, process, self.wait_for(recorded)
+
+    def test_reopening_a_cut_off_turn_shows_the_crash_marker(self):
+        for mode in ("chat and worker", "advice"):
+            with self.live_turns(mode) as (box, process, turns):
+                process.kill()
+                process.wait(timeout=5)
+                for turn in turns:
+                    with self.subTest(mode=mode, agent=turn["agent"]):
+                        screen = self.read_window(box, "reopen", turn["conversation"], turn["native_id"])
+                        row = box.db.execute("SELECT outcome, finished FROM turns WHERE id=?", (turn["id"],)).fetchone()
+                        marker = next((line.strip() for line in screen.splitlines() if CRASH_MARKER in line), "missing")
+                        print(f"{mode} / {turn['agent']}: {row['outcome']}, finish "
+                              f"{'set' if row['finished'] else 'missing'}, marker: {marker}")
+                        self.assertEqual(row["outcome"], "interrupted")
+                        self.assertIsNotNone(row["finished"])
+                        self.assertIn(CRASH_MARKER, screen, f"{mode} / {turn['agent']}: saved chat has no crash marker")
+        with Sandbox() as box:
+            os.environ["FAKE_GATE"] = str(box.dir / "gate")
+
+            async def stop(pilot, app):
+                await app.start_turn("[fake:gate] stop with Esc", "claude")
+                await until(pilot, lambda: app.panes["claude"].ws.turn and app.panes["claude"].ws.turn.sent)
+                await pilot.press("escape")
+                await until(pilot, lambda: app.turns_finished > 0)
+                return app.thread.id, app.panes["claude"].ws.session
+
+            conversation, native_id = run(box, stop)
+            screen = self.read_window(box, "reopen", conversation, native_id)
+            self.assertNotIn(CRASH_MARKER, screen)
+            self.assertRegex(screen, r"Claude Code[^\n]*interrupted [0-9]")
+            print("Esc: reopened chat showed Claude Code's interrupted end line without the crash marker")
+
+    def test_recovery_with_a_different_state_directory_leaves_live_turns_running(self):
+        for mode in ("chat and worker", "advice", "legacy advice"):
+            with self.subTest(mode=mode), self.live_turns(mode) as (box, process, turns):
+                for turn in turns:
+                    screen = self.read_window(box, "reopen", turn["conversation"], turn["native_id"],
+                                              state_dir=box.dir / "other-state")
+                    row = box.db.execute("SELECT outcome, finished FROM turns WHERE id=?", (turn["id"],)).fetchone()
+                    print(f"other state / {mode} / {turn['agent']}: {row['outcome']}, finish "
+                          f"{'set' if row['finished'] else 'missing'}")
+                    with self.subTest(agent=turn["agent"]):
+                        self.assertEqual(tuple(row), ("running", None))
+                        self.assertNotIn(CRASH_MARKER, screen)
+                attempt = Store(box.db).attempt(1)
+                if mode.endswith("advice"):
+                    self.assertEqual(json.loads(attempt["advice"]), {"asking": True})
+                else:
+                    self.assertEqual(attempt["outcome"], "running")
+                    process.kill()
+                    process.wait(timeout=5)
+                    chat = next(turn for turn in turns if turn["agent"] == "codex")
+                    locks = box.db_path.with_name(box.db_path.name + ".locks")
+                    (locks / chat["native_id"]).unlink()
+                    screen = self.read_window(box, "reopen", chat["conversation"], chat["native_id"])
+                    row = box.db.execute("SELECT outcome, finished FROM turns WHERE id=?", (chat["id"],)).fetchone()
+                    self.assertEqual(tuple(row), ("running", None))
+                    self.assertNotIn(CRASH_MARKER, screen)
+                    print("missing database lock after SIGKILL: chat stayed running, finish missing")
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")

@@ -264,18 +264,22 @@ def state_dir():
     return Path(override) if override else Path.home() / ".local/state/xframe"
 
 
+def database_lock_dir(db):
+    database = Path(db.execute("PRAGMA database_list").fetchone()[2])
+    return database.parent / (database.name + ".locks")
+
+
 class SessionLock:
     """Exclusive per-session lock in two places: per user, and next to the database."""
 
     def __init__(self, db, native_id):
-        database = Path(db.execute("PRAGMA database_list").fetchone()[2])
         try:
             native_id = str(uuid.UUID(str(native_id)))
         except ValueError:
             raise StaleSession(f"This conversation's stored id ({str(native_id)[:40]!r}) is not a valid session "
                                f"id, so it cannot be continued.") from None
         self.paths = [directory / native_id for directory in
-                      (state_dir() / "session-locks", database.parent / (database.name + ".locks"))]
+                      (state_dir() / "session-locks", database_lock_dir(db))]
         self.handles = []
 
     def acquire(self):
@@ -483,18 +487,27 @@ def run_native(argv, workspace, lock_fds):
 
 def is_locked(native_id):
     """True when some process holds this session's per-user lock right now."""
-    path = state_dir() / "session-locks" / str(native_id)
+    return _lock_held(state_dir() / "session-locks" / str(native_id)) is True
+
+
+def database_lock_held(db, native_id):
+    """Check the session lock shared by windows on this database. None means unknown."""
     try:
-        handle = open(path, "r")
-    except OSError:
-        return False
-    with handle:
-        try:
+        native_id = str(uuid.UUID(str(native_id)))
+    except ValueError:
+        return None
+    return _lock_held(database_lock_dir(db) / native_id)
+
+
+def _lock_held(path):
+    try:
+        with path.open("r") as handle:
             fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return None
+    return False
 
 
 def make_private(path, folder_too=False):
