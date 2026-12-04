@@ -317,6 +317,11 @@ class AppServerTurn(Turn):
             return False
         return True
 
+    def finish_steering(self):
+        for answer in getattr(self, "_steer_answers", {}).values():
+            if not answer.done():
+                answer.set_result({"error": {"message": "turn ended before answering turn/steer"}})
+
     def interrupt(self):
         """Ask the app server first (turn/interrupt); the process group is killed after."""
         if self.via != "app-server":
