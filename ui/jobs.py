@@ -521,15 +521,15 @@ class Jobs:
                     await reply.write(event.text)
                 elif isinstance(event, events.Text):
                     if reply is not None and reply.streaming and event.text.startswith(reply.source[:40]):
-                        await reply.finish(drawn(event.text))
+                        await reply.finish(drawn(event.text), block=block)
                     else:
                         if reply is not None and reply.streaming:
-                            await reply.finish(drawn(reply.source))
+                            await reply.finish(drawn(reply.source), block=block)
                         reply = ReplyText(source=drawn(event.text))
                         block.insert_row(reply.row)
                 elif isinstance(event, events.Tool):
                     if reply is not None and reply.streaming:
-                        await reply.finish(drawn(reply.source))
+                        await reply.finish(drawn(reply.source), block=block)
                     row = rows.get(event.id)
                     if row is None:
                         row = rows[event.id] = ToolState(event, g)
@@ -546,7 +546,7 @@ class Jobs:
                     done = event
                 elif isinstance(event, events.Exit):
                     if reply is not None and reply.streaming:
-                        await reply.finish(drawn(reply.source))
+                        await reply.finish(drawn(reply.source), block=block)
                     for row in rows.values():
                         row.seal()
                     from ui.app import turn_end

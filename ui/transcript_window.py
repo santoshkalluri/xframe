@@ -134,9 +134,12 @@ class Rows:
             if widget is None or not widget._is_mounted or not getattr(widget, "ready_to_draw", True):
                 return False
             nested = getattr(widget, "rows", row.nested)
+            top = self.positions[row]
             if nested is not None:
-                top = self.positions[row]
                 if not nested.ready(start - top, end - top):
+                    return False
+            elif (ready_in := getattr(widget, "ready_in", None)) is not None:
+                if not ready_in(start - top, end - top):
                     return False
         return True
 

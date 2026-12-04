@@ -17,18 +17,20 @@ from rich.segment import Segment, Segments
 from rich.style import Style
 from rich.text import Text
 from textual._animator import SimpleAnimation
+from textual._resolve import resolve
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
+from textual.css.scalar import Scalar
 from textual.geometry import Offset, Region, Size
 from textual.highlight import HighlightTheme
-from textual.scrollbar import ScrollBar, ScrollBarRender, ScrollTo
+from textual.scrollbar import ScrollBar, ScrollBarRender
 from textual.selection import SelectEnd, Selection
 from textual.strip import Strip
 from textual.style import Style as VisualStyle
 from textual.visual import RenderOptions
 from textual.widget import Widget
 from textual.widgets import Label, Markdown, Static
-from textual.widgets._markdown import MarkdownFence
+from textual.widgets._markdown import MarkdownFence, MarkdownTable, MarkdownTableContent
 
 from textsafe import clean, one_line
 from terminal_ui import SUBTITLE
@@ -410,10 +412,28 @@ class ReplyBlock(WindowColumn, Vertical):
 
     def insert_row(self, row, before=None):
         transcript = self.parent
-        draw = (isinstance(transcript, Transcript) and self.display
-                and (transcript.pinned or transcript.max_scroll_y == 0)
-                and transcript.last_visible_widget() is self)
+        draw = False
+        if (isinstance(transcript, Transcript) and self.display
+                and (transcript.pinned or transcript.max_scroll_y == 0)):
+            # A running reply can end just above another assistant's fold.
+            # Mount new steps there with the same paint as the moving fold.
+            block = transcript.rows.mounted.get(self)
+            top = transcript.rows.positions.get(block)
+            following = self.rows.positions.get(self.rows.mounted.get(before), self.rows.height)
+            draw = (transcript.last_visible_widget() is self
+                    or top is not None and top + following >= transcript.scroll_offset.y)
         return super().insert_row(row, before, draw=draw)
+
+    async def prepare_reply(self, row):
+        if self.display and self.is_attached and row in self.rows.entries:
+            # A long live reply can finish while the reader is on an older
+            # turn. Prepare its Markdown during completion, as when it is visible.
+            want = set(self.rows.mounted.values())
+            want.add(row)
+            mounted = self.show_rows(want, set())
+            reply = row.widget
+            await asyncio.gather(*mounted)
+            await reply.markdown._mounted_event.wait()
 
     async def add_item(self, widget, before=None, *, mutable=False):
         record = item_row(widget) if not mutable else None
@@ -590,12 +610,23 @@ class MonoCode(HighlightTheme):
 class CodeLabel(Label):
     """Render the lines Textual asks for when each source line fits on one row."""
 
-    def __init__(self, content):
+    def __init__(self, content, highlight=None):
         super().__init__(content, id="code-content", expand=True)
         self.line_source = None
         self.source_lines = ()
+        self.highlight = highlight
+
+    def get_content_height(self, container, viewport, width):
+        content = self._render()
+        if (width and isinstance(content, Content) and "\t" not in content.plain
+                and content.get_optimal_width(self.styles, width) <= width):
+            return content.plain.count("\n") + 1
+        return super().get_content_height(container, viewport, width)
 
     def render_line(self, y):
+        if self.highlight is not None:
+            highlight, self.highlight = self.highlight, None
+            self.update(highlight(), layout=False)
         content = self._render()
         width = self.size.width
         if (not width or not isinstance(content, Content)
@@ -627,6 +658,10 @@ class MonoFence(MarkdownFence):
         from textual.highlight import highlight
         return highlight(code, language=language or None, theme=MonoCode)
 
+    def notify_style_update(self):
+        # MonoCode does not depend on the terminal theme.
+        Widget.notify_style_update(self)
+
     def compose(self):
         if self.code.count("\n") >= 256:
             yield CodeLabel(self._highlighted_code)
@@ -634,9 +669,107 @@ class MonoFence(MarkdownFence):
             yield from super().compose()
 
 
+class DeferredFence(MonoFence):
+    @classmethod
+    def highlight(cls, code, language, ansi=False, dark=False):
+        return Content("\n".join(code.splitlines()))
+
+    def compose(self):
+        yield CodeLabel(self._highlighted_code, partial(MonoFence.highlight, self.code, self.lexer))
+
+
+def large_reply(source):
+    return len(source) >= 32_768 or source.count("\n") >= 768
+
+
+class QuietTable(MarkdownTable):
+    """Lay out an offscreen table from its cell content without mounting its grid."""
+
+    cell_rules = {"text_overflow": "ellipsis"}
+
+    @classmethod
+    def from_tokens(cls, markdown, opening, tokens):
+        table = cls(markdown, opening)
+        rows = []
+        for token in tokens:
+            if token.type == "table_close":
+                break
+            if token.type == "tr_open":
+                rows.append([])
+            elif token.type == "inline":
+                rows[-1].append(table._token_to_content(token))
+        table._headers, *table._rows = rows
+        return table
+
+    def compose(self):
+        self.body = None
+        self.measured = None
+        self.pending = False
+        self.cells = [
+            [(cell, cell.get_optimal_width({}, 0), cell.plain.count("\n") + 1)
+             for cell in row]
+            for row in (self._headers, *self._rows)
+        ]
+        columns = list(zip(*self.cells))
+        self.column_widths = [
+            Scalar.from_number(max(width for _, width, _ in column) + 2)
+            for column in columns
+        ]
+        self.minimums = [
+            max(cell.get_minimal_width({}) for cell, _, _ in column) + 2
+            for column in columns
+        ]
+        return ()
+
+    def get_content_height(self, container, viewport, width):
+        if not getattr(self, "column_widths", None) or not width:
+            return super().get_content_height(container, viewport, width)
+        keyline = not self._markdown.has_class("ascii")
+        if self.measured is not None and self.measured[:2] == (width, keyline):
+            return self.measured[2]
+        # The grid has padded columns, single-cell gutters and an optional
+        # one-cell keyline around the outside.
+        trim = 2 if keyline else 0
+        size = Size(max(0, width - trim), 0)
+        columns = resolve(self.column_widths, size.width, 1, size, viewport,
+                          expand=True, shrink=True, minimums=self.minimums)
+        height = trim - 1
+        for row in self.cells:
+            height += 1 + max(
+                (lines if natural <= span - 2 and "\t" not in cell.plain
+                 else cell.get_height(self.cell_rules, span - 2)) if span > 2 else 0
+                for (cell, natural, lines), (_, span) in zip(row, columns)
+            )
+        self.measured = (width, keyline, height)
+        return height
+
+    def ensure_grid(self):
+        if self.body is not None and self.body._is_mounted:
+            return True
+        if not self.pending:
+            self.pending = True
+            self.call_after_refresh(self.mount_grid)
+        return False
+
+    async def mount_grid(self):
+        try:
+            if self.is_attached and not self._pruning and self.body is None:
+                self.body = MarkdownTableContent(self._headers, self._rows)
+                await self.mount(self.body)
+                self.refresh(layout=True)
+        finally:
+            self.pending = False
+
+    def drop_grid(self, protected):
+        if self.body is not None and not self.pending and self.body not in protected:
+            self.body.remove()
+            self.body = None
+
+
 class QuietMarkdown(Markdown):
     """Agent replies: headings and emphasis by weight only, quiet code blocks."""
     BLOCKS = {**Markdown.BLOCKS, "fence": MonoFence, "code_block": MonoFence}
+    long_document = False
     # One blank line between top-level blocks, put above each block except the first.
     # ':first-child' stays true while a reply streams in (':last-child' went stale and
     # dropped gaps). The '.level-0' class outranks Textual's own 'Markdown > MarkdownParagraph'.
@@ -664,9 +797,52 @@ class QuietMarkdown(Markdown):
     """
     ASCII_BULLETS = ["- ", "* ", "+ ", "- ", "* "]
 
+    def get_block_class(self, block_name):
+        if self.long_document and block_name in ("fence", "code_block"):
+            return DeferredFence
+        return super().get_block_class(block_name)
+
+    def _parse_markdown(self, tokens):
+        self.long_document = large_reply(self.source)
+        if self.long_document:
+            tokens = self.defer_tables(tokens)
+        yield from super()._parse_markdown(tokens)
+
+    def defer_tables(self, tokens):
+        from markdown_it.token import Token
+
+        tokens = iter(tokens)
+        for token in tokens:
+            if (token.type == "table_open" and token.level == 0 and token.map
+                    and token.map[1] - token.map[0] <= 128):
+                table = QuietTable.from_tokens(self, token, tokens)
+                yield Token("xframe_table", "", 0, meta={"table": table})
+            else:
+                yield token
+
+    def unhandled_token(self, token):
+        if token.type == "xframe_table":
+            return token.meta["table"]
+        return super().unhandled_token(token)
+
+    def grids_ready(self, start, end):
+        ready = True
+        for placement in getattr(self, "table_placements", ()):
+            if placement.region.y < end and start < placement.region.bottom:
+                ready = placement.widget.ensure_grid() and ready
+        return ready
+
+    def trim_grids(self, start, end, protected):
+        for placement in getattr(self, "table_placements", ()):
+            if placement.region.y >= end or placement.region.bottom <= start:
+                placement.widget.drop_grid(protected)
+
     def arrange(self, size, optimal=False):
         full = super().arrange(size, optimal)
-        if optimal or len(self.children) < 200:
+        if self.long_document and not optimal and getattr(self, "table_layout", None) is not full:
+            self.table_layout = full
+            self.table_placements = [p for p in full.placements if isinstance(p.widget, QuietTable)]
+        if optimal or (len(self.children) < 200 and not getattr(self, "table_placements", ())):
             return full
         reply = self.parent
         column = reply.parent if reply is not None else None
@@ -714,7 +890,6 @@ class Reply(Item):
 
     RAW_EVERY = 0.1                # while it streams, the plain text is redrawn at most this often (s)
     RAW_PIECE = 1200               # finished lines are kept in pieces of about this many characters
-    RAW_SPARE = 10                 # spare rows under the growing tail (each new height is a layout)
 
     def __init__(self, streaming):
         super().__init__()
@@ -744,6 +919,9 @@ class Reply(Item):
     def ready_to_draw(self):
         return self.streaming or self.markdown._is_mounted
 
+    def ready_in(self, start, end):
+        return self.streaming or self.markdown.grids_ready(start, end)
+
     async def write(self, delta):
         before = len(self.source)
         self.source += delta
@@ -765,25 +943,19 @@ class Reply(Item):
             return
         text = self.source[: self.LIMIT]
         tail = raw.children[-1]
-        width = tail.size.width
-
-        def rows(shown):
-            return len(shown.wrap(self.app.console, width)) if width else 0
-        shown = Text(text[self.raw_done:])
-        if width and rows(shown) <= getattr(tail, "room", 0):
-            tail.update(shown, layout=False)                 # most updates: a repaint, no layout
-            return
-        # A new height: a layout of the whole chat (what made typing lag). Done once for many
-        # updates: finished lines go into a fixed piece, and the tail gets spare rows again.
         cut = text.rfind("\n", self.raw_done)
-        if cut - self.raw_done >= self.RAW_PIECE:
+        split = cut - self.raw_done >= self.RAW_PIECE
+        if split:
             raw.mount(Static(Text(text[self.raw_done:cut])), before=tail)
             self.raw_done = cut + 1
-            shown = Text(text[self.raw_done:])
-        if width:
-            tail.room = rows(shown) + self.RAW_SPARE
-            tail.styles.height = tail.room
-        tail.update(shown)
+        # Use the same intrinsic height for painting and for the scrollbar.
+        # Only the small tail changes between the throttled updates.
+        shown = Content(text[self.raw_done:])
+        width = tail.content_size.width
+        layout = split or not width or shown.get_height(tail.styles, width) != tail.visual.get_height(tail.styles, width)
+        tail.update(shown, layout=layout)
+        if not layout:
+            return
         follow = getattr(getattr(self.app, "transcript", None), "follow", None)
         if follow is not None:                               # taller now: the view follows it at once
             self.app.transcript.call_after_refresh(follow)
@@ -1532,7 +1704,8 @@ class TranscriptScrollBar(ScrollBar):
                     y = maximum
                 else:
                     y = self.grabbed_position + (event.screen_y - self.grabbed.y) * total / size
-                self.post_message(ScrollTo(y=y, animate=False))
+                if isinstance(self.parent, Transcript):
+                    self.parent.drag_thumb(y, maximum)
         event.stop()
 
 
@@ -1545,6 +1718,15 @@ class Transcript(WindowColumn, VerticalScroll):
         self.initial_end = False
         self.paint_range = None
         self.paint_y = None
+        self.thumb_fraction = None
+        self.keyboard_paging = False
+
+    def on_mount(self):
+        self.watch(self.screen, "selections", self.selection_changed, init=False)
+
+    def selection_changed(self, old, current):
+        if old and not current:
+            self.request_window()
 
     @property
     def vertical_scrollbar(self):
@@ -1609,6 +1791,8 @@ class Transcript(WindowColumn, VerticalScroll):
             previous = max(0, min(maximum, self.anchor_position(anchor, old_y)))
         if self.pinned:
             y = maximum
+        elif self.thumb_fraction is not None:
+            y = round(self.thumb_fraction * maximum)
         elif distant:
             y = self.anchor_position(destination, requested)
         else:
@@ -1619,6 +1803,7 @@ class Transcript(WindowColumn, VerticalScroll):
 
         if self.rows.ready(y, y + height):
             self.paint_y = y
+            self.thumb_fraction = None
             if old_y != y and self.screen._auto_select_scroll_timer is not None:
                 self.call_after_refresh(self.refresh_drag_end)
         else:
@@ -1707,6 +1892,13 @@ class Transcript(WindowColumn, VerticalScroll):
                              for child in widget.rows.near(start - offset, end - offset)}
                             if offset is not None else set())
                     mounted.extend(widget.show_rows(near, protected))
+                    if offset is not None:
+                        for item, child in widget.rows.mounted.items():
+                            if isinstance(item, Reply) and child in widget.rows.positions:
+                                self.prepare_grids(item, offset + widget.rows.positions[child],
+                                                   ranges, protected, drag)
+                elif isinstance(widget, Reply) and row in rows.positions:
+                    self.prepare_grids(widget, rows.positions[row], ranges, protected, drag)
         if mounted:
             await asyncio.gather(*mounted)
             self.refresh(layout=True)
@@ -1714,6 +1906,15 @@ class Transcript(WindowColumn, VerticalScroll):
                 and self.paint_y == max(0, rows.height - height)):
             self.initial_end = False
             self.to_end()
+
+    def prepare_grids(self, reply, top, ranges, protected, drag):
+        if reply.streaming:
+            return
+        start, end = ranges[0]
+        if drag:
+            reply.markdown.grids_ready(start - top, end - top)
+        reply.markdown.trim_grids(min(start for start, _ in ranges) - top,
+                                  max(end for _, end in ranges) - top, protected)
 
     def refresh_drag_end(self):
         # Textual's edge-scroll timer moves the rows under the pointer. Resolve
@@ -1738,6 +1939,8 @@ class Transcript(WindowColumn, VerticalScroll):
         self.follow(True)
 
     def _scroll_to(self, x=None, y=None, **kwargs):
+        self.thumb_fraction = None
+        self.keyboard_paging = False
         if self.app.animation_level == "none":
             kwargs["animate"] = False
         changed = super()._scroll_to(x, y, **kwargs)
@@ -1746,6 +1949,22 @@ class Transcript(WindowColumn, VerticalScroll):
         if y is not None and y >= self.max_scroll_y and self.scroll_y >= self.max_scroll_y:
             self._check_anchor()
         return changed
+
+    def drag_thumb(self, y, maximum):
+        self.scroll_to(y=y, animate=False, immediate=True)
+        self.thumb_fraction = max(0, min(1, y / maximum))
+
+    def keyboard_page(self, step):
+        # A second key advances from the first key's destination even if
+        # the compositor is still painting intermediate frames.
+        start = self.scroll_target_y if self.keyboard_paging else self.scroll_y
+        height = self.scrollable_content_region.height
+        target = start + step * height
+        # Large Markdown can take longer to paint each frame. Send its page
+        # directly to the destination so a delayed paint cannot hide a page.
+        large = any(row.resident for row in self.rows.near(min(start, target), max(start, target) + height))
+        self.scroll_to(y=target, animate=not large, immediate=True)
+        self.keyboard_paging = True
 
     def _size_updated(self, size, virtual_size, container_size, layout=True):
         changed = super()._size_updated(size, virtual_size, container_size, layout)
@@ -1846,7 +2065,7 @@ class ReplyText:
     def keep_large_reply(self):
         # Use Textual's original Markdown subtree for documents that are too
         # expensive to discard and reconstruct when the scrollbar moves.
-        self.row.resident = len(self.source) >= 32_768 or self.source.count("\n") >= 768
+        self.row.resident = large_reply(self.source)
 
     def height_at(self, width):
         lines = self.source[:Reply.LIMIT].splitlines()
@@ -1867,7 +2086,7 @@ class ReplyText:
         else:
             self.row.invalid = True
 
-    async def finish(self, text=None):
+    async def finish(self, text=None, *, block=None):
         if text is not None:
             self.source = text
         self.streaming = False
@@ -1880,6 +2099,8 @@ class ReplyText:
                 await widget.finish(self.source)
             finally:
                 self.row.busy = False
+        elif self.row.resident and block is not None:
+            await block.prepare_reply(self.row)
 
 
 def item_row(widget):

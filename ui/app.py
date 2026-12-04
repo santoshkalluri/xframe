@@ -2308,10 +2308,8 @@ class XframeApp(Team, Jobs, Actions, App):
         self.finish_intro()
         if self.chooser.is_open:
             self.chooser.move(5 * step)
-        elif step < 0:
-            self.transcript.scroll_page_up()
         else:
-            self.transcript.scroll_page_down()
+            self.transcript.keyboard_page(step)
 
     def action_to_bottom(self):
         self.finish_intro()
@@ -3284,10 +3282,10 @@ class XframeApp(Team, Jobs, Actions, App):
                     if self.auto is not None and pane.key in self.auto["keys"]:
                         event = events.Text(self.auto_shown(event.text))      # tags in plain words
                     if reply is not None and reply.streaming and raw.startswith(reply.source[:40]):
-                        await reply.finish(event.text)
+                        await reply.finish(event.text, block=pane.block)
                     else:
                         if reply is not None and reply.streaming:
-                            await reply.finish()
+                            await reply.finish(block=pane.block)
                         reply = ReplyText(source=event.text)
                         pane.block.insert_row(reply.row, pane.running_line)
                         self.last_item = reply
@@ -3297,7 +3295,7 @@ class XframeApp(Team, Jobs, Actions, App):
                     pane.activity = "looking at the folder"
                 elif isinstance(event, events.Tool):
                     if reply is not None and reply.streaming:
-                        await reply.finish()
+                        await reply.finish(block=pane.block)
                     row = pane.tool_rows.get(event.id)
                     if row is None:
                         row = ToolState(event, self.glyphs)
@@ -3339,7 +3337,7 @@ class XframeApp(Team, Jobs, Actions, App):
                         self.closing_transcript.append(ws.session)     # resumed ones too
                     if reply is not None and reply.streaming:
                         auto = self.auto is not None and pane.key in self.auto["keys"]
-                        await (reply.finish(self.auto_shown(reply.source)) if auto else reply.finish())
+                        await reply.finish(self.auto_shown(reply.source) if auto else None, block=pane.block)
                     for row in pane.tool_rows.values():
                         row.seal()
                     pane.running_tools.clear()
@@ -3403,7 +3401,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if not closing:
                 try:
                     if reply is not None and reply.streaming:
-                        await reply.finish()
+                        await reply.finish(block=block)
                     self.update_placeholder()
                     self.refresh_status()
                 except NoMatches:
