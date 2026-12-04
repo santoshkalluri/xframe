@@ -414,11 +414,12 @@ class TeamWaitsItsTurn(unittest.TestCase):
                     await pilot.pause(0.4)
                     return during, line, (plain_screen(app), kind(app), last_shown(app))
                 during, line, (opened, menu, last) = run(box, scenario, size=(146, 60))
-                self.assertNotIn("needs you", during if streaming else "", streaming)
                 self.assertIn("▪ xframe       One thing needs you.", line, streaming)
                 self.assertIn("Alt+T: see it", line, streaming)
                 self.assertNotIn("could not be read", line, streaming)
                 if streaming:
+                    # The welcome always uses "needs you" when it shows a jobs count.
+                    self.assertNotRegex(during, r"(?i)\bone thing needs you\b")
                     self.assertGreater(line.index("One thing needs you."), line.rindex("PLUM-204"))
                 self.assertIn("one thing needs you: the supervisor's advice on task 1 could not be read",
                               " ".join(opened.split()), streaming)
