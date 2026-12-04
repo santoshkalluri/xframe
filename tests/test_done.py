@@ -5,6 +5,7 @@ every fact; "close this job" ends a job for good. Stand-in agents only."""
 import json
 import sqlite3
 import unittest
+from unittest.mock import patch
 
 from helpers import FAKES
 
@@ -291,7 +292,11 @@ class CloseTheJob(unittest.TestCase):
             async def again(pilot, app):                                 # a new start on the same data
                 await pilot.pause(1.0)
                 return plain_screen(app), app.chooser.is_open, app.panel_job
-            screen, opened, panel = run(box, again, size=(146, 44))
+            tip = "/tasks <what to do>: an agent makes a task list, you approve it, each task waits for your yes"
+            with patch("ui.banners.tip", return_value=tip):
+                screen, opened, panel = run(box, again, size=(146, 44))
+            self.assertIn(tip, screen)
+            screen = screen.replace(tip, "", 1)
             for words in ("cut off", "Alt+T", "waits for you", "task 1"):
                 self.assertNotIn(words, screen)
             self.assertFalse(opened)

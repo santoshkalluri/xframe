@@ -27,6 +27,7 @@ class Row:
     hidden: bool = False
     join_previous: str = ""
     busy: bool = False
+    resident: bool = False
 
     def size_at(self, width):
         if self.width == width and not self.invalid:
@@ -127,6 +128,18 @@ class Rows:
                 break
             yield row
 
+    def ready(self, start, end):
+        for row in self.near(start, end):
+            widget = row.widget
+            if widget is None or not widget._is_mounted or not getattr(widget, "ready_to_draw", True):
+                return False
+            nested = getattr(widget, "rows", row.nested)
+            if nested is not None:
+                top = self.positions[row]
+                if not nested.ready(start - top, end - top):
+                    return False
+        return True
+
     def reset_mounts(self):
         """A reply block is leaving the DOM. Its children will leave with it."""
         for row in self.mounted.values():
@@ -172,6 +185,7 @@ class WindowColumn:
         row.nested = record.nested
         row.data = record.data
         row.tight_first = record.tight_first
+        row.resident = record.resident
         self.refresh(layout=True)
         return row
 
@@ -199,12 +213,13 @@ class WindowColumn:
 
     def insert_row(self, row, before=None, *, draw=False):
         self.rows.register([row], before=self.rows.mounted.get(before))
+        mounted = None
         if draw:
             row.widget = row.make()
             self.rows.mounted[row.widget] = row
-            super().mount(row.widget, before=before)
+            mounted = super().mount(row.widget, before=before)
         self.refresh(layout=True)
-        return row
+        return mounted
 
     def arrange(self, size, optimal=False):
         placements = self.rows.measure(self, size)
@@ -218,7 +233,8 @@ class WindowColumn:
         removed = False
         mounted = []
         for widget, row in list(self.rows.mounted.items()):
-            if row.make is not None and row not in want and widget not in protected and not row.busy:
+            if (row.make is not None and row not in want and widget not in protected
+                    and not row.busy and not row.resident):
                 self.rows.mounted.pop(widget)
                 row.widget = None
                 widget.remove()

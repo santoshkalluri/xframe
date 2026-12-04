@@ -16,13 +16,18 @@ from pygments.token import Token
 from rich.segment import Segment, Segments
 from rich.style import Style
 from rich.text import Text
+from textual._animator import SimpleAnimation
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.geometry import Offset, Region, Size
 from textual.highlight import HighlightTheme
-from textual.scrollbar import ScrollBarRender
+from textual.scrollbar import ScrollBar, ScrollBarRender, ScrollTo
 from textual.selection import SelectEnd, Selection
+from textual.strip import Strip
+from textual.style import Style as VisualStyle
+from textual.visual import RenderOptions
 from textual.widget import Widget
-from textual.widgets import Markdown, Static
+from textual.widgets import Label, Markdown, Static
 from textual.widgets._markdown import MarkdownFence
 
 from textsafe import clean, one_line
@@ -405,7 +410,8 @@ class ReplyBlock(WindowColumn, Vertical):
 
     def insert_row(self, row, before=None):
         transcript = self.parent
-        draw = (isinstance(transcript, Transcript) and transcript.pinned and self.display
+        draw = (isinstance(transcript, Transcript) and self.display
+                and (transcript.pinned or transcript.max_scroll_y == 0)
                 and transcript.last_visible_widget() is self)
         return super().insert_row(row, before, draw=draw)
 
@@ -414,7 +420,9 @@ class ReplyBlock(WindowColumn, Vertical):
         if record is None or record.make is None:
             await self.mount(widget, before=before)
         else:
-            self.insert_row(record, before)
+            mounted = self.insert_row(record, before)
+            if mounted is not None:
+                await mounted
 
     def reply_text(self):
         said = [row.data.source for row in self.rows.entries
@@ -579,11 +587,51 @@ class MonoCode(HighlightTheme):
     }
 
 
+class CodeLabel(Label):
+    """Render the lines Textual asks for when each source line fits on one row."""
+
+    def __init__(self, content):
+        super().__init__(content, id="code-content", expand=True)
+        self.line_source = None
+        self.source_lines = ()
+
+    def render_line(self, y):
+        content = self._render()
+        width = self.size.width
+        if (not width or not isinstance(content, Content)
+                or self.styles.content_align != ("left", "top")
+                or width < content.get_optimal_width(self.styles, width)):
+            return super().render_line(y)
+        if content is not self.line_source:
+            self.line_source = content
+            self.source_lines = (
+                content.split(allow_blank=True) if "\t" not in content.plain else ()
+            )
+        if not self.source_lines:
+            return super().render_line(y)
+        if y >= len(self.source_lines):
+            return Strip.blank(width, self.visual_style.rich_style)
+        line = self.source_lines[y]
+        selection = self.text_selection
+        if selection is not None and (span := selection.get_span(y)) is not None:
+            start, end = span
+            style = VisualStyle.from_styles(self.screen.get_component_styles("screen--selection"))
+            line = line.stylize(style, start, len(line) if end == -1 else end)
+        options = RenderOptions(self._get_style, self.styles, None, None)
+        return line.render_strips(width, 1, self.visual_style, options)[0].apply_offsets(0, y)
+
+
 class MonoFence(MarkdownFence):
     @classmethod
     def highlight(cls, code, language, ansi=False, dark=False):
         from textual.highlight import highlight
         return highlight(code, language=language or None, theme=MonoCode)
+
+    def compose(self):
+        if self.code.count("\n") >= 256:
+            yield CodeLabel(self._highlighted_code)
+        else:
+            yield from super().compose()
 
 
 class QuietMarkdown(Markdown):
@@ -615,6 +663,27 @@ class QuietMarkdown(Markdown):
     QuietMarkdown.ascii MarkdownTableContent { keyline: none; }
     """
     ASCII_BULLETS = ["- ", "* ", "+ ", "- ", "* "]
+
+    def arrange(self, size, optimal=False):
+        full = super().arrange(size, optimal)
+        if optimal or len(self.children) < 200:
+            return full
+        reply = self.parent
+        column = reply.parent if reply is not None else None
+        transcript = column.parent if isinstance(column, ReplyBlock) else column
+        if not isinstance(transcript, Transcript) or transcript.paint_range is None:
+            return full
+        row = column.rows.mounted.get(reply)
+        top = column.rows.positions.get(row)
+        if top is None:
+            return full
+        if column is not transcript:
+            block = transcript.rows.mounted.get(column)
+            top += transcript.rows.positions.get(block, 0)
+        start, end = transcript.paint_range
+        # Keep the real Markdown DOM and its measured geometry. Only visit
+        # visible blocks when the compositor asks for placements.
+        return transcript.limit_placements(full, Region(0, start - top, size.width, end - start))
 
 
 def parser():
@@ -670,6 +739,10 @@ class Reply(Item):
     def compose(self):
         yield Gutter("")
         yield self.raw if self.raw is not None else self.markdown
+
+    @property
+    def ready_to_draw(self):
+        return self.streaming or self.markdown._is_mounted
 
     async def write(self, delta):
         before = len(self.source)
@@ -864,9 +937,11 @@ class ToolRow(Item):
         if not self.compact:
             return super().render()
         glyph, head = self.caption()
-        glyph.append(" ")
-        glyph.append_text(head)
-        return glyph
+        caption = Text()
+        caption.append_text(glyph)
+        caption.append(" ")
+        caption.append_text(head)
+        return caption
 
     @property
     def text_selection(self):
@@ -1439,6 +1514,28 @@ class AsciiScrollBar(QuietScrollBar):
     GLYPH = "|"
 
 
+class TranscriptScrollBar(ScrollBar):
+    async def _on_mouse_move(self, event):
+        if self.grabbed is not None and self.window_size:
+            event.prevent_default()
+            size = self.window_size
+            total = self.window_virtual_size
+            maximum = max(0, total - size)
+            thumb = max(1, round(size * size / total)) if total else size
+            travel = size - thumb
+            if travel > 0 and maximum:
+                start = round(travel * self.grabbed_position / maximum)
+                top = start + event.screen_y - self.grabbed.y
+                if top <= 0:
+                    y = 0
+                elif top >= travel:
+                    y = maximum
+                else:
+                    y = self.grabbed_position + (event.screen_y - self.grabbed.y) * total / size
+                self.post_message(ScrollTo(y=y, animate=False))
+        event.stop()
+
+
 class Transcript(WindowColumn, VerticalScroll):
     """Scroll the complete transcript while mounting a small window around the view."""
 
@@ -1447,40 +1544,91 @@ class Transcript(WindowColumn, VerticalScroll):
         self.window_pending = False
         self.initial_end = False
         self.paint_range = None
+        self.paint_y = None
+
+    @property
+    def vertical_scrollbar(self):
+        if self._vertical_scrollbar is None:
+            bar = TranscriptScrollBar(name="vertical", thickness=self.scrollbar_size_vertical)
+            self._vertical_scrollbar = bar
+            bar.display = False
+            self.app._start_widget(self, bar)
+        return self._vertical_scrollbar
+
+    @property
+    def scroll_offset(self):
+        return Offset(round(self.scroll_x), self.paint_y if self.paint_y is not None else round(self.scroll_y))
+
+    def row_anchor(self, y):
+        row = self.rows.at(y)
+        if row is None:
+            return None
+        nested = getattr(row.widget, "rows", row.nested)
+        offset = y - self.rows.positions[row]
+        item = nested.at(offset) if nested is not None and offset >= 0 else None
+        return row, item, offset - (nested.positions[item] if item is not None else 0)
+
+    def anchor_position(self, anchor, fallback):
+        if anchor is None:
+            return fallback
+        row, item, offset = anchor
+        if row not in self.rows.positions:
+            return fallback
+        nested = getattr(row.widget, "rows", row.nested)
+        return self.rows.positions[row] + offset + (
+            nested.positions.get(item, 0) if nested is not None else 0
+        )
+
+    def rebase_scroll(self, delta):
+        self.set_reactive(Widget.scroll_y, self.scroll_y + delta)
+        self.set_reactive(Widget.scroll_target_y, self.scroll_target_y + delta)
+        # PageUp and PageDown can still be animating when an earlier row gets
+        # its exact height. Move the animation's coordinates with the viewport.
+        animation = self.app.animator._animations.get((id(self), "scroll_y"))
+        if isinstance(animation, SimpleAnimation):
+            animation.start_value += delta
+            animation.end_value += delta
+            animation.final_value += delta
 
     def arrange(self, size, optimal=False):
-        y = round(self.scroll_y)
-        anchor = None
-        if not self.pinned and (row := self.rows.at(y)) is not None:
-            nested = row.nested
-            if row.widget is not None and isinstance(row.widget, ReplyBlock):
-                nested = row.widget.rows
-            offset = y - self.rows.positions[row]
-            item = nested.at(offset) if nested is not None and offset >= 0 else None
-            anchor = (row, item, offset - (nested.positions[item] if item is not None else 0))
+        old_y = self.paint_y
+        requested = round(self.scroll_y)
+        anchor = self.row_anchor(old_y) if old_y is not None else None
+        # A page or wheel step is a distance from the last displayed row.
+        # A thumb jump across the chat is a destination in the estimated geometry.
+        distant = old_y is None or abs(requested - old_y) > size.height * 2
+        destination = self.row_anchor(requested) if distant and not self.pinned else None
         full = super().arrange(size, optimal)
-        if anchor is not None:
-            row, item, offset = anchor
-            if row in self.rows.positions:
-                nested = row.widget.rows if isinstance(row.widget, ReplyBlock) else row.nested
-                new_y = self.rows.positions[row] + offset
-                if item is not None and nested is not None:
-                    new_y += nested.positions.get(item, 0)
-                new_y = min(max(0, new_y), max(0, self.rows.height - size.height))
-                if new_y != y:
-                    # The compositor reads this offset as soon as arrange returns.
-                    self.set_reactive(Widget.scroll_y, new_y)
-                    self.set_reactive(Widget.scroll_target_y, new_y)
-                    self.vertical_scrollbar.position = new_y
+        if optimal:
+            return full
+        height = size.height
+        maximum = max(0, self.rows.height - height)
+        if old_y is None:
+            previous = 0
+        else:
+            previous = max(0, min(maximum, self.anchor_position(anchor, old_y)))
+        if self.pinned:
+            y = maximum
+        elif distant:
+            y = self.anchor_position(destination, requested)
+        else:
+            y = previous + requested - old_y
+        y = max(0, min(maximum, y))
+        if not self.pinned and requested != y:
+            self.rebase_scroll(y - requested)
+
+        if self.rows.ready(y, y + height):
+            self.paint_y = y
+            if old_y != y and self.screen._auto_select_scroll_timer is not None:
+                self.call_after_refresh(self.refresh_drag_end)
+        else:
+            self.paint_y = previous
+        self.vertical_scrollbar.position = self.paint_y
         self.request_window()
-        if optimal or self.screen._selecting or self.screen.selections:
+        if self.screen._selecting:
             self.paint_range = None
             return full
-        if self.pinned:
-            y = max(0, self.rows.height - size.height)
-        else:
-            y = round(self.scroll_y)
-        start, end = max(0, y - 3), y + size.height + 3
+        start, end = max(0, self.paint_y - 3), self.paint_y + height + 3
         self.paint_range = (start, end)
         return self.limit_placements(full, Region(0, start, size.width, end - start))
 
@@ -1507,14 +1655,34 @@ class Transcript(WindowColumn, VerticalScroll):
             self.window_pending = False
 
     async def _update_window(self):
+        rows = self.rows
         area = self.scrollable_content_region
         height = area.height
         if height < 1:
             return
         y = max(0, self.rows.height - height) if self.pinned else round(self.scroll_y)
+        if not self.initial_end and y == self.paint_y and not self.screen._selecting:
+            # A settled move through retained Markdown needs no changes to
+            # its surrounding widgets. Those would trigger a full layout.
+            for row in rows.near(y, y + height):
+                top = rows.positions[row]
+                nested = getattr(row.widget, "rows", row.nested)
+                retained = row.resident if nested is None else any(
+                    child.resident for child in nested.near(y - top, y + height - top)
+                )
+                if retained and rows.ready(y, y + height):
+                    return
         extra = height
         # Keep one page on either side so ordinary wheel and page movement has content ready.
         start, end = y - extra - max(2, height // 4), y + height + extra
+        if self.paint_y is not None and abs(y - self.paint_y) > height * 2:
+            # Compose the destination page first on a thumb jump. Overscan
+            # can fill in after the destination has been shown.
+            spare = max(4, height // 4)
+            start, end = y - spare, y + height + spare
+        ranges = [(start, end)]
+        if self.paint_y is not None and self.paint_y != y:
+            ranges.append((self.paint_y, self.paint_y + height))
         selected = set(self.screen.selections)
         # Textual selection is keyed by widget. Keep the endpoints and selected rows
         # until the gesture has been copied.
@@ -1525,27 +1693,27 @@ class Transcript(WindowColumn, VerticalScroll):
             if self in start_widget.ancestors:
                 selected.add(start_widget)
                 anchor = y + selection.start.pointer_start_offset.y - area.y
-                start = min(start, anchor)
-                end = max(end, anchor + 1)
+                ranges[0] = (min(start, anchor), max(end, anchor + 1))
         protected = set(selected)
         for widget in selected:
             protected.update(widget.ancestors)
-        want = set(self.rows.near(start, end))
+        want = {row for start, end in ranges for row in rows.near(start, end)}
         with self.app.batch_update():
             mounted = self.show_rows(want, protected)
             for widget, row in list(self.rows.mounted.items()):
                 if isinstance(widget, ReplyBlock):
                     offset = self.rows.positions.get(row)
-                    near = set(widget.rows.near(start - offset, end - offset)) if offset is not None else set()
+                    near = ({child for start, end in ranges
+                             for child in widget.rows.near(start - offset, end - offset)}
+                            if offset is not None else set())
                     mounted.extend(widget.show_rows(near, protected))
-            if mounted and not self.pinned:
-                # One frame after all the widgets for this window have composed.
-                await asyncio.gather(*mounted)
-        if drag:
-            self.call_after_refresh(self.refresh_drag_end)
-        if self.initial_end:
+        if mounted:
+            await asyncio.gather(*mounted)
+            self.refresh(layout=True)
+        if (self.rows is rows and self.initial_end and rows.visible
+                and self.paint_y == max(0, rows.height - height)):
             self.initial_end = False
-            self.call_after_refresh(self.to_end)
+            self.to_end()
 
     def refresh_drag_end(self):
         # Textual's edge-scroll timer moves the rows under the pointer. Resolve
@@ -1568,6 +1736,25 @@ class Transcript(WindowColumn, VerticalScroll):
     def to_end(self):
         self.scroll_end(animate=False, immediate=True)
         self.follow(True)
+
+    def _scroll_to(self, x=None, y=None, **kwargs):
+        if self.app.animation_level == "none":
+            kwargs["animate"] = False
+        changed = super()._scroll_to(x, y, **kwargs)
+        # A clamped PageDown can leave scroll_y unchanged. In that case Textual
+        # has released the anchor but has no scroll change on which to restore it.
+        if y is not None and y >= self.max_scroll_y and self.scroll_y >= self.max_scroll_y:
+            self._check_anchor()
+        return changed
+
+    def _size_updated(self, size, virtual_size, container_size, layout=True):
+        changed = super()._size_updated(size, virtual_size, container_size, layout)
+        if self.pinned:
+            self.set_reactive(Widget.scroll_y, self.max_scroll_y)
+            self.set_reactive(Widget.scroll_target_y, self.max_scroll_y)
+            if self.paint_y is not None:
+                self.vertical_scrollbar.position = self.paint_y
+        return changed
 
     def last_visible_widget(self):
         return next((row.widget for row in reversed(self.rows.entries)
@@ -1593,7 +1780,7 @@ class Transcript(WindowColumn, VerticalScroll):
             self.styles.overflow_y = "auto"
         tall = self.virtual_size.height > self.scrollable_content_region.height
         if not tall:
-            if self.is_anchored:
+            if self.is_anchored and self._anchor_released:
                 self.anchor(False)
             if self.scroll_y < 0:
                 # Left below 0 by a pin from when it was taller (the welcome then took its short
@@ -1642,7 +1829,8 @@ def block_row(agent, glyphs, rows):
     def estimate(width):
         return rows.estimate(max(1, width - 1))
 
-    return Row(make=partial(ReplyBlock, agent, glyphs, rows=rows), estimate=estimate, nested=rows)
+    return Row(make=partial(ReplyBlock, agent, glyphs, rows=rows), estimate=estimate, nested=rows,
+               resident=any(row.resident for row in rows.entries))
 
 
 class ReplyText:
@@ -1652,6 +1840,13 @@ class ReplyText:
         self.streaming = streaming
         self.source = source
         self.row = Row(make=self.make_widget, estimate=self.height_at, tight_first=True, data=self)
+        if not streaming:
+            self.keep_large_reply()
+
+    def keep_large_reply(self):
+        # Use Textual's original Markdown subtree for documents that are too
+        # expensive to discard and reconstruct when the scrollbar moves.
+        self.row.resident = len(self.source) >= 32_768 or self.source.count("\n") >= 768
 
     def height_at(self, width):
         lines = self.source[:Reply.LIMIT].splitlines()
@@ -1676,6 +1871,7 @@ class ReplyText:
         if text is not None:
             self.source = text
         self.streaming = False
+        self.keep_large_reply()
         self.row.invalid = True
         widget = self.row.widget
         if widget is not None:

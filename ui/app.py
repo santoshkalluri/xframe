@@ -1995,6 +1995,7 @@ class XframeApp(Team, Jobs, Actions, App):
         await self.drop_welcome()
         transcript = self.transcript
         transcript.rows = Rows()
+        transcript.paint_y = None
         await transcript.remove_children()
         self.last_item = None
         self.exchanges.clear()

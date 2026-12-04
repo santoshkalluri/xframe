@@ -6,6 +6,89 @@ from test_step16 import run
 
 
 class TranscriptWindowTests(unittest.TestCase):
+    def test_scroll_keeps_the_painted_rows_until_the_destination_is_ready(self):
+        from test_app import plain_screen
+        from ui.items import info_line, item_row
+
+        async def scenario(pilot, app):
+            await app.clear_transcript()
+            transcript = app.transcript
+            transcript.initial_end = True
+            transcript.append_rows([
+                item_row(info_line(app.glyphs, f"generated note {n:03}"))
+                for n in range(180)
+            ])
+            await pilot.pause(.5)
+            self.assertIn("generated note 179", plain_screen(app))
+
+            # Hold the mount callback across a paint, as a slow composition would.
+            transcript.window_pending = True
+            try:
+                transcript.scroll_home(animate=False, immediate=True)
+                await pilot.pause(.15)
+                self.assertIn("generated note 179", plain_screen(app))
+            finally:
+                transcript.window_pending = False
+                transcript.request_window()
+            await pilot.pause(.5)
+            self.assertIn("generated note 000", plain_screen(app))
+
+        with Sandbox() as box:
+            run(box, scenario)
+
+    def test_large_markdown_keeps_the_same_widgets_when_scrolled_away(self):
+        from ui.items import ReplyText, info_line, item_row
+
+        async def scenario(pilot, app):
+            await app.clear_transcript()
+            transcript = app.transcript
+            reply = ReplyText(source="```text\n" + "generated line\n" * 800 + "```")
+            transcript.append_rows([reply.row, *(
+                item_row(info_line(app.glyphs, f"generated note {n:03}"))
+                for n in range(180)
+            )])
+            transcript.scroll_home(animate=False, immediate=True)
+            await pilot.pause(.7)
+            original = reply.row.widget
+            self.assertIsNotNone(original)
+            self.assertTrue(original.markdown.children)
+            transcript.to_end()
+            await pilot.pause(.7)
+            self.assertIs(reply.row.widget, original)
+
+        with Sandbox() as box:
+            run(box, scenario)
+
+    def test_large_code_lines_keep_text_style_and_selection_offsets(self):
+        from textual.containers import Horizontal
+        from textual.content import Content
+        from textual.geometry import Offset
+        from textual.selection import Selection
+        from textual.widgets import Label
+        from ui.items import CodeLabel
+
+        async def scenario(pilot, app):
+            await app.clear_transcript()
+            source = Content.from_markup("\n".join(f"row {n:03} [bold]wide 字[/]" for n in range(280)))
+            original = Label(source, expand=True)
+            bounded = CodeLabel(source)
+            original.styles.width = bounded.styles.width = 60
+            pair = Horizontal(original, bounded)
+            pair.styles.height = "auto"
+            await app.transcript.mount(pair)
+            await pilot.pause(.4)
+            chosen = Selection(Offset(8, 250), Offset(14, 250))
+            app.screen.selections = {original: chosen, bounded: chosen}
+            await pilot.pause(.2)
+            for line in (249, 250, 251):
+                expected = original.render_line(line)
+                actual = bounded.render_line(line)
+                self.assertEqual(list(actual), list(expected))
+            self.assertEqual(bounded.get_selection(chosen), original.get_selection(chosen))
+
+        with Sandbox() as box:
+            run(box, scenario)
+
     def test_error_output_keeps_only_its_preview(self):
         from agents.base import Tool
         from ui.items import ToolRow
