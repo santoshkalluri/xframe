@@ -97,6 +97,9 @@ def usage_from(info):
 class Parser:
     """Claude's stream-json lines into the common events."""
 
+    permission_notice = ("Interactive turns cannot ask for permission. "
+                         "Open the agent natively (ctrl+t) to approve tools.")
+
     def __init__(self, session_id, workspace):
         self.session_id = session_id
         self.workspace = workspace
@@ -205,8 +208,7 @@ class Parser:
             out.append(Tool(tool_id, one_line(name, 60), state="denied",
                             output="Permission denied"))
         if event.get("permission_denials"):
-            out.append(Notice("Interactive turns cannot ask for permission. "
-                              "Open the agent natively (ctrl+t) to approve tools."))
+            out.append(Notice(self.permission_notice))
         if event.get("is_error"):
             message = one_line(event.get("result") or text or "The turn failed.", 8000)
             if message not in self.shown_errors:
@@ -216,14 +218,14 @@ class Parser:
         if windows and getattr(self, "context_used", None):
             out.append(Context(self.context_used, max(windows)))
         counts = event.get("usage") or {}
-        tokens_in = sum(counts.get(key) or 0 for key in
-                        ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        input_counts = [counts[key] for key in ("input_tokens", "cache_creation_input_tokens",
+                                                "cache_read_input_tokens") if counts.get(key) is not None]
         seconds = event.get("duration_ms")
         out.append(Done(ok=not event.get("is_error"),
                         seconds=seconds / 1000 if isinstance(seconds, (int, float)) else None,
-                        cost=event.get("total_cost_usd") or None,
-                        tokens_in=tokens_in or None,
-                        tokens_out=counts.get("output_tokens") or None))
+                        cost=usage.number(event.get("total_cost_usd")),
+                        tokens_in=sum(input_counts) if input_counts else None,
+                        tokens_out=counts.get("output_tokens")))
         return out
 
 
@@ -375,7 +377,7 @@ class Claude(AgentAdapter):
 
     def probe(self, path, cwd):
         def output(*args):
-            return subprocess.check_output([path, *args], stderr=subprocess.STDOUT, cwd=cwd,
+            return subprocess.check_output([path, *args], stderr=subprocess.STDOUT, cwd=cwd, env=self.process_env(),
                                            stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout)
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
@@ -484,7 +486,7 @@ class Claude(AgentAdapter):
         """`claude auth status` (JSON): loggedIn, authMethod, subscriptionType. No turn is spent."""
         try:
             result = subprocess.run([self.executable, "auth", "status"], capture_output=True, text=True,
-                                    timeout=15, stdin=subprocess.DEVNULL, cwd=neutral_folder(workspace))
+                                    env=self.process_env(), timeout=15, stdin=subprocess.DEVNULL, cwd=neutral_folder(workspace))
         except subprocess.TimeoutExpired:
             return {"logged_in": None, "reason": "`claude auth status` did not answer in 15 s"}
         except (OSError, subprocess.SubprocessError) as exc:

@@ -295,6 +295,25 @@ class CloseKeepsMessagesWithTheirAgent(unittest.TestCase):
 
 
 class RefusedModelIsNotRemembered(unittest.TestCase):
+    def test_configured_default_survives_another_model_finishing_a_turn(self):
+        import sessions
+        with Sandbox() as box:
+            sessions.initialize(box.db)
+            sessions.set_setting(box.db, "default-model:claude", "claude-opus-5-5")
+
+            async def scenario(pilot, app):
+                await to(pilot, app, "claude")
+                self.assertEqual(app.pane.ws.model(), "claude-opus-5-5")
+                self.assertEqual(next(w["model"] for w in app.team_workers() if w["agent"] == "claude"),
+                                 "claude-opus-5-5")
+                await send(pilot, app, "/model sonnet")
+                await send(pilot, app, "this chat uses sonnet")
+                await settle(pilot, app, 1)
+                self.assertEqual(app.pane.ws.model(), "sonnet")
+                await send(pilot, app, "/new")
+                return app.panes["claude"].ws.model()
+            self.assertEqual(run(box, scenario), "claude-opus-5-5")
+
     def test_a_model_the_agent_refused_never_becomes_the_default_of_a_new_chat(self):
         import sessions
         with Sandbox() as box:

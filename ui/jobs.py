@@ -13,13 +13,13 @@ from textual.widgets import Static
 import agents
 import sessions
 from agents import base as events
-from controller import machines
+from controller import machines, memory
 from controller import plan as planning
 from controller import schedule
 from controller.run import TryRun
-from controller.store import Refused, open_store
-from textsafe import one_line, path_from_key, path_key
-from ui.chooser import Choice, Picker
+from controller.store import Refused, evidence_integrity, open_store
+from textsafe import one_line, path_from_key
+from ui.chooser import Choice, Picker, cell_pad
 from ui.items import Line, OutsideSelection, Reply, ReplyBlock, ToolRow, agent_error, error_line, info_line, warn_line
 from ui.theme import ACCENT, BOLD, DIM, DIMMER, ERROR, PLAIN, WARN, agent_style
 
@@ -159,8 +159,7 @@ class Jobs:
         self.transcript.call_after_refresh(self.transcript.follow)
 
     def open_job_here(self):
-        rows = [j for j in self.jobs.jobs() if j["state"] == "active" and j["workspace"] == path_key(self.ws.path)]
-        return rows[-1] if rows else None
+        return self.jobs.active_job_in(self.ws.path)
 
     def last_stop(self, task_id):
         """The payload of the task's last failed / cut-off event ({why, needs, ...})."""
@@ -275,9 +274,12 @@ class Jobs:
             out.append("\n   ")
             out.append(mark, style=mark_style)
             out.append(f" {index + 1}  ")
-            out.append(plain_one(task["description"], text_width - 2).ljust(text_width))
             who = self.task_worker(task) if team else agents.name(task["agent"])
-            out.append(who.ljust(32 if team else 14), style=agent_style(task["agent"]))
+            room = max(4, width - 9 - len(str(index + 1)) - cell_len(words))
+            name_width = min(32 if team else 14, max(2, room // 2), max(cell_len(who) + 2, room - text_width))
+            title_width = max(2, min(text_width, room - name_width))
+            out.append(cell_pad(one_line(task["description"]), title_width - 1, "…") + " ")
+            out.append(cell_pad(who, name_width - 1, "…") + " ", style=agent_style(task["agent"]))
             out.append(words, style=words_style)
             used = self.jobs.tries_used(task["id"])
             if used > 1:
@@ -435,6 +437,11 @@ class Jobs:
 
     def open_plan_chooser(self):
         team = bool(self.plan_wait and self.plan_wait.get("team"))
+        if self.plan_wait and self.plan_wait.get("extend_job"):
+            self.open_chooser(Picker("job-plan", "additional tasks and checks", [
+                Choice("start", [("approve additions and start", PLAIN), ("enter", DIMMER)]),
+                Choice("drop", [("drop additions", PLAIN), ("d", DIMMER)])], keys={"d": "drop"}))
+            return
         rows = [Choice("start", [("start", PLAIN), ("enter", DIMMER), ("creates the job; the first task starts", DIM)]),
                 Choice("edit", [("edit", PLAIN), ("e", DIMMER), ("say in one line what to change", DIM)])]
         if team:
@@ -458,8 +465,13 @@ class Jobs:
         if job["state"] == "done":
             tasks = self.jobs.tasks(job_id)
             accepted = sum(t["state"] == "completed" for t in tasks)
-            line = Text(f"✓ job done · accepted by you." if self.job_team(job) else
-                        f"✓ job done · {accepted} of {len(tasks)} accepted by you.", style=ACCENT + BOLD)
+            cancelled = sum(t["state"] == "cancelled" for t in tasks)
+            if cancelled:
+                line = Text(f"Job closed · {accepted} of {len(tasks)} accepted · {cancelled} cancelled.", style=BOLD)
+            elif self.job_team(job):
+                line = Text("✓ job done · accepted by you.", style=ACCENT + BOLD)
+            else:
+                line = Text(f"✓ job done · {accepted} of {len(tasks)} accepted by you.", style=ACCENT + BOLD)
             line.append(f"  {self.job_tokens_words(job_id)}", style=DIM)
             await self.add(Line("", line))
             await self.close_supervisor(job)
@@ -726,8 +738,10 @@ class Jobs:
         claim, check, not_run, files, more = self.try_facts(attempt)
         if check is None:
             state = "not approved" if not_run else "none"
+        elif evidence_integrity(check) != "matches":
+            state = "unverified"
         else:
-            state = "passed" if check["summary"].splitlines()[0] == "exit 0" else "failed"
+            state = "passed" if check["summary"].partition("\n")[0] == "exit 0" else "failed"
         red = []
         if self.job_team(self.jobs.job(task["job_id"])):
             report, mismatch, tampered, _ = self.team_facts(task, attempt)
@@ -748,6 +762,7 @@ class Jobs:
         mark = ("⚠ " if bad else "✅ " if state == "passed" else "◆ ") if marks else ("⚠ " if bad else "")
         line = Text(f"{mark}task {self.position(task)} ended · ")
         words = {"passed": "xframe's check passed", "failed": "xframe's check FAILED",
+                 "unverified": "check record integrity unverified",
                  "none": "not checked (no check command)",
                  "not approved": "not checked (the check command was not approved)"}[state]
         line.append(words, style=ERROR if state == "failed" else PLAIN)
@@ -758,6 +773,22 @@ class Jobs:
             line.append(" · Alt+T: accept or reject", style=DIM)
         return line
 
+    def worker_answer(self, task, attempt, label=""):
+        claim = self.jobs._row("SELECT summary FROM evidence WHERE attempt_id=? AND kind='claim' "
+                               "AND source='agent_said' ORDER BY id DESC LIMIT 1",
+                               (attempt["id"],)) if attempt is not None else None
+        claim = claim["summary"] if claim is not None else ""
+        answer = hide_report(claim)
+        line = Text(f"Worker · {self.task_worker(task)}{label}\n", style=BOLD)
+        line.append(answer or "No final message was recorded.", style=PLAIN if answer else DIM)
+        return Line("", line).add_class("worker-answer")
+
+    async def put_task_review(self, task, attempt, widgets, after=None):
+        """Show the worker's saved answer before the review decision and controls."""
+        widgets = [self.worker_answer(task, attempt), *widgets]
+        await self.put(widgets, after)
+        self.waits = (("task", task["id"]), widgets)
+
     async def say_ended(self, task, attempt, team=False, after=None):
         """A normal job (or a team job without the supervisor's words): one xframe line."""
         if team:                                         # the supervisor did not answer: xframe says it
@@ -765,8 +796,7 @@ class Jobs:
                        Line("", Text("Alt+T: accept or reject", style=DIM), tight=True)]
         else:
             widgets = [Line("", self.ended_line(task, attempt))]
-        await self.put(widgets, after)
-        self.waits = (("task", task["id"]), widgets)
+        await self.put_task_review(task, attempt, widgets, after)
 
     async def put(self, widgets, after=None):
         """Add widgets to the chat, at the end or in place of `after` (which goes)."""
@@ -783,7 +813,7 @@ class Jobs:
     def try_facts(self, attempt):
         rows = self.jobs.evidence(attempt["id"])
         claim = next((r["summary"] for r in rows if r["kind"] == "claim"), "")
-        check = next((r for r in rows if r["kind"] == "check"), None)
+        check = next((r for r in rows if r["kind"] == "check" and r["source"] == "xframe_saw"), None)
         not_run = any(r["kind"] == "note" and "was not run" in r["summary"] for r in rows)
         files = [r["location"] for r in rows if r["kind"] == "file"]
         more = next((r["summary"] for r in rows if r["kind"] == "note" and "more changed files" in r["summary"]), "")
@@ -802,7 +832,8 @@ class Jobs:
         team = self.job_team(self.jobs.job(task["job_id"]))
         state, red = self.try_verdict(task, attempt)
         advice = (self.advice_of(attempt) or {}) if team else {}
-        anyway = state == "failed" or bool(red) or advice.get("verdict") == "reject"
+        anyway = (state == "failed" or bool(red) or advice.get("verdict") == "reject"
+                  or (team and self.jobs.supervisor_gate(task, attempt)[0] != "passed"))
         who = "the supervisor" if team else "it"
         reject = ([(f"reject: tell {who} what to fix", PLAIN), ("r", DIMMER), (f"try {used + 1} of {most}", DIM)]
                   if used < most else [("reject: no tries left, it is marked failed", PLAIN), ("r", DIMMER), ("", DIM)])
@@ -996,9 +1027,11 @@ class Jobs:
             out.append("\n   supervisor: " + (f"{advice['tokens'] // 1000}k tokens" if advice.get("tokens") else "unknown"))
         out.append("\n\ncheck command, run by xframe", style=BOLD)
         if check is not None:
-            out.append(f"   {task['check_command']}")
-            lines = check["summary"].splitlines()
-            out.append(f"\n   {lines[0]}", style=ACCENT if lines[0] == "exit 0" else ERROR)
+            out.append(f"   {check['location'] or 'command not recorded'}")
+            lines = check["summary"].splitlines() or ["No recorded output"]
+            integrity = evidence_integrity(check)
+            out.append(f"\n   {lines[0]} · record #{check['id']} · SHA-256 {integrity}",
+                       style=ACCENT if lines[0] == "exit 0" and integrity == "matches" else WARN)
             for line in lines[1:][-12:]:
                 out.append(f"\n   {one_line(line, 200)}", style=DIM)
         else:
@@ -1118,8 +1151,13 @@ class Jobs:
                                        f"answers with a new list. esc brings the plan's menu back")
         else:
             self.plan_wait = None
-            job_id = self.jobs.create_job(wait["text"], self.ws.path, wait["tasks"], by=BY, team=wait.get("team"))
-            self.jobs.approve_job(job_id, by=BY)
+            if wait.get("extend_job"):
+                job_id = wait["extend_job"]
+                self.jobs.approve_additions(job_id, wait["tasks"], wait["previous_count"], BY)
+                self.job_lines.pop(job_id, None)
+            else:
+                job_id = self.jobs.create_job(wait["text"], self.ws.path, wait["tasks"], by=BY, team=wait.get("team"))
+                self.jobs.approve_job(job_id, by=BY)
             checks = sum(1 for t in wait["tasks"] if t["check"])
             await self.add(Line("", Text(f"✓ You approved the list and its {checks} check command"
                                          f"{'s' if checks != 1 else ''}.", style=ACCENT)))
@@ -1144,6 +1182,16 @@ class Jobs:
                 agent, model = ask.context
                 sessions.set_setting(self.ws.db, f"team.note:{agent}|{model}", one_line(value, 120))
                 await self.note(f"Note for {self.worker_label(agent, model)}: {value or '(none)'}")
+            elif ask.kind == "job-decision":
+                job_id, previous = ask.context
+                decision = memory.record_decision(store, job_id, value, supersedes=previous)
+                await self.note(f"Saved decision #{decision}. Workers receive it on their next try.")
+                self.open_memory(job_id)
+            elif ask.kind == "job-limit":
+                if not value.isascii() or not value.isdecimal() or len(value) > 19:
+                    raise Refused("Enter a whole number of tokens. Use 0 to turn off the limit.")
+                store.set_worker_limit(ask.context, int(value))
+                await self.note("Worker token limit saved. Use ‘start the next task’ when ready.")
             elif ask.kind == "job-new":
                 if value:
                     await self.start_plan(value)
@@ -1228,16 +1276,14 @@ class Jobs:
         if team:
             rows.insert(0, Choice(("newteam",), [("+ new team job", PLAIN), ("", DIMMER),
                                                  ("a supervisor plans and picks a worker per task", DIM), ("", DIM)]))
-        for job in reversed(self.jobs.jobs()):
-            tasks = self.jobs.tasks(job["id"])
-            accepted = sum(t["state"] == "completed" for t in tasks)
+        for job in self.jobs.listed_jobs():
             folder = path_from_key(job["workspace"])
-            waits = any(t["state"] in ("awaiting_review", "interrupted", "failed") for t in tasks)
+            waits = job["waits"]
             state = ("waits for you" if waits and job["state"] == "active" else
                      "closed by you" if job["state"] == "cancelled" else job["state"])
             rows.append(Choice(("job", job["id"]), [
                 (state, BOLD if waits else DIM), (plain_one(job["description"], 120), PLAIN),
-                (f"{accepted} of {len(tasks)} accepted", DIM),
+                (f"{job['accepted']} of {job['total']} accepted", DIM),
                 ("" if folder == self.ws.path else left_cut(tilde(folder), 40, self.glyphs.ellipsis), DIMMER)],
                 name_column=1))
         old = cards.listing(self.ws.db)
@@ -1248,10 +1294,16 @@ class Jobs:
                 rows.append(Choice(("card", row["id"]), [(label, style), (plain_one(row["objective"], 120), PLAIN),
                                                          (agents.name(row["agent"]), DIM), (f"#{row['id']}", DIMMER)],
                                    name_column=1))
+        if self.ws.db.execute("SELECT 1 FROM jobs WHERE archived IS NOT NULL LIMIT 1").fetchone():
+            rows.append(Choice(("archived",), [("archived jobs", PLAIN), ("inspect or restore", DIM)]))
         return Picker("jobs", "jobs", rows)
 
     async def door_picked(self, value):
-        if value[0] == "newteam":
+        if value[0] == "archived":
+            rows = [Choice(("job", j["id"]), [(j["description"], PLAIN), (j["state"], DIM)])
+                    for j in reversed(self.jobs.jobs(archived=True))]
+            self.open_chooser(Picker("jobs", "Archived jobs", rows))
+        elif value[0] == "newteam":
             self.start_ask("team-new", "What is the job? One line (a leading / is plain text here); then you pick "
                                        "the supervisor and who may work. esc cancels")
         elif value[0] == "new":
@@ -1291,12 +1343,23 @@ class Jobs:
             if job["state"] == "active" and not any(t["state"] == "running" for t in self.jobs.tasks(job["id"])):
                 rows.append(Choice(("close", job["id"]), [("close this job: it will not ask again", PLAIN),
                                                           ("nothing is deleted", DIM)]))
+        if self.job_team(job):
+            rows.append(Choice(("memory", job["id"]), [("project memory", PLAIN), ("decisions and worker handovers", DIM)]))
+            rows.append(Choice(("evidence", job["id"]), [("evidence records", PLAIN), ("commands, files and claims", DIM)]))
+            rows.append(Choice(("report", job["id"]), [("job status report", PLAIN), ("tasks and recorded checks", DIM)]))
+            if job["state"] in ("draft", "active"):
+                cap = self.jobs.worker_limit(job["id"])
+                rows.append(Choice(("limit", job["id"]), [("worker token limit", PLAIN),
+                                                            (f"{cap} tokens" if cap else "off", DIM)]))
         for task in self.jobs.tasks(job["id"]):            # every task that ran, accepted ones too
             tries = self.jobs.attempts(task["id"])
             if tries:
                 rows.append(Choice(("view", task["id"]), [
                     (f"view the work · task {self.position(task)} · {plain_one(task['description'], 50)}", PLAIN),
                     (f"{len(tries)} tr{'ies' if len(tries) != 1 else 'y'}", DIM)]))
+        if job["state"] in ("done", "cancelled"):
+            label = "restore to job list" if job["archived"] else "archive this job"
+            rows.append(Choice(("archive", job["id"], not bool(job["archived"])), [(label, PLAIN)]))
         rows.append(Choice(("back",), [("back", PLAIN)]))
         return Picker("job-actions", f"job · {plain_one(job['description'], 60)} · {self.job_tokens_words(job['id'])}",
                       rows)
@@ -1310,9 +1373,76 @@ class Jobs:
             words += f" (+ {unknown} unknown: the agent did not say)"
         return words
 
+    def open_memory(self, job_id):
+        rows = [Choice(("handover", job_id, None), [("project handover", PLAIN)])]
+        if self.jobs.job(job_id)["state"] in ("draft", "active"):
+            rows.append(Choice(("decision", job_id, None), [("record a decision", PLAIN)]))
+            for decision in memory.active_decisions(self.jobs, job_id):
+                rows.append(Choice(("decision", job_id, decision["id"]),
+                                   [(f"replace decision #{decision['id']} · {decision['text']}", PLAIN)]))
+        for task in self.jobs.tasks(job_id):
+            rows.append(Choice(("handover", job_id, task["id"]),
+                               [(f"worker handover · task {self.position(task)} · {task['description']}", PLAIN)]))
+        self.open_chooser(Picker("job-actions", f"Project memory · job #{job_id}", rows))
+
+    def open_evidence(self, job_id, before=None):
+        records = self.jobs.recent_evidence(job_id, before)
+        rows = [Choice(("record", job_id, r["id"]), [
+            (f"#{r['id']} {r['kind']} · {one_line(r['location'] or r['summary'], 100)}", PLAIN),
+            (r["source"].replace("_", " "), DIM)]) for r in records[:12]]
+        if len(records) > 12:
+            rows.append(Choice(("evidence", job_id, records[11]["id"]), [("older records", PLAIN)]))
+        self.open_chooser(Picker("job-actions", f"Evidence · job #{job_id}", rows, empty="No records for this job yet"))
+
     async def job_action(self, value):
         action = value[0]
-        if action == "watch":
+        if action == "memory":
+            self.open_memory(value[1])
+        elif action == "archive":
+            self.jobs.archive_job(value[1], value[2])
+            await self.note(f"Job #{value[1]} " + ("archived." if value[2] else "restored to the job list."))
+            self.open_chooser(self.jobs_picker(team=True))
+        elif action == "limit":
+            self.start_ask("job-limit", "Worker token limit · pauses on missing usage · 0 turns off", value[1])
+        elif action == "decision":
+            self.start_ask("job-decision", "Decision for future worker tries · Enter saves · Esc cancels", value[1:])
+        elif action == "handover":
+            handover = memory.handover(self.jobs, value[1], value[2])
+            title = "Worker handover" if value[2] is not None else "Project handover"
+            out = Text(f"{title} · job #{value[1]}\n", style=BOLD)
+            out.append(handover, style=PLAIN)
+            await self.add(Line("", out))
+        elif action == "evidence":
+            self.open_evidence(*value[1:])
+        elif action == "record":
+            row = self.jobs.evidence_record(*value[1:])
+            if row is None:
+                raise Refused("This evidence record is missing.")
+            integrity = evidence_integrity(row)
+            title = f"Evidence #{row['id']} · {row['kind']} · {row['source'].replace('_', ' ')}"
+            out = Text(title, style=BOLD)
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(row["stamp"]))
+            out.append(f"\n{stamp} · job #{row['job_id']} · task #{row['task_id']} · try #{row['attempt_id']}")
+            out.append(f"\nRecord SHA-256 · {integrity}", style=ACCENT if integrity == "matches" else WARN)
+            if row["record_digest"]:
+                out.append(f"\n{row['record_digest']}", style=DIM)
+            if row["location"]:
+                out.append(f"\n{row['location']}", style=PLAIN)
+            if row["hash"]:
+                out.append(f"\nFile hash · {row['hash']}", style=DIM)
+            out.append(f"\n{row['summary']}", style=PLAIN)
+            await self.add(Line("", out))
+        elif action == "report":
+            job = self.jobs.job(value[1])
+            counts, facts, where = self.end_facts(job)
+            text = Text(f"Job {job['id']} · {one_line(job['description'], 200)} · {job['state']}", style=BOLD)
+            text.append(f"\n{counts}", style=PLAIN)
+            for fact in facts:
+                text.append(f"\n{fact}", style=PLAIN)
+            if where:
+                text.append(f"\n{where}", style=DIM)
+            await self.add(Line("", text))
+        elif action == "watch":
             self.toggle_watch(value[1])
         elif action == "stop":
             self.job_stop_now()                   # as Esc does

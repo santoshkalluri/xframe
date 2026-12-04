@@ -49,9 +49,9 @@ PATTERNS = [
     (re.compile(r"(?<![a-zA-Z0-9+.\-])([a-zA-Z][a-zA-Z0-9+.\-]{0,30}://[^\s:/@]{1,200}:)([^\s@/]{1,200})(@)"),
      lambda m: m.group(1) + MARK.format("password") + m.group(3)),
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), lambda m: MARK.format("google api key")),
-    (re.compile(r"(?i)(authorization\s*[:=]\s*[\"']?bearer\s+)[A-Za-z0-9._~+/=\-]{8,}"),
+    (re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?bearer\s+)[A-Za-z0-9._~+/=\-]+"),
      lambda m: m.group(1) + MARK.format("token")),
-    (re.compile(r"(?i)(authorization\s*[:=]\s*[\"']?basic\s+)[A-Za-z0-9+/=]{4,}"),
+    (re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?basic\s+)[A-Za-z0-9+/=]+"),
      lambda m: m.group(1) + MARK.format("credentials")),
     # Cookie and Set-Cookie headers: the whole value (every cookie in it).
     (re.compile(r"(?i)\b((?:set-)?cookie\s*:\s*)([^\r\n\"']{1,4000})"),
@@ -80,5 +80,10 @@ def deep(value):
     if isinstance(value, list):
         return [deep(item) for item in value]
     if isinstance(value, dict):
-        return {key: deep(item) for key, item in value.items()}
+        return {
+            key: MARK.format("credentials")
+            if isinstance(key, str) and key.lower() in {"authorization", "proxy-authorization", "x-api-key"}
+            else deep(item)
+            for key, item in value.items()
+        }
     return value

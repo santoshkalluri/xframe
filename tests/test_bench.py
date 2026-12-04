@@ -34,3 +34,12 @@ class WorkerBenchmarkTest(unittest.TestCase):
                         "citation_supports_answer": supported,
                     })
                     self.assertEqual(run("show", trial)["scores"], result["scores"])
+            run("start", "--case", "a", "--agent", "script", "--config", "test")
+            run("start", "--case", "a", "--agent", "other", "--config", "fresh")
+            rows = run("compare")
+            self.assertEqual(len(rows), 3)
+            a, b = [next(r for r in rows if r["case"] == c and r["agent"] == "script") for c in ("a", "b")]
+            self.assertEqual((a["started"], a["scored"], a["pending"], a["citation"]), (2, 1, 1, 0))
+            self.assertEqual((b["started"], b["answer"], b["citation"]), (1, 1, 1))
+            self.assertNotEqual(a["fixture"], b["fixture"])
+            self.assertEqual(a["fixture"], next(r["fixture"] for r in rows if r["agent"] == "other"))

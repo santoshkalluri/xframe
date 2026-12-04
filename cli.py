@@ -7,6 +7,7 @@ import os
 import shlex
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import bench
@@ -19,6 +20,10 @@ ROOT = Path(__file__).resolve().parent
 
 
 def print_result(action, result, db_path):
+    if action == "compare":
+        from textsafe import clean
+        print(clean(bench.comparison_text(result)))
+        return
     invocation = "xframe"
     if db_path != ROOT / "database/state.db":
         invocation = shlex.join(["xframe", "--db", str(db_path.resolve())])
@@ -38,6 +43,21 @@ def print_result(action, result, db_path):
         for key in ("prediction", "answer", "quote"):
             if result[key] is not None:
                 print(f"{key.capitalize()}: {result[key]}")
+        from textsafe import one_line
+        for turn in result.get("runtime_turns", []):
+            count_in = turn["tokens_in"] if turn["tokens_in"] is not None else "unknown"
+            count_out = turn["tokens_out"] if turn["tokens_out"] is not None else "unknown"
+            print(f"{turn['stage']} · {turn['outcome']} · tokens in {count_in}, out {count_out}")
+            if turn["error"]:
+                print(one_line(turn["error"], 300))
+    if action == "local-trial":
+        print(f"Run {result['run_id']} · {result['stage']}")
+        for key, value in result.get("scores", {}).items():
+            print(f"{key.replace('_', ' ')}: {'yes' if value else 'no'}")
+        if result.get("error"):
+            from textsafe import clean
+            print(clean(result["error"]))
+        return
 
     packet = result.get("packet", result)
     run_id = packet.get("run_id", result.get("id"))
@@ -186,6 +206,8 @@ def watch_terminal(app, fd, grace=4.0, every=0.25):
 
 def interactive(db):
     """The full-screen workspace, or plain line mode where it cannot run. Returns an exit code."""
+    from agents import profiles
+    profiles.load(db)
     plain = os.environ.get("TERM", "dumb") == "dumb" or os.environ.get("XFRAME_PLAIN")
     if not plain:
         try:
@@ -235,6 +257,8 @@ def main():
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     parser.add_argument("--db", type=Path, default=ROOT / "database/state.db", help="SQLite run history path")
     cmds = parser.add_subparsers(dest="action")
+    from agents import profiles
+    profiles.command_args(cmds)
     begin = cmds.add_parser("start", help="Create a run and print the agent's source packet")
     begin.add_argument("--case", default="a", choices=("a", "b"), help="Benchmark case (default: a)")
     begin.add_argument("--agent", default="manual", help="Agent or model label")
@@ -249,7 +273,66 @@ def main():
     show = cmds.add_parser("show", help="Read a saved run")
     show.add_argument("id")
     cmds.add_parser("list", help="List runs and their current stage")
+    cmds.add_parser("compare", help="Compare scored and unfinished trials on identical saved fixtures")
+    local = cmds.add_parser("local-trial", help="Run the bundled benchmark against a local Ollama model")
+    local.add_argument("--model", required=True, help="Name of an installed local model")
+    local.add_argument("--case", default="a", choices=("a", "b"))
+    local.add_argument("--port", type=int, default=11434, help="Ollama port on 127.0.0.1")
     args = parser.parse_args()
+    if args.action == "provider":
+        db, problem = open_workspace_db(args.db)
+        if problem:
+            parser.exit(1, problem + "\n")
+        with closing(db):
+            try:
+                if args.provider_action == "check-local":
+                    import subprocess
+                    rows = profiles.manage(db, "list")
+                    row = next((p for p in rows if p["name"] == args.name), None)
+                    if row is None:
+                        parser.error("Unknown provider.")
+                    cmd = [sys.executable, "-I", str(ROOT / "tools/provider_check.py"), row["runtime"], row["model"]]
+                    run = subprocess.run(cmd, env={"PATH": os.environ.get("PATH", os.defpath), "LANG": "C.UTF-8"},
+                                         timeout=100, capture_output=True, text=True)
+                    if run.returncode:
+                        from textsafe import clean
+                        parser.exit(1, clean(run.stderr)[-1200:] or "Local provider check failed.\n")
+                    result = json.loads(run.stdout)
+                    if args.json:
+                        print(json.dumps(result, indent=2))
+                    else:
+                        print(f"{row['runtime']} local check passed: {result['successful_tool_results']} successful tool results, "
+                              f"{result['recorded_turns']} recorded turns, controller verification passed.")
+                    return
+                elif args.provider_action == "usage":
+                    rows = profiles.usage_records(db, args.name)
+                else:
+                    rows = profiles.manage(db, args.provider_action, getattr(args, "name", None),
+                                           new_revision=getattr(args, "new_revision", False),
+                                           **{key: getattr(args, key, None) for key in profiles.FIELDS})
+            except (ValueError, sqlite3.Error) as exc:
+                parser.error(str(exc))
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        elif args.provider_action == "usage":
+            for row in rows:
+                cost = row["reported_cost_usd"]
+                counts = [n if n is not None else "unknown" for n in (row["tokens_in"], row["tokens_out"])]
+                print(f"Turn {row['turn']}  {row['configured_model']}  {row['outcome']}  "
+                      f"tokens in {counts[0]}, out {counts[1]}  "
+                      f"reported cost {f'${cost}' if cost is not None else 'unknown'}")
+            if not rows:
+                print("No recorded turns.")
+        elif rows:
+            for row in rows:
+                live = "live enabled without an XFrame spending cap" if row.get("live_enabled") else "live disabled"
+                print(f"/provider-{row['name']}  {row['runtime']}  {row['model']}  {row['endpoint']}  "
+                      f"key env {row['key_env']}  {live}")
+        elif args.provider_action == "list":
+            print("No provider profiles.")
+        else:
+            print("Provider removed.")
+        return
     if args.action is None and (args.json or not (sys.stdin.isatty() and sys.stdout.isatty())):
         parser.print_help()
         return
@@ -268,13 +351,21 @@ def main():
             db.close()
         sys.exit(code)
     args.db.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(args.db) as db:
+    with closing(sqlite3.connect(args.db)) as db, db:
         db.row_factory = sqlite3.Row
         bench.initialize(db)
         if args.action in ("start", "observe", "submit"):
             db.execute("BEGIN IMMEDIATE")
         if args.action == "start":
             result = bench.start(db, args)
+        elif args.action == "local-trial":
+            import local_trial
+            try:
+                result = local_trial.run(db, args)
+            except ValueError as exc:
+                parser.error(str(exc))
+        elif args.action == "compare":
+            result = bench.comparisons(db)
         elif args.action == "list":
             result = [dict(row) for row in db.execute(
                 "SELECT id, case_id, agent, config, stage FROM runs ORDER BY started")]
@@ -282,6 +373,8 @@ def main():
             run = db.execute("SELECT * FROM runs WHERE id=?", (args.id,)).fetchone()
             if run is None:
                 parser.error("Unknown run ID.")
+            if args.action in ("observe", "submit") and bench.runtime_owned(db, args.id):
+                parser.error("The runtime supplies this trial’s answers. Use show to inspect the run.")
             try:
                 if args.action == "observe":
                     result = bench.observe(db, run, args)
@@ -289,12 +382,18 @@ def main():
                     result = bench.submit(db, run, args)
                 else:
                     result = bench.report(run)
+                    import local_trial
+                    turns = local_trial.turns(db, run["id"])
+                    if turns:
+                        result["runtime_turns"] = turns
             except ValueError as exc:
                 parser.error(str(exc))
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         print_result(args.action, result, args.db)
+    if args.action == "local-trial" and result["stage"] != "scored":
+        sys.exit(1)
 
 
 def write_status(path, **state):

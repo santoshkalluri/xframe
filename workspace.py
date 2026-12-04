@@ -81,6 +81,9 @@ class Workspace:
 
     def _initial_agent(self):
         saved = sessions.setting(self.db, "last_agent")
+        from agents.profiles import is_profile_id
+        if is_profile_id(saved) and agents.known(saved):
+            return saved
         if agents.known(saved) and agents.get(saved).detect():
             return saved
         for key in agents.ids():
@@ -134,9 +137,14 @@ class Workspace:
         return entry[1] if entry and entry[0] == trust.real(self.run_folder()) else {}
 
     def model(self, key=None):
+        agent = key or self.agent
         if self.entry_model is not None and (key is None or key == self.agent):
-            return self.entry_model or None
-        return sessions.setting(self.db, f"model:{key or self.agent}") or None
+            return self.entry_model or sessions.setting(self.db, f"default-model:{agent}") or None
+        return self.starting_model(agent)
+
+    def starting_model(self, agent):
+        return (sessions.setting(self.db, f"default-model:{agent}")
+                or sessions.setting(self.db, f"model:{agent}") or None)
 
     def effort(self, key=None):
         if self.entry_effort is not None and (key is None or key == self.agent):
@@ -189,6 +197,10 @@ class Workspace:
         row = sessions.get_session(self.db, native_id)
         if row is None:
             raise ProtocolError("Unknown XFRAME session.")
+        from agents.profiles import active_record, is_profile_id
+        if is_profile_id(row["agent"]):
+            if not active_record(self.db, row["agent"]):
+                raise ProtocolError("The provider for this session was removed or edited.")
         if not agents.known(row["agent"]):
             raise ProtocolError(f"No agent adapter for {row['agent']!r} is registered.")
         self.session = agents.get(row["agent"]).resume_session(native_id)
@@ -460,14 +472,14 @@ class Workspace:
         self.session, self.fresh = native_id, True
         return SessionStarted(native_id)
 
-    async def send(self, prompt):
+    async def send(self, prompt, *, permission_handler=None):
         """Run one interactive turn, log it, and yield its events. Raises ProtocolError before it
         starts (the message never reached the agent; the caller gives it back to the user)."""
         if self.sending:
             raise ProtocolError(BUSY)
         self.sending, self.stop_requested = True, False
         try:
-            async for event in self._send(prompt):
+            async for event in self._send(prompt, permission_handler):
                 yield event
         finally:
             self.sending = False
@@ -477,7 +489,8 @@ class Workspace:
             raise StoppedBeforeStart("Stopped before it started: nothing was sent. Your message is back in "
                                      "the input.")
 
-    async def _send(self, prompt):
+    async def _send(self, prompt, permission_handler=None):
+        self._check_provider()
         await asyncio.to_thread(self.adapter.check_once, self.run_folder())
         adapter = self.adapter
         if self.status().state in ("did not answer", "cannot start") and \
@@ -542,6 +555,8 @@ class Workspace:
             self.turn = adapter.send_message(native_id, self.fresh, sent, self._session_workspace(), (),
                                              self.model() if caps.model else None,
                                              self.effort() if caps.effort else None)
+            if hasattr(self.turn, "permission_handler"):
+                self.turn.permission_handler = permission_handler
             async for event in adapter.stream_events(self.turn):
                 if isinstance(event, (events.TextDelta, events.Text, events.Tool)):
                     answered = True
@@ -665,11 +680,19 @@ class Workspace:
         return self.sending or self.turn is not None
 
     # -- native handoff -------------------------------------------------------
+    def _check_provider(self):
+        from agents.profiles import is_profile_id, launch_reason
+        if is_profile_id(self.agent):
+            reason = launch_reason(self.db, self.agent)
+            if reason:
+                raise ProtocolError(reason)
+
     async def prepare_native(self):
         """Reserve a session if needed. Returns (argv, cwd, lock); lock.before is how far
         the agent's own session record had got before the visit (None when there is none)."""
         if self.busy:
             raise ProtocolError(BUSY)
+        self._check_provider()
         await asyncio.to_thread(self.adapter.check_once, self.run_folder())
         caps = self.check("sessions", "native")
         folder = self.run_folder()

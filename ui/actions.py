@@ -16,6 +16,7 @@ import agents
 import textsafe
 from textsafe import clean, one_line
 from ui.chooser import Choice, Picker
+from ui.providers import ProviderMenu
 from ui.items import Line, error_line, left_cut, reply_from_text, task_look
 from ui.theme import ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR_BOLD, PLAIN
 from workspace import relative_time, tilde
@@ -28,9 +29,12 @@ def short_stamp(stamp):
         return stamp[:16]
 
 
-class Actions:
+class Actions(ProviderMenu):
     # -- dispatch -------------------------------------------------------------
     async def extra_command(self, name, argument):
+        if name == "/providers":
+            self.action_providers()
+            return True
         if name == "/task":
             if argument:
                 await self.create_task(argument)
@@ -72,6 +76,9 @@ class Actions:
         self.refresh_status()
 
     async def ask_answered(self, ask, value):
+        if ask.kind == "provider-field":
+            await self.provider_answer(ask.context, value)
+            return
         if ask.kind.startswith("job-") or ask.kind.startswith("team-"):
             await self.job_answered(ask, value)       # an empty answer means something there
             return
@@ -92,7 +99,13 @@ class Actions:
             await self.set_model(value)
 
     async def extra_picked(self, kind, value, picker):
-        if kind == "jobs" or kind.startswith("job-") or kind.startswith("team-"):
+        if kind == "provider-permission":
+            answer, allowed = value
+            if not answer.done():
+                answer.set_result(allowed)
+        elif kind in ("providers", "provider-runtime"):
+            await self.provider_picked(kind, value)
+        elif kind == "jobs" or kind.startswith("job-") or kind.startswith("team-"):
             await self.job_picked(kind, value)
         elif kind == "tasks":
             if value == "new":
@@ -311,9 +324,13 @@ class Actions:
             rows.append(Choice(("open", run["id"]), [(run["id"][:8], DIMMER), (f"case {run['case_id'].upper()}", DIM),
                                                      (run["stage"], PLAIN), (stamp, DIMMER)],
                                search=run["agent"] + " " + run["config"]))
+        rows.insert(2, Choice(("compare",), [("compare trials", PLAIN), ("by fixture and configuration", DIM)]))
         return Picker("bench", "benchmark trials", rows)
 
     async def bench_open(self, value):
+        if value[0] == "compare":
+            await self.add(Line("", Text(bench.comparison_text(bench.comparisons(self.ws.db)), style=PLAIN)))
+            return
         if value[0] == "new":
             with self.ws.db:
                 self.ws.db.execute("BEGIN IMMEDIATE")
@@ -343,7 +360,9 @@ class Actions:
             await self.bench_output(data)
         if data.get("scores"):
             await self.bench_scores(data)
-        if run["stage"] == "predict":
+        if run["stage"] in ("predict", "submit") and bench.runtime_owned(self.ws.db, run_id):
+            await self.note("Runtime trial · awaiting a recorded result.")
+        elif run["stage"] == "predict":
             self.flow = {"run": run_id, "stage": "predict"}
             self.open_chooser(Picker("bench-predict", "your prediction: which colour will the worker return?",
                                      [Choice(c, [(c, PLAIN)]) for c in bench.COLORS]))
@@ -354,6 +373,11 @@ class Actions:
         elif run["stage"] == "invalid":
             await self.add(error_line(g, "The fixture output did not match the benchmark. "
                                          "This trial cannot be scored."))
+        elif run["stage"] in ("failed", "interrupted"):
+            import local_trial
+            turns = local_trial.turns(self.ws.db, run_id)
+            reason = turns[-1]["error"] if turns else ""
+            await self.add(error_line(g, f"Runtime trial {run['stage']}.", reason or "No final score was recorded."))
 
     async def bench_output(self, data):
         evidence = data["evidence"]
@@ -401,6 +425,8 @@ class Actions:
                                 argparse.Namespace(prediction=value))
             if result is None:
                 await self.note("This trial changed in another window; showing it as it is now.")
+                await self.bench_show(run_id)
+                return
             await self.note(f"prediction {value}")
             await self.bench_show(run_id)
         elif kind == "bench-answer":
@@ -414,5 +440,8 @@ class Actions:
                                 argparse.Namespace(answer=flow.get("answer"), quote=value))
             if result is None:
                 await self.note("This trial changed in another window; showing it as it is now.")
+                self.flow = None
+                await self.bench_show(run_id)
+                return
             self.flow = None
             await self.bench_scores(bench.report(self.bench_run(run_id)))

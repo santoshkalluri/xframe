@@ -15,7 +15,9 @@ from rich.segment import Segment, Segments
 from rich.style import Style
 from rich.text import Text
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.geometry import Region
 from textual.highlight import HighlightTheme
+from textual.layout import DockArrangeResult
 from textual.scrollbar import ScrollBarRender
 from textual.widget import Widget
 from textual.widgets import Markdown, Static
@@ -127,6 +129,9 @@ def footer_pieces(status, g, level, compact=False, clock=True):
     from ui.theme import agent_style
     out = Text()
     out.append(status.name, style=agent_style(status.id, bold=True))    # the name bold, in the agent's colour
+    if status.credit_balance:
+        out.append(f"  {status.credit_balance}", style=DIMMER)
+        return out
     rows = sorted(footer_rows(status.usage or []), key=lambda r: (r["window"] != "7d", r["window"]))
     if not rows and status.usage:
         out.append("  other limits in /usage", style=DIMMER)      # only windows the footer leaves out
@@ -758,7 +763,9 @@ class ToolRow(Item):
                  "error": Text(g.fail, style=ERROR_BOLD),
                  "denied": Text(g.denied, style=WARN_BOLD),
                  "stopped": Text(g.stop, style=DIMMER)}[self.state]
-        self.glyph_cell.update(glyph)
+        # Both cells have a fixed height and width. A status change only repaints
+        # them; the optional error output below still participates in layout.
+        self.glyph_cell.update(glyph, layout=False)
         head = Text()
         head.append(clean(self.tool_name), style=BOLD if self.state != "ok" else PLAIN)
         if self.summary:
@@ -768,7 +775,7 @@ class ToolRow(Item):
             head.append("  permission denied", style=WARN)
         elif self.state == "stopped":
             head.append("  stopped", style=DIMMER)
-        self.head_cell.update(head)
+        self.head_cell.update(head, layout=False)
         show = self.state == "error" and self.output.strip()
         if show:
             lines = [line.rstrip() for line in clean(self.output).splitlines() if line.strip()]
@@ -1246,6 +1253,21 @@ class Transcript(VerticalScroll):
     Textual's anchor pins short content to the bottom edge, so the pin is only
     set once the content is taller than the view.
     """
+
+    def arrange(self, size, optimal=False):
+        full = super().arrange(size, optimal)
+        if optimal or not self.is_anchored or self._anchor_released or not size.height:
+            return full
+        # A tool row arriving at the bottom triggers a full screen layout. Textual
+        # would visit every descendant of every old reply, including its Markdown.
+        # Keep the complete spatial map for scroll geometry and scroll queries, but
+        # lay out only the bottom two screens while following the latest output.
+        bottom = full.total_region.bottom
+        if bottom <= 2 * size.height:
+            return full
+        window = Region(0, bottom - 2 * size.height, size.width, 2 * size.height)
+        return DockArrangeResult(full.get_visible_placements(window), full.widgets,
+                                 full.scroll_spacing, full.spatial_map)
 
     def follow(self, force=False):
         welcome_only = getattr(self.app, "welcome_only", None)

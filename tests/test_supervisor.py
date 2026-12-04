@@ -117,9 +117,12 @@ class SupervisorDecides(unittest.TestCase):
             async def scenario(pilot, app):
                 await started(pilot, app)
                 await ends(pilot, app)
-                return plain_screen(app), kind(app)
-            screen, menu = run(box, scenario, size=(146, 50))
-            store = store_of(box)
+                quiet, menu = plain_screen(app), kind(app)
+                await pilot.press("alt+t")
+                await until(pilot, lambda: kind(app) == "job-end")
+                return quiet, menu, plain_screen(app)
+            screen, menu, review = run(box, scenario, size=(146, 50))
+            store = Store(box.db)
             self.assertEqual([store.accepted_by(t["id"]) for t in store.tasks(1)], ["supervisor", "supervisor"])
             self.assertEqual(store.job(1)["state"], "active")        # not closed: it waits for him
             self.assertIsNone(menu)                                    # nothing opened by itself
@@ -127,6 +130,7 @@ class SupervisorDecides(unittest.TestCase):
             self.assertEqual(screen.count("accepted by the supervisor"), 2)           # the panel
             self.assertNotIn("accepted task", screen)                                # nothing per task in the chat
             self.assertNotIn("I did the task.", screen)              # no worker stream in the chat
+            self.assertIn("I did the task.", review)                 # the owner can read the result before accepting
             self.assertEqual(screen.count("Alt+T: accept or reject"), 1)            # the end message only
 
     def test_an_accept_of_a_failed_check_is_blocked_and_goes_back(self):
@@ -158,10 +162,11 @@ class SupervisorDecides(unittest.TestCase):
                 await ends(pilot, app)
                 return plain_screen(app)
             screen = run(box, scenario, size=(146, 50))
-            self.assertIn("▪ xframe blocked 1 accept: a test file the check uses was changed → back to the worker",
-                          screen)
-            store = store_of(box)                      # try 2 left the test as try 1 had made it: accepted
-            self.assertEqual((store.blocked_accepts(1), store.tries_used(1), store.accepted_by(1)), (1, 2, "supervisor"))
+            self.assertIn("a test file the check uses was changed", screen)
+            store = store_of(box)
+            self.assertEqual((store.blocked_accepts(1), store.tries_used(1), store.accepted_by(1)), (3, 3, None))
+            for attempt in store.attempts(1):
+                self.assertFalse(any(e["kind"] == "check" for e in store.evidence(attempt["id"])))
 
     def test_reject_then_accept(self):
         with team(FAKE_ADVICE=REJECT, FAKE_ADVICE_LATER=ACCEPT) as box:
@@ -206,15 +211,25 @@ class SupervisorDecides(unittest.TestCase):
                           screen)
             self.assertEqual(menu, "job-review")
 
-    def test_no_check_is_accepted_and_said_not_checked(self):
+    def test_no_check_waits_for_owner_and_owner_accept_stays_unverified(self):
         with team([dict(ONE[0], check="")]) as box:
             async def scenario(pilot, app):
                 await started(pilot, app)
                 await ends(pilot, app)
+                self.assertEqual(app.jobs.task(1)["state"], "awaiting_review")
+                self.assertIsNone(app.jobs.accepted_by(1))
+                review = plain_screen(app)
+                self.assertIn("I did the task.", review)
+                self.assertLess(review.index("I did the task."), review.index("Alt+T: accept or reject"))
+                self.assertNotIn("xframe-report", review)
+                await pilot.press("alt+t")
+                await until(pilot, lambda: kind(app) == "job-review")
+                await pilot.press("a")
+                await until(pilot, lambda: "1 unverified" in plain_screen(app))
                 return plain_screen(app)
             screen = run(box, scenario, size=(146, 50))
-            self.assertIn("0 checks passed, 1 not checked", screen)
-            self.assertEqual(store_of(box).accepted_by(1), "supervisor")
+            self.assertIn("0 checks passed, 1 unverified", screen)
+            self.assertEqual(store_of(box).accepted_by(1), "you")
 
 
 class OneMessage(unittest.TestCase):
@@ -226,6 +241,7 @@ class OneMessage(unittest.TestCase):
                 return plain_screen(app)
             screen = run(box, scenario, size=(146, 50))
             self.assertIn("● Supervisor   Done boss ✅ It works. I say accept.", screen)
+            self.assertIn("I did the task.", screen)
             self.assertRegex(screen, r"▪ xframe       1 task accepted · 1 check passed · 1 try · 0 accepts blocked · "
                                      r"1 file changed · \d+k tokens")
             self.assertFalse([c for c in box.turn_calls() if c["argv"][-1].startswith("Sum up this job.")])
@@ -273,7 +289,7 @@ class OneMessage(unittest.TestCase):
             self.assertIn("✓ job done · accepted by you.", screen)
             self.assertTrue(supervisor)                       # his Codex entry was there before the job: it stays
             self.assertNotIn("closed here", screen)
-            self.assertEqual(store_of(box).job(1)["state"], "done")
+            self.assertEqual(Store(box.db).job(1)["state"], "done")
 
     def test_a_job_level_reject_adds_tasks_and_ends_again(self):
         with team() as box:
@@ -286,13 +302,14 @@ class OneMessage(unittest.TestCase):
                 await pilot.pause(0.2)
                 app.composer.set_value("also a bye page")
                 await pilot.press("enter")
-                await until(pilot, lambda: len(app.jobs.tasks(1)) == 2, timeout=30)
+                await until(pilot, lambda: kind(app) == "job-plan", timeout=30)
+                self.assertEqual(len(app.jobs.tasks(1)), 1)
+                self.assertIn("check: true", plain_screen(app))
+                await pilot.press("enter")
                 await until(pilot, lambda: app.jobs.task(2)["state"] == "completed" and app.job_run is None, timeout=60)
                 await ends(pilot, app, "Sum up" if False else "2 tasks accepted")
                 return plain_screen(app)
             screen = run(box, scenario, size=(146, 50))
-            self.assertIn("added 1 task for your words", screen)
-            self.assertIn("2  do what the owner asked: also a bye page · check: true", screen)
             self.assertIn("▪ xframe       2 tasks accepted", screen)                     # the end message again
             store = store_of(box)
             self.assertEqual([t["state"] for t in store.tasks(1)], ["completed", "completed"])
@@ -575,7 +592,7 @@ class NormalJobUnchanged(unittest.TestCase):
             screen = run(box, scenario, size=(146, 50))
             self.assertIn("✅ task 1 ended · xframe's check passed · Alt+T: accept or reject", screen)
             self.assertIn("note.txt contained PLUM-204.", screen)          # the worker's own reply, as before
-            self.assertIsNone(store_of(box).accepted_by(1))
+            self.assertIsNone(Store(box.db).accepted_by(1))
 
 
 def folder_of(box):

@@ -6,6 +6,7 @@ The Phase 1 job cards (table `tasks`) are not touched.
 """
 
 import fcntl
+import hashlib
 import json
 import sqlite3
 import time
@@ -62,6 +63,10 @@ CREATE TABLE IF NOT EXISTS job_events (
     payload TEXT NOT NULL DEFAULT '{}');
 CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id, id);
 CREATE INDEX IF NOT EXISTS job_tasks_job ON job_tasks(job_id, position);
+CREATE INDEX IF NOT EXISTS evidence_job_id ON evidence(job_id, id);
+CREATE INDEX IF NOT EXISTS evidence_attempt ON evidence(attempt_id, id);
+CREATE TABLE IF NOT EXISTS job_worker_limits (
+    job_id INTEGER PRIMARY KEY REFERENCES jobs(id), tokens INTEGER NOT NULL CHECK(tokens > 0));
 """
 
 # The picture of a task's life (docs/PHASE2-PLAN.md section 5). Nothing else is allowed.
@@ -115,6 +120,7 @@ def initialize(db):
     sessions.initialize(db)                  # settings (the limits) and sessions
     history.initialize(db)                   # turns (a try links to its turn)
     db.executescript(SCHEMA)
+    db.execute("BEGIN IMMEDIATE")
     # Team mode (version 1): new columns only, no table rebuilt; old jobs need none of them.
     for table, columns in TEAM_COLUMNS.items():
         have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
@@ -125,12 +131,24 @@ def initialize(db):
 
 
 TEAM_COLUMNS = {
-    "jobs": ("team", "summary"),                           # {"supervisor": [agent, model], "workers": ...} or NULL;
-                                                           # a team job's end message (the supervisor's words)
+    "evidence": ("record_digest",),
+    "jobs": ("team", "summary", "archived"),
     "job_tasks": ("model", "why", "check_files"),          # the worker's model, the reason, the check's files frozen
     "attempts": ("report", "tampered", "advice",           # the worker's report; tests it changed; the supervisor's advice
                  "machines", "disk"),                      # containers/VMs it left running; its disk use, new files
 }
+
+
+def evidence_digest(row):
+    fields = ("id", "job_id", "task_id", "attempt_id", "stamp", "kind", "source", "summary", "location", "hash")
+    data = json.dumps([row[key] for key in fields], ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
+def evidence_integrity(row):
+    if not row["record_digest"]:
+        return "no stored digest"
+    return "matches" if evidence_digest(row) == row["record_digest"] else "mismatch"
 
 
 # What counts as a test file (kept short, in one place). A check also names product files
@@ -175,7 +193,7 @@ def files_named(folder, command, cap=200):
         if digest != "missing":
             out[str(path.relative_to(root))] = digest
     for word in words:
-        if word.startswith("-") or not ("/" in word or "." in word) or len(out) >= cap:
+        if word.startswith("-") or not ("/" in word or "." in word or word in TEST_FOLDERS) or len(out) >= cap:
             continue
         try:
             path = (root / word).resolve()
@@ -262,8 +280,31 @@ class Store:
     def job(self, job_id):
         return self._row("SELECT * FROM jobs WHERE id=?", (job_id,))
 
-    def jobs(self):
-        return self._rows("SELECT * FROM jobs ORDER BY id")
+    def active_job_in(self, workspace):
+        return self._row("SELECT * FROM jobs WHERE state='active' AND workspace=? ORDER BY id DESC LIMIT 1",
+                         (path_key(workspace),))
+
+    def jobs(self, *, archived=None):
+        where = "" if archived is None else (" WHERE archived IS NOT NULL" if archived else " WHERE archived IS NULL")
+        return self._rows("SELECT * FROM jobs" + where + " ORDER BY id")
+
+    def archive_job(self, job_id, archived):
+        with self._tx():
+            job = self.job(job_id)
+            if job is None or job["state"] not in ("done", "cancelled"):
+                raise Refused("Only a closed job can be archived.")
+            if bool(job["archived"]) != archived:
+                stamp = time.time() if archived else None
+                self.db.execute("UPDATE jobs SET archived=? WHERE id=?", (stamp, job_id))
+                self._event("job.archived" if archived else "job.restored", "user", job_id)
+
+    def listed_jobs(self):
+        return self._rows(
+            "SELECT j.id,j.description,j.workspace,j.state,count(t.id) AS total,"
+            "coalesce(sum(t.state='completed'),0) AS accepted,"
+            "coalesce(max(t.state IN ('awaiting_review','interrupted','failed')),0) AS waits "
+            "FROM jobs j LEFT JOIN job_tasks t ON t.job_id=j.id WHERE j.archived IS NULL "
+            "GROUP BY j.id ORDER BY j.id DESC")
 
     def task(self, task_id):
         return self._row("SELECT * FROM job_tasks WHERE id=?", (task_id,))
@@ -292,6 +333,15 @@ class Store:
 
     def evidence(self, attempt_id):
         return self._rows("SELECT * FROM evidence WHERE attempt_id=? ORDER BY id", (attempt_id,))
+
+    def recent_evidence(self, job_id, before=None):
+        sql = "SELECT id,kind,source,substr(summary,1,150) AS summary,location FROM evidence WHERE job_id=?"
+        if before is None:
+            return self._rows(sql + " ORDER BY id DESC LIMIT 13", (job_id,))
+        return self._rows(sql + " AND id<? ORDER BY id DESC LIMIT 13", (job_id, before))
+
+    def evidence_record(self, job_id, record_id):
+        return self._row("SELECT * FROM evidence WHERE job_id=? AND id=?", (job_id, record_id))
 
     def reviews(self, task_id):
         return self._rows("SELECT * FROM reviews WHERE task_id=? ORDER BY id", (task_id,))
@@ -471,6 +521,23 @@ class Store:
                     **({"model": model} if model is not None else {}))
         return task_id
 
+    def approve_additions(self, job_id, tasks, previous_count, by):
+        """Commit the displayed additions, their dependencies and check approvals together."""
+        with self._tx():
+            job = self._open_job(job_id)
+            previous = self.tasks(job_id)
+            if (job["state"] != "active" or len(previous) != previous_count
+                    or any(t["state"] != "completed" for t in previous)):
+                raise Refused("The job changed while this additional plan was open.")
+            ids = [self.add_task(job_id, t["description"], t["agent"], check=t["check"],
+                                 criteria=t.get("criteria", ""), model=t.get("model"), why=t.get("why"), by=by)
+                   for t in tasks]
+            for task_id, task in zip(ids, tasks):
+                for dependency in task["after"]:
+                    self.add_need(task_id, ids[dependency], by=by)
+                if task["check"]:
+                    self.approve_check(task_id, by=by)
+
     CHANGEABLE = ("description", "agent", "criteria", "check_command", "priority", "model")
 
     def change_task(self, task_id, by="user", **fields):
@@ -588,6 +655,12 @@ class Store:
             job = self.job(task["job_id"])
             if task["state"] != "ready" or job["state"] != "active":
                 raise Refused(f"Task {task_id} is {task['state']}, not ready to start.")
+            from agents.profiles import is_profile_id, launch_reason
+            if is_profile_id(task["agent"]):
+                reason = launch_reason(self.db, task["agent"])
+                if reason:
+                    raise Refused(reason)
+            self.check_worker_limit(job["id"])
             used = self.tries_used(task_id)
             if used >= task["max_tries"]:
                 raise Refused(f"Task {task_id} has used all {task['max_tries']} tries.")
@@ -608,6 +681,31 @@ class Store:
                                      "Another task is running in this folder.") from None
             self._move(task_id, "running", "xframe", number=number)
         return attempt_id
+
+    def worker_limit(self, job_id):
+        row = self.db.execute("SELECT tokens FROM job_worker_limits WHERE job_id=?", (job_id,)).fetchone()
+        return row[0] if row else None
+
+    def set_worker_limit(self, job_id, tokens):
+        if type(tokens) is not int or not 0 <= tokens <= 2**63 - 1:
+            raise Refused("Enter a whole number of tokens. Use 0 to turn off the limit.")
+        with self._tx():
+            self._open_job(job_id)
+            if tokens:
+                self.db.execute("INSERT INTO job_worker_limits VALUES (?,?) ON CONFLICT(job_id) "
+                                "DO UPDATE SET tokens=excluded.tokens", (job_id, tokens))
+            else:
+                self.db.execute("DELETE FROM job_worker_limits WHERE job_id=?", (job_id,))
+            self._event("worker.limit.changed", "user", job_id, tokens=tokens)
+
+    def check_worker_limit(self, job_id):
+        cap = self.worker_limit(job_id)
+        if cap is None:
+            return
+        total, unknown = self.job_tokens(job_id)
+        if unknown or total >= cap:
+            reason = f"{unknown} usage record(s) missing" if unknown else f"{total} tokens recorded"
+            raise Refused(f"Worker paused · {reason} · limit {cap}. Open this job’s worker token limit to continue.")
 
     def session_started(self, attempt_id, native_id):
         """The task's own agent session (a later try continues it)."""
@@ -645,7 +743,7 @@ class Store:
             except ValueError:
                 advice = {}
             if "verdict" in advice or "tokens" in advice:       # an advice turn ran
-                if advice.get("tokens"):
+                if advice.get("tokens") is not None:
                     total += advice["tokens"]
                 else:
                     unknown += 1
@@ -704,11 +802,50 @@ class Store:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 stored((task["job_id"], task["id"], attempt_id, time.time(), kind, source, summary,
                         location, hash))).lastrowid
+            row = self._row("SELECT * FROM evidence WHERE id=?", (evidence_id,))
+            self.db.execute("UPDATE evidence SET record_digest=? WHERE id=?", (evidence_digest(row), evidence_id))
             self._event("check.ran" if kind == "check" else "evidence.added", "xframe", task["job_id"],
                         task["id"], attempt_id, evidence=evidence_id, what=kind, said_by=source)
         return evidence_id
 
     # -- reviews ---------------------------------------------------------------------------
+    def team_verification(self, task, attempt):
+        """What XFRAME can establish for the current requirements from this try's own records."""
+        if attempt is None or attempt["task_id"] != task["id"] or attempt["outcome"] != "ended":
+            return "unverified", "there is no normally finished try for this task"
+        if not self.check_is_approved(task):
+            return "unverified", ("the check command was not approved" if task["check_command"]
+                                  else "there is no check command")
+        if not attempt["tampered"]:
+            return "unverified", "the try has no test integrity record"
+        if json.loads(attempt["tampered"]):
+            return "tampered", "a test file the check uses was changed"
+        if self.db.execute(
+                "SELECT 1 FROM job_events WHERE task_id=? AND kind='task.changed' AND id > "
+                "(SELECT id FROM job_events WHERE attempt_id=? AND kind='task.started') AND "
+                "(json_type(payload,'$.fields.description') IS NOT NULL OR "
+                "json_type(payload,'$.fields.criteria') IS NOT NULL) LIMIT 1",
+                (task["id"], attempt["id"])).fetchone():
+            return "unverified", "the task requirements changed after this try started"
+        checks = [row for row in self.evidence(attempt["id"])
+                  if row["kind"] == "check" and row["source"] == "xframe_saw"]
+        if len(checks) != 1 or checks[0]["location"] != task["check_approved"]:
+            return "unverified", "this try has no matching execution of the approved check"
+        integrity = evidence_integrity(checks[0])
+        if integrity != "matches":
+            return "unverified", f"check #{checks[0]['id']} integrity: {integrity}"
+        if checks[0]["summary"].partition("\n")[0] != "exit 0":
+            return "failed", "the check failed"
+        return "passed", ""
+
+    def supervisor_gate(self, task, attempt):
+        status, reason = self.team_verification(task, attempt)
+        if status == "passed":
+            report = json.loads(attempt["report"] or "{}")
+            if report.get("done") == "no" or report.get("all_passed") == "no":
+                return "unverified", "the check passed but the worker reported incomplete or failing work"
+        return status, reason
+
     def _review(self, task_id, attempt_id, decision, by, note):
         if needs_user("accept") and not by:
             raise Refused("A review needs the name of who gave it.")
@@ -718,6 +855,10 @@ class Store:
         newest = self.newest_attempt(task_id)
         if newest is None or newest["id"] != attempt_id:
             raise Refused(f"Try {attempt_id} is not the newest try of task {task_id}.")
+        if decision == "accept" and by in self.REVIEWERS:
+            status, reason = self.supervisor_gate(task, newest)
+            if status != "passed":
+                raise Refused(f"Task {task_id} needs review: {reason}.")
         self.db.execute('INSERT INTO reviews(task_id, attempt_id, decision, note, "by", stamp) '
                         "VALUES (?, ?, ?, ?, ?, ?)", stored((task_id, attempt_id, decision, note or "", by,
                                                             time.time())))

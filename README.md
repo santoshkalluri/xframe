@@ -25,6 +25,50 @@ counts and recent tasks, and recent chats here (a dot per agent that took part,
 the first message, its age). Empty sections are left out. With the first message
 the overview is removed from the window (not scrolled away); `/new` brings it back.
 
+## External provider profiles
+
+Press **F2** in XFrame to open **API providers**. Choose **Silk Compute** and press
+**Enter** to select it. XFrame remembers the selection when you reopen the workspace.
+The same menu lets you add, edit and remove custom profiles. For credentials, enter the
+name of an environment variable in the form. Keep the key itself out of the form.
+
+Profiles belong to the selected XFrame database. The optional command-line equivalents
+and local compatibility check are shown below.
+
+```sh
+./xframe provider add silk --runtime claude --endpoint https://api.silkcompute.com \
+    --model ergo-1.0-cyber --key-env SILK_API_KEY
+./xframe provider list
+./xframe provider check-local silk
+```
+
+Choose `claude` for Anthropic Messages or `codex` for OpenAI Responses. Give each provider a
+dedicated credential environment variable. The database stores its name. The local check
+supplies a dummy value and runs the installed CLI against a temporary loopback fixture. It checks
+tool results, separate worker and supervisor sessions, interruption, usage, and a Python check
+run by the controller. It makes no request to the configured endpoint.
+
+You can also choose a saved profile in `/team`.
+Hosted execution requires approval for the specific profile revision. A live-enabled profile
+uses its configured key and endpoint without an XFrame dollar cap. Set its key in the
+environment before opening XFrame. Folder access requires an existing approval in the
+selected runtime. Send messages from XFrame when using an external profile.
+
+```sh
+./xframe provider edit silk --runtime codex
+./xframe provider edit silk --new-revision
+./xframe --json provider usage silk
+./xframe provider remove silk
+```
+
+Edits to the endpoint, model, credential reference or runtime create a new revision. Historical
+usage stays with the previous revision. Removed revisions cannot start another turn. A changed
+credential value on a bound revision requires a new revision. Each revision uses its own native
+configuration and session directory under XFrame's state directory in `providers/<profile-id>/`.
+Native project instructions, tools and approvals follow the selected CLI. Global subscription
+settings, plugins and MCP credentials are not copied into the profile. RAG availability depends
+on the selected runtime and its configured integrations.
+
 ## Talking to an agent
 
 Type and press Enter. This is **interactive** mode: the reply streams into the

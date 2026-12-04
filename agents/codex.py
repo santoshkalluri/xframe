@@ -85,7 +85,8 @@ class AppServer:
     Measured with codex 0.167.0: config/read and thread/start follow their `cwd` parameter,
     not the process's own folder."""
 
-    def __init__(self, near=None, timeout=20):
+    def __init__(self, near=None, timeout=20, adapter=None):
+        self.adapter = adapter
         self.near = near
         self.timeout = timeout
 
@@ -93,8 +94,10 @@ class AppServer:
         self.errors = tempfile.TemporaryFile()
         self.process = self.ready = self.report = None
         try:
-            argv, self.report = kept(["codex", "app-server"], die=False)   # it may start on any thread
+            command = self.adapter.server_command() if self.adapter else ["codex", "app-server"]
+            argv, self.report = kept(command, die=False)   # it may start on any thread
             self.process = subprocess.Popen(argv, cwd=neutral_folder(self.near),
+                                            env=self.adapter.process_env() if self.adapter else None,
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=self.errors, bufsize=0)
             self.ready = selectors.DefaultSelector()
@@ -186,8 +189,8 @@ class Parser:
             return [Error(one_line(message or "The turn failed.", 600)), Done(ok=False)]
         if kind == "turn.completed":
             counts = event.get("usage") or {}
-            return [Done(ok=True, tokens_in=counts.get("input_tokens") or None,
-                         tokens_out=counts.get("output_tokens") or None)]
+            return [Done(ok=True, tokens_in=counts.get("input_tokens"),
+                         tokens_out=counts.get("output_tokens"))]
         if kind in ("item.started", "item.updated", "item.completed"):
             return self._item(event.get("item") or {}, kind == "item.completed")
         return []
@@ -274,6 +277,18 @@ class AppServerTurn(Turn):
     _rpc = None            # the running app server's line, once its turn has started
     _turn_id = None
 
+    def turn_options(self):
+        return {}
+
+    def observe_item(self, method, params):
+        pass
+
+    async def answer_server_request(self, method, params):
+        return _answer_request(self.adapter.name, method, params)
+
+    def can_fallback(self):
+        return True
+
     async def steer(self, text):
         """turn/steer on the running turn (measured, codex 0.167.0: answered with its turn id, then
         the text comes back as a userMessage item: the moment Codex has it). False with
@@ -318,6 +333,10 @@ class AppServerTurn(Turn):
                 yield event
             self.adapter.turns_via = type(self.adapter).turns_via
         except _Fallback as reason:
+            if not self.can_fallback():
+                yield Error(f"{self.adapter.name} could not start an approval-capable turn: {reason}")
+                yield Exit(None, time.monotonic() - started, tools=len(tools))
+                return
             self.via = "exec --json"
             self.adapter.turns_via = f"codex exec --json (last turn: app-server unavailable, {reason})"
             yield Notice(f"Streaming is unavailable ({reason}); this turn runs through codex exec.", "info")
@@ -327,10 +346,10 @@ class AppServerTurn(Turn):
     async def _app_server(self, started, tools):
         name = self.adapter.name
         try:
-            argv, report = kept([self.adapter.executable, "app-server"])
+            argv, report = kept(self.adapter.server_command())
             self.reports.append(report)
             self.process = await asyncio.create_subprocess_exec(
-                *argv, cwd=self.workspace,
+                *argv, cwd=self.workspace, env=self.adapter.process_env(),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, limit=LINE_LIMIT, preexec_fn=die_with_parent)
         except OSError as exc:
@@ -340,7 +359,7 @@ class AppServerTurn(Turn):
         rpc = _Rpc(self.process)
         turn_id = None
         done = None
-        tokens_in = tokens_out = 0
+        tokens_in = tokens_out = None
         unreadable = 0
         replied = set()
         open_text = {}                       # agentMessage id: its text so far, until it completes
@@ -369,7 +388,8 @@ class AppServerTurn(Turn):
             effort = self.effort or resumed.get("reasoningEffort")
             if model:
                 yield Model(one_line(model + (f" · {effort}" if effort else ""), 80))
-            params = {"threadId": self.session_id, "input": [{"type": "text", "text": self.prompt}]}
+            params = {"threadId": self.session_id, "input": [{"type": "text", "text": self.prompt}],
+                      **self.turn_options()}
             if self.model:
                 params["model"] = self.model
             if self.effort:
@@ -408,7 +428,7 @@ class AppServerTurn(Turn):
                         waiting.set_result(message)
                     continue
                 if "id" in message and method:            # a request from the server (approval, input)
-                    answer, notice = _answer_request(name, method, params)
+                    answer, notice = await self.answer_server_request(method, params)
                     rpc.send({"id": message["id"], **answer})
                     if notice and notice not in replied:
                         replied.add(notice)
@@ -417,6 +437,7 @@ class AppServerTurn(Turn):
                 if params.get("turnId") not in (None, turn_id) or params.get("threadId") not in (
                         None, self.session_id):
                     continue
+                self.observe_item(method, params)
                 if method == "item/agentMessage/delta":
                     if params.get("itemId"):
                         open_text[params["itemId"]] = open_text.get(params["itemId"], "") + params.get("delta", "")
@@ -449,8 +470,10 @@ class AppServerTurn(Turn):
                 elif method == "thread/tokenUsage/updated":
                     usage_now = params.get("tokenUsage") or {}
                     last = usage_now.get("last") or {}
-                    tokens_in += last.get("inputTokens") or 0
-                    tokens_out += last.get("outputTokens") or 0
+                    if last.get("inputTokens") is not None:
+                        tokens_in = (tokens_in or 0) + last["inputTokens"]
+                    if last.get("outputTokens") is not None:
+                        tokens_out = (tokens_out or 0) + last["outputTokens"]
                     if isinstance(usage_now.get("modelContextWindow"), int) and last.get("inputTokens"):
                         yield Context(last["inputTokens"], usage_now["modelContextWindow"])
                 elif method == "account/rateLimits/updated":
@@ -473,7 +496,7 @@ class AppServerTurn(Turn):
                     seconds = turn.get("durationMs")
                     done = Done(ok=status == "completed",
                                 seconds=seconds / 1000 if isinstance(seconds, (int, float)) else None,
-                                tokens_in=tokens_in or None, tokens_out=tokens_out or None)
+                                tokens_in=tokens_in, tokens_out=tokens_out)
                     if status == "interrupted":
                         self.interrupted = True
                     else:
@@ -642,6 +665,9 @@ class _Rpc:
 
 
 class Codex(AgentAdapter):
+    def server_command(self):
+        return [self.executable, "app-server"]
+
     id = "codex"
     name = "Codex"
     colour = "#3bc9db"       # cyan
@@ -655,7 +681,7 @@ class Codex(AgentAdapter):
 
     def probe(self, path, cwd):
         def output(*args):
-            return subprocess.check_output([path, *args], stderr=subprocess.STDOUT, cwd=cwd,
+            return subprocess.check_output([path, *args], stderr=subprocess.STDOUT, cwd=cwd, env=self.process_env(),
                                            stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout)
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
@@ -704,7 +730,7 @@ class Codex(AgentAdapter):
             return facts
         info = {}
         try:
-            with AppServer(workspace, timeout=15) as server:
+            with AppServer(workspace, timeout=15, adapter=self) as server:
                 account = server.request("account/read", {})
                 info["account"] = account
                 models = server.request("model/list", {}) or {}
@@ -732,7 +758,7 @@ class Codex(AgentAdapter):
     def account(self, workspace=None):
         """account/read: no account means not logged in. No turn is spent."""
         try:
-            with AppServer(workspace, timeout=15) as server:
+            with AppServer(workspace, timeout=15, adapter=self) as server:
                 return self._account_from(server.request("account/read", {}))
         except (ProtocolError, OSError, ValueError, subprocess.SubprocessError) as exc:
             return {"logged_in": None, "reason": f"account/read failed: {one_line(exc, 120)}"}
@@ -742,7 +768,7 @@ class Codex(AgentAdapter):
         over yours): the model and effort a turn there uses, when the folder sets them."""
         folder = trust.real(folder)
         try:
-            with AppServer(folder, timeout=15) as server:
+            with AppServer(folder, timeout=15, adapter=self) as server:
                 result = server.request("config/read", {"cwd": folder}) or {}
         except (ProtocolError, OSError, ValueError, subprocess.SubprocessError):
             return {}
@@ -937,14 +963,17 @@ class Codex(AgentAdapter):
 
     def start_session(self, workspace, title):
         """Reserve and name a thread through the app server, so the id exists before any turn."""
-        with AppServer(workspace) as server:
+        with AppServer(workspace, adapter=self) as server:
             thread = server.request("thread/start", {"cwd": workspace})["thread"]["id"]
             native_id = str(uuid.UUID(thread))
             server.request("thread/name/set", {"threadId": native_id, "name": title})
             return native_id
 
     def send_message(self, native_id, fresh, prompt, workspace, lock_fds=(), model=None, effort=None):
-        return AppServerTurn(self, native_id, fresh, prompt, workspace, lock_fds, model, effort)
+        return super().send_message(native_id, fresh, prompt, workspace, lock_fds, model, effort)
+
+    def turn_type(self):
+        return AppServerTurn
 
     def turn_argv(self, native_id, fresh, prompt, model=None, effort=None):
         """The exec fallback."""
@@ -969,7 +998,7 @@ class Codex(AgentAdapter):
     def read_usage(self, workspace=None):
         """account/rateLimits/read. Returns observations, or [] when the app server says nothing usable."""
         try:
-            with AppServer(workspace, timeout=15) as server:
+            with AppServer(workspace, timeout=15, adapter=self) as server:
                 result = server.request("account/rateLimits/read", None)
         except (ProtocolError, OSError, ValueError, subprocess.SubprocessError):
             return []

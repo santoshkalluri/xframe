@@ -1,5 +1,6 @@
 """The worker-settings benchmark: data and rules shared by the CLI subcommands and the UI."""
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -29,7 +30,7 @@ def start(db, args):
     }
     truth = json.loads((ROOT / "playground/ground_truth/worker.json").read_text())
     run_id = uuid.uuid4().hex
-    packet = {"run_id": run_id, "task": TASK, "files": sources}
+    packet = {"run_id": run_id, "task": TASK, "files": sources, "protocol": 1, "followup": FOLLOWUP}
     db.execute(
         """INSERT INTO runs
            (id, case_id, agent, config, stage, started, packet, expected)
@@ -105,6 +106,10 @@ def initialize(db):
         id TEXT PRIMARY KEY, case_id TEXT, agent TEXT, config TEXT, stage TEXT,
         started REAL, finished REAL, packet TEXT, expected TEXT, prediction TEXT,
         evidence TEXT, answer TEXT, quote TEXT, scores TEXT)""")
+    if not db.in_transaction and db.execute("SELECT 1 FROM sqlite_master WHERE name='local_trial_turns' "
+                                            "AND type='table'").fetchone():
+        import local_trial
+        local_trial.recover(db)
 
 
 def runs(db):
@@ -112,11 +117,64 @@ def runs(db):
                       "ORDER BY started DESC").fetchall()
 
 
+def runtime_owned(db, run_id):
+    exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_trial_turns'").fetchone()
+    return bool(exists and db.execute("SELECT 1 FROM local_trial_turns WHERE run_id=? LIMIT 1", (run_id,)).fetchone())
+
+
+def comparisons(db):
+    """Counts for the same saved exercise. Incomplete and invalid trials stay in the denominator of starts."""
+    groups = {}
+    for row in db.execute("SELECT id,case_id,agent,config,stage,packet,expected,scores FROM runs ORDER BY started,id"):
+        run_id, case, agent, config, stage, packet, expected, scores = row
+        exercise = json.loads(packet)
+        exercise.pop("run_id", None)
+        payload = json.dumps([exercise, expected], sort_keys=True, separators=(",", ":"))
+        fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+        key = (case, fingerprint, agent, config)
+        counts = groups.setdefault(key, dict(case=case, fixture=fingerprint, agent=agent, config=config,
+                                             started=0, scored=0, invalid=0, pending=0, failed=0, interrupted=0,
+                                             prediction=0, answer=0, citation=0, run_ids=[]))
+        counts["started"] += 1
+        counts["run_ids"].append(run_id)
+        if stage == "scored":
+            counts["scored"] += 1
+            saved = json.loads(scores)
+            for label, score in (("prediction", "prediction_correct"), ("answer", "observed_answer_correct"),
+                                 ("citation", "citation_supports_answer")):
+                counts[label] += saved[score] is True
+        elif stage in ("invalid", "failed", "interrupted"):
+            counts[stage] += 1
+        else:
+            counts["pending"] += 1
+    return [groups[key] for key in sorted(groups)]
+
+
+def comparison_text(groups):
+    if not groups:
+        return "No benchmark trials recorded."
+    lines = ["Benchmark comparison · agent and configuration labels from each trial"]
+    previous = None
+    for row in groups:
+        group = (row["case"], row["fixture"])
+        if group != previous:
+            lines.append(f"Case {group[0].upper()} · fixture {group[1][:12]}")
+            previous = group
+        lines.append(f"  {row['agent']} / {row['config']} · {row['scored']} scored · "
+                     f"{row['pending']} pending · {row['invalid']} invalid"
+                     + (f" · {row['failed']} failed" if row['failed'] else "")
+                     + (f" · {row['interrupted']} interrupted" if row['interrupted'] else ""))
+        if row["scored"]:
+            lines.append(f"    Of {row['scored']} scored: {row['prediction']} correct predictions, "
+                         f"{row['answer']} correct answers, {row['citation']} supported citations")
+    return "\n".join(lines)
+
+
 def step(db, run_id, stage, action, args):
     """Apply observe/submit only if the run is still at the stage the caller saw."""
     with db:
         db.execute("BEGIN IMMEDIATE")
         current = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-        if current["stage"] != stage:
+        if current["stage"] != stage or runtime_owned(db, run_id):
             return None
         return action(db, current, args)

@@ -47,6 +47,7 @@ from workspace import SIMPLE_LINE, SessionStarted, Workspace, relative_time, sim
 COMMANDS = [
     ("/new", "Start a new chat", "clear fresh reset conversation"),
     ("/sessions", "Open a saved chat", "resume history conversation"),
+    ("/providers", "API providers (F2)", "endpoint key model silk"),
     ("/model", "Which model the agent uses", "models alias"),
     ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
     ("/tasks", "Jobs: /tasks <what to do> makes a task list; /tasks alone lists the jobs", "task todo job new"),
@@ -56,7 +57,7 @@ COMMANDS = [
     ("/close", "Close this agent's session here and its window", "end remove entry session window"),
     ("/terminal", "Run shell commands in this folder; the agents do not see them", "shell command bash cd"),
     ("/voice", "Hold Space to talk (uses Claude Code's voice); /voice turns it on or off", "speech dictate microphone talk"),
-    ("/usage", "Plan usage as the agent CLIs report it", "limits quota weekly"),
+    ("/usage", "Plan usage and provider balances", "limits quota weekly credits"),
     ("/trust", "What this folder would load and whether each agent trusts it; it changes nothing",
      "hooks mcp project trusted"),
     ("/simple", "A line asking the agents for short, plain answers (ctrl+s: on/off)", "style plain short words"),
@@ -486,7 +487,7 @@ class StatusLine(OutsideSelection, Static):
         if right:
             left.append(" " * max(4, width - left.cell_len - right.cell_len - 1))   # a clear gap
             left.append_text(right)
-        statuses = [self.app.ws.status(key) for key in agents.ids()]
+        statuses = [self.app.status_with_balance(self.app.ws.status(key)) for key in agents.ids()]
         left.append("\n")
         left.append_text(footer_usage(statuses, g, width, getattr(self.app, "disk", None),
                                       simple=None if os.environ.get("XFRAME_NO_SIMPLE") else
@@ -847,6 +848,7 @@ class XframeApp(Team, Jobs, Actions, App):
     #prompt { width: 2; }
     """
     BINDINGS = [
+        Binding("f2", "providers", "API providers", priority=True, show=False),
         Binding("ctrl+t", "native", "native", priority=True, show=False),
         Binding("ctrl+c", "ctrl_c", priority=True, show=False),
         Binding("ctrl+d", "ctrl_d", priority=True, show=False),
@@ -974,7 +976,7 @@ class XframeApp(Team, Jobs, Actions, App):
         ws._views = first._views              # what folders change is known once, for every entry
         ws.switch_pane = self.select
         ws.thread = first.thread              # one conversation for the whole window
-        ws.entry_model = (sessions.setting(ws.db, f"model:{agent}") or "") if model is None else model
+        ws.entry_model = (ws.starting_model(agent) or "") if model is None else model
         ws.entry_effort = (sessions.setting(ws.db, f"effort:{agent}") or "") if effort is None else effort
         pane = Pane(key, ws, agent)
         pane.pending = pending
@@ -1087,7 +1089,7 @@ class XframeApp(Team, Jobs, Actions, App):
         for key, pane in self.panes.items():
             pane.pending = False
             pane.last_used = 0.0
-            pane.ws.entry_model = sessions.setting(pane.ws.db, f"model:{key}") or ""
+            pane.ws.entry_model = pane.ws.starting_model(key) or ""
             pane.ws.entry_effort = sessions.setting(pane.ws.db, f"effort:{key}") or ""
         if self.current not in self.panes:
             self.current = next(iter(self.panes))
@@ -1245,6 +1247,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.start_model_versions()
         self.start_disk()
         self.start_jobs()
+        self.start_provider_balance()
 
     # -- disk space on the usage line ---------------------------------------------------
     DISK_SECONDS = 10
@@ -1727,7 +1730,7 @@ class XframeApp(Team, Jobs, Actions, App):
                     *(["esc take back last waiting"] if take_back else []), *stop, *switch]
         if self.composer.text.strip():
             return [f"{g.enter} send", *switch, "ctrl+j newline"]
-        return [*stop, *switch, f"tab+{g.up_down} model", "/ commands"]
+        return [*stop, "F2 API providers", *switch, f"tab+{g.up_down} model", "/ commands"]
 
     def update_placeholder(self):
         if self.chooser.is_open and self.chooser.picker.kind != "palette":
@@ -2139,7 +2142,9 @@ class XframeApp(Team, Jobs, Actions, App):
         self.composer.set_value("")
         self.update_placeholder()
         self.refresh_status()
-        if ask is not None and ask.kind == "job-reject":
+        if ask is not None and ask.kind == "provider-field":
+            self.composer.restore(ask.context["draft"])
+        elif ask is not None and ask.kind == "job-reject":
             self.review_again(ask.context[0])       # Esc on "Why?": the card's choices are back
         elif ask is not None and ask.kind == "job-edit" and self.plan_wait is not None:
             self.open_plan_chooser()                # Esc on "What should change?": the plan's menu, plan kept
@@ -2974,10 +2979,13 @@ class XframeApp(Team, Jobs, Actions, App):
         for caps in self.ws.agents():
             key = caps.id
             observed = self.ws.usage(key)
+            status = self.status_with_balance(self.ws.status(key))
+            if status.credit_balance:
+                rows.append((caps.name, Text(status.usage_note, style=DIM)))
+                continue
             if not caps.usage:
                 rows.append((caps.name, Text(caps.refusal("usage"), style=DIMMER)))
                 continue
-            status = self.ws.status(key)
             from ui.items import WINDOW_WORDS
             shown = sorted([r for r in status.usage or [] if r["window"] in WINDOW_WORDS or (
                 not r.get("reset") and (r["status"] in usage_mod.LIMITED or r["percent"] >= 80))],
@@ -3019,6 +3027,7 @@ class XframeApp(Team, Jobs, Actions, App):
             (f"tab+{'←' if g.fancy else 'left'}", "open Codex in its own window"),
             (f"tab+{'→' if g.fancy else 'right'}", "open Claude Code in its own window"),
             (f"tab+{g.up_down}", "change the chosen agent's model"),
+            ("F2", "choose or manage API providers"),
             ("ctrl+t", "open the chosen agent in its own window"),
             ("ctrl+r", "attach another agent's last reply to your next message (again: an older one)"),
             ("alt+r", f"auto: replies pass between the two agents by themselves (at most {self.auto_limit()}; "
@@ -3162,6 +3171,9 @@ class XframeApp(Team, Jobs, Actions, App):
         in typing order. Nothing is cut off or replaced."""
         agent = self.current
         pane = self.panes[agent]
+        if await self.provider_blocked(pane):
+            self.give_back(text, agent)
+            return
         if getattr(text, "plan", None) is None:
             self.owner_sent_at = time.time()     # he is chatting: a card that arrives does not take the keys
             pane.he_chatted = True               # his own entry now: a team job's end never closes it
@@ -3255,7 +3267,8 @@ class XframeApp(Team, Jobs, Actions, App):
         looking = pane.exchange is not None and pane.exchange.quiet     # a team plan turn: one line
 
         try:
-            async for event in ws.send(prompt):
+            permission_handler = self.prompt_provider_permission if plan is None else None
+            async for event in ws.send(prompt, permission_handler=permission_handler):
                 if plan is not None and isinstance(event, (events.TextDelta, events.Text)):
                     if isinstance(event, events.TextDelta):
                         plan["stream"] += event.text
@@ -3560,6 +3573,18 @@ class XframeApp(Team, Jobs, Actions, App):
         self.close_windows_now()                     # and every window it opened
 
     # -- "needs you": the agent cannot go on without the owner -------------------------
+    async def provider_blocked(self, pane):
+        from agents.profiles import is_profile_id, launch_reason
+        if not is_profile_id(pane.agent):
+            return False
+        reason = launch_reason(pane.ws.db, pane.agent)
+        if not reason:
+            return False
+        line = f"{pane.ws.name}: {reason}"
+        if not (isinstance(self.last_item, Line) and self.last_item.text.plain == line):
+            await self.note(line)
+        return True
+
     def window_key_name(self, agent):
         g = self.glyphs
         left = agent == tab_order()[0]
@@ -3605,7 +3630,13 @@ class XframeApp(Team, Jobs, Actions, App):
         name = agents.name(pane.agent)
         keys = self.window_key_name(pane.agent)
         if need == "trust":
-            line = f"{name} needs your OK for this folder. Press {keys} to open its window and answer it there."
+            from agents.profiles import Provider
+            adapter = pane.ws.adapter
+            if isinstance(adapter, Provider) and adapter.live_enabled:
+                runtime = agents.name(adapter.runtime)
+                line = f"{name} needs folder approval. Open {runtime} for this folder and approve it there."
+            else:
+                line = f"{name} needs your OK for this folder. Press {keys} to open its window and answer it there."
         elif need == "login":
             line = f"{name} needs you to log in. Press {keys} to open its window."
         else:
@@ -4297,6 +4328,8 @@ class XframeApp(Team, Jobs, Actions, App):
         import secrets
         import sys
         import terminals
+        if await self.provider_blocked(self.panes[key]):
+            return
         name = agents.name(self.agent_of(key))
         shown = self.next_model(key)[0].partition(" · ")[0]     # the model that window starts with
         if shown:
@@ -4340,7 +4373,9 @@ class XframeApp(Team, Jobs, Actions, App):
         database = ws.db.execute("PRAGMA database_list").fetchone()[2]
         descriptor = os.open(job, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)     # holds the environment
         with os.fdopen(descriptor, "w") as handle:
-            json.dump({"argv": argv, "cwd": cwd, "env": dict(os.environ), "db": database, "session": session,
+            child_env = ws.adapter.process_env()
+            json.dump({"argv": argv, "cwd": cwd, "env": dict(os.environ) if child_env is None else child_env,
+                       "db": database, "session": session,
                        "name": name, "status": str(status)}, handle)
         self.windows[key] = {"session": session, "status": status, "started": time.monotonic(),
                              "ws": ws, "lock": lock, "job": job, "model": shown}
@@ -4374,6 +4409,12 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.add(warn_line(self.glyphs, f"Could not save to history: {one_line(error, 120)}"))
         self.refresh_status()
         agent = self.agent_of(key)
+        from agents.profiles import Provider
+        for other, pane in self.panes.items():
+            adapter = pane.ws.adapter
+            if (pane.needs == "trust" and isinstance(adapter, Provider)
+                    and adapter.live_enabled and adapter.runtime == agent):
+                await self.check_needs(other)
         waiting = [k for k, p in self.panes.items() if p.agent == agent and p.needs]
         if waiting:
             await self.ws.ensure_checked(agent, True)  # it may have logged in there: known before sending

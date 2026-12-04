@@ -745,6 +745,23 @@ class OldDatabase(unittest.TestCase):
 class MoreSecretShapes(unittest.TestCase):
     """E1: Cookie headers, Basic credentials and curl -u passwords are never stored."""
 
+    def test_provider_headers_are_redacted_in_turn_history(self):
+        import history
+
+        headers = {"Authorization": "Bearer opaque-fixture-token", "X-API-Key": "fixture-key-value",
+                   "X-Request-ID": "fixture-request-id"}
+        with Sandbox() as box:
+            Workspace(box.db, box.workspace)
+            log = history.TurnLog(box.db, "fixture-session", "claude")
+            log.event("tool", headers=headers, output=json.dumps(headers))
+            self.assertIsNone(log.error)
+            payload, = box.db.execute("SELECT payload FROM turn_events").fetchone()
+            self.assertNotIn("opaque-fixture-token", payload)
+            self.assertNotIn("fixture-key-value", payload)
+            saved = json.loads(payload)
+            self.assertEqual(saved["headers"]["X-Request-ID"], "fixture-request-id")
+            self.assertEqual(json.loads(saved["output"])["X-Request-ID"], "fixture-request-id")
+
     def test_stored_nowhere(self):
         import sessions
         secrets = ("SESSIONCOOKIEVALUE123", "dXNlcjpzM2NyM3RwYXNz", "hunter2pass")

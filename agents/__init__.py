@@ -48,7 +48,7 @@ def commands(taken=()):
     out = {}
     taken = set(taken)
     for agent_id in REGISTRY:
-        command = "/" + agent_id
+        command = "/" + getattr(REGISTRY[agent_id], "command_name", agent_id)
         if command in taken or command in out:
             command += "-agent"
         out[command] = agent_id

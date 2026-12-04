@@ -219,7 +219,8 @@ def job_script(prompt):
                 for name in ([what["write"]] if isinstance(what["write"], str) else what["write"]):
                     Path(name).parent.mkdir(parents=True, exist_ok=True)
                     size = (what.get("bytes") or {}).get(name)            # {"file": bytes}: a file that big
-                    Path(name).write_text("x" * size if size else "written by the stand-in\n")
+                    contents = what.get("contents", {}).get(name, "written by the stand-in\n")
+                    Path(name).write_text("x" * size if size else contents)
             if what.get("leftover"):
                 leave_one_running()
             if what.get("machine"):                  # [tool, id, name] or a list of them: what it "started"
@@ -697,6 +698,8 @@ def claude(argv):
         while rest[:1] and rest[0] in ("--model", "--effort") and len(rest) > 1:
             options[rest[0]] = rest[1]
             rest = rest[2:]
+        if rest[2:6] == ["--permission-mode", "default", "--permission-prompt-tool", "stdio"]:
+            rest = rest[:2] + rest[6:]
         if (argv[:5] != head or len(rest) != 4 or rest[0] not in ("--session-id", "--resume")
                 or not valid_uuid(rest[1]) or rest[2] != "--"
                 or options.get("--effort", "low") not in ("low", "medium", "high", "xhigh", "max")):

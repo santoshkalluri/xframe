@@ -239,6 +239,7 @@ class Status:
     folder_login: str = ""    # how turns in the approved folder log in instead of yours, with its file
     unknown_model: str = ""   # said instead of a model when the next turn's is not known
     usage_note: str = ""      # why no usage is shown, when none is
+    credit_balance: str = ""  # concise account balance when the provider reports dollars
 
     @property
     def usable(self):
@@ -300,6 +301,14 @@ class AgentAdapter:
     tab_position = 50
 
     # -- detect / capabilities / status ------------------------------------
+    profile_key_names = frozenset()
+
+    def process_env(self):
+        """None inherits the native environment. Scoped runtimes supply their child environment."""
+        if self.profile_key_names:
+            return {k: v for k, v in os.environ.items() if k not in self.profile_key_names}
+        return None
+
     def detect(self):
         """The executable's path when it is on PATH, else None."""
         return shutil.which(self.executable)
@@ -678,7 +687,10 @@ class AgentAdapter:
     # -- interactive turns ---------------------------------------------------
     def send_message(self, native_id, fresh, prompt, workspace, lock_fds=(), model=None, effort=None):
         """Start one interactive turn. Iterate stream_events(turn) to run it."""
-        return Turn(self, native_id, fresh, prompt, workspace, lock_fds, model, effort)
+        return self.turn_type()(self, native_id, fresh, prompt, workspace, lock_fds, model, effort)
+
+    def turn_type(self):
+        return Turn
 
     def stream_events(self, turn):
         """The turn's events as they happen; Exit is always last."""
@@ -788,6 +800,12 @@ class Turn:
         lost, self.steered = self.steered, []
         return [Steered(text, "lost") for text in lost]
 
+    def argv(self):
+        return self.adapter.turn_argv(self.session_id, self.fresh, self.prompt, self.model, self.effort)
+
+    async def receive_control(self, event):
+        return False
+
     async def events(self):
         started = time.monotonic()
         tools = set()
@@ -846,12 +864,11 @@ class Turn:
         parser = self.adapter.parser(self.session_id, self.workspace)
         on_stdin = self.adapter.prompt_on_stdin
         try:
-            argv, report = kept(self.adapter.turn_argv(self.session_id, self.fresh, self.prompt, self.model,
-                                                       self.effort))
+            argv, report = kept(self.argv())
             self.reports.append(report)
             self.process = await asyncio.create_subprocess_exec(
                 *argv,
-                cwd=self.workspace,
+                cwd=self.workspace, env=self.adapter.process_env(),
                 stdin=asyncio.subprocess.PIPE if on_stdin else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, pass_fds=self.lock_fds, limit=LINE_LIMIT,
@@ -913,6 +930,8 @@ class Turn:
                         raise ValueError("not an object")
                 except ValueError:
                     garbage.append(text[:300])
+                    continue
+                if event.get("type") == "control_request" and await self.receive_control(event):
                     continue
                 try:
                     parsed = parser.feed(event)

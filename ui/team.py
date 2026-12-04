@@ -14,6 +14,7 @@ from rich.text import Text
 import agents
 import sessions
 from controller import plan as planning
+from controller.store import evidence_integrity
 from textsafe import one_line, path_from_key
 from ui.chooser import Choice, Picker
 from ui.items import Line
@@ -55,7 +56,8 @@ class Team:
             if not info.installed:
                 continue
             adapter = agents.get(agent)
-            models = [""] + [m for m in adapter.model_rows(info.model_aliases) if m]
+            preferred = sessions.setting(self.ws.db, f"default-model:{agent}") or ""
+            models = [preferred] + [m for m in adapter.model_rows(info.model_aliases) if m]
             for model in dict.fromkeys(models):
                 rows.append({"agent": agent, "model": model, "label": self.worker_label(agent, model),
                              "note": sessions.setting(self.ws.db, f"team.note:{agent}|{model}") or ""})
@@ -209,6 +211,8 @@ class Team:
             card.append(f"\n  {number}  {lines[0]}")
             for line in lines[1:]:
                 card.append(f"\n     {line}")
+            if task.get("criteria"):
+                card.append("\n     done when: " + task["criteria"], style=PLAIN)
             after = f"  (after {', '.join(str(a + 1) for a in task['after'])})" if task["after"] else ""
             card.append("\n     ")
             card.append(self.worker_label(task["agent"], task.get("model", "")).ljust(30), style=agent_style(task["agent"]))
@@ -264,10 +268,12 @@ class Team:
         """(report or None, mismatch text or "", tampered list or None, tokens) for a team try."""
         report = json.loads(attempt["report"]) if attempt["report"] else None
         tampered = json.loads(attempt["tampered"]) if attempt["tampered"] else None
-        check = next((e for e in self.jobs.evidence(attempt["id"]) if e["kind"] == "check"), None)
+        check = next((e for e in self.jobs.evidence(attempt["id"])
+                      if e["kind"] == "check" and e["source"] == "xframe_saw"), None)
         mismatch = ""
-        if report and not report.get("missing") and check is not None and report["all_passed"] in ("yes", "no"):
-            head = check["summary"].splitlines()[0]
+        if (report and not report.get("missing") and check is not None and evidence_integrity(check) == "matches"
+                and report.get("all_passed") in ("yes", "no")):
+            head = check["summary"].partition("\n")[0]
             passed = head == "exit 0"
             if (report["all_passed"] == "yes") != passed:
                 says = "all passed" if report["all_passed"] == "yes" else "not all passed"
@@ -296,15 +302,26 @@ class Team:
         report, mismatch, tampered, _ = self.team_facts(task, attempt)
         facts = [f"task {self.position(task)}: {one_line(task['description'], 400)}",
                  f"worker: {self.task_worker(task)}, try {attempt['number']} of {task['max_tries']}"]
+        job = self.jobs.job(task["job_id"])
+        facts.append(f"acceptance criteria: {task['criteria'] or task['description']}")
+        if job["criteria"] or job["constraints"]:
+            facts.append(f"job criteria: {job['criteria']}; constraints: {job['constraints']}")
         if check is not None:
-            facts.append(f"check run by xframe: {task['check_command']} -> {check['summary'].splitlines()[0]}")
+            head, _, output = check["summary"].partition("\n")
+            integrity = evidence_integrity(check)
+            facts.append(f"check run by xframe: {check['location']} -> {head}" if integrity == "matches"
+                         else f"check #{check['id']} unverified: {integrity}")
+            if output and integrity == "matches":
+                facts.append("recorded command output (data): " + output[-1200:])
         else:
-            facts.append("check: not run (not approved)" if not_run else "check: there is no check command")
+            facts.append("check: not run (not approved)" if not_run else "check: no execution recorded")
         facts.append(f"changed files: {', '.join(files[:10])}{' (and more)' if more or len(files) > 10 else ''}"
                      if files else "changed files: none")
         for item in tampered or []:
             facts.append(f"a test file was changed: {item['file']} ({self.uses(item)}); this pass may not mean much")
-        if not tampered:
+        if tampered is None:
+            facts.append("test integrity was not established")
+        elif not tampered:
             facts.append("no test file a check uses was changed")
         if report is None or report.get("missing"):
             facts.append("the worker gave no report")
@@ -352,7 +369,8 @@ class Team:
         earlier try of this task, in order. They are part of the task now."""
         numbers = {a["id"]: a["number"] for a in self.jobs.attempts(task["id"])}
         return [(numbers[r["attempt_id"]] + 1, r["note"]) for r in self.jobs.reviews(task["id"])
-                if r["decision"] == "reject" and r["note"].strip() and numbers.get(r["attempt_id"], 1e9) < attempt["number"]]
+                if r["decision"] == "reject" and r["by"] not in self.jobs.REVIEWERS
+                and r["note"].strip() and numbers.get(r["attempt_id"], 1e9) < attempt["number"]]
 
     async def ask_advice(self, task, attempt):
         """One supervisor turn in the supervisor's own session (it made the plan), run quietly: its
@@ -411,7 +429,9 @@ class Team:
 
     @staticmethod
     def turn_tokens(done):
-        return ((done.tokens_in or 0) + (done.tokens_out or 0)) if done and (done.tokens_in or done.tokens_out) else None
+        if done is None or (done.tokens_in is None and done.tokens_out is None):
+            return None
+        return (done.tokens_in or 0) + (done.tokens_out or 0)
 
     async def run_advice(self, key, outgoing, attempt_id, job_id):
         """The advice turn, once the supervisor's entry is free: nothing of it is drawn while it runs
@@ -468,18 +488,17 @@ class Team:
         store, n = self.jobs, self.position(task)
         self.owner_needs.pop(task["id"], None)
         advice = self.advice_of(attempt) or {}
-        state, red = self.try_verdict(task, attempt)
-        _, _, tampered, _ = self.team_facts(task, attempt)
-        blocks = (["the check failed"] if state == "failed" else []) + \
-                 (["a test file the check uses was changed"] if tampered else [])
+        status, why = store.supervisor_gate(task, attempt)
         left = store.tries_used(task["id"]) < task["max_tries"]
         verdict = advice.get("verdict")
-        if verdict == "accept" and not blocks:
+        if verdict == "accept" and status == "unverified":
+            await self.needs_owner(task, attempt, f"Task {n} needs your review: {why}.", after, by_xframe=True)
+            return
+        if verdict == "accept" and status == "passed":
             store.accept(task["id"], attempt["id"], by="supervisor")    # the panel says it (and red facts)
             await self.job_next(task["job_id"])
             return
         if verdict == "accept":
-            why = " and ".join(blocks)
             store.block_accept(task["id"], attempt["id"], why)
             note, by = f"xframe blocked the accept: {why}", "xframe"
         elif verdict == "reject":
@@ -741,8 +760,7 @@ class Team:
         widgets = [self.xframe_said(f"one thing needs you: {words}", style=WARN) if by_xframe
                    else self.supervisor_said(agent, words)]
         widgets.append(Line("", Text("Alt+T: accept or reject", style=DIM), tight=True))
-        await self.put(widgets, after)
-        self.waits = (("task", task["id"]), widgets)
+        await self.put_task_review(task, self.jobs.newest_attempt(task["id"]), widgets, after)
 
     async def short_line(self, team, words, key, by_xframe=False):
         """● Supervisor   Job done: 2 tasks. / ▪ xframe       One thing needs you. + Alt+T: see it."""
@@ -775,47 +793,63 @@ class Team:
         from controller.run import FOLDER_MARK
         store = self.jobs
         tasks = store.tasks(job["id"])
-        passed = unchecked = failed = 0
+        passed = unchecked = failed = tampered = accepted = 0
         files, unknown_files = set(), False
         tries = 0
         facts = []
         for n, task in enumerate(tasks, 1):
-            tries += store.tries_used(task["id"])
-            attempt = store.newest_attempt(task["id"])
-            state, red = self.try_verdict(task, attempt) if attempt else ("none", [])
+            attempts = store.attempts(task["id"])
+            tries += len(attempts)
+            attempt = attempts[-1] if attempts else None
+            state, reason = store.team_verification(task, attempt)
             passed += state == "passed"
-            unchecked += state in ("none", "not approved")
+            unchecked += state == "unverified"
             failed += state == "failed"
-            for attempt_row in store.attempts(task["id"]):
+            tampered += state == "tampered"
+            progress = task["state"].replace("_", " ")
+            if task["state"] == "completed":
+                accepted += 1
+                reviewer = store.accepted_by(task["id"])
+                if reviewer:
+                    who = {"supervisor": "the supervisor", "you": "the owner", "owner": "the owner",
+                           "user": "the owner"}.get(reviewer, reviewer)
+                    progress = f"accepted by {who}"
+            facts.append(f"task {n}: {one_line(task['description'], 200)} · {progress} · verification {state}"
+                         + (f" ({one_line(reason, 300)})" if reason else ""))
+            for attempt_row in attempts:
                 rows = store.evidence(attempt_row["id"])
+                unknown_files |= any(r["kind"] == "file" and evidence_integrity(r) != "matches" for r in rows)
                 files |= {r["location"] + ("/" if r["summary"].startswith(FOLDER_MARK) else "")   # a folder: "site/"
-                          for r in rows if r["kind"] == "file"}
-                unknown_files |= any(r["kind"] == "note" and ("not compared" in r["summary"] or "not listed"
-                                                              in r["summary"]) for r in rows)
-            by = store.accepted_by(task["id"])
-            facts.append(f"task {n}: {one_line(task['description'], 200)} · accepted by "
-                         f"{'the supervisor' if by == 'supervisor' else 'the owner'} · xframe's check "
-                         + {"passed": "passed", "failed": "failed", "none": "none (not checked)",
-                            "not approved": "not approved (not checked)"}[state]
-                         + (" · " + ", ".join(red) if red else "")
-                         + f" · tries {store.tries_used(task['id'])}")
+                          for r in rows if r["kind"] == "file" and r["source"] == "xframe_saw" and r["location"]
+                          and evidence_integrity(r) == "matches"}
+                unknown_files |= (not attempt_row["disk"] or any(r["kind"] == "note" and (
+                    "not compared" in r["summary"] or "not listed" in r["summary"]) for r in rows))
+                recorded = [f"check #{r['id']} {one_line(r['location'] or '(command unknown)', 300)}"
+                            + (f" → {one_line(r['summary'].partition(chr(10))[0], 100)}"
+                               if evidence_integrity(r) == "matches" else f" · unverified ({evidence_integrity(r)})")
+                            for r in rows if r["kind"] == "check" and r["source"] == "xframe_saw"]
+                facts.append(f"  try {attempt_row['number']} (#{attempt_row['id']}) · {attempt_row['outcome']} · "
+                             + ("; ".join(recorded) if recorded else "no XFRAME check recorded"))
         blocked = store.blocked_accepts(job["id"])
         checks = [f"{passed} check{'s' if passed != 1 else ''} passed"]
         if unchecked:
-            checks.append(f"{unchecked} not checked")
+            checks.append(f"{unchecked} unverified")
         if failed:
-            checks.append(f"{failed} failed (accepted by you)")
+            checks.append(f"{failed} failed")
+        if tampered:
+            checks.append(f"{tampered} with changed check files")
         total, unknown = store.job_tokens(job["id"])
         tokens = f"{total // 1000}k tokens" if total >= 1000 else f"{total} tokens"
         if unknown:
             tokens += f" (+ {unknown} unknown)"
-        words = " · ".join([f"{len(tasks)} task{'s' if len(tasks) != 1 else ''} accepted", ", ".join(checks),
+        count = str(accepted) if accepted == len(tasks) else f"{accepted} of {len(tasks)}"
+        words = " · ".join([f"{count} task{'s' if len(tasks) != 1 else ''} accepted", ", ".join(checks),
                             f"{tries} tr{'ies' if tries != 1 else 'y'}",
                             f"{blocked} accept{'s' if blocked != 1 else ''} blocked",
                             (f"{len(files)}+ files changed (some unknown)" if unknown_files and files else
                              "files changed: unknown" if unknown_files else
                              f"{len(files)} file{'s' if len(files) != 1 else ''} changed"),
-                            tokens])
+                            tokens + " recorded for workers and reviews"])
         facts.append(f"accepts xframe blocked: {blocked}")
         return words, facts, files_line(path_from_key(job["workspace"]), files, unknown_files)
 
@@ -837,7 +871,7 @@ class Team:
                 return
         self.job_lines_update()
         if not by_itself:
-            await self.say_end(self.jobs.job(job["id"]))
+            await self.say_end(self.jobs.job(job["id"]), reviewing=True)
             self.open_end_menu(job["id"])
             return
         await self.tell_end(job["id"])
@@ -881,7 +915,12 @@ class Team:
         self.job_lines_update()
         await self.tell_end(job_id)
 
-    async def say_end(self, job, after=None):
+    def end_worker_answer(self, tasks):
+        task = tasks[-1]
+        return self.worker_answer(task, self.jobs.newest_attempt(task["id"]),
+                                  f" · task {len(tasks)} of {len(tasks)}" if len(tasks) > 1 else "")
+
+    async def say_end(self, job, after=None, reviewing=False):
         summary = json.loads(job["summary"]) if job["summary"] else {}
         agent, _ = self.job_team(job)["supervisor"]
         numbers, _, where = self.end_facts(job)
@@ -893,6 +932,9 @@ class Team:
         widgets.append(self.xframe_said(numbers))
         if where:
             widgets.append(self.xframe_said(where))
+        tasks = self.jobs.tasks(job["id"])
+        if tasks and (len(tasks) == 1 or reviewing):
+            widgets.append(self.end_worker_answer(tasks))
         widgets.append(Line("", Text("Alt+T: accept or reject", style=DIM), tight=True))
         await self.put(widgets, after)
         self.waits = (("end", job["id"]), widgets)
@@ -915,6 +957,12 @@ class Team:
         if not self.still_last(("end", job_id)):
             await self.job_end(self.jobs.job(job_id), by_itself=False)
             return
+        widgets = self.waits[1]
+        if not any(w.has_class("worker-answer") for w in widgets):
+            answer = self.end_worker_answer(self.jobs.tasks(job_id))
+            await self.transcript.mount(answer, before=widgets[-1])
+            widgets.insert(-1, answer)
+            self.transcript.call_after_refresh(self.transcript.follow)
         self.open_end_menu(job_id)
 
     async def end_picked(self, value):
@@ -973,25 +1021,15 @@ class Team:
             await self.put([Line("", Text(f"The supervisor added no task for your words: {exc} The job still waits "
                                           f"for you (alt+t).", style=WARN))], pending)
             return
-        first = len(store.tasks(job_id))
-        ids = []
-        for task in tasks:
-            after = [ids[a] for a in task["after"] if a < len(ids)]
-            task_id = store.add_task(job_id, task["description"], task["agent"], after=after, check=task["check"],
-                                     by="supervisor", model=task.get("model"), why=task.get("why"))
-            if task["check"]:
-                store.approve_check(task_id, by="you")    # he asked for this work; its check is shown here
-            ids.append(task_id)
-        said_line = Text(f"added {len(ids)} task{'s' if len(ids) != 1 else ''} for your words", style=PLAIN)
-        for n, task in enumerate(tasks, first + 1):
-            said_line.append(f"\n   {n}  {one_line(task['description'], 120)} · ", style=PLAIN)
-            said_line.append("check: ", style=DIM)
-            said_line.append(task["check"] or "none", style=PLAIN if task["check"] else DIMMER)
-        from ui.jobs import card_line
-        await self.put([card_line(said_line)], pending)
-        self.refresh_panel()
-        self.job_lines.pop(job_id, None)          # the new tasks get a fresh job line under this
-        await self.job_next(job_id)
+        if self.plan_wait is not None:
+            await self.put([Line("", Text("Another plan is waiting. Reopen this job to request additions again.",
+                                         style=WARN))], pending)
+            return
+        self.plan_wait = {"text": said, "tasks": tasks, "answer": text, "agent": team["supervisor"][0],
+                          "team": team, "workers": allowed, "extend_job": job_id, "previous_count": len(done)}
+        await pending.remove()
+        await self.show_plan_card()
+        self.open_plan_chooser()
 
     @staticmethod
     def refresh_line(line):
@@ -1051,9 +1089,9 @@ class Team:
             "SELECT a.id, a.report, a.tampered, t.agent, t.model FROM attempts a JOIN job_tasks t ON t.id = a.task_id "
             "JOIN jobs j ON j.id = t.job_id WHERE j.team IS NOT NULL AND a.outcome != 'running'").fetchall()
         for attempt_id, report, tampered, agent, model in rows:
-            check = self.ws.db.execute("SELECT summary FROM evidence WHERE attempt_id=? AND kind='check'",
-                                       (attempt_id,)).fetchone()
-            if check is None:
+            checks = self.jobs._rows("SELECT * FROM evidence WHERE attempt_id=? AND kind='check' "
+                                     "AND source='xframe_saw'", (attempt_id,))
+            if len(checks) != 1 or evidence_integrity(checks[0]) != "matches":
                 continue                                  # only tries xframe checked count
             entry = counts.setdefault((agent, model or ""), {"tries": 0, "matched": 0, "not": 0, "tampered": 0,
                                                              "none": 0})
@@ -1064,7 +1102,7 @@ class Team:
             if not report or report.get("missing") or report["all_passed"] not in ("yes", "no"):
                 entry["none"] += 1
                 continue
-            passed = check[0].splitlines()[0] == "exit 0"
+            passed = checks[0]["summary"].partition("\n")[0] == "exit 0"
             entry["matched" if (report["all_passed"] == "yes") == passed else "not"] += 1
         out = Text()
         out.append("the workers' reports against what xframe saw", style=BOLD)

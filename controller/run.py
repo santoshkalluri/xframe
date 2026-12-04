@@ -50,11 +50,19 @@ class TryRun:
         self.after = None             # the folder after the try (snapshot)
         self._stopping = False
         self._timed_out = False
+        self._check_process = None
 
     def stop(self):
         self._stopping = True
         if self.ws is not None:
             self.ws.interrupt()
+        if self._check_process is not None and self._check_process.returncode is None:
+            kill_group(self._check_process.pid, signal.SIGKILL)
+
+    def _check_started(self, process):
+        self._check_process = process
+        if self._stopping:  # stop arrived while the subprocess was being created
+            kill_group(process.pid, signal.SIGKILL)
 
     async def _time_limit(self, seconds):
         await asyncio.sleep(seconds)
@@ -66,14 +74,15 @@ class TryRun:
         task = store.task(self.task_id)
         job = store.job(task["job_id"])
         folder = path_from_key(job["workspace"])
-        self.attempt_id = attempt_id = store.start_try(self.task_id)   # Refused / AlreadyRunning: nothing ran
-        lock = hold_try_lock(store.db, attempt_id)
+        with store._tx():
+            self.attempt_id = attempt_id = store.start_try(self.task_id)
+            lock = hold_try_lock(store.db, attempt_id)  # visible to recovery only once ownership is established
         ended, broke = False, ("interrupted", "the run was abandoned")
         try:
             before, machines_before, free_before = await asyncio.gather(   # at the same time: no extra wait
                 asyncio.to_thread(snapshot, folder), asyncio.to_thread(machines.running),
                 asyncio.to_thread(free_space, folder))
-            tests = frozen_tests(store, job)                   # read here: the database stays on this thread
+            tests = frozen_tests(store, job, self.task_id)     # read here: the database stays on this thread
             tests_before = await asyncio.to_thread(hash_all, folder, tests)
             ws = self.ws = Workspace(store.db, folder)
             ws.agent = task["agent"]
@@ -129,15 +138,25 @@ class TryRun:
             disk = {"free_before": free_before, "free_after": await asyncio.to_thread(free_space, folder),
                     "new": await asyncio.to_thread(biggest_new, folder, before, self.after or {})}
             report = tampered = None
-            if job["team"] if "team" in job.keys() else None:
+            unknown_hash = False
+            if job["team"]:
                 report = parse_report(last) or {"missing": True}
                 tests_after = await asyncio.to_thread(hash_all, folder, tests)
-                # A test file a frozen check uses, there before this try, and different after it.
-                tampered = [{"file": path, "task": tests[path][0], "own": tests[path][1] == task["id"]}
-                            for path in tests
-                            if tests_before[path] != "missing" and tests_after[path] != tests_before[path]]
-            if outcome == "ended":
+                # A retry must compare its own verifier with the approved version, even
+                # when a previous attempt made the change. A missing hash cannot prove a change.
+                unknown_hash = any(owner == self.task_id and digest is None for _, owner, digest in tests.values())
+                tampered = [{"file": path, "task": position, "own": owner == task["id"]}
+                            for path, (position, owner, digest) in tests.items()
+                            if tests_after[path] != tests_before[path] or
+                            (owner == task["id"] and digest is not None and tests_after[path] != digest)]
+                if unknown_hash and not tampered:
+                    tampered = None
+                    store.add_evidence(attempt_id, "note", "xframe_saw", "A test file has no approved hash.")
+            if outcome == "ended" and not self._stopping and not unknown_hash and not any(
+                    item["own"] for item in tampered or []):
                 await self._run_check(folder)
+            if self._stopping:
+                outcome = "interrupted"
             tokens = None
             if done and (done.tokens_in is not None or done.tokens_out is not None):
                 tokens = (done.tokens_in or 0) + (done.tokens_out or 0)
@@ -199,8 +218,11 @@ class TryRun:
                                     "The check command was not run: this text was not approved.")
             return
         seconds = limit(self.store.db, "check_seconds")
-        code, output, timed_out = await run_check(task["check_command"], folder, seconds)
-        head = f"timed out after {seconds} s" if timed_out else f"exit {code}"
+        try:
+            code, output, timed_out = await run_check(task["check_command"], folder, seconds, self._check_started)
+        finally:
+            self._check_process = None
+        head = "interrupted" if self._stopping else f"timed out after {seconds} s" if timed_out else f"exit {code}"
         self.store.add_evidence(self.attempt_id, "check", "xframe_saw",
                                 head + ("\n" + redact.text(output) if output else ""),
                                 location=task["check_command"])
@@ -255,8 +277,8 @@ def python_cache(path):
     return "__pycache__" in parts or path.endswith((".pyc", ".pyo"))
 
 
-def frozen_tests(store, job):
-    """{path: (task position, task id)}: the test files (is_test_file) among the files the job's
+def frozen_tests(store, job, current=None):
+    """{path: (task position, task id, approved hash)}: the test files among the files the job's
     checks named when they were frozen at approval (a named folder: its files then)."""
     out = {}
     for position, task in enumerate(store.tasks(job["id"]), 1):
@@ -264,9 +286,10 @@ def frozen_tests(store, job):
             frozen = json.loads(task["check_files"] or "{}") if "check_files" in task.keys() else {}
         except ValueError:
             frozen = {}
-        for path in frozen:
+        for path, digest in frozen.items():
             if is_test_file(path):
-                out.setdefault(path, (position, task["id"]))
+                if path not in out or task["id"] == current:
+                    out[path] = (position, task["id"], digest)
     return out
 
 
@@ -277,13 +300,10 @@ def hash_all(folder, paths):
 def task_text(store, job, task, number):
     """What the agent is sent: the job, this task, its criteria, how it will be checked, and
     that its own word is a claim. A later try adds why the previous one did not count."""
+    from controller.memory import handover
+
     lines = [f"You are doing one task of a larger job, in the folder {path_from_key(job['workspace'])}.",
-             f"The job: {job['description']}"]
-    if job["constraints"]:
-        lines.append(f"Constraints: {job['constraints']}")
-    lines.append(f"Your task: {task['description']}")
-    if task["criteria"] or job["criteria"]:
-        lines.append(f"It is done when: {task['criteria'] or job['criteria']}")
+             handover(store, job["id"], task["id"])]
     if task["check_command"]:
         lines.append(f"Afterwards xframe runs this check in the folder: {task['check_command']}")
     else:
@@ -447,7 +467,7 @@ def describe(path):
 
 
 # -- the check command -------------------------------------------------------------------
-async def run_check(command, folder, seconds):
+async def run_check(command, folder, seconds, on_start=None):
     """Run exactly this line in the folder, in its own process group that dies with xframe; when
     it ends (or its time is up) its whole group is killed. Its output goes to a temporary file,
     not a pipe, so something it left running cannot keep xframe waiting.
@@ -458,6 +478,8 @@ async def run_check(command, folder, seconds):
             stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=die_with_parent)
         timed_out = False
         try:
+            if on_start is not None:
+                on_start(process)
             await asyncio.wait_for(process.wait(), seconds)
         except asyncio.TimeoutError:
             timed_out = True

@@ -30,6 +30,18 @@ def kinds(events, kind):
 class ParserTest(unittest.TestCase):
     """The parsers read the streams recorded from the real CLIs."""
 
+    def test_usage_distinguishes_zero_from_missing(self):
+        counts = {"input_tokens": 0, "output_tokens": 0}
+        for parser, kind in ((claude.Parser("s", "/tmp"), "result"),
+                             (codex.Parser("s", "/tmp"), "turn.completed")):
+            with self.subTest(kind=kind):
+                done, = parser.feed({"type": kind, "usage": counts, "total_cost_usd": 0})
+                self.assertEqual((done.tokens_in, done.tokens_out), (0, 0))
+                if kind == "result":
+                    self.assertEqual(done.cost, 0)
+                missing, = parser.feed({"type": kind})
+                self.assertEqual((missing.tokens_in, missing.tokens_out, missing.cost), (None, None, None))
+
     def test_real_claude_stream(self):
         lines = FIXTURES.joinpath("claude_turn.jsonl").read_text().splitlines()
         session = json.loads(lines[0])["session_id"]
