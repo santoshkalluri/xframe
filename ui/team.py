@@ -300,7 +300,7 @@ class Team:
         claim, check, not_run, files, more = self.try_facts(attempt)
         report, mismatch, tampered, _ = self.team_facts(task, attempt)
         facts = [f"task {self.position(task)}: {one_line(task['description'], 400)}",
-                 f"worker: {self.task_worker(task)}, try {attempt['number']} of {task['max_tries']}"]
+                 f"worker: {self.task_worker(task)}, {self.try_label(task, attempt, allowance=True)}"]
         job = self.jobs.job(task["job_id"])
         facts.append(f"acceptance criteria: {task['criteria'] or task['description']}")
         if job["criteria"] or job["constraints"]:
@@ -571,7 +571,8 @@ class Team:
                 text.append(f"team job · {total}", style=DIM)
             else:
                 attempt = store.newest_attempt(task["id"])
-                words = f"team job · task {self.position(task)} of {len(tasks)} · try {attempt['number'] if attempt else 1}"
+                label = self.try_label(task, attempt) if attempt else "try 1"
+                words = f"team job · task {self.position(task)} of {len(tasks)} · {label}"
                 if task["state"] == "running" and attempt is not None:
                     seconds = int(time.time() - attempt["started"])
                     words += f" · {self.task_worker(task)} working {seconds // 60}m {seconds % 60:02d}s"
@@ -583,7 +584,8 @@ class Team:
                 elif task["state"] == "awaiting_review":
                     words += " · waits for you"
                 else:
-                    words += " · stopped"
+                    hit = self.token_stop(task, attempt) if task["state"] == "interrupted" else None
+                    words += f" · stopped at token limit ({hit['total']:,} tokens)" if hit else " · stopped"
                 text.append(words, style=DIM)
         for words in self.job_closed.get(job_id, []):
             text.append(f" · {words[0].lower() + words[1:].rstrip('.')}", style=DIM)
@@ -826,6 +828,8 @@ class Team:
             failed += state == "failed"
             tampered += state == "tampered"
             progress = task["state"].replace("_", " ")
+            if task["state"] == "interrupted" and self.token_stop(task, attempt):
+                progress = "stopped at token limit"
             if task["state"] == "completed":
                 accepted += 1
                 reviewer = store.accepted_by(task["id"])
@@ -849,7 +853,8 @@ class Team:
                             + (f" → {one_line(r['summary'].partition(chr(10))[0], 100)}"
                                if evidence_integrity(r) == "matches" else f" · unverified ({evidence_integrity(r)})")
                             for r in rows if r["kind"] == "check" and r["source"] == "xframe_saw"]
-                facts.append(f"  try {attempt_row['number']} (#{attempt_row['id']}) · {attempt_row['outcome']} · "
+                outcome = self.attempt_outcome(task, attempt_row)
+                facts.append(f"  try {attempt_row['number']} (#{attempt_row['id']}) · {outcome} · "
                              + ("; ".join(recorded) if recorded else "no XFRAME check recorded"))
         blocked = store.blocked_accepts(job["id"])
         checks = [f"{passed} check{'s' if passed != 1 else ''} passed"]
@@ -1005,7 +1010,7 @@ class Team:
                 for attempt in store.attempts(task["id"]):
                     rows.append(Choice(("view", task["id"], attempt["id"]),
                                        [(f"task {n} · try {attempt['number']} · {one_line(task['description'], 60)}",
-                                         PLAIN), (attempt["outcome"], DIMMER)]))
+                                         PLAIN), (self.attempt_outcome(task, attempt), DIMMER)]))
             self.open_chooser(Picker("job-tries", "details: which try?", rows))
 
     async def end_rejected(self, job_id, said):

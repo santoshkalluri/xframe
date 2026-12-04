@@ -125,6 +125,8 @@ class Jobs:
         """At start: the store (a try left running by an xframe that is gone is cut off now),
         then this folder's open job: its panel and the card that waits, if any."""
         self.jobs = open_store(self.ws.db)
+        self.token_stops_shown = set()
+        self.worker_limit_notes_shown = set()
         self.refresh_job_facts()               # recovery can change what the welcome should say
 
         def update(heard):
@@ -177,6 +179,50 @@ class Jobs:
     def last_why(self, task_id):
         return self.last_stop(task_id).get("why", "")
 
+    def token_stop(self, task, attempt=None):
+        if attempt is None:
+            attempt = self.jobs.newest_attempt(task["id"])
+        if attempt is not None and attempt["outcome"] == "interrupted":
+            return self.jobs.worker_limit_hit(task["job_id"], attempt["id"])
+        return None
+
+    def worker_limit_words(self, task, attempt):
+        notice = self.jobs.worker_limit_notice(task["job_id"], attempt["id"])
+        if notice is None:
+            return ""
+        cap, total = notice["cap"], notice["total"]
+        if notice["blocked"]:
+            opening = "This job is over" if total > cap else "This job has reached"
+            words = f"{opening} its worker token limit: {total:,} used · limit {cap:,}. "
+        else:
+            words = f"Xframe asked the worker to stop at the previous limit of {cap:,} tokens. "
+        if notice["finished_after_stop"]:
+            words += "The try finished after xframe asked it to stop. "
+            extra = notice["after_stop"]
+            if extra:
+                words += f"It reported {extra:,} more tokens after the stop request. "
+        if notice["blocked"]:
+            words += ("The next task waits until you turn off the limit because some token use is unknown."
+                      if notice.get("unknown") else "The next task waits until you raise the limit or turn it off.")
+        return words.rstrip()
+
+    def try_label(self, task, attempt=None, *, allowance=False):
+        if attempt is None:
+            latest = self.jobs.newest_attempt(task["id"])
+            number = latest["number"] + 1 if latest is not None else 1
+        else:
+            number = attempt["number"]
+        continued = self.jobs.prior_token_stops(task["id"], number) if number > 1 else 0
+        if continued:
+            label = f"try {number}"
+            if attempt is not None:
+                label += f" · continued {continued} time{'s' if continued != 1 else ''} after a token stop"
+            return label
+        return f"try {number}" + (f" of {task['max_tries']}" if allowance else "")
+
+    def attempt_outcome(self, task, attempt):
+        return "stopped at token limit" if self.token_stop(task, attempt) else attempt["outcome"]
+
     def needs_you(self, task):
         """"trust" or "login" when the task's agent needs the owner before it can work, else ""."""
         return self.last_stop(task["id"]).get("needs", "") if task["state"] == "failed" else ""
@@ -220,6 +266,9 @@ class Jobs:
             by = self.jobs.accepted_by(task["id"])
             return "✓", ACCENT, "accepted by the supervisor" if by == "supervisor" else "accepted by you", ACCENT
         if state == "interrupted":
+            hit = self.token_stop(task)
+            if hit:
+                return "!", WARN, f"stopped at token limit · {hit['total']:,} tokens", WARN
             return "!", ERROR, "cut off, not restarted", ERROR
         if state == "failed" and self.needs_you(task):
             return "!", WARN, "needs your OK" if self.needs_you(task) == "trust" else "needs you to log in", WARN
@@ -290,7 +339,8 @@ class Jobs:
             out.append(words, style=words_style)
             used = self.jobs.tries_used(task["id"])
             if used > 1:
-                out.append(f"   try {used} of {task['max_tries']}", style=DIMMER)
+                out.append(f"   {self.try_label(task, self.jobs.newest_attempt(task['id']), allowance=True)}",
+                           style=DIMMER)
             if team:
                 back = sum(r["decision"] == "reject" for r in self.jobs.reviews(task["id"]))
                 if back:
@@ -502,7 +552,7 @@ class Jobs:
         header = Text()
         header.append("● ", style=agent_style(agent))
         header.append(name, style=agent_style(agent))
-        header.append(f" · task {self.position(task)} · try {store.tries_used(task_id) + 1}", style=DIM)
+        header.append(f" · task {self.position(task)} · {self.try_label(task)}", style=DIM)
         await self.add(Line("", header))
         block = ReplyBlock(agent, g)
         await self.transcript.mount(block)
@@ -712,12 +762,17 @@ class Jobs:
         report (and xframe's red line when the facts disagree). Its menu never opens by itself; when
         he asks, it opens."""
         task = self.jobs.task(task_id)
+        attempt = self.jobs.newest_attempt(task_id)
         key = ("task", task_id)
         if not by_itself and self.still_last(key):
             await self.open_task_menu(task)
             return
+        if attempt is not None and not self.token_stop(task, attempt) and attempt["id"] not in self.worker_limit_notes_shown:
+            words = self.worker_limit_words(task, attempt)
+            if words:
+                self.worker_limit_notes_shown.add(attempt["id"])
+                await self.note(words)
         if task["state"] == "awaiting_review":
-            attempt = self.jobs.newest_attempt(task_id)
             team = self.job_team(self.jobs.job(task["job_id"]))
             advice = self.advice_of(attempt) if team else None
             if team and by_itself and advice and "asking" not in advice:
@@ -733,11 +788,21 @@ class Jobs:
             else:
                 await self.say_ended(task, attempt, team=bool(team))
         elif task["state"] in ("interrupted", "failed"):
-            card = card_line(self.stopped_card(task))
-            hint = Line("", Text("Alt+T: start it again or close this job", style=DIM), tight=True)
+            hit = self.token_stop(task, attempt)
+            if hit:
+                if attempt["id"] in self.token_stops_shown:
+                    if not by_itself:
+                        await self.open_task_menu(task)
+                    return
+                self.token_stops_shown.add(attempt["id"])
+            card = card_line(self.stopped_card(task, hit))
             await self.add(card, mutable=True)
-            await self.add(hint, mutable=True)
-            self.remember_waits(key, [card, hint])
+            widgets = [card]
+            if not hit:
+                hint = Line("", Text("Alt+T: start it again or close this job", style=DIM), tight=True)
+                await self.add(hint, mutable=True)
+                widgets.append(hint)
+            self.remember_waits(key, widgets)
         else:
             return
         if not by_itself:
@@ -869,7 +934,7 @@ class Jobs:
         anyway = (state in ("failed", "stale", "unknown workspace") or bool(red) or advice.get("verdict") == "reject"
                   or (team and self.jobs.supervisor_gate(task, attempt, recorded=True)[0] != "passed"))
         who = "the supervisor" if team else "it"
-        reject = ([(f"reject: tell {who} what to fix", PLAIN), ("r", DIMMER), (f"try {used + 1} of {most}", DIM)]
+        reject = ([(f"reject: tell {who} what to fix", PLAIN), ("r", DIMMER), (self.try_label(task, allowance=True), DIM)]
                   if used < most else [("reject: no tries left, it is marked failed", PLAIN), ("r", DIMMER), ("", DIM)])
         rows = [Choice(("accept", task["id"], attempt["id"]), [("accept anyway" if anyway else "accept", PLAIN),
                                                                ("a", DIMMER), ("", DIM)]),
@@ -879,20 +944,34 @@ class Jobs:
         rows += self.machine_choices(task, attempt)
         for earlier in self.jobs.attempts(task["id"])[:-1]:
             rows.append(Choice(("view", task["id"], earlier["id"]),
-                               [(f"details of try {earlier['number']}", PLAIN), (earlier["outcome"], DIMMER), ("", DIM)]))
+                               [(f"details of try {earlier['number']}", PLAIN),
+                                (self.attempt_outcome(task, earlier), DIMMER), ("", DIM)]))
         rows.append(Choice(("door",), [("all jobs", DIM), ("/tasks list", DIMMER), ("", DIM)]))
         self.job_card = ("review", task["id"])
         warning = {"stale": " · the files changed after the check",
                    "unknown workspace": " · xframe could not tell whether the files changed after the check"}
-        self.open_chooser(Picker("job-review", f"task {self.position(task)}: your call{warning.get(state, '')}", rows,
+        title = f"task {self.position(task)}: your call · {self.try_label(task, attempt)}{warning.get(state, '')}"
+        self.open_chooser(Picker("job-review", title, rows,
                                  keys={"a": rows[0].value, "r": rows[1].value, "v": rows[2].value},
                                  on_escape=("leave",)))
 
-    def stopped_card(self, task):
+    def stopped_card(self, task, hit=None):
         name = agents.name(task["agent"])
         attempt = self.jobs.newest_attempt(task["id"])
         card = Text()
-        if task["state"] == "interrupted":
+        if hit:
+            title_lines(card, f"! task {self.position(task)} stopped at the worker token limit · ",
+                        task["description"], self.size.width)
+            card.append("\n   " + self.try_label(task, attempt), style=DIM)
+            saved = attempt["tokens"]
+            card.append(f"\n   {hit['total']:,} tokens reported at the stop (limit {hit['cap']:,}).")
+            if saved is not None:
+                card.append(f" This try recorded {saved:,} tokens.")
+            words = self.worker_limit_words(task, attempt)
+            if words:
+                card.append("\n   " + words, style=WARN)
+            card.append("\n   Raise the limit or set it to 0 in /team, then press Alt+T to continue the same session.")
+        elif task["state"] == "interrupted":
             title_lines(card, f"! task {self.position(task)} was cut off · ", task["description"], self.size.width)
             card.append(f"\n   {name} may have changed files before it stopped. xframe does not start it again "
                         f"by itself.")
@@ -998,11 +1077,15 @@ class Jobs:
         closes the menu: it changes nothing."""
         used, most = self.jobs.tries_used(task["id"]), task["max_tries"]
         rows, keys = [], {}
-        if used < most:
-            rows.append(Choice(("again", task["id"]), [("start it again", PLAIN), ("s", DIMMER),
-                                                         (f"try {used + 1} of {most}", DIM)]))
-            keys["s"] = rows[-1].value
         attempt = self.jobs.newest_attempt(task["id"])
+        hit = self.token_stop(task, attempt) if task["state"] == "interrupted" else None
+        if used < most:
+            rows.append(Choice(("again", task["id"]), [("continue in the same session" if hit else "start it again",
+                                                        PLAIN), ("s", DIMMER),
+                                                         (self.try_label(task, allowance=True), DIM)]))
+            keys["s"] = rows[-1].value
+        if hit:
+            rows.append(Choice(("limit", task["job_id"]), [("worker token limit", PLAIN)]))
         if attempt is not None:
             rows.append(Choice(("view", task["id"], attempt["id"]), [("details", PLAIN), ("v", DIMMER), ("", DIM)]))
             keys["v"] = rows[-1].value
@@ -1030,8 +1113,16 @@ class Jobs:
         name = agents.name(task["agent"])
         claim, check, not_run, files, more = self.try_facts(attempt)
         out = Text()
-        title_lines(out, f"task {self.position(task)} · try {attempt['number']} · ", task["description"],
+        title_lines(out, f"task {self.position(task)} · {self.try_label(task, attempt)} · ", task["description"],
                     self.size.width)
+        hit = self.token_stop(task, attempt)
+        if hit:
+            saved = attempt["tokens"]
+            count = f" · {saved:,} tokens in this try" if saved is not None else ""
+            out.append(f"\n   Stopped at the worker token limit{count}.", style=WARN)
+        words = self.worker_limit_words(task, attempt)
+        if words:
+            out.append("\n   " + words, style=WARN)
         out.append("\n\nfiles changed", style=BOLD)
         out.append(" (xframe saw them change while it ran; it cannot say who changed them)", style=DIM)
         for path in files or ["none"]:
@@ -1057,7 +1148,10 @@ class Jobs:
         out.append(" (tokens, as the agents reported them)", style=DIM)
         team = self.job_team(self.jobs.job(task["job_id"]))
         worker = self.task_worker(task) if team else name
-        out.append(f"\n   {worker}: " + (f"{attempt['tokens'] // 1000}k tokens" if attempt["tokens"] else "unknown"))
+        count = attempt["tokens"]
+        token_words = ("unknown" if count is None else f"{count:,} tokens" if hit or count < 1000
+                       else f"{count // 1000}k tokens")
+        out.append(f"\n   {worker}: {token_words}")
         advice = (self.advice_of(attempt) or {}) if team else {}
         if "verdict" in advice or "tokens" in advice:
             out.append("\n   supervisor: " + (f"{advice['tokens'] // 1000}k tokens" if advice.get("tokens") else "unknown"))
@@ -1143,16 +1237,22 @@ class Jobs:
                 await self.view_work(value[1], value[2])
             elif kind == "job-stopped" and value[0] == "view":
                 await self.view_work(value[1], value[2])
+            elif kind == "job-stopped" and value[0] == "limit":
+                await self.job_action(value)
             elif kind == "job-stopped":
                 action, task_id = value
                 task = store.task(task_id)
                 if action == "close":
                     await self.close_job_now(task["job_id"])
                 elif action == "again":
+                    hit = self.token_stop(task) if task["state"] == "interrupted" else None
                     store.again(task_id, by=BY)
                     self.job_card = None
-                    await self.note(f"Started again by you (try {store.tries_used(task_id) + 1} of "
-                                    f"{task['max_tries']}; the earlier try is kept).")
+                    if hit:
+                        await self.note("Continuing the same session. The token stop left your tries available.")
+                    else:
+                        await self.note(f"Started again by you ({self.try_label(task, allowance=True)}. "
+                                        "The earlier try is kept.)")
                     await self.job_next(task["job_id"])
             elif kind == "jobs":
                 await self.door_picked(value)
@@ -1232,8 +1332,13 @@ class Jobs:
             elif ask.kind == "job-limit":
                 if not value.isascii() or not value.isdecimal() or len(value) > 19:
                     raise Refused("Enter a whole number of tokens. Use 0 to turn off the limit.")
-                store.set_worker_limit(ask.context, int(value))
-                await self.note("Worker token limit saved. Use ‘start the next task’ when ready.")
+                cap = int(value)
+                store.set_worker_limit(ask.context, cap)
+                words = f"Worker token limit saved at {cap:,} tokens." if cap else "Worker token limit turned off."
+                if any(t["state"] == "interrupted" and self.token_stop(t) for t in store.tasks(ask.context)):
+                    await self.note(f"{words} Press Alt+T to continue the stopped task.")
+                else:
+                    await self.note(f"{words} Use ‘start the next task’ when ready.")
             elif ask.kind == "job-new":
                 if value:
                     await self.start_plan(value)
@@ -1260,7 +1365,7 @@ class Jobs:
                                                  f"and the tasks after it stay locked.", style=ERROR)))
                     return
                 store.again(task_id, by=BY)
-                tries = f"try {store.tries_used(task_id) + 1} of {task['max_tries']}"
+                tries = self.try_label(task, allowance=True)
                 line = Text(f"✗ task {position} rejected by you · ", style=ERROR)
                 line.append(f"sent to the worker: \"{one_line(value, 200)}\" · {tries}" if value
                             else f"sent back to the worker · {tries}")
@@ -1445,7 +1550,12 @@ class Jobs:
             await self.note(f"Job #{value[1]} " + ("archived." if value[2] else "restored to the job list."))
             self.open_chooser(self.jobs_picker(team=True))
         elif action == "limit":
-            self.start_ask("job-limit", "Worker token limit · pauses on missing usage · 0 turns off", value[1])
+            hints = dict.fromkeys(agents.get(t["agent"]).worker_usage if agents.known(t["agent"])
+                                  else "checked when the try ends" for t in self.jobs.tasks(value[1]))
+            await self.note(". ".join(hints) + ".")
+            await self.note("If a try or supervisor review gives no token count, the next task waits until you "
+                            "turn off the limit.")
+            self.start_ask("job-limit", "Worker token limit · 0 turns off", value[1])
         elif action == "decision":
             self.start_ask("job-decision", "Decision for future worker tries · Enter saves · Esc cancels", value[1:])
         elif action == "handover":

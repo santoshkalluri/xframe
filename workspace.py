@@ -472,14 +472,14 @@ class Workspace:
         self.session, self.fresh = native_id, True
         return SessionStarted(native_id)
 
-    async def send(self, prompt, *, permission_handler=None):
+    async def send(self, prompt, *, permission_handler=None, token_usage=None):
         """Run one interactive turn, log it, and yield its events. Raises ProtocolError before it
         starts (the message never reached the agent; the caller gives it back to the user)."""
         if self.sending:
             raise ProtocolError(BUSY)
         self.sending, self.stop_requested = True, False
         try:
-            async for event in self._send(prompt, permission_handler):
+            async for event in self._send(prompt, permission_handler, token_usage):
                 yield event
         finally:
             self.sending = False
@@ -489,7 +489,7 @@ class Workspace:
             raise StoppedBeforeStart("Stopped before it started: nothing was sent. Your message is back in "
                                      "the input.")
 
-    async def _send(self, prompt, permission_handler=None):
+    async def _send(self, prompt, permission_handler=None, token_usage=None):
         self._check_provider()
         await asyncio.to_thread(self.adapter.check_once, self.run_folder())
         adapter = self.adapter
@@ -555,6 +555,8 @@ class Workspace:
             self.turn = adapter.send_message(native_id, self.fresh, sent, self._session_workspace(), (),
                                              self.model() if caps.model else None,
                                              self.effort() if caps.effort else None)
+            if token_usage is not None:
+                self.turn.token_usage = token_usage
             if hasattr(self.turn, "permission_handler"):
                 self.turn.permission_handler = permission_handler
             async for event in adapter.stream_events(self.turn):

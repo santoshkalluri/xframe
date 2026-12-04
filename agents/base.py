@@ -149,6 +149,34 @@ class Done:
     tokens_out: int | None = None
 
 
+MAX_TOKEN_COUNT = 10**12
+
+
+def valid_token_count(value):
+    return type(value) is int and 0 <= value <= MAX_TOKEN_COUNT
+
+
+def token_counts(counts, input_keys, output_key):
+    """Read an input/output pair. An absent field is optional, but a bad value spoils the reading."""
+    if not isinstance(counts, dict):
+        return None, None
+    values = [counts[key] for key in input_keys if key in counts]
+    if not all(valid_token_count(counts[key]) for key in (*input_keys, output_key) if key in counts):
+        return None, None
+    tokens_in = sum(values) if values else None
+    tokens_out = counts.get(output_key)
+    return (tokens_in, tokens_out) if token_total(tokens_in, tokens_out) is not None else (None, None)
+
+
+def token_total(tokens_in, tokens_out):
+    """The same count for live readings and a finished try, with missing usage kept unknown."""
+    values = [value for value in (tokens_in, tokens_out) if value is not None]
+    if not values or not all(map(valid_token_count, values)):
+        return None
+    total = sum(values)
+    return total if valid_token_count(total) else None
+
+
 @dataclass
 class Exit:
     """The process is gone. Always the last event of a turn."""
@@ -293,6 +321,7 @@ class AgentAdapter:
     id = ""              # stored in the database (agent_sessions.agent): never change it
     name = ""            # shown to the user
     executable = ""
+    worker_usage = "checked when the try ends"
     # Its own accent (tab, reply bar, footer name): a dark-theme starting point that ui.theme
     # passes through the colour rules, and the ANSI slot used when the terminal reports no
     # colours. tab_position orders the tab bar left to right.
@@ -735,6 +764,11 @@ class _Retry:
 class Turn:
     """One interactive turn: start the agent, parse its stream, stop it on request."""
 
+    token_usage = None       # optional callback for a worker's running token total
+    token_stop_requested = False
+    _token_stop_timer = None
+    protocol_finished = False
+
     def __init__(self, adapter, session_id, fresh, prompt, workspace, lock_fds=(), model=None, effort=None):
         self.adapter = adapter
         self.model = model
@@ -758,6 +792,13 @@ class Turn:
         self.interrupted = True
         self._stop.set()
         self._signal(signal.SIGTERM)
+
+    def interrupt_at_token_limit(self):
+        """Give a protocol interrupt half a second, then let the keeper end the process tree."""
+        self.token_stop_requested = True
+        loop = asyncio.get_running_loop()
+        self._token_stop_timer = loop.call_later(.5, self._signal, signal.SIGTERM)
+        self.interrupt()
 
     def _signal(self, number):
         if self.process is not None and self.process.returncode is None:
@@ -816,6 +857,7 @@ class Turn:
             while True:
                 attempts += 1
                 retry = None
+                self.protocol_finished = False
                 attempt = self._attempt(started, tools)
                 try:
                     async for event in attempt:
@@ -848,6 +890,8 @@ class Turn:
                     return
                 self.fresh = retry.fresh
         finally:
+            if self._token_stop_timer is not None:
+                self._token_stop_timer.cancel()
             # The consumer went away (app closed, task cancelled): never leave the agent running.
             if self.process is not None and self.process.returncode is None:
                 group = self.process.pid
@@ -862,6 +906,8 @@ class Turn:
             yield Exit(None, time.monotonic() - started, interrupted=True)
             return
         parser = self.adapter.parser(self.session_id, self.workspace)
+        if self.token_usage is not None and hasattr(parser, "token_usage"):
+            parser.token_usage = self.token_usage
         on_stdin = self.adapter.prompt_on_stdin
         try:
             argv, report = kept(self.argv())
@@ -905,14 +951,17 @@ class Turn:
             while True:
                 line_task = asyncio.create_task(self.process.stdout.readline())
                 line_task.add_done_callback(lambda task: task.cancelled() or task.exception())
-                waiting = {line_task, stop_task} | (set() if exited.done() else {exited})
+                listening = {line_task} if self.token_stop_requested else {line_task, stop_task}
+                waiting = listening | (set() if exited.done() else {exited})
                 finished, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED,
                                                  timeout=2 if exited.done() else None)
-                if exited in finished and not finished & {line_task, stop_task}:
-                    finished, _ = await asyncio.wait({line_task, stop_task},
+                if exited in finished and not finished & listening:
+                    finished, _ = await asyncio.wait(listening,
                                                      return_when=asyncio.FIRST_COMPLETED, timeout=2)
                 if line_task not in finished:
                     line_task.cancel()
+                    if stop_task in finished and self.token_stop_requested:
+                        continue    # keep reading while the keeper shuts down the worker
                     break
                 try:
                     line = line_task.result()
@@ -942,6 +991,8 @@ class Turn:
                 except (KeyError, TypeError, AttributeError) as exc:
                     garbage.append(f"{text[:200]} ({exc.__class__.__name__})")
                     continue
+                if self.token_usage is not None and parsed and isinstance(parsed[-1], Done):
+                    self.protocol_finished = True    # another event from this same line may be yielded first
                 for item in parsed:
                     if isinstance(item, Steered):
                         item = self._sorted_echo(item)
@@ -951,6 +1002,7 @@ class Turn:
                         tools.add(item.id)
                     if isinstance(item, Done):
                         done = item
+                        self.protocol_finished = True
                         if self._stdin_open:
                             # Its answer is complete: stdin closes so it ends as before. A message
                             # steered too late is read now (its echo comes) or never (lost below).
@@ -984,6 +1036,10 @@ class Turn:
             yield item
 
         seconds = time.monotonic() - started
+        if self.token_stop_requested and done is not None and done.ok:
+            self.interrupted = False
+            yield Exit(0, seconds, tools=len(tools))
+            return
         if self.interrupted:
             yield Exit(code, seconds, interrupted=True, tools=len(tools))
             return

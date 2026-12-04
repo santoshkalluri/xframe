@@ -11,11 +11,13 @@ import hashlib
 import json
 import os
 import sqlite3
+import struct
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 import agents
+from agents.base import token_total, valid_token_count
 import history
 import sessions
 from controller.policy import needs_user
@@ -91,6 +93,12 @@ EVENT_FOR = {"pending": "task.pending", "ready": "task.ready", "running": "task.
 # Limits, from the settings table; each task keeps the ones it was made with.
 LIMITS = {"tries": ("jobs.tries_per_task", 3), "seconds": ("jobs.seconds_per_try", 1800),
           "running": ("jobs.running_at_once", 1), "check_seconds": ("jobs.check_seconds", 600)}
+
+TOKEN_STOP = "worker.limit.hit"
+# The stop is a reason for an interrupted attempt. It stays in history and costs no try.
+CHARGED_TRY = f"""NOT EXISTS (
+    SELECT 1 FROM job_events e WHERE e.job_id=t.job_id AND e.attempt_id=a.id AND e.kind='{TOKEN_STOP}'
+)"""
 
 
 class Refused(Exception):
@@ -336,12 +344,18 @@ class Store:
 
     def tries_used(self, task_id):
         """Tries that count against the limit: the ones that reached the agent (they have a
-        turn) and the one running now. A try that failed before the agent started does not."""
-        return self.db.execute("SELECT COUNT(*) FROM attempts WHERE task_id=? AND (turn_id IS NOT NULL "
-                               "OR outcome='running')", (task_id,)).fetchone()[0]
+        turn) and the one running now, except attempts stopped by the worker token limit."""
+        return self.db.execute(f"SELECT COUNT(*) FROM attempts a JOIN job_tasks t ON t.id=a.task_id "
+                               f"WHERE t.id=? AND (a.outcome='running' OR (a.turn_id IS NOT NULL "
+                               f"AND (a.outcome!='interrupted' OR {CHARGED_TRY})))", (task_id,)).fetchone()[0]
 
     def newest_attempt(self, task_id):
         return self._row("SELECT * FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1", (task_id,))
+
+    def prior_token_stops(self, task_id, number):
+        return self.db.execute(f"SELECT count(*) FROM attempts a JOIN job_tasks t ON t.id=a.task_id "
+                               f"WHERE t.id=? AND a.number<? AND a.outcome='interrupted' AND NOT ({CHARGED_TRY})",
+                               (task_id, number)).fetchone()[0]
 
     def evidence(self, attempt_id):
         return self._rows("SELECT * FROM evidence WHERE attempt_id=? ORDER BY id", (attempt_id,))
@@ -698,6 +712,11 @@ class Store:
         row = self.db.execute("SELECT tokens FROM job_worker_limits WHERE job_id=?", (job_id,)).fetchone()
         return row[0] if row else None
 
+    def job_version(self, job_id):
+        """The newest change to this job, including writes by another window."""
+        return self.db.execute("SELECT id FROM job_events WHERE job_id=? ORDER BY id DESC LIMIT 1",
+                               (job_id,)).fetchone()[0]
+
     def set_worker_limit(self, job_id, tokens):
         if type(tokens) is not int or not 0 <= tokens <= 2**63 - 1:
             raise Refused("Enter a whole number of tokens. Use 0 to turn off the limit.")
@@ -715,9 +734,35 @@ class Store:
         if cap is None:
             return
         total, unknown = self.job_tokens(job_id)
-        if unknown or total >= cap:
-            reason = f"{unknown} usage record(s) missing" if unknown else f"{total} tokens recorded"
-            raise Refused(f"Worker paused · {reason} · limit {cap}. Open this job’s worker token limit to continue.")
+        if unknown:
+            raise Refused("Worker paused. A token count is missing from an earlier try or supervisor review. "
+                          "Turn off this job's worker token limit to continue.")
+        if total >= cap:
+            raise Refused(f"Worker paused · {total} tokens recorded · limit {cap}. "
+                          "Open this job’s worker token limit to continue.")
+
+    def record_worker_limit_hit(self, job_id, task_id, attempt_id, turn_id, tokens):
+        """Recheck under the write lock and keep the reason before asking the running turn to stop."""
+        with self._tx():
+            cap = self.worker_limit(job_id)
+            if cap is None:
+                return False
+            previous, _ = self.job_tokens(job_id)
+            if previous + tokens < cap:
+                return False
+            self._event(TOKEN_STOP, "xframe", job_id, task_id, attempt_id, cap=cap, total=previous + tokens,
+                        tokens=tokens, turn_id=turn_id)
+            return True
+
+    def worker_limit_hit(self, job_id, attempt_id):
+        row = self.db.execute("SELECT payload FROM job_events WHERE job_id=? AND attempt_id=? AND kind=?",
+                              (job_id, attempt_id, TOKEN_STOP)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def worker_limit_notice(self, job_id, attempt_id):
+        row = self.db.execute("SELECT payload FROM job_events WHERE job_id=? AND attempt_id=? "
+                              "AND kind='worker.limit.notice'", (job_id, attempt_id)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def session_started(self, attempt_id, native_id):
         """The task's own agent session (a later try continues it)."""
@@ -746,7 +791,7 @@ class Store:
         rows = self.db.execute("SELECT a.tokens, a.turn_id, a.advice FROM attempts a JOIN job_tasks t ON "
                                "t.id = a.task_id WHERE t.job_id=?", (job_id,)).fetchall()
         for tokens, turn_id, advice in rows:
-            if tokens is not None:
+            if valid_token_count(tokens):
                 total += tokens
             elif turn_id is not None:
                 unknown += 1
@@ -755,7 +800,7 @@ class Store:
             except ValueError:
                 advice = {}
             if "verdict" in advice or "tokens" in advice:       # an advice turn ran
-                if advice.get("tokens") is not None:
+                if valid_token_count(advice.get("tokens")):
                     total += advice["tokens"]
                 else:
                     unknown += 1
@@ -785,7 +830,8 @@ class Store:
             changed = self.db.execute(
                 "UPDATE attempts SET outcome=?, finished=?, turn_id=COALESCE(?, turn_id), "
                 "model=COALESCE(?, model), tokens=?, cost=? WHERE id=? AND outcome='running'",
-                (outcome, time.time(), turn_id, model, tokens, cost, attempt_id)).rowcount
+                (outcome, time.time(), turn_id, model, tokens if valid_token_count(tokens) else None,
+                 cost, attempt_id)).rowcount
             if changed != 1:
                 raise Refused(f"Try {attempt_id} is not running.")
             if machines or disk:
@@ -797,12 +843,28 @@ class Store:
                                 (None if report is None else json.dumps(report),
                                  None if tampered is None else json.dumps(tampered), attempt_id))
             task = self.task(attempt["task_id"])
+            self._record_worker_limit_notice(task, attempt_id, outcome, tokens)
             if outcome == "timeout":
                 self._event("limit.hit", "xframe", task["job_id"], task["id"], attempt_id,
                             limit="seconds per try", seconds=task["max_seconds"])
             to = {"ended": "awaiting_review", "interrupted": "interrupted"}.get(outcome, "failed")
             self._move(task["id"], to, "xframe", outcome=outcome, **({"why": why} if why else {}),
                        **({"needs": needs} if needs else {}))
+
+    def _record_worker_limit_notice(self, task, attempt_id, outcome, tokens):
+        job_id = task["job_id"]
+        cap = self.worker_limit(job_id)
+        stop = self.worker_limit_hit(job_id, attempt_id)
+        if cap is None and stop is None:
+            return
+        total, unknown = self.job_tokens(job_id)
+        blocked = cap is not None and total >= cap
+        if not blocked and stop is None:
+            return
+        self._event("worker.limit.notice", "xframe", job_id, task["id"], attempt_id,
+                    cap=cap if blocked else stop["cap"], total=total, blocked=blocked, unknown=bool(unknown),
+                    finished_after_stop=bool(stop and outcome == "ended"),
+                    after_stop=max(0, tokens - stop["tokens"]) if stop and valid_token_count(tokens) else None)
 
     def add_evidence(self, attempt_id, kind, source, summary, location=None, hash=None, *,
                      checked_workspace=None, recheck=False, ran=True):
@@ -1038,6 +1100,9 @@ class Store:
             task = self._get_task(task_id)
             if task["state"] not in ("failed", "interrupted"):
                 raise Refused(f"Task {task_id} is {task['state']}: only a failed or cut-off task goes again.")
+            attempt = self.newest_attempt(task_id) if task["state"] == "interrupted" else None
+            if attempt and self.worker_limit_hit(task["job_id"], attempt["id"]):
+                self.check_worker_limit(task["job_id"])
             if self.tries_used(task_id) >= task["max_tries"]:
                 raise Refused(f"Task {task_id} has used all {task['max_tries']} tries.")
             source = self.REVIEWERS.get(by, "user")
@@ -1072,13 +1137,35 @@ def try_lock_path(db, attempt_id):
 def hold_try_lock(db, attempt_id):
     path = try_lock_path(db, attempt_id)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    handle = path.open("a")
+    handle = os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o600), "r+b")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         handle.close()
         raise
     return handle
+
+
+_WORKER_USAGE = struct.Struct(">QQ")  # turn ID (0 if unavailable) and the live token count
+
+
+def checkpoint_worker_usage(lock, turn_id, tokens):
+    """Save the latest reading across process death without a database commit for each update."""
+    try:
+        os.pwrite(lock.fileno(), _WORKER_USAGE.pack(turn_id or 0, tokens), 0)
+    except OSError:
+        pass  # The runner still has the reading for normal closure.
+
+
+def recovered_worker_usage(db, attempt_id):
+    try:
+        with try_lock_path(db, attempt_id).open("rb") as handle:
+            turn_id, tokens = _WORKER_USAGE.unpack(handle.read(_WORKER_USAGE.size))
+    except (OSError, struct.error):
+        return None, None
+    if turn_id > 2**63 - 1 or not valid_token_count(tokens):
+        return None, None
+    return turn_id or None, tokens
 
 
 def try_lock_held(db, attempt_id):
@@ -1105,13 +1192,34 @@ def recover(store):
             session_held = sessions.database_lock_held(store.db, attempt["native_id"])
             if session_held is True:
                 continue
-            turn_id = attempt["turn_id"]
+            saved_turn, tokens = recovered_worker_usage(store.db, attempt["id"])
+            if saved_turn is not None and store.db.execute(
+                    "SELECT 1 FROM turns WHERE id=? AND native_id=? AND started>=?",
+                    (saved_turn, attempt["native_id"], attempt["started"])).fetchone() is None:
+                saved_turn = tokens = None
+            turn_id = attempt["turn_id"] or saved_turn
+            task = store.task(attempt["task_id"])
+            token_stop = store.worker_limit_hit(task["job_id"], attempt["id"])
+            if token_stop:
+                turn_id = token_stop["turn_id"] or turn_id
             if turn_id is None and attempt["native_id"]:
                 turn = store.db.execute(
                     "SELECT id FROM turns WHERE native_id=? AND started >= ? ORDER BY id DESC LIMIT 1",
                     (attempt["native_id"], attempt["started"])).fetchone()
                 turn_id = turn[0] if turn else None
-            store.end_try(attempt["id"], "interrupted", turn_id=turn_id, why="xframe stopped while it ran")
+            if tokens is None:
+                tokens = attempt["tokens"]
+            result = store.db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='result' "
+                                      "ORDER BY seq DESC LIMIT 1", (turn_id,)).fetchone()
+            if result:
+                counts = json.loads(result[0])
+                final = token_total(counts.get("tokens_in"), counts.get("tokens_out"))
+                if final is not None and (not valid_token_count(tokens) or final > tokens):
+                    tokens = final
+            if not valid_token_count(tokens) and token_stop:
+                tokens = token_stop["tokens"]
+            why = "worker token limit" if token_stop else "xframe stopped while it ran"
+            store.end_try(attempt["id"], "interrupted", turn_id=turn_id, why=why, tokens=tokens)
             if session_held is False:
                 history.interrupt_running_turn(store.db, turn_id, store.attempt(attempt["id"])["finished"])
             found.append(attempt["id"])

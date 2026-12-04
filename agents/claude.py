@@ -25,7 +25,7 @@ import uuid
 
 from agents.base import (AgentAdapter, Capabilities, Context, Done, Error, Model, Notice, ProtocolMismatch, Steered,
                          Text, TextDelta, Tool, Usage, first_error_line, model_options, neutral_folder, no, short_path,
-                         yes)
+                         token_counts, token_total, valid_token_count, yes)
 from textsafe import clean, one_line
 import redact
 import sessions
@@ -94,11 +94,17 @@ def usage_from(info):
     return out
 
 
+def claude_token_counts(counts):
+    return token_counts(counts, ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"),
+                        "output_tokens")
+
+
 class Parser:
     """Claude's stream-json lines into the common events."""
 
     permission_notice = ("Interactive turns cannot ask for permission. "
                          "Open the agent natively (ctrl+t) to approve tools.")
+    token_usage = None
 
     def __init__(self, session_id, workspace):
         self.session_id = session_id
@@ -107,6 +113,8 @@ class Parser:
         self.shown_errors = set()
         self.tools = {}
         self.missing_session = False
+        self.message_usage = {}
+        self.turn_tokens = 0
 
     @property
     def hold(self):
@@ -120,7 +128,10 @@ class Parser:
         if kind == "system" and event.get("subtype") == "init" and event.get("model"):
             return [Model(one_line(event["model"], 80))]
         if kind == "stream_event":
-            return self._stream(event.get("event") or {})
+            stream = event.get("event") or {}
+            if self.token_usage is not None:
+                self._usage_step(stream, event.get("parent_tool_use_id"))
+            return self._stream(stream)
         if kind == "assistant":
             return self._assistant(event)
         if kind == "user":
@@ -131,6 +142,23 @@ class Parser:
             observations = usage_from(event.get("rate_limit_info"))
             return [Usage(observations)] if observations else []
         return []
+
+    def _usage_step(self, stream, parent):
+        """One usage snapshot per completed model message, even when it had several content blocks."""
+        kind = stream.get("type")
+        if kind == "message_start":
+            counts = (stream.get("message") or {}).get("usage")
+            self.message_usage[parent] = dict(counts) if isinstance(counts, dict) else {}
+        elif kind == "message_delta" and parent in self.message_usage:
+            counts = stream.get("usage")
+            if isinstance(counts, dict):
+                self.message_usage[parent].update(counts)
+        elif kind == "message_stop":
+            counts = self.message_usage.pop(parent, {})
+            total = token_total(*claude_token_counts(counts))
+            if total is not None and valid_token_count(self.turn_tokens + total):
+                self.turn_tokens += total
+                self.token_usage(self.turn_tokens)
 
     def _stream(self, stream):
         kind = stream.get("type")
@@ -154,8 +182,7 @@ class Parser:
         counts = message.get("usage") or {}
         if isinstance(counts, dict) and "input_tokens" in counts:
             # One request's context: the last assistant event of the turn is the one that counts.
-            self.context_used = sum(counts.get(key) or 0 for key in
-                                    ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            self.context_used, _ = claude_token_counts(counts)
         failed = event.get("error") or message.get("isApiErrorMessage") or event.get("isApiErrorMessage")
         for block in message.get("content") or []:
             if not isinstance(block, dict):
@@ -215,17 +242,15 @@ class Parser:
                 out.append(Error(message))
         windows = [entry.get("contextWindow") for entry in (event.get("modelUsage") or {}).values()
                    if isinstance(entry, dict) and isinstance(entry.get("contextWindow"), int)]
+        windows = [size for size in windows if valid_token_count(size) and size > 0]
         if windows and getattr(self, "context_used", None):
             out.append(Context(self.context_used, max(windows)))
-        counts = event.get("usage") or {}
-        input_counts = [counts[key] for key in ("input_tokens", "cache_creation_input_tokens",
-                                                "cache_read_input_tokens") if counts.get(key) is not None]
+        tokens_in, tokens_out = claude_token_counts(event.get("usage"))
         seconds = event.get("duration_ms")
         out.append(Done(ok=not event.get("is_error"),
                         seconds=seconds / 1000 if isinstance(seconds, (int, float)) else None,
                         cost=usage.number(event.get("total_cost_usd")),
-                        tokens_in=sum(input_counts) if input_counts else None,
-                        tokens_out=counts.get("output_tokens")))
+                        tokens_in=tokens_in, tokens_out=tokens_out))
         return out
 
 
@@ -236,6 +261,7 @@ class Claude(AgentAdapter):
     colour_slot = 3
     tab_position = 1         # the right tab
     executable = "claude"
+    worker_usage = "Claude: checked at the end of each model message and when the try ends"
     short_name = "Claude"
 
     # -- model names: "claude-opus-4-8" is shown as "opus 4.8" ------------------------
