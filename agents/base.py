@@ -841,6 +841,9 @@ class Turn:
             return False
         return True
 
+    def finish_steering(self):
+        """Release any wait for a push answer after this turn ends."""
+
     def _close_stdin(self):
         self._stdin_open = False
         try:

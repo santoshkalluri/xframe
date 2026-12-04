@@ -412,6 +412,7 @@ class Team:
         drawn): (its answer, its Done event or None, whether it ended cleanly)."""
         from agents import base as events
         answer, stream, done, clean = "", "", None, False
+        pane.auto_send_refused = False
         try:
             async for event in pane.ws.send(outgoing):
                 if isinstance(event, events.TextDelta):

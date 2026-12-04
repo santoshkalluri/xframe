@@ -21,6 +21,7 @@ from textual.css.query import NoMatches
 from textual.containers import Horizontal
 from textual.widget import Widget
 from textual.widgets import Static
+from textual.worker import get_current_worker
 
 import agents
 from agents import base as events
@@ -49,6 +50,8 @@ from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, LINE, PLAIN
                       unicode_ok)
 from workspace import SIMPLE_LINE, SessionStarted, Workspace, relative_time, simple_on, tilde
 
+SEND_NOW_OPTION = "Send waiting messages now when you send a second one (on/off)"
+
 COMMANDS = [
     ("/new", "Start a new chat", "clear fresh reset conversation"),
     ("/sessions", "Open a saved chat", "resume history conversation"),
@@ -66,6 +69,7 @@ COMMANDS = [
     ("/trust", "What this folder would load and whether each agent trusts it; it changes nothing",
      "hooks mcp project trusted"),
     ("/simple", "A line asking the agents for short, plain answers (ctrl+s: on/off)", "style plain short words"),
+    ("/autosend", SEND_NOW_OPTION, "automatic queue alt+s"),
     ("/shortcuts", "Every key, one per line", "keys hotkeys"),
     ("/auto", "How many passes alt+r makes between the agents; /auto <1-50> sets it", "relay passes limit"),
     ("/help", "Keys and commands", "keys shortcuts"),
@@ -569,7 +573,13 @@ class Pane:
         self.turn_reported_model = ""
         self.turn_over = True
         self.job_turn = False         # its running turn is xframe's (a plan or the supervisor's advice)
-        self.mid_sent = []            # alt+s: (text, the message, its line) sent mid-run, not read yet
+        self.mid_sent = []            # (text, message, line, automatic, ordered) sent mid-run, not read yet
+        self.manual_send_workers = set()
+        self.auto_send_started = False
+        self.auto_send_refused = False
+        self.auto_send_worker = None
+        self.auto_send_unread = []
+        self.auto_send_esc_until = 0.0
         self.tool_rows = {}
         self.running_tools = {}
         self.band_label = None
@@ -913,6 +923,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.owner_typed_at = self.owner_sent_at = 0.0       # when he last typed / sent a chat message
         self.idle_state = "ready"
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
+        self.auto_send_now = sessions.setting(db, "autosend") == "on"
         self.order = []                  # agents in the order they joined this conversation
         self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
         self.takeback_hinted = False     # "Clear the input to take back..." said once
@@ -2179,6 +2190,8 @@ class XframeApp(Team, Jobs, Actions, App):
     def close_chooser(self):
         if self.chooser.is_open:
             self.chooser.close()
+            if self.auto_send_now:
+                self.call_later(self.resume_auto_send)
         self.update_placeholder()
         self.refresh_status()
 
@@ -2195,6 +2208,8 @@ class XframeApp(Team, Jobs, Actions, App):
             self.open_plan_chooser()                # Esc on "What should change?": the plan's menu, plan kept
         elif ask is not None and ask.kind == "job-end-reject":
             self.open_end_menu(ask.context)         # Esc on "What is wrong?" (the whole job): its menu again
+        if self.auto_send_now:
+            self.call_later(self.resume_auto_send)
 
     def action_escape(self):
         self.finish_intro()
@@ -2245,9 +2260,9 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def escape_later(self):
         self.esc_timer = None
-        self.escape_now()
+        self.escape_now(pressed_at=self.esc_at)
 
-    def escape_now(self):
+    def escape_now(self, pressed_at=None):
         """What one Esc does when no list, question or mode takes it."""
         if self.terminal_run is not None:
             self.terminal_run.stop()                # a running command stops first
@@ -2267,6 +2282,13 @@ class XframeApp(Team, Jobs, Actions, App):
                 self.panes[agent].paused = False
             self.show_queue()
         else:
+            if pressed_at is None:
+                pressed_at = time.monotonic()
+            if self.auto_send_now and pressed_at < self.pane.auto_send_esc_until:
+                self.pane.auto_send_esc_until = 0.0
+                self.run_worker(self.note(f"Already sent to {self.entry_name(self.current)}. "
+                                          "Esc again to stop the reply."))
+                return
             # Stop the chosen agent's reply; if it is not replying and exactly one other is, that one.
             running = self.replying_panes
             chosen = [p for p in running if p.key == self.current]
@@ -2873,6 +2895,13 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.add(Line("", text, body=body))
         elif name == "/simple":
             await self.simple_command(argument)
+        elif name == "/autosend":
+            state = "off" if self.auto_send_now else "on"
+            if sessions.set_setting(self.ws.db, "autosend", state):
+                self.auto_send_now = state == "on"
+                await self.note(f"send now {state}")
+            else:
+                await self.note("Could not save the send now setting.")
         elif name == "/team":
             await self.team_command(argument)
         elif name == "/auto":
@@ -3046,8 +3075,10 @@ class XframeApp(Team, Jobs, Actions, App):
         ]
 
     def shortcuts_text(self):
-        """/shortcuts: the keys only, one per line."""
-        sections = [(Text("keys", style=BOLD), [(key, Text(about, style=DIM)) for key, about in self.key_rows()])]
+        """/shortcuts: the keys and the send now option, one per line."""
+        rows = self.key_rows()
+        rows.append(("/autosend", SEND_NOW_OPTION))
+        sections = [(Text("keys", style=BOLD), [(key, Text(about, style=DIM)) for key, about in rows])]
         return _flat(sections), columns(sections, label_width=12)
 
     def help_text(self):
@@ -3112,6 +3143,8 @@ class XframeApp(Team, Jobs, Actions, App):
             self.update_placeholder()
             await self.ask_answered(ask, stripped)
             self.refresh_status()
+            if self.auto_send_now:
+                self.call_later(self.resume_auto_send)
             return
         if not stripped and self.attachment is not None and not self.terminal_mode:
             self.composer.set_value("")
@@ -3192,6 +3225,8 @@ class XframeApp(Team, Jobs, Actions, App):
                 return
             self.queue.append((agent, text))     # never two programs on one session: the waiting
             self.show_queue()                    # row says it goes out when that window is closed
+            if self.auto_send_now:
+                await self.maybe_auto_send_now(pane)
             await self.send_next()               # an agent that is free starts at once
             return
         await self.start_turn(text, agent)
@@ -3246,6 +3281,10 @@ class XframeApp(Team, Jobs, Actions, App):
         pane.activity = "starting"
         pane.compacting = False
         pane.turn_reported_model = ""
+        pane.turn_over = False               # set when the agent's process has ended
+        pane.job_turn = getattr(prompt, "plan", None) is not None
+        pane.mid_sent = []
+        pane.auto_send_started = pane.auto_send_refused = False
         self.run_worker(self._run_turn(prompt, pane), group=f"turn-{pane.key}", exclusive=True)
 
     async def _run_turn(self, prompt, pane):
@@ -3253,7 +3292,6 @@ class XframeApp(Team, Jobs, Actions, App):
         pane.busy_since = time.monotonic()
         turn_agent = ws.agent                    # the turn keeps its own agent
         pane.activity = "starting"           # until the agent says anything
-        pane.turn_over = False               # set when the agent's process has ended
         pane.tool_rows = {}
         pane.running_tools = {}
         self.model_changed.pop(pane.key, None)
@@ -3261,13 +3299,12 @@ class XframeApp(Team, Jobs, Actions, App):
         self.refresh_status()
         reply = None
         done = None
+        ended_turn = None
         clean_end = False
         stopped = False
         turn_model, turn_context = "", None      # what this reply's own stream said
         add = functools.partial(self.add, in_turn=pane)
         plan = getattr(prompt, "plan", None)     # /tasks: the answer is a list, shown as the plan card
-        pane.job_turn = plan is not None         # not a chat reply of his (a card may open meanwhile)
-        pane.mid_sent = []
         looking = pane.exchange is not None and pane.exchange.quiet     # a team plan turn: one line
 
         try:
@@ -3371,6 +3408,7 @@ class XframeApp(Team, Jobs, Actions, App):
                 elif isinstance(event, events.Steered):
                     await self.mid_message(pane, event)
                 elif isinstance(event, events.Exit):
+                    ended_turn = ws.turn
                     pane.turn_over = True
                     pane.compacting = False
                     if ws.session and ws.session not in self.closing_transcript:
@@ -3421,6 +3459,19 @@ class XframeApp(Team, Jobs, Actions, App):
             if not pane.turn_over:
                 self.give_back(prompt, pane.key)   # it may never have reached the agent: keep the text
         finally:
+            # The reply can end while a steer is waiting for an answer. Return any unread
+            # messages before releasing the pane for its next reply.
+            if not (self._closing or self._closed):
+                if ended_turn is not None and (self.auto_send_now or pane.auto_send_worker is not None):
+                    ended_turn.finish_steering()
+                if self.auto_send_now:
+                    for worker in tuple(pane.manual_send_workers):
+                        await worker.wait()
+                if pane.auto_send_worker is not None:
+                    await pane.auto_send_worker.wait()
+                if pane.auto_send_unread:
+                    self.queue_first(pane.key, *pane.auto_send_unread)
+                    pane.auto_send_unread.clear()
             await self.drop_running_line(pane)
             if not (self._closing or self._closed):
                 try:
@@ -3852,6 +3903,54 @@ class XframeApp(Team, Jobs, Actions, App):
             self.job_stop_now()
 
     MID_SENT = "sent while it works · it reads it at its next step"
+    SEND_NOW_CHAT_ONLY = "Alt+S works on a chat reply only."
+    AUTO_SEND_ESC_WINDOW = 2.0
+
+    async def resume_auto_send(self):
+        for pane in self.panes.values():
+            if pane.auto_send_started:
+                await self.maybe_auto_send_now(pane)
+
+    async def maybe_auto_send_now(self, pane):
+        if not self.auto_send_now:
+            return
+        if (not (pane.replying or pane.ws.busy) or pane.auto_send_refused
+                or pane.auto_send_worker is not None or pane.manual_send_workers):
+            return
+        waiting = [text for key, text in self.queue if key == pane.key]
+        menu_or_question = self.chooser.is_open or self.ask is not None
+        if pane.job_turn or not pane.replying:     # a quiet supervisor turn uses the workspace directly
+            if len(waiting) == 2 and not menu_or_question:
+                pane.auto_send_refused = True
+                await self.note(self.SEND_NOW_CHAT_ONLY)
+            return
+        if pane.turn_over or not waiting or not (pane.auto_send_started or len(waiting) >= 2):
+            return
+        pane.auto_send_started = True
+        if not menu_or_question:
+            pane.auto_send_worker = self.run_worker(self.send_waiting_now(pane))
+
+    async def send_waiting_now(self, pane):
+        """Use Alt+S for this entry's oldest messages, one at a time."""
+        try:
+            while self.auto_send_now and not (pane.turn_over or pane.auto_send_refused
+                                             or self.chooser.is_open or self.ask is not None):
+                index = next((i for i, (key, _) in enumerate(self.queue) if key == pane.key), None)
+                if index is None:
+                    break
+                text = self.queue[index][1]
+                # A plan or the Alt+R pass must go in its normal turn. Keep its place in line.
+                if getattr(text, "plan", None) is not None or (self.auto is not None
+                                                              and text is self.auto.get("ball")):
+                    break
+                self.queue.pop(index)
+                if not any(key == pane.key for key, _ in self.queue):
+                    pane.auto_send_esc_until = time.monotonic() + self.AUTO_SEND_ESC_WINDOW
+                self.show_queue()
+                if not await self.send_now(pane, text, automatic=True):
+                    break
+        finally:
+            pane.auto_send_worker = None
 
     def send_now_target(self):
         """(pane, what Alt+S sends, its place in the line or None) for the selected entry's
@@ -3877,33 +3976,65 @@ class XframeApp(Team, Jobs, Actions, App):
         found = self.send_now_target()
         if found is None or found[0].job_turn:
             if found is not None or self.job_run is not None:
-                self.run_worker(self.note("Alt+S works on a chat reply only."))
+                if found is not None and self.auto_send_now:
+                    pane = found[0]
+                    if pane.auto_send_refused:
+                        return
+                    pane.auto_send_refused = True
+                self.run_worker(self.note(self.SEND_NOW_CHAT_ONLY))
             return
         pane, text, index = found
-        if text is None:
+        if text is None or pane.auto_send_worker is not None or (
+                self.auto_send_now and (pane.manual_send_workers or (pane.replying and pane.turn_over))):
             return
         if index is not None:
             self.queue.pop(index)
             self.show_queue()
         else:
             self.composer.set_value("")           # as Enter would
-        self.run_worker(self.send_now(pane, text))
+        pane.manual_send_workers.add(self.run_worker(self.send_manually_now(pane, text)))
 
-    async def send_now(self, pane, text):
-        ok, _ = await pane.ws.steer(str(text))
-        if not ok:
-            self.queue_first(pane.key, text)
-            await self.note(f"{self.entry_name(pane.key)} could not take it mid-run; it goes after this reply.")
-            return
+    async def send_manually_now(self, pane, text):
+        try:
+            sent = await self.send_now(pane, text)
+        finally:
+            pane.manual_send_workers.discard(get_current_worker())
+        if self.auto_send_now:
+            if sent:
+                await self.maybe_auto_send_now(pane)
+            else:
+                pane.auto_send_refused = True  # the oldest goes after the reply, ahead of the rest
+
+    async def send_now(self, pane, text, *, automatic=False):
         said = Text(one_line(getattr(text, "shown", str(text)), 300))
         said.append(f"  {self.MID_SENT}", style=DIM)
         line = Line("›", said)
-        pane.mid_sent = getattr(pane, "mid_sent", []) + [(str(text), text, line)]
-        await self.add(line, in_turn=pane, mutable=True)
+        ordered = automatic or (self.auto_send_now and pane.replying)
+        entry = (str(text), text, line, automatic, ordered)
+        pane.mid_sent.append(entry)      # the agent can echo the message before steer returns
+        ok, _ = await pane.ws.steer(str(text))
+        if not ok and entry in pane.mid_sent:
+            pane.mid_sent.remove(entry)
+            self.queue_first(pane.key, text)
+            await self.send_now_refused(pane, automatic)
+            return False
+        # An early read updates the line before it is mounted. An unread message goes back
+        # to the queue, and the line is dropped if it was already mounted.
+        if entry in pane.mid_sent or line.text is not said:
+            await self.add(line, in_turn=pane, mutable=entry in pane.mid_sent)
+        return ok
 
-    def queue_first(self, key, text):
+    async def send_now_refused(self, pane, automatic):
+        if automatic:
+            if pane.auto_send_refused:
+                return
+            pane.auto_send_refused = True
+        await self.note(f"{self.entry_name(pane.key)} could not take it mid-run; it goes after this reply.")
+
+    def queue_first(self, key, *messages):
         """Back into the line, first of this entry's: it goes after the reply, as before."""
-        self.queue.insert(next((i for i, (a, _) in enumerate(self.queue) if a == key), len(self.queue)), (key, text))
+        index = next((i for i, (a, _) in enumerate(self.queue) if a == key), len(self.queue))
+        self.queue[index:index] = [(key, text) for text in messages]
         self.show_queue()
 
     async def mid_message(self, pane, event):
@@ -3912,24 +4043,27 @@ class XframeApp(Team, Jobs, Actions, App):
         found = next((entry for entry in sent if entry[0] == event.text), None)
         if found is None:
             return
-        text, item, line = found
+        text, item, line, automatic, ordered = found
+        pane.mid_sent.remove(found)
         if event.state == "read":
             said = Text(one_line(getattr(item, "shown", text), 300))
             said.append("  read", style=DIM)
-            try:
-                line.text = said
-                line.query_one(".main", Static).update(said)
-                if line.parent is pane.block:
-                    pane.block.archive(line, item_row(line))
-            except Exception:
-                pass
-            pane.mid_sent = [entry for entry in sent if entry is not found]
+            line.text = said
+            if line.is_attached:
+                try:
+                    line.query_one(".main", Static).update(said)
+                    if line.parent is pane.block:
+                        pane.block.archive(line, item_row(line))
+                except NoMatches:
+                    pass
             return
-        pane.mid_sent = [entry for entry in sent if entry is not found]
         if line.is_attached:
             await line.remove()
-        self.queue_first(pane.key, item)
-        await self.note(f"{self.entry_name(pane.key)} could not take it mid-run; it goes after this reply.")
+        if ordered or self.auto_send_now:
+            pane.auto_send_unread.append(item)
+        else:
+            self.queue_first(pane.key, item)
+        await self.send_now_refused(pane, automatic)
 
     def action_open_waiting(self):
         """alt+t: the card (or plan) that waits for him, as /tasks does, without typing."""
