@@ -42,6 +42,7 @@ from ui.items import (OutsideSelection, columns, cut, footer_usage, left_cut, us
                       ReplyBlock, ReplyText, ToolState, UserMessage, Welcome, block_row, item_row, agent_error, config_line, cut, error_line, footer_line,
                       info_line, warn_line)
 from ui.transcript_window import Row, Rows
+from ui.transcript_screen import TranscriptScreen
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, LINE, PLAIN, THEME, WARN, Glyphs, agent_style,
                       unicode_ok)
 from workspace import SIMPLE_LINE, SessionStarted, Workspace, relative_time, simple_on, tilde
@@ -1222,6 +1223,9 @@ class XframeApp(Team, Jobs, Actions, App):
     @property
     def transcript(self):
         return self.query_one("#transcript", Transcript)
+
+    def get_default_screen(self):
+        return TranscriptScreen(id="_default")
 
     @property
     def composer(self):
@@ -3546,7 +3550,11 @@ class XframeApp(Team, Jobs, Actions, App):
     def on_text_selected(self, event):
         """Mouse released after a drag: the selection goes to the clipboard at once (the first of
         wl-copy / xclip / xsel / pbcopy, and OSC 52 as well); "copied" shows for a moment."""
-        text = self.selected_text()
+        try:
+            text = self.selected_text()
+        finally:
+            if isinstance(self.screen, TranscriptScreen):
+                self.screen.finish_selection_copy()
         if not text.strip():
             return
         from ui import clipboard

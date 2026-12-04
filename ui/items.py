@@ -18,6 +18,7 @@ from rich.style import Style
 from rich.text import Text
 from textual._animator import SimpleAnimation
 from textual._resolve import resolve
+from textual.await_complete import AwaitComplete
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.css.scalar import Scalar
@@ -761,7 +762,8 @@ class QuietTable(MarkdownTable):
             self.pending = False
 
     def drop_grid(self, protected):
-        if self.body is not None and not self.pending and self.body not in protected:
+        if (len(self._rows) < 128 and self.body is not None
+                and not self.pending and self.body not in protected):
             self.body.remove()
             self.body = None
 
@@ -802,6 +804,34 @@ class QuietMarkdown(Markdown):
             return DeferredFence
         return super().get_block_class(block_name)
 
+    def update(self, markdown):
+        if not large_reply(markdown) or self.children or self._parser_factory is None:
+            return super().update(markdown)
+
+        async def mount_document():
+            # A saved reply uses the native Markdown blocks. Register the
+            # whole document once so each group of paragraphs doesn't trigger
+            # another layout of every block already registered.
+            async with self.lock:
+                self._theme = self.app.theme
+                self._table_of_contents = None
+                self._markdown = markdown
+                tokens = await asyncio.to_thread(self._parser_factory().parse, markdown)
+                blocks = list(self._parse_markdown(tokens))
+                if self.children:
+                    with self.app.batch_update():
+                        await self.remove_children()
+                        await self.mount_all(blocks)
+                else:
+                    await self.mount_all(blocks)
+                lines = markdown.splitlines()
+                self._last_parsed_line = len(lines) - (1 if lines and lines[-1] else 0)
+            self.post_message(
+                Markdown.TableOfContentsUpdated(self, self.table_of_contents).set_sender(self)
+            )
+
+        return AwaitComplete(mount_document())
+
     def _parse_markdown(self, tokens):
         self.long_document = large_reply(self.source)
         if self.long_document:
@@ -813,8 +843,7 @@ class QuietMarkdown(Markdown):
 
         tokens = iter(tokens)
         for token in tokens:
-            if (token.type == "table_open" and token.level == 0 and token.map
-                    and token.map[1] - token.map[0] <= 128):
+            if token.type == "table_open" and token.level == 0 and token.map:
                 table = QuietTable.from_tokens(self, token, tokens)
                 yield Token("xframe_table", "", 0, meta={"table": table})
             else:
@@ -831,6 +860,12 @@ class QuietMarkdown(Markdown):
             if placement.region.y < end and start < placement.region.bottom:
                 ready = placement.widget.ensure_grid() and ready
         return ready
+
+    def preload_grids(self, start, end):
+        for placement in getattr(self, "table_placements", ()):
+            table = placement.widget
+            if len(table._rows) >= 128 or placement.region.y < end and start < placement.region.bottom:
+                table.ensure_grid()
 
     def trim_grids(self, start, end, protected):
         for placement in getattr(self, "table_placements", ()):
@@ -880,6 +915,13 @@ def parser():
     return md
 
 
+class RawReplyText(Static):
+    def get_selection(self, selection):
+        # Selection.extract drops a final empty line. Here that line can
+        # be between two chunks of one reply, so keep it in the clipboard.
+        return selection.extract(str(self.visual) + "\n"), "\n"
+
+
 class Reply(Item):
     """One segment of agent text, streamed as Markdown.
 
@@ -899,7 +941,7 @@ class Reply(Item):
         # While the text arrives it is shown plain (Markdown re-parsed on every delta is what
         # made typing lag); when the segment is finished it becomes Markdown (finish).
         # Finished lines go into pieces that are never redrawn; only the growing tail is.
-        self.raw = Vertical(Static(""), classes="body raw") if streaming else None
+        self.raw = Vertical(RawReplyText(""), classes="body raw") if streaming else None
         self.raw_done = 0              # characters of source already in the fixed pieces
         self.raw_at = 0.0
         self.raw_timer = None
@@ -946,16 +988,19 @@ class Reply(Item):
         cut = text.rfind("\n", self.raw_done)
         split = cut - self.raw_done >= self.RAW_PIECE
         if split:
-            raw.mount(Static(Text(text[self.raw_done:cut])), before=tail)
+            # Selection offsets belong to this widget. Seal its prefix in
+            # place and give subsequent characters a new widget.
+            tail.update(Content(text[self.raw_done:cut]))
             self.raw_done = cut + 1
-        # Use the same intrinsic height for painting and for the scrollbar.
-        # Only the small tail changes between the throttled updates.
-        shown = Content(text[self.raw_done:])
-        width = tail.content_size.width
-        layout = split or not width or shown.get_height(tail.styles, width) != tail.visual.get_height(tail.styles, width)
-        tail.update(shown, layout=layout)
-        if not layout:
-            return
+            raw.mount(RawReplyText(Content(text[self.raw_done:])))
+        else:
+            # Use the same intrinsic height for painting and for the scrollbar.
+            shown = Content(text[self.raw_done:])
+            width = tail.content_size.width
+            layout = not width or shown.get_height(tail.styles, width) != tail.visual.get_height(tail.styles, width)
+            tail.update(shown, layout=layout)
+            if not layout:
+                return
         follow = getattr(getattr(self.app, "transcript", None), "follow", None)
         if follow is not None:                               # taller now: the view follows it at once
             self.app.transcript.call_after_refresh(follow)
@@ -976,11 +1021,15 @@ class Reply(Item):
         if raw is not None and raw.is_attached:
             # The Markdown goes in under the plain text and is filled before the plain text
             # goes: the reply never shrinks to nothing in between (no jump).
+            self.markdown.display = False
             await self.mount(self.markdown, after=raw)
             await self.markdown.update(self.shown(text if text is not None else self.source))
             if text is not None:
                 self.source = text
-            await raw.remove()
+            keep = getattr(self.screen, "keep_selected_raw", None)
+            if keep is None or not keep(raw, self.markdown):
+                self.markdown.display = True
+                await raw.remove()
             self.streaming = False
             return
         if text is not None and text != self.source:
@@ -1808,6 +1857,13 @@ class Transcript(WindowColumn, VerticalScroll):
                 self.call_after_refresh(self.refresh_drag_end)
         else:
             self.paint_y = previous
+            if self.thumb_fraction is not None and destination is not None and destination[0].resident:
+                # While a cold Markdown reply is being mounted, start the
+                # drag through rows we can already draw. Keep the thumb's
+                # destination so this frame cannot consume the gesture.
+                near = max(0, min(maximum, previous + (2 if y > previous else -2)))
+                if self.rows.ready(near, near + height):
+                    self.paint_y = near
         self.vertical_scrollbar.position = self.paint_y
         self.request_window()
         if self.screen._selecting:
@@ -1845,6 +1901,9 @@ class Transcript(WindowColumn, VerticalScroll):
         height = area.height
         if height < 1:
             return
+        if self.initial_end and rows.visible and self.paint_y == max(0, rows.height - height):
+            self.initial_end = False
+            self.to_end()
         y = max(0, self.rows.height - height) if self.pinned else round(self.scroll_y)
         if not self.initial_end and y == self.paint_y and not self.screen._selecting:
             # A settled move through retained Markdown needs no changes to
@@ -1856,6 +1915,14 @@ class Transcript(WindowColumn, VerticalScroll):
                     child.resident for child in nested.near(y - top, y + height - top)
                 )
                 if retained and rows.ready(y, y + height):
+                    start, end = y - height, y + height * 2
+                    if nested is None and isinstance(row.widget, Reply):
+                        row.widget.markdown.preload_grids(start - top, end - top)
+                    elif nested is not None:
+                        for child in nested.near(start - top, end - top):
+                            if isinstance(child.widget, Reply) and not child.widget.streaming:
+                                origin = top + nested.positions[child]
+                                child.widget.markdown.preload_grids(start - origin, end - origin)
                     return
         extra = height
         # Keep one page on either side so ordinary wheel and page movement has content ready.
@@ -1868,6 +1935,9 @@ class Transcript(WindowColumn, VerticalScroll):
         ranges = [(start, end)]
         if self.paint_y is not None and self.paint_y != y:
             ranges.append((self.paint_y, self.paint_y + height))
+        viewport = [(y, y + height)]
+        if self.paint_y is not None and self.paint_y != y:
+            viewport.append((self.paint_y, self.paint_y + height))
         selected = set(self.screen.selections)
         # Textual selection is keyed by widget. Keep the endpoints and selected rows
         # until the gesture has been copied.
@@ -1877,20 +1947,36 @@ class Transcript(WindowColumn, VerticalScroll):
             start_widget = selection.start.content_widget or selection.start.container
             if self in start_widget.ancestors:
                 selected.add(start_widget)
-                anchor = y + selection.start.pointer_start_offset.y - area.y
+                painted = self.paint_y if self.paint_y is not None else y
+                anchor = painted + selection.start.pointer_start_offset.y - area.y
                 ranges[0] = (min(start, anchor), max(end, anchor + 1))
+                if selection.end is not None:
+                    if selection.screen_offset.y >= area.bottom:
+                        ranges.append((anchor, rows.height))
+                    elif selection.screen_offset.y < area.y:
+                        ranges.append((0, anchor + 1))
         protected = set(selected)
         for widget in selected:
             protected.update(widget.ancestors)
         want = {row for start, end in ranges for row in rows.near(start, end)}
+        preparing_large_reply = False
         with self.app.batch_update():
             mounted = self.show_rows(want, protected)
             for widget, row in list(self.rows.mounted.items()):
                 if isinstance(widget, ReplyBlock):
                     offset = self.rows.positions.get(row)
-                    near = ({child for start, end in ranges
-                             for child in widget.rows.near(start - offset, end - offset)}
-                            if offset is not None else set())
+                    near = set()
+                    if offset is not None:
+                        near = {child for start, end in ranges
+                                for child in widget.rows.near(start - offset, end - offset)}
+                        cold_replies = {child for child in near if child.resident and child.widget is None}
+                        if cold_replies and not drag:
+                            # A large reply just outside the viewport can take
+                            # longer to compose than the entire visible page.
+                            visible = {child for start, end in viewport
+                                       for child in widget.rows.near(start - offset, end - offset)}
+                            near.difference_update(cold_replies - visible)
+                        preparing_large_reply |= not cold_replies.isdisjoint(near)
                     mounted.extend(widget.show_rows(near, protected))
                     if offset is not None:
                         for item, child in widget.rows.mounted.items():
@@ -1900,12 +1986,17 @@ class Transcript(WindowColumn, VerticalScroll):
                 elif isinstance(widget, Reply) and row in rows.positions:
                     self.prepare_grids(widget, rows.positions[row], ranges, protected, drag)
         if mounted:
-            await asyncio.gather(*mounted)
-            self.refresh(layout=True)
-        if (self.rows is rows and self.initial_end and rows.visible
-                and self.paint_y == max(0, rows.height - height)):
-            self.initial_end = False
-            self.to_end()
+            async def refresh_after_mount():
+                await asyncio.gather(*mounted)
+                if self.is_attached and self.rows is rows:
+                    self.refresh(layout=True)
+                    if drag and self.screen._selecting:
+                        self.call_after_refresh(self.screen._update_select)
+
+            if preparing_large_reply:
+                self.run_worker(refresh_after_mount(), group="transcript-mount")
+            else:
+                await refresh_after_mount()
 
     def prepare_grids(self, reply, top, ranges, protected, drag):
         if reply.streaming:
@@ -1913,6 +2004,8 @@ class Transcript(WindowColumn, VerticalScroll):
         start, end = ranges[0]
         if drag:
             reply.markdown.grids_ready(start - top, end - top)
+        elif self.paint_y == round(self.scroll_y):
+            reply.markdown.preload_grids(start - top, end - top)
         reply.markdown.trim_grids(min(start for start, _ in ranges) - top,
                                   max(end for _, end in ranges) - top, protected)
 
@@ -1941,6 +2034,11 @@ class Transcript(WindowColumn, VerticalScroll):
     def _scroll_to(self, x=None, y=None, **kwargs):
         self.thumb_fraction = None
         self.keyboard_paging = False
+        if self.initial_end and y is not None and y < self.max_scroll_y:
+            # Reopening requests the end once. Input can arrive while the
+            # first nearby widgets are still mounting.
+            self.initial_end = False
+            self._anchored = True
         if self.app.animation_level == "none":
             kwargs["animate"] = False
         changed = super()._scroll_to(x, y, **kwargs)
