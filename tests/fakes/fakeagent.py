@@ -121,6 +121,8 @@ def add_mode(prompt):
 
 
 def mode_for(prompt):
+    if (prompt or "").strip() == "/compact":
+        return "compactmanual"
     if (prompt or "").startswith("Sum up this job."):            # xframe's end prompt (controller/plan.py)
         return end_mode()
     if (prompt or "").startswith("Add tasks for the owner's words."):
@@ -831,7 +833,36 @@ def claude_turn(native_id, mode):
         sys.stdout.flush()
         os.kill(os.getpid(), signal.SIGKILL)
     emit(init)
-    if mode in ("plan", "planedit", "badplan"):
+    if mode in ("compactauto", "compactmanual", "compactbad", "fill", "low", "near"):
+        def system(subtype, **data):
+            emit({"type": "system", "subtype": subtype, "session_id": native_id,
+                  "uuid": str(uuid.uuid4()), **data}, 0)
+
+        if mode in ("compactauto", "compactmanual"):
+            stream_text("Before compaction.")
+            system("status", status="compacting")
+            gate = os.environ.get("FAKE_COMPACT_GATE")
+            while gate and not Path(gate).exists():
+                time.sleep(0.05)
+            system("status", status=None)
+            metadata = {"trigger": "auto" if mode == "compactauto" else "manual",
+                        "pre_tokens": int(os.environ.get("FAKE_PRE_COMPACT", "370246"))}
+            if mode == "compactauto":
+                metadata["post_tokens"] = int(os.environ.get("FAKE_POST_COMPACT", "157321"))
+            system("compact_boundary", compact_metadata=metadata)
+        elif mode == "compactbad":
+            system("compact_boundary", compact_metadata=["auto", 370246])
+            system("compact_boundary", compact_metadata={"trigger": "other", "pre_tokens": 370246})
+            system("compact_boundary", compact_metadata={"trigger": "auto", "pre_tokens": True})
+            system("status", status=["compacting"])
+        used = {"fill": 320000, "low": 278000, "near": 300000, "compactauto": 157404}.get(mode, 157321)
+        emit({"type": "assistant", "session_id": native_id, "message": {
+            "role": "assistant", "id": "msg_compaction", "usage": {"input_tokens": used},
+            "content": [{"type": "text", "text": "Reply after the reading."}]}}, 0)
+        window = int(os.environ.get("FAKE_CONTEXT_WINDOW", "1000000"))
+        emit({"type": "result", "subtype": "success", "is_error": False, "session_id": native_id,
+              "modelUsage": {json.loads(init)["model"]: {"contextWindow": window}}}, 0)
+    elif mode in ("plan", "planedit", "badplan"):
         stream_text(plan_text(mode))
         result(plan_text(mode))
     elif mode in AUTO_TEXT:
@@ -1386,6 +1417,25 @@ def appserver_turn(out, stop, thread, turn, mode):
             time.sleep(delay() * (8 if mode == "slow" else 1))
         return
     note("turn/started", {"turn": {"id": turn, "status": "inProgress"}})
+    if mode in ("compactauto", "compactbad", "compactend"):
+        if mode == "compactbad":
+            note("item/started", {"item": "contextCompaction", "startedAtMs": 1796400000000})
+            note("item/completed", {"item": {"type": "contextCompaction", "id": []},
+                                    "completedAtMs": 1796400000002})
+            note("item/completed", {"item": {"type": "contextCompaction", "id": "missing_time"}})
+            out({"method": "item/completed", "params": "contextCompaction"})
+        else:
+            marker = {"type": "contextCompaction", "id": "compact_fake"}
+            if mode == "compactauto":
+                note("item/started", {"item": marker, "startedAtMs": 1796400000000})
+                gate = os.environ.get("FAKE_COMPACT_GATE")
+                while gate and not Path(gate).exists() and not stop.is_set():
+                    time.sleep(0.05)
+            note("item/completed", {"item": marker, "completedAtMs": 1796400000002})
+        note("thread/tokenUsage/updated", {"tokenUsage": {
+            "last": {"inputTokens": 157321, "outputTokens": 12}, "modelContextWindow": 258400}})
+        message("Reply after the reading.")
+        return completed()
     if mode == "badkey":
         return completed("failed", {"message": "unexpected status 401 Unauthorized: invalid_api_key"})
     if mode == "midline":

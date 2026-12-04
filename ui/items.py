@@ -186,6 +186,21 @@ def footer_pieces(status, g, level, compact=False, clock=True):
     return out
 
 
+class CompactionFooter:
+    """Keep the observed point together with the used count on narrow reply footers."""
+
+    def __init__(self, head, glyphs, used, point):
+        from usage import tokens_short
+        used, point = tokens_short(used), tokens_short(point)
+        self.full = head.copy()
+        self.full.append(f"  {used} {glyphs.dot} compacts near {point}", style=DIM)
+        self.short = head.copy()
+        self.short.append(f"  {used} {glyphs.dot} compacts ~{point}", style=DIM)
+
+    def __rich_console__(self, console, options):
+        yield self.full if self.full.cell_len <= options.max_width else self.short
+
+
 def disk_amount(count):
     """Free space in words: whole GB from 10 GB, one decimal below, MB below 1 GB."""
     gb = count / 1e9

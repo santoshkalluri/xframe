@@ -139,6 +139,105 @@ def turn_events(db, turn_id):
         "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (turn_id,))]
 
 
+UNKNOWN_CONTEXT_WINDOW = 2_000_000
+
+
+def observe_context_window(db, agent, model, size):
+    if not model or not 0 < size < 2**63:
+        return
+    try:
+        with db:
+            db.execute(
+                """INSERT INTO settings(key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                   WHERE CAST(excluded.value AS INTEGER) > CAST(settings.value AS INTEGER)""",
+                (f"context-window:{agent}:{model}", str(size)))
+    except sqlite3.Error:
+        pass
+
+
+def compaction_window(db, agent, model):
+    try:
+        row = db.execute("SELECT value FROM settings WHERE key=?",
+                         (f"context-window:{agent}:{model}",)).fetchone()
+        if row:
+            return int(row[0])
+    except (sqlite3.Error, ValueError):
+        pass
+    return UNKNOWN_CONTEXT_WINDOW
+
+
+def compaction_seen(db, native_id, agent, boundary_id):
+    if not boundary_id:
+        return False
+    try:
+        return db.execute(
+            """SELECT 1 FROM turns t JOIN turn_events e ON e.turn_id=t.id
+               WHERE t.native_id=? AND t.agent=? AND e.kind='notice'
+                 AND json_extract(e.payload, '$.compaction.boundary_id')=? LIMIT 1""",
+            (native_id, agent, boundary_id)).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def compaction_point(db, agent, model):
+    """The last automatic compaction with a reported count for this exact agent and model."""
+    if not model:
+        return None
+    try:
+        row = db.execute(
+            """SELECT json_extract(e.payload, '$.compaction.pre_tokens')
+               FROM turns t CROSS JOIN turn_events e ON t.id=e.turn_id
+               WHERE t.agent=? AND e.kind='notice'
+                 AND json_extract(e.payload, '$.compaction.model')=?
+                 AND json_extract(e.payload, '$.compaction.learn')=1
+                 AND json_extract(e.payload, '$.compaction.pre_tokens')<=?
+               ORDER BY e.id DESC LIMIT 1""", (agent, model, compaction_window(db, agent, model))).fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row else None
+
+
+def compaction_warning_due(db, native_id, used, point):
+    if point is None or used * 100 < point * 85:
+        return False
+    reset = point * 80 // 100
+    try:
+        warning = db.execute(
+            """SELECT e.id
+               FROM turns t JOIN turn_events e ON e.turn_id=t.id
+               WHERE t.native_id=? AND e.kind='notice'
+                 AND json_extract(e.payload, '$.compaction.warning')=1
+               ORDER BY e.id DESC LIMIT 1""", (native_id,)).fetchone()
+        if warning is None:
+            return True
+        return db.execute(
+            """SELECT 1 FROM turns t JOIN turn_events e ON e.turn_id=t.id
+               WHERE t.native_id=? AND e.id>? AND
+                 ((e.kind='context' AND json_extract(e.payload, '$.used') <= ?) OR
+                  (e.kind='notice' AND json_type(e.payload, '$.compaction.boundary_id')='text'
+                   AND json_extract(e.payload, '$.compaction.post_tokens') <= ?))
+               LIMIT 1""", (native_id, warning[0], reset, reset)).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def context_model(db, native_id):
+    """Model for the session's last full reading, if the reading still follows its last boundary."""
+    try:
+        row = db.execute(
+            """SELECT t.model, e.kind FROM turns t JOIN turn_events e ON e.turn_id=t.id
+               WHERE t.native_id=? AND
+                 ((e.kind='context' AND json_type(e.payload, '$.size')='integer') OR
+                  (e.kind='notice' AND
+                   (json_type(e.payload, '$.compaction.boundary_id')='text' OR
+                    json_type(e.payload, '$.compaction.pre_tokens')='integer')))
+               ORDER BY e.id DESC LIMIT 1""", (native_id,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row and row[1] == "context" else None
+
+
 def conversation_turns(db, conversation, max_turns=None):
     """Turn headers in the order replies finished, including older session-linked rows."""
     where = ("(conversation=? OR (conversation IS NULL AND native_id IN "

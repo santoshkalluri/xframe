@@ -542,6 +542,7 @@ class Workspace:
         limited_now = False
         not_sent = False
         context_seen = False
+        reported_model = ""
         try:
             adapter = self.adapter
             self.turn_agent = self.agent
@@ -558,6 +559,7 @@ class Workspace:
             if hasattr(self.turn, "permission_handler"):
                 self.turn.permission_handler = permission_handler
             async for event in adapter.stream_events(self.turn):
+                point = None
                 if isinstance(event, (events.TextDelta, events.Text, events.Tool)):
                     answered = True
                 if isinstance(event, events.Exit) and event.interrupted:
@@ -576,7 +578,29 @@ class Workspace:
                     if notice:
                         recorder.add(notice)
                         yield notice
+                if isinstance(event, events.Model):
+                    reported_model = event.name
+                if isinstance(event, events.ContextWindow):
+                    history.observe_context_window(self.db, self.agent, event.model, event.size)
+                    continue
+                if isinstance(event, events.Compacted):
+                    if history.compaction_seen(self.db, native_id, self.agent, event.boundary_id):
+                        continue
+                    window = history.compaction_window(self.db, self.agent, reported_model)
+                    event = compaction_notice(self.name, reported_model, event, window)
                 if isinstance(event, events.Context):
+                    point = history.compaction_point(self.db, self.agent, reported_model)
+                    if history.compaction_warning_due(self.db, native_id, event.used, point):
+                        notice = events.Notice(
+                            f"This chat is close to where {self.name} compacts it "
+                            f"(about {usage.tokens_short(point)}). After that the agent works from a summary.",
+                            "xframe", {"warning": True})
+                        recorder.add(notice)
+                        yield notice
+                    if event.size is None:
+                        if point is not None:
+                            recorder.add(event)
+                        continue
                     context_seen = True
                     sessions.store_context(self.db, native_id, self.agent, event.used, event.size)
                 if isinstance(event, events.Exit) and not context_seen and hasattr(adapter, "read_context"):
@@ -603,7 +627,7 @@ class Workspace:
                     if limit:
                         recorder.add(events.Error(limit))
                         yield events.Error(limit)
-                recorder.add(event)
+                recorder.add(event, point)
                 if isinstance(event, events.Done):
                     done = event
                 if isinstance(event, events.Exit):
@@ -788,6 +812,26 @@ class StoppedBeforeStart(ProtocolError):
 BUSY = "A reply is running. Press esc to stop it first."
 
 
+def compaction_notice(name, model, event, window):
+    before, after = event.pre_tokens, event.post_tokens
+    if type(before) is not int or not 0 < before <= window:
+        before = None
+    if before is not None and type(after) is int and after >= before:
+        before = None                       # a flat or growing pair gives no usable measurement
+    if before is None or type(after) is not int or not 0 < after < before:
+        after = None
+    learn = bool(model) and event.trigger == "auto" and before is not None and (
+        event.post_tokens is None or after is not None)
+    label = {"auto": " (automatic)", "manual": " (manual)"}.get(event.trigger, "")
+    line = f"Chat compacted here by {name}{label}"
+    if after is not None:
+        line += f" · {before:,} → about {after:,} tokens"
+    elif before is not None:
+        line += f" · {before:,} tokens before compaction"
+    return events.Notice(line, "xframe", {"trigger": event.trigger, "pre_tokens": before, "post_tokens": after,
+                                          "boundary_id": event.boundary_id, "model": model, "learn": learn})
+
+
 class Recorder:
     """Turns the event stream into log rows: final text per segment, tool starts and ends."""
     TEXT_LIMIT = 1_000_000
@@ -805,7 +849,7 @@ class Recorder:
                            truncated=len(text) > self.TEXT_LIMIT)
         self.buffer = []
 
-    def add(self, event):
+    def add(self, event, point=None):
         log = self.log
         if isinstance(event, events.TextDelta):
             self.buffer.append(event.text)
@@ -833,13 +877,21 @@ class Recorder:
             self.flush()                     # what it had written so far comes before it
             log.event("user", text=event.text, mid=True)         # his message, read mid-run: in this turn
         elif isinstance(event, events.Notice):
-            log.event("notice", level=event.level, text=event.text)
+            if event.compaction is not None:
+                if not event.compaction.get("warning"):
+                    self.flush()
+                log.event("notice", level=event.level, text=event.text, compaction=event.compaction)
+            else:
+                log.event("notice", level=event.level, text=event.text)
         elif isinstance(event, events.Error):
             log.event("error", text=event.text, detail=event.detail, **({"raw": event.raw} if event.raw else {}))
         elif isinstance(event, events.Usage):
             log.event("usage", windows=event.observations)
         elif isinstance(event, events.Context):
-            log.event("context", used=event.used, size=event.size)     # that reply's own reading
+            payload = {"used": event.used, "size": event.size}
+            if point is not None:
+                payload["compaction_point"] = point
+            log.event("context", **payload)     # that reply's own reading
         elif isinstance(event, events.Model):
             log.model(event.name)
             log.event("model", name=event.name)
