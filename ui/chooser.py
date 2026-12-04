@@ -34,7 +34,7 @@ class Picker:
     on_escape: object = None         # Esc picks this value (a card's "leave it" or "drop")
 
 
-def score(query, choice):
+def score(query, choice, *, match_dashes=False):
     """Higher is better; None means no match.
 
     Name: prefix, then substring, then letters in order (fuzzy). Other columns and
@@ -52,7 +52,8 @@ def score(query, choice):
     words = words.replace("/", " ").replace("-", " ").replace("_", " ").split()
     if any(word.startswith(query) for word in words):
         return 300
-    if " " in query and query in " ".join(words):
+    phrase = query.replace("-", " ").strip() if match_dashes else query
+    if " " in phrase and phrase in " ".join(words):
         return 250
     position = 0
     for char in query:
@@ -114,7 +115,7 @@ class Chooser(Widget):
             return
         ranked = []
         for order, choice in enumerate(self.picker.choices):
-            value = score(query.strip(), choice)
+            value = score(query.strip(), choice, match_dashes=self.picker.kind == "sessions")
             if value is not None:
                 ranked.append((-value if query.strip() else 0, order, choice))
         ranked.sort(key=lambda item: (item[0], item[1]))

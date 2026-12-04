@@ -13,6 +13,7 @@ turn. The caller gets the error message instead.
 """
 
 import json
+import re
 import sqlite3
 import time
 
@@ -137,6 +138,57 @@ def turn_events(db, turn_id):
     # A database from before storage cleaning may hold escapes.
     return [(kind, textsafe.stored(json.loads(payload))) for kind, payload in db.execute(
         "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (turn_id,))]
+
+
+_FILLER = {"hi", "hello", "hey", "boss", "yo", "ok", "okay", "test", "clear"}
+_COMMAND = re.compile(r"^/[\w-]+(?![\w/-])")
+_WORD = re.compile(r"[^\W_]+")
+
+
+def is_chat_filler(text):
+    words = _WORD.findall(_COMMAND.sub("", text.lstrip(), count=1).lower())
+    return sum(map(len, words)) < 4 or all(word in _FILLER for word in words)
+
+
+def first_chat_message(db, conversation):
+    """First substantial owner message by event time, including across concurrent turns."""
+    turns = db.execute("""
+        SELECT id, started FROM turns WHERE conversation=?
+        UNION ALL
+        SELECT id, started FROM turns
+        WHERE COALESCE(conversation, '')='' AND native_id IN (
+            SELECT native_id FROM agent_sessions WHERE conversation=?
+            UNION SELECT native_id FROM agent_sessions WHERE native_id=? AND COALESCE(conversation, '')='')
+        ORDER BY started, id
+    """, (conversation, conversation, conversation))
+    first = None
+    for turn_id, started in turns:
+        if first is not None and started > first[0]:
+            break
+        # Seek by turn_id. Once a name is found there is no need to read later turns' events.
+        events = db.execute(
+            "SELECT stamp, seq, payload FROM turn_events WHERE turn_id=? AND kind='user' ORDER BY seq",
+            (turn_id,))
+        for stamp, seq, raw in events:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(payload, dict) or payload.get("advice"):
+                continue
+            words = payload.get("shown", "" if payload.get("relay") else payload.get("text", ""))
+            if not isinstance(words, str):
+                continue
+            if payload.get("mid") and "shown" not in payload:
+                # A steered event can have an agent reply attached to the owner's words.
+                words = "" if words.startswith("[Reply from ") else words.partition("\n\n[Reply from ")[0]
+            words = textsafe.clean(words)
+            if is_chat_filler(words):
+                continue
+            if first is None or (stamp, turn_id, seq) < first[:3]:
+                first = (stamp, turn_id, seq, words)
+            break
+    return first[3] if first is not None else None
 
 
 def conversation_turns(db, conversation, max_turns=None):

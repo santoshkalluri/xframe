@@ -146,7 +146,7 @@ JOB_THREAD = "job:"        # the conversation of a job task's own session: not a
 
 def list_conversations(db, workspace=None, limit=None):
     """Conversations, latest first: {"id", "title" (its first message), "agents" (each once, in
-    the order they joined), "entries" [{"agent", "session", "model", "effort"}] (every session,
+    the order they joined), "entries" [{"agent", "session", "title", "model", "effort"}] (every session,
     in the order first used), "sessions" {agent: its first native id}, "updated", "workspace",
     "task_id", "last_agent" (who spoke last), "last_session"}."""
     query = "SELECT * FROM agent_sessions"
@@ -170,7 +170,7 @@ def list_conversations(db, workspace=None, limit=None):
         for r in members:
             first.setdefault(r["agent"], r["native_id"])
         out.append({"id": key, "title": members[0]["title"], "agents": names,
-                    "entries": [{"agent": r["agent"], "session": r["native_id"],
+                    "entries": [{"agent": r["agent"], "session": r["native_id"], "title": r["title"],
                                  "model": (r["model"] if "model" in r.keys() else "") or "",
                                  "effort": (r["effort"] if "effort" in r.keys() else "") or ""} for r in members],
                     "sessions": first, "last_session": last["native_id"],
@@ -179,6 +179,40 @@ def list_conversations(db, workspace=None, limit=None):
                     "last_agent": last["agent"]})
     out.sort(key=lambda c: -c["updated"])
     return out[:limit] if limit is not None else out
+
+
+def conversation_name(db, conversation, original=None):
+    """The shown name, with the stored first title as a fallback."""
+    import history
+    import redact
+    from textsafe import clean
+
+    if original is None:
+        row = db.execute("""
+            SELECT title FROM agent_sessions AS s
+            WHERE conversation=? OR (native_id=? AND COALESCE(conversation, '')='')
+            ORDER BY COALESCE(NULLIF((SELECT MIN(started) FROM turns WHERE native_id=s.native_id), 0),
+                              s.updated), s.rowid LIMIT 1
+        """, (conversation, conversation)).fetchone()
+        original = row[0] if row is not None else ""
+    original = clean(original)
+    if history.is_chat_filler(original):
+        prompt = history.first_chat_message(db, conversation)
+        if prompt is not None:
+            return title_for(prompt, "Chat")
+    return redact.text(original)
+
+
+def turn_models_by_conversation(db):
+    """Every reported turn model, including models no entry uses anymore."""
+    models = {}
+    for conversation, model in db.execute("""
+        SELECT DISTINCT COALESCE(NULLIF(t.conversation, ''), NULLIF(s.conversation, ''), s.native_id), t.model
+        FROM turns AS t LEFT JOIN agent_sessions AS s ON t.native_id=s.native_id
+        WHERE t.model IS NOT NULL AND t.model<>''
+    """):
+        models.setdefault(conversation, set()).add(model)
+    return models
 
 
 def store_context(db, native_id, agent, used, size):

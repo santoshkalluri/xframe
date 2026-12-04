@@ -125,15 +125,17 @@ def run(db):
                     out(f"  agent: {ws.name}")
             elif command == "/sessions":
                 for row in ws.all_sessions()[:20]:
+                    name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
                     out(f"  {row['native_id'][:8]}  {agents.name(row['agent']):<12} "
-                          f"{one_line(row['title'], 50):<50}  {relative_time(row['updated'])}")
+                          f"{one_line(name, 50):<50}  {relative_time(row['updated'])}")
             elif command == "/resume":
                 matches = [r for r in ws.all_sessions() if argument and r["native_id"].startswith(argument)]
                 if len(matches) != 1:
                     out("  give a unique id prefix from /sessions")
                 else:
                     row = ws.resume(matches[0]["native_id"])
-                    out(f"  resumed {agents.name(row['agent'])}: {one_line(row['title'], 60)}")
+                    name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
+                    out(f"  resumed {agents.name(row['agent'])}: {one_line(name, 60)}")
             elif command == "/trust":
                 trust(ws)
             elif command == "/native":

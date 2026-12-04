@@ -25,6 +25,7 @@ from textual.widgets import Static
 import agents
 from agents import base as events
 import history
+import redact
 import sessions
 import tasks
 import usage as usage_mod
@@ -1184,22 +1185,16 @@ class XframeApp(Team, Jobs, Actions, App):
         return running[0].ws if running else None
 
     def conversation_title(self):
-        """This window's chat title: the title of the first session it got, or ""."""
+        """This window's shown chat name, or an empty string for a new chat."""
         conversation = getattr(self.first_ws.thread, "id", None)
-        if conversation:
-            try:
-                row = self.first_ws.db.execute(
-                    "SELECT title FROM agent_sessions WHERE conversation=? ORDER BY rowid LIMIT 1",
-                    (conversation,)).fetchone()
-            except sqlite3.Error:
-                row = None
-            if row is not None:
-                return one_line(row[0], 200)      # its first session's, whatever was closed since
-        for key in [k for k in self.order if k in self.panes] + [k for k in self.panes if k not in self.order]:
-            ws = self.panes[key].ws
-            row = sessions.get_session(ws.db, ws.session) if ws.session else None
-            if row is not None:
-                return one_line(row["title"], 200)
+        try:
+            if not conversation:
+                conversation = next((sessions.conversation_of(p.ws.db, p.ws.session)
+                                     for p in self.panes.values() if p.ws.session), None)
+            if conversation:
+                return one_line(sessions.conversation_name(self.first_ws.db, conversation), 200)
+        except sqlite3.Error:
+            pass
         return ""
 
     def compose(self):
@@ -1514,7 +1509,10 @@ class XframeApp(Team, Jobs, Actions, App):
     def facts(self, probe=True):
         """What the welcome block shows; per agent, so one slow or broken agent hides nothing."""
         recent_tasks = tasks.listing(self.ws.db, self.ws.path)[:3]
-        return {"agents": [self.ws.status(key) for key in agents.ids()], "recent": self.ws.recent(),
+        recent = self.ws.recent()
+        for row in recent:
+            row["title"] = sessions.conversation_name(self.ws.db, row["id"], row["title"])
+        return {"agents": [self.ws.status(key) for key in agents.ids()], "recent": recent,
                 "jobs": jobs_here(self.ws.db, self.ws.path),
                 "usage": {key: self.ws.usage(key) for key in agents.ids()},
                 "tasks": tasks.summary(self.ws.db, self.ws.path), "recent_tasks": recent_tasks,
@@ -2626,10 +2624,10 @@ class XframeApp(Team, Jobs, Actions, App):
         return Picker("agents", "agents", choices)
 
     def sessions_picker(self):
-        """/sessions: conversations, latest first: a dot per agent that took part, the first
-        message, how long ago, and the folder or task when it is not here."""
+        """/sessions: latest chats first, with agent dots, name, age and folder or task."""
         from ui.items import agent_dots
         choices = []
+        turn_models = sessions.turn_models_by_conversation(self.ws.db)
         for row in sessions.list_conversations(self.ws.db):
             folder = textsafe.path_from_key(row["workspace"])
             where = "" if folder == self.ws.path else left_cut(tilde(folder), 40, self.glyphs.ellipsis)
@@ -2639,14 +2637,19 @@ class XframeApp(Team, Jobs, Actions, App):
                 # From another XFRAME with an agent this one does not have: listed, not offered.
                 task = f"{one_line(row['agents'][0], 30)} is not an agent of this XFRAME"
             names = " ".join(agents.name(a) for a in row["agents"] if agents.known(a))
-            ids = " ".join(row["sessions"].values())     # findable by a session id, never shown
+            ids = " ".join(entry["session"] for entry in row["entries"])
+            models = turn_models.get(row["id"], set()) | {entry["model"] for entry in row["entries"] if entry["model"]}
+            display_name = one_line(sessions.conversation_name(self.ws.db, row["id"], row["title"]), 200)
+            original, *entry_titles = (one_line(redact.text(clean(entry["title"])), 200) for entry in row["entries"])
+            search = " ".join((names, ids, row["workspace"], original if original != display_name else "",
+                               *sorted(models),
+                               *(title for title in entry_titles if title and title not in (original, display_name))))
             choices.append(Choice(row["id"], [
                 agent_dots(self.glyphs, row["agents"]),
-                (one_line(row["title"], 200), PLAIN),
+                (display_name, PLAIN),
                 (relative_time(row["updated"]), DIMMER),
                 (task, DIMMER),
-                (where, DIMMER)], search=f"{names} {ids} {row['workspace']}", name_column=1,
-                enabled=known))
+                (where, DIMMER)], search=search, name_column=1, enabled=known))
         return Picker("sessions", "saved chats", choices,
                       empty="No saved chats yet. Send a message to start one.")
 
