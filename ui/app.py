@@ -29,6 +29,7 @@ import redact
 import sessions
 import tasks
 import usage as usage_mod
+from usage import tokens_short
 from sessions import ProtocolError
 import textsafe
 from textsafe import clean, one_line
@@ -39,7 +40,7 @@ from ui.composer import Composer
 from ui.actions import Actions
 from ui.jobs import JobPanel, Jobs
 from ui.team import Team
-from ui.items import (OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, Gutter, Line, QuietScrollBar, Rule, ToolRow, Transcript,
+from ui.items import (OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, CompactionFooter, Gutter, Line, QuietScrollBar, Rule, ToolRow, Transcript,
                       ReplyBlock, ReplyText, ToolState, UserMessage, Welcome, block_row, item_row, agent_error, config_line, cut, error_line, footer_line,
                       info_line, warn_line)
 from ui.transcript_window import Row, Rows
@@ -129,7 +130,11 @@ def guarded(handler):
 from ui.theme import META_COLOURS, fill_style, meta_style  # noqa: E402  (the colours of the meta line)
 
 
-def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, context=None, extra="", cost=""):
+COMPACTING = "compacting the chat…"
+
+
+def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, context=None, extra="", cost="",
+              compaction_point=None, width=None):
     """The parts of a reply's last line, two spaces apart: (circle Text, the rest as Text).
     state: working (green circle, "working Ns" green), ok (grey circle, the time dim), failed
     (red circle, "failed Ns" red), stopped (grey circle, "interrupted Ns" dim)."""
@@ -140,13 +145,16 @@ def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, contex
     quiet = DIM
     if model and agent and agents.known(agent):
         model = agents.get(agent).display_model(model)          # "claude-opus-4-8" -> "opus 4.8"
-    circle = Text(g.dot_on, style=meta_style({"working": "green", "failed": "red"}.get(state, "grey")))
+    circle = Text(g.dot_on, style=meta_style({"working": "green", "compacting": "green",
+                                             "failed": "red"}.get(state, "grey")))
     text = Text()
     text.append("  " + name, style=agent_style(agent, bold=True) if agent else BOLD)   # two: wide circles
     if model:
         text.append("  " + model, style=meta_style("violet"))
     if state == "working":
         text.append(f"  working {int(seconds)}s", style=meta_style("green"))
+    elif state == "compacting":
+        text.append(f"  {COMPACTING}", style=meta_style("green"))
     elif state == "failed":
         text.append(f"  failed {duration(seconds)}", style=meta_style("red"))
     elif state == "stopped":
@@ -157,31 +165,35 @@ def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, contex
         text.append(f"  {tool_count} tool{'s' if tool_count != 1 else ''}", style=quiet)
     if cost:
         text.append("  " + cost, style=quiet)
-    if context:
+    if context and compaction_point:
+        footer = CompactionFooter(text, g, context[0], compaction_point)
+        if not width or 2 + footer.full.cell_len <= width:
+            text = footer.full
+        elif 2 + footer.short.cell_len <= width:
+            text = footer.short
+    elif context:
         text.append("  context ", style=quiet)
         text.append(f"{tokens_short(context[0])} / {tokens_short(context[1])}", style=fill_style(*context))
     return circle, text
 
 
 def turn_end(g, name, seconds, tool_count, interrupted, done, show_cost=False, partial_dropped=False,
-             agent=None, model="", context=None, failed=False):
+             agent=None, model="", context=None, failed=False, compaction_point=None):
     """The line under a reply, on its bar: "● Claude Code  opus  8.4s  2 tools  context 57k / 1M"
     (see meta_line): the model that answered, the time, tools, cost when the account pays per
     token, and that reply's own context reading (left out when there is none)."""
     if interrupted:
-        dropped = f"  the partial reply above was not kept by {name}" if partial_dropped else ""
-        circle, text = meta_line(g, agent, name, "stopped", model, seconds or 0, 0, context, extra=dropped)
-        line = Line(" " + circle.plain, text, glyph_style=circle.style)
-        line.meta = True
-        return line
-    cost = f"${done.cost:.4f}" if show_cost and done is not None and done.cost else ""
-    # No result from the agent is a failure too: every reply ends with its line.
-    failed = failed or done is None or not done.ok
-    circle, text = meta_line(g, agent, name, "failed" if failed else "ok", model, seconds or 0, tool_count,
-                             context, cost=cost)
-    line = Line(" " + circle.plain, text, glyph_style=circle.style)
-    line.meta = True                     # the reply's own last line (not part of what it said)
-    return line
+        state, tool_count, cost = "stopped", 0, ""
+        extra = f"  the partial reply above was not kept by {name}" if partial_dropped else ""
+    else:
+        # No result from the agent is a failure too: every reply ends with its line.
+        state = "failed" if failed or done is None or not done.ok else "ok"
+        cost = f"${done.cost:.4f}" if show_cost and done is not None and done.cost else ""
+        extra = ""
+    circle, text = meta_line(g, agent, name, state, model, seconds or 0, tool_count,
+                             None if compaction_point else context, extra=extra, cost=cost)
+    body = CompactionFooter(text, g, context[0], compaction_point) if context and compaction_point else None
+    return Line(" " + circle.plain, body.full if body else text, glyph_style=circle.style, body=body, meta=True)
 
 
 @dataclass
@@ -316,6 +328,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             model = agents.get(row["agent"]).display_model(model)
         return [info_line(g, window_closed(name, model, visit.get("ran")))]
     items, tools, done, end, reading = [], {}, None, None, None
+    compaction_point = None
     plan, proposed = False, False
     for kind, data in logged:
         if kind == "text" and plan:
@@ -363,6 +376,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             end = data
         elif kind == "context" and data.get("used") and data.get("size"):
             reading = (data["used"], data["size"])            # that reply's own reading
+            point = data.get("compaction_point")
+            compaction_point = point if type(point) is int and point > 0 else None
     for tool in tools.values():
         tool.seal()
     seconds = (row["finished"] or row["started"]) - row["started"]
@@ -370,7 +385,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
         line = turn_end(g, name, seconds, len(tools), end.get("interrupted"), done, show_cost,
                         agent=row["agent"] if agents.known(row["agent"]) else None,
                         model=one_line(row["model"] or "", 60).partition(" · ")[0], context=reading,
-                        failed=end.get("code") not in (0, None))
+                        failed=end.get("code") not in (0, None), compaction_point=compaction_point)
         if line is not None:
             items.append(line)
     elif row["outcome"] == "interrupted":
@@ -403,7 +418,8 @@ class StatusLine(OutsideSelection, Static):
             state.append(" ")
             # Slow folder work before the agent starts says so (Esc still stops it).
             pane = running[0]
-            state.append(ws.phase if ws.phase and pane.activity == "starting" else pane.activity, style=ACCENT)
+            activity = COMPACTING if pane.compacting else pane.activity
+            state.append(ws.phase if ws.phase and activity == "starting" else activity, style=ACCENT)
             state.append(" " + duration(time.monotonic() - pane.busy_since), style=DIM)
         elif ws.phase:
             state.append(g.spin(app.frame) + " " + ws.phase, style=ACCENT)
@@ -549,6 +565,8 @@ class Pane:
         # Its running reply (agents reply at the same time, one reply at a time each).
         self.busy_since = None
         self.activity = ""
+        self.compacting = False
+        self.turn_reported_model = ""
         self.turn_over = True
         self.job_turn = False         # its running turn is xframe's (a plan or the supervisor's advice)
         self.mid_sent = []            # alt+s: (text, the message, its line) sent mid-run, not read yet
@@ -569,16 +587,6 @@ class Pane:
     @property
     def replying(self):
         return self.busy_since is not None
-
-
-def tokens_short(count):
-    """27k, 258k, 1M, 1.2M: no decimals under a million."""
-    if count >= 1_000_000:
-        value = count / 1_000_000
-        return f"{value:.0f}M" if abs(value - round(value)) < 0.05 else f"{value:.1f}M"
-    if count >= 1000:
-        return f"{round(count / 1000)}k"
-    return str(count)
 
 
 class AgentsLine(OutsideSelection, Static):
@@ -626,7 +634,9 @@ class AgentsLine(OutsideSelection, Static):
                 chip.append(f"  {new} new", style=PLAIN if plain_look else meta_style("yellow", bold=True))
             if working:
                 seconds = int(time.monotonic() - pane.busy_since)
-                chip.append(f" working {seconds}s" if level < 4 else f" {seconds}s", style=meta_style("green"))
+                activity = f" {COMPACTING}" if pane.compacting and level < 2 else (
+                    f" working {seconds}s" if not pane.compacting and level < 4 else f" {seconds}s")
+                chip.append(activity, style=meta_style("green"))
             out.append((key, chip))
         return out
 
@@ -700,9 +710,16 @@ class RunningLine(OutsideSelection, Static):
         key = self.pane.key
         agent = self.pane.agent
         model, _ = app.next_model(key)
+        model = model.partition(" · ")[0]
+        ws = self.pane.ws
         seconds = time.monotonic() - self.pane.busy_since if self.pane.busy_since is not None else 0
-        circle, rest = meta_line(g, agent, agents.name(agent), "working", model.partition(" · ")[0], seconds,
-                                 context=sessions.context_of(self.pane.ws.db, self.pane.ws.session))
+        reported_model = self.pane.turn_reported_model.partition(" · ")[0] or model
+        point = history.compaction_point(ws.db, agent, reported_model)
+        context = sessions.context_of(ws.db, ws.session)
+        if point and context and history.context_model(ws.db, ws.session) != reported_model:
+            context = None
+        circle, rest = meta_line(g, agent, agents.name(agent), "compacting" if self.pane.compacting else "working",
+                                 model, seconds, context=context, compaction_point=point, width=self.size.width)
         text = Text(" ", no_wrap=True, overflow="ellipsis")
         text.append_text(circle)
         text.append_text(rest)
@@ -715,6 +732,8 @@ class LookLine(RunningLine):
 
     def render(self):
         pane = self.pane
+        if pane.compacting:
+            return super().render()
         seconds = int(time.monotonic() - pane.busy_since) if pane.busy_since is not None else 0
         steps = len(pane.look_steps)
         text = Text(" ", no_wrap=True, overflow="ellipsis")
@@ -801,7 +820,7 @@ class Fold(OutsideSelection, Static):
             seconds = int(time.monotonic() - pane.busy_since) if pane.busy_since is not None else 0
             text.append(g.dot_on, style=look("green"))
             text.append("  " + name, style=agent_style(agent, bold=True))
-            text.append(f" working {seconds}s", style=look("green"))
+            text.append(f" {COMPACTING}" if pane.compacting else f" working {seconds}s", style=look("green"))
             quote, tail = (ex.band.text if ex.band is not None else ""), []
         else:
             failed = ex.state == "failed"
@@ -3225,6 +3244,8 @@ class XframeApp(Team, Jobs, Actions, App):
         pane.turn_model = self.next_model(pane.key)      # shown for this reply until it ends
         pane.busy_since = time.monotonic()      # busy from now (the worker starts a moment later)
         pane.activity = "starting"
+        pane.compacting = False
+        pane.turn_reported_model = ""
         self.run_worker(self._run_turn(prompt, pane), group=f"turn-{pane.key}", exclusive=True)
 
     async def _run_turn(self, prompt, pane):
@@ -3266,6 +3287,7 @@ class XframeApp(Team, Jobs, Actions, App):
                         self.closing_transcript.append(ws.session)
                 elif isinstance(event, events.Model):
                     self.reported_model[ws.session] = one_line(event.name, 80)
+                    pane.turn_reported_model = self.reported_model[ws.session]
                     turn_model = one_line(event.name, 60)
                     said, _, said_effort = turn_model.partition(" · ")
                     pane.turn_model = (said, said_effort or (pane.turn_model or ("", ""))[1])
@@ -3277,6 +3299,16 @@ class XframeApp(Team, Jobs, Actions, App):
                         sessions.set_setting(ws.db, f"alias-model:{pane.agent}:{ws.model()}", said)
                 elif isinstance(event, events.Context):
                     turn_context = (event.used, event.size)
+                elif isinstance(event, (events.Compacting, events.Done)):
+                    active = isinstance(event, events.Compacting) and event.active
+                    if isinstance(event, events.Done):
+                        done = event
+                    if pane.compacting != active:
+                        pane.compacting = active
+                        if pane.running_line is not None:
+                            pane.running_line.refresh()
+                        if pane.exchange is not None and pane.exchange.fold is not None:
+                            pane.exchange.fold.refresh()
                 elif isinstance(event, events.TextDelta):
                     if reply is None or not reply.streaming:
                         reply = ReplyText(streaming=True)
@@ -3321,6 +3353,8 @@ class XframeApp(Team, Jobs, Actions, App):
                         pane.running_tools.pop(event.id, None)
                     pane.activity = next(reversed(pane.running_tools.values())).tool_name if pane.running_tools else "working"
                 elif isinstance(event, events.Notice):
+                    if event.compaction and not event.compaction.get("warning") and reply is not None and reply.streaming:
+                        await reply.finish(block=pane.block)
                     # An agent notice repeated word for word is shown once per conversation
                     # (XFRAME's own notes about this turn are always shown).
                     if event.level != "xframe" and event.text in self.seen_notices:
@@ -3336,10 +3370,9 @@ class XframeApp(Team, Jobs, Actions, App):
                     await add(agent_error(self.glyphs, event.text, event.detail, turn_agent))
                 elif isinstance(event, events.Steered):
                     await self.mid_message(pane, event)
-                elif isinstance(event, events.Done):
-                    done = event
                 elif isinstance(event, events.Exit):
                     pane.turn_over = True
+                    pane.compacting = False
                     if ws.session and ws.session not in self.closing_transcript:
                         self.closing_transcript.append(ws.session)     # resumed ones too
                     if reply is not None and reply.streaming:
@@ -3526,7 +3559,8 @@ class XframeApp(Team, Jobs, Actions, App):
         line = turn_end(self.glyphs, agents.name(agent), exit_event.seconds, exit_event.tools,
                         exit_event.interrupted, done, show_cost=account.get("billed") is True,
                         partial_dropped=dropped, agent=agent, model=model, context=context,
-                        failed=exit_event.code not in (0, None))
+                        failed=exit_event.code not in (0, None),
+                        compaction_point=history.compaction_point(pane.ws.db, agent, pane.turn_reported_model))
         if line is not None:
             await self.add(line, in_turn=pane)
 

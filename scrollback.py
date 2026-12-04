@@ -45,6 +45,8 @@ def render(db, native_ids, since, colour=True):
                     say(f"  {mark} {data.get('name', '')}  {data.get('summary', '')}", "2")
                 elif kind == "error":
                     say("  error: " + data.get("text", ""), "31")
+                elif kind == "notice" and data.get("compaction"):
+                    say("  " + data.get("text", ""), "2")
             say(f"  ({name} · {row['outcome']})", "2")
             out.append("")
     if len(out) > LIMIT:

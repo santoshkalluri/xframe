@@ -15,6 +15,16 @@ NAMES = {"seven_day": "7d", "five_hour": "5h"}
 LIMITED = ("rejected", "limited")
 
 
+def tokens_short(count):
+    """27k, 258k, 1M, 1.2M: no decimals under a million."""
+    if count >= 1_000_000:
+        value = count / 1_000_000
+        return f"{value:.0f}M" if abs(value - round(value)) < 0.05 else f"{value:.1f}M"
+    if count >= 1000:
+        return f"{round(count / 1000)}k"
+    return str(count)
+
+
 def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS usage (
         agent TEXT NOT NULL, window TEXT NOT NULL, percent REAL NOT NULL, resets_at REAL,

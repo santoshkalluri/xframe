@@ -27,7 +27,7 @@ import uuid
 import asyncio
 from pathlib import Path
 
-from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Done, Error, Exit, Model, Notice, Steered,
+from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Compacted, Compacting, Done, Error, Exit, Model, Notice, Steered,
                          ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, Context, die_with_parent,
                          closed_names, first_error_line, kept, model_options, neutral_folder, no, short_path,
                          token_counts, token_total, valid_token_count, yes)
@@ -364,6 +364,8 @@ class AppServerTurn(Turn):
         unreadable = 0
         replied = set()
         open_text = {}                       # agentMessage id: its text so far, until it completes
+        compacting = set()
+        compacted = set()
         try:
             try:
                 # The stop flag is checked before every step: Esc before turn/start means
@@ -428,6 +430,8 @@ class AppServerTurn(Turn):
                     continue
                 method = message.get("method")
                 params = message.get("params") or {}
+                if not isinstance(params, dict):
+                    continue
                 waiting = getattr(self, "_steer_answers", {}).get(message.get("id")) if not method else None
                 if waiting is not None:                   # the answer to a turn/steer of ours
                     if not waiting.done():
@@ -443,6 +447,28 @@ class AppServerTurn(Turn):
                 if params.get("turnId") not in (None, turn_id) or params.get("threadId") not in (
                         None, self.session_id):
                     continue
+                if method in ("item/started", "item/completed"):
+                    item = params.get("item")
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "contextCompaction":
+                        item_id = item.get("id")
+                        started_item = method == "item/started"
+                        stamp = params.get("startedAtMs" if started_item else "completedAtMs")
+                        if (not isinstance(item_id, str) or not item_id or item_id in compacted
+                                or type(stamp) is not int or stamp < 0
+                                or not turn_id or params.get("turnId") != turn_id
+                                or params.get("threadId") != self.session_id):
+                            continue
+                        if started_item:
+                            compacting.add(item_id)
+                            yield Compacting(True)
+                        else:
+                            compacted.add(item_id)
+                            compacting.discard(item_id)
+                            yield Compacting(bool(compacting))
+                            yield Compacted(boundary_id=item_id)
+                        continue
                 self.observe_item(method, params)
                 if method == "item/agentMessage/delta":
                     if params.get("itemId"):

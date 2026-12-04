@@ -110,6 +110,20 @@ class Notice:
     text: str
     level: str = "warn"      # warn, info, config (an agent's own configuration warning), xframe (XFRAME's
                              # own note about this turn: never folded as a repeat)
+    compaction: dict | None = None
+
+
+@dataclass
+class Compacting:
+    active: bool
+
+
+@dataclass
+class Compacted:
+    trigger: str | None = None
+    pre_tokens: object = None       # raw counts, checked before display and storage
+    post_tokens: object = None
+    boundary_id: str | None = None
 
 
 @dataclass
@@ -117,6 +131,13 @@ class Context:
     """How full the session's context window is, as the agent reported it: tokens in the last
     request's context and the window's size."""
     used: int
+    size: int | None          # some stream readings give the used count without the window
+
+
+@dataclass
+class ContextWindow:
+    """A model's reported capacity, even when there is no current reading for it."""
+    model: str
     size: int
 
 

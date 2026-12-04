@@ -23,7 +23,7 @@ import stat
 import subprocess
 import uuid
 
-from agents.base import (AgentAdapter, Capabilities, Context, Done, Error, Model, Notice, ProtocolMismatch, Steered,
+from agents.base import (AgentAdapter, Capabilities, Compacted, Compacting, Context, ContextWindow, Done, Error, Model, Notice, ProtocolMismatch, Steered,
                          Text, TextDelta, Tool, Usage, first_error_line, model_options, neutral_folder, no, short_path,
                          token_counts, token_total, valid_token_count, yes)
 from textsafe import clean, one_line
@@ -115,6 +115,7 @@ class Parser:
         self.missing_session = False
         self.message_usage = {}
         self.turn_tokens = 0
+        self.compact_boundaries = set()
 
     @property
     def hold(self):
@@ -122,10 +123,13 @@ class Parser:
         return self.missing_session
 
     def feed(self, event):
+        kind = event.get("type")
+        subtype = event.get("subtype")
+        if kind == "system" and subtype in ("status", "compact_boundary"):
+            return self._compaction(event)
         if event.get("session_id") not in (None, self.session_id):
             raise ProtocolMismatch("Claude returned a different session ID.")
-        kind = event.get("type")
-        if kind == "system" and event.get("subtype") == "init" and event.get("model"):
+        if kind == "system" and subtype == "init" and event.get("model"):
             return [Model(one_line(event["model"], 80))]
         if kind == "stream_event":
             stream = event.get("event") or {}
@@ -160,6 +164,32 @@ class Parser:
                 self.turn_tokens += total
                 self.token_usage(self.turn_tokens)
 
+    def _compaction(self, event):
+        marker = event.get("uuid")
+        if event.get("session_id") != self.session_id or not isinstance(marker, str):
+            return []
+        try:
+            marker = uuid.UUID(marker)
+        except ValueError:
+            return []
+        if event["subtype"] == "status":
+            status = event.get("status")
+            if status == "compacting":
+                return [Compacting(True)]
+            if ("status" in event and status is None
+                    and ("permissionMode" not in event or "compact_result" in event)):
+                return [Compacting(False)]
+            return []
+        metadata = event.get("compact_metadata")
+        if not isinstance(metadata, dict) or marker in self.compact_boundaries:
+            return []
+        trigger, before, after = (metadata.get(key) for key in ("trigger", "pre_tokens", "post_tokens"))
+        if trigger not in ("auto", "manual"):
+            return []
+        self.compact_boundaries.add(marker)
+        self.context_used = None      # the last request before this boundary is no longer current
+        return [Compacting(False), Compacted(trigger, before, after, str(marker))]
+
     def _stream(self, stream):
         kind = stream.get("type")
         if kind == "message_start":
@@ -179,10 +209,15 @@ class Parser:
     def _assistant(self, event):
         message = event.get("message") or {}
         out = []
+        reading = None
         counts = message.get("usage") or {}
-        if isinstance(counts, dict) and "input_tokens" in counts:
+        if (isinstance(counts, dict) and "input_tokens" in counts
+                and event.get("parent_tool_use_id") is None):
             # One request's context: the last assistant event of the turn is the one that counts.
-            self.context_used, _ = claude_token_counts(counts)
+            used, _ = claude_token_counts(counts)
+            self.context_used = used
+            if used:
+                reading = Context(used, None)
         failed = event.get("error") or message.get("isApiErrorMessage") or event.get("isApiErrorMessage")
         for block in message.get("content") or []:
             if not isinstance(block, dict):
@@ -199,7 +234,7 @@ class Parser:
                 self.tools[block["id"]] = name
                 out.append(Tool(block["id"], one_line(name, 60),
                                 summarize_input(name, block.get("input"), self.workspace)))
-        return out
+        return out + ([reading] if reading is not None else [])
 
     def _tool_results(self, event):
         content = (event.get("message") or {}).get("content")
@@ -240,11 +275,16 @@ class Parser:
             message = one_line(event.get("result") or text or "The turn failed.", 8000)
             if message not in self.shown_errors:
                 out.append(Error(message))
-        windows = [entry.get("contextWindow") for entry in (event.get("modelUsage") or {}).values()
-                   if isinstance(entry, dict) and isinstance(entry.get("contextWindow"), int)]
-        windows = [size for size in windows if valid_token_count(size) and size > 0]
+        model_usage = event.get("modelUsage")
+        windows = {}
+        if isinstance(model_usage, dict):
+            for model, entry in model_usage.items():
+                size = entry.get("contextWindow") if isinstance(entry, dict) else None
+                if valid_token_count(size) and size > 0:
+                    windows[model] = size
+                    out.append(ContextWindow(one_line(model, 80), size))
         if windows and getattr(self, "context_used", None):
-            out.append(Context(self.context_used, max(windows)))
+            out.append(Context(self.context_used, max(windows.values())))
         tokens_in, tokens_out = claude_token_counts(event.get("usage"))
         seconds = event.get("duration_ms")
         out.append(Done(ok=not event.get("is_error"),
