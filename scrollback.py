@@ -7,6 +7,7 @@ redacted there), followed by how to get back to them.
 
 import history
 import agents
+import review
 from textsafe import clean
 
 LIMIT = 400          # lines printed at most; older ones are summarised
@@ -53,6 +54,8 @@ def render(db, native_ids, since, colour=True):
             say(f"  ({name} · {row['outcome']})", "2")
             if evidence:
                 say("  " + evidence, "2")
+            for line in review.lines(db, row["id"], logged):
+                say("  " + line, "2")
             out.append("")
     if len(out) > LIMIT:
         hidden = len(out) - LIMIT

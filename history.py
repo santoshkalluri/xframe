@@ -85,7 +85,7 @@ class TurnLog:
             if self.error is None:
                 self.error = str(exc)
 
-    def event(self, kind, **payload):
+    def event(self, kind, *, for_turn=None, **payload):
         if self.turn_id is None or self.error:
             return
         self.seq += 1
@@ -95,9 +95,14 @@ class TurnLog:
 
         def write():
             with self.db:
-                self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                (self.turn_id, seq, time.time(), kind, json.dumps(payload)))
+                fields = time.time(), kind, json.dumps(payload)
+                if for_turn is None:
+                    self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
+                                    "VALUES (?, ?, ?, ?, ?)", (self.turn_id, seq, *fields))
+                else:
+                    self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
+                                    "SELECT ?, COALESCE(MAX(seq), 0)+1, ?, ?, ? FROM turn_events WHERE turn_id=?",
+                                    (for_turn, *fields, for_turn))
         self._try(write)
 
     def model(self, name):
@@ -171,6 +176,22 @@ def reply_evidence(db, turn_id):
     return textsafe.stored(json.loads(row[0])) if row else None
 
 
+def final_answer(db, turn_id):
+    """The last final answer, leaving out commentary saved as partial text."""
+    for (raw,) in db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='text' "
+                             "AND json_extract(payload, '$.partial') IS NOT TRUE ORDER BY seq DESC", (turn_id,)):
+        data = textsafe.stored(json.loads(raw))
+        if data.get("text", "").strip():
+            return data
+    return {}
+
+
+def chat_reviews(db, turn_id):
+    for (raw,) in db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='chat_review' ORDER BY seq",
+                             (turn_id,)):
+        yield textsafe.stored(json.loads(raw))
+
+
 _FILLER = {"hi", "hello", "hey", "boss", "yo", "ok", "okay", "test", "clear"}
 _COMMAND = re.compile(r"^/[\w-]+(?![\w/-])")
 _WORD = re.compile(r"[^\W_]+")
@@ -205,7 +226,7 @@ def first_chat_message(db, conversation):
                 payload = json.loads(raw)
             except ValueError:
                 continue
-            if not isinstance(payload, dict) or payload.get("advice"):
+            if not isinstance(payload, dict) or payload.get("advice") or payload.get("review_turn"):
                 continue
             words = payload.get("shown", "" if payload.get("relay") else payload.get("text", ""))
             if not isinstance(words, str):
@@ -369,7 +390,7 @@ def last_owner_recipient(db, session_ids):
             asked = json.loads(raw)
         except ValueError:
             continue
-        if not isinstance(asked, dict) or asked.get("plan") or asked.get("advice"):
+        if not isinstance(asked, dict) or asked.get("plan") or asked.get("advice") or asked.get("review_turn"):
             continue
         if asked.get("relay") and not asked.get("shown") and "\n\n(xframe auto:" in asked.get("text", ""):
             continue

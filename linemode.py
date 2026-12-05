@@ -11,6 +11,7 @@ import agents
 from agents import base as events
 import chat_evidence
 import history
+import review
 import sessions
 from sessions import ProtocolError
 from textsafe import clean, one_line, out
@@ -21,13 +22,15 @@ HELP = """  /new               start a new chat
   /AGENT             switch agent: {agents}
   /sessions          list saved chats
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
+  /review AGENT     ask another agent to review the last reply
+  /review show      show the review request without sending it
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
   /trust             what this folder would load and whether each agent trusts it
   /exit              leave"""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/evidence", "/resume", "/native", "/trust", "/exit", "/quit", "/agent",
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/evidence", "/review", "/resume", "/native", "/trust", "/exit", "/quit", "/agent",
                  "/agents"}
 
 
@@ -44,7 +47,7 @@ def show(event):
                 out("      " + line)
     elif isinstance(event, events.Notice):
         out(f"\n  {'warning: ' if event.level == 'warn' else ''}{event.text}")
-    elif isinstance(event, chat_evidence.Recorded):
+    elif isinstance(event, (chat_evidence.Recorded, review.Recorded)):
         out(f"  {event.text}")
     elif isinstance(event, events.Error):
         out(f"\n  error: {event.text}")
@@ -56,10 +59,14 @@ def show(event):
 
 async def turn(ws, prompt):
     streamed = False
+    request = prompt if isinstance(prompt, review.Request) else None
     ws.observe_replies = True
     async for event in ws.send(prompt):
         if isinstance(event, SessionStarted):
             continue
+        if request is not None:
+            out(request.shown)
+            request = None
         if isinstance(event, events.TextDelta):
             streamed = True
         if isinstance(event, events.Text):
@@ -67,6 +74,49 @@ async def turn(ws, prompt):
                 out(event.text, end="")
             streamed = False
         show(event)
+
+
+async def review_command(ws, argument, preview):
+    if ws.task is not None:
+        out("  /review is for chat replies.")
+        return
+    source = review.latest(ws.db, ws.thread.id, ws.run_folder())
+    if source is None:
+        out("  " + review.NO_REPLY)
+        return
+    if argument.casefold() == "show":
+        print(preview.get(source, show=True))  # the pack is already safe to print, including its tabs
+        return
+    if not argument:
+        out("  Use /review AGENT or /review show.")
+        return
+    matches = [agent for agent in agents.ids() if review.named(argument, agent)]
+    if len(matches) != 1:
+        out(f"  No open agent named {one_line(argument, 60)}.")
+        return
+    agent = matches[0]
+    if agent == source.agent:
+        out("  " + review.SAME_SESSION)
+        return
+    if not ws.status(agent).installed:
+        out("  " + review.NO_AGENT)
+        return
+    reviewer = Workspace(ws.db, source.folder)
+    reviewer.agent = agent
+    rows = ws.db.execute("SELECT native_id FROM agent_sessions WHERE conversation=? AND agent=? "
+                         "ORDER BY updated DESC", (ws.thread.id, agent))
+    for (session,) in rows:
+        if not sessions.setting(ws.db, f"closed:{session}"):
+            reviewer.resume(session)
+            break
+    reviewer.thread = ws.thread
+    request = review.Request(preview.get(source), source, agents.name(source.agent), reviewer.name)
+    preview.saved = None
+    try:
+        await turn(reviewer, request)
+    except asyncio.CancelledError:
+        reviewer.interrupt()
+        raise
 
 
 def trust(ws, folder=None):
@@ -100,6 +150,7 @@ def check_agents(ws):
 
 def run(db):
     ws = Workspace(db)
+    preview = review.Preview()
     out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)")
     check_agents(ws)
     while True:
@@ -155,10 +206,18 @@ def run(db):
                                 out("  " + title)
                                 for label, value in rows:
                                     out(f"    {label}  {value}")
+                        turn_id = replies[number - 1]["id"]
+                        for line in review.lines(db, turn_id, history.turn_events(db, turn_id)):
+                            out("  " + line)
                     else:
                         out("  No finished reply at that position.")
                 else:
                     out("  Use /evidence or /evidence N (1 = last reply).")
+            elif command == "/review":
+                try:
+                    asyncio.run(review_command(ws, argument, preview))
+                except KeyboardInterrupt:
+                    out("\n  interrupted")
             elif command == "/trust":
                 trust(ws)
             elif command == "/native":

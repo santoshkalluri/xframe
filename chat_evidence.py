@@ -372,7 +372,7 @@ def _finish_safely(*args):
 class FolderObservation:
     """Start both looks off the event loop. Never await the first before sending."""
 
-    def __init__(self, folder, ignored, owner_message=""):
+    def __init__(self, folder, ignored, owner_message="", *, reviewing=False):
         self.folder, self.ignored = folder, ignored
         self.loop = asyncio.get_running_loop()
         self.before = self.loop.run_in_executor(
@@ -384,6 +384,7 @@ class FolderObservation:
         self.tools = {}
         self.tool_limit = False
         self.owner_message = owner_message
+        self.reviewing = reviewing
 
     def saw_reply(self):
         if not self.started:
@@ -424,20 +425,22 @@ class FolderObservation:
                     "cutoff": _cutoff(self.before_look) or "time",
                     "notes": ["xframe ran out of time to look in the named folders."]}
         book["commands"], uncertain = commands(log.db, log.turn_id, self.tools)
-        book["look_only"] = look_only(self.owner_message)
+        book["look_only"] = self.reviewing or look_only(self.owner_message)
+        if self.reviewing:
+            book["reviewing"] = True
         if book["method"] == reply_places.METHOD:
             _scope_note(book)
         changed = [row for row in book["files"] if row["kind"] != "reported"]
         newest = _mark_commands(book["commands"], changed)
         book["text"] = summary(book, changed, newest, uncertain)
         log.event("chat_evidence", **book)
-        return book["text"]
+        return book
 
 
 def commands(db, turn_id, tools):
     by_id = {}
     for kind, stamp, data in history.command_events(db, turn_id):
-        row = by_id.setdefault(data["id"], {"command": "", "start": None, "end": None,
+        row = by_id.setdefault(data["id"], {"id": data["id"], "command": "", "start": None, "end": None,
                                             "exit_code": None, "state": "running"})
         if text := data.get("summary"):
             row["command"] = text
@@ -537,6 +540,9 @@ def summary(book, changed, newest, uncertain):
     if changed:
         parts.extend(_test_parts(book["commands"], changed, newest, book["method"] == reply_places.METHOD, uncertain))
         if book["look_only"]:
+            if book.get("reviewing"):
+                warning = f"the reviewer changed {_count(len(changed), 'file')} although asked to look only"
+                return " · ".join([warning, *parts[1:]])
             return " · ".join(["you asked for a check", *parts])
     if not parts and book.get("method") != reply_places.METHOD and any(
             note.startswith("xframe could not") for note in book["notes"]):

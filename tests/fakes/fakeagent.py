@@ -121,6 +121,8 @@ def add_mode(prompt):
 
 
 def mode_for(prompt):
+    if (prompt or "").startswith("Owner's message\n"):
+        return "review"
     if (prompt or "").strip() == "/compact":
         return "compactmanual"
     if (prompt or "").startswith("Sum up this job."):            # xframe's end prompt (controller/plan.py)
@@ -246,7 +248,21 @@ def book_commands():
         action = ("printf new > added.txt; printf changed > note.txt; rm -f removed.txt; "
                   "mkdir -p __pycache__; touch __pycache__/ignored.pyc; " if index == 1 else
                   "API_KEY=generated_book_secret; ")
+        if index == 2 and os.getenv("FAKE_BOOK_REVIEW"):
+            action += "printf 'first failure line\\nAPI_KEY=generated_output_secret\\nlast failure line\\n'; "
         yield f"book_{index}", f"{action}exit {code}"
+
+
+def review_answer(command, write):
+    if text := os.getenv("FAKE_REVIEW_COMMAND"):
+        command(text, subprocess.run(text, shell=True, capture_output=True, text=True))
+    if os.getenv("FAKE_REVIEW_WRITE"):
+        # Give the initial snapshot time to finish before the file tool reports its edit.
+        time.sleep(.08)
+        path = Path.cwd() / "reviewer.txt"
+        path.write_text("Generated reviewer edit.\n")
+        write(path)
+    return os.getenv("FAKE_REVIEW_FIRST", "verdict: accepted") + "\nI read the saved changes."
 
 
 BOOK_REPLY = "Finished the generated reply."
@@ -894,6 +910,13 @@ def claude_turn(native_id, mode):
         sys.stdout.flush()
         os.kill(os.getpid(), signal.SIGKILL)
     emit(init)
+    if mode == "review":
+        text = review_answer(
+            lambda command, run: tool("review-command", "Bash", {"command": command}, run.stdout, bool(run.returncode)),
+            lambda path: tool("review-write", "Write", {"file_path": str(path)}, "", False))
+        stream_text(text)
+        result(text)
+        return
     if mode == "booktoolpaths":
         directory = Path.cwd() / "xframe" / ("a" * 200) / ("b" * 200)
         directory.mkdir(parents=True)
@@ -1472,6 +1495,16 @@ def appserver_turn(out, stop, thread, turn, mode):
                 return False
         return item("agentMessage", {"id": key, "text": text})
 
+    if mode == "review":
+        text = review_answer(
+            lambda command, run: item("commandExecution", {"id": "review-command", "command": command,
+                "status": "failed" if run.returncode else "completed", "exitCode": run.returncode,
+                "aggregatedOutput": run.stdout}),
+            lambda path: item("fileChange", {"id": "review-write", "status": "completed",
+                "changes": [{"path": str(path), "kind": {"type": "add"}, "diff": ""}]}))
+        message(text)
+        return completed()
+
     if mode in STALE_BOOK_MODES:
         def command(text, code):
             data = {"id": text, "command": text}
@@ -1536,8 +1569,9 @@ def appserver_turn(out, stop, thread, turn, mode):
             for key, command in book_commands():
                 data = {"id": key, "command": command, "status": "inProgress"}
                 item("commandExecution", data, started=True)
-                code = subprocess.run(command, shell=True).returncode
-                item("commandExecution", {**data, "exitCode": code, "status": "failed" if code else "completed"})
+                run = subprocess.run(command, shell=True, capture_output=True, text=True)
+                item("commandExecution", {**data, "exitCode": run.returncode, "aggregatedOutput": run.stdout,
+                                          "status": "failed" if run.returncode else "completed"})
         if mode in ("bookwait", "bookexternal"):
             gate = Path(os.environ["FAKE_BOOK_GATE"])
             sleeper = None
@@ -1804,7 +1838,16 @@ def codex_turn(thread, mode):
         os.kill(os.getpid(), signal.SIGKILL)
     emit(started)
     emit({"type": "turn.started"})
-    if mode == "bookplaces":
+    if mode == "review":
+        text = review_answer(
+            lambda command, run: item("command_execution", {"id": "review-command", "command": command,
+                "status": "failed" if run.returncode else "completed", "exit_code": run.returncode,
+                "aggregated_output": run.stdout}),
+            lambda path: item("file_change", {"id": "review-write", "status": "completed",
+                "changes": [{"path": str(path), "kind": "add"}]}))
+        item("agent_message", {"id": "msg_review", "text": text})
+        completed()
+    elif mode == "bookplaces":
         def write(path, kind, content):
             data = {"id": str(path), "changes": [{"path": str(path), "kind": kind}]}
             item("file_change", {**data, "status": "in_progress"}, done=False)

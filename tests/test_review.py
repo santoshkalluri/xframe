@@ -1,0 +1,401 @@
+"""Manual chat review with generated folders, saved turns, and stand-in agents."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from contextlib import chdir, redirect_stdout
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import history
+import linemode
+import scrollback
+import sessions
+from textual.selection import SELECT_ALL
+from textual.widgets import Static
+from agents import profiles
+from helpers import ROOT, Sandbox
+from test_app import plain_screen, until
+from test_chat_evidence import REPLY, book, fixture, large_folder, places, plain, repo
+from test_part3 import say
+from test_start_entries import generated_profiles
+from test_step16 import run, send, settle, to
+from ui.items import Line
+
+START = "3a3645348a3e20a70c80f05c174a1101f9e87e4a"
+OWNER = "Update the generated notes."
+HEADINGS = ("Owner's message", "Reply's claim", "Files xframe saw", "Commands xframe saw", "Review instructions")
+VERDICTS = ("accepted", "needs revision", "insufficient evidence", "incorrect conclusion", "blocked",
+            "human judgment required")
+SENT = "/review → Claude Code: Codex's reply · 3 files · 2 commands"
+NO_COMMAND = " · the reviewer ran no command"
+
+
+def line_mode(box, *inputs):
+    output = io.StringIO()
+    with chdir(box.workspace), patch("builtins.input", side_effect=(*inputs, "/exit")), redirect_stdout(output):
+        linemode.run(box.db)
+    return output.getvalue()
+
+
+def pack_in(output):
+    start = output.find(HEADINGS[0] + "\n")
+    if start == -1:
+        raise AssertionError("No review pack was shown")
+    end = output.index("verdict: human judgment required", start) + len("verdict: human judgment required")
+    return output[start:end]
+
+
+def preview(box, ws):
+    return pack_in(line_mode(box, f"/resume {ws.session}", "/review show"))
+
+
+class Review(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(profiles.unload)
+
+    def test_pack_five_parts_only_book_paths_and_redaction(self):
+        with Sandbox(FAKE_BOOK_REVIEW="1") as box:
+            fixture(box)
+            (box.workspace / "unrelated.txt").write_text("original\n")
+            repo(box.workspace, "note.txt", "removed.txt", "unrelated.txt")
+            (box.workspace / "unrelated.txt").write_text("EARLIER UNRELATED CHANGE\n")
+            (box.workspace / "note.txt").write_text("EARLIER SAME FILE CHANGE\n")
+            ws, _ = plain(box)
+            (box.workspace / "added.txt").write_text("API_KEY=generated_diff_secret\n")
+            (box.workspace / "note.txt").write_text("API_KEY=generated_tracked_secret\n")
+            pack = preview(box, ws)
+            self.assertEqual(sorted(pack.index(h) for h in HEADINGS), [pack.index(h) for h in HEADINGS])
+            self.assertIn("Generated reply [fake:book]", pack)
+            self.assertIn(REPLY, pack)
+            self.assertIn("diff --git a/note.txt b/note.txt", pack)
+            self.assertIn("diff --git a/removed.txt b/removed.txt", pack)
+            self.assertIn("Untracked content", pack)
+            self.assertIn("earlier uncommitted changes", pack)
+            self.assertNotIn("unrelated.txt", pack)
+            self.assertIn("exit 0", pack)
+            self.assertIn("exit 7", pack)
+            self.assertLess(pack.index("exit 0"), pack.index("exit 7"))
+            self.assertIn("last failure line", pack)
+            for secret in ("generated_book_secret", "generated_output_secret", "generated_diff_secret",
+                           "generated_tracked_secret"):
+                self.assertNotIn(secret, pack)
+            self.assertIn("[redacted: secret]", pack)
+            self.assertIn("Look only. Do not change any file.", pack)
+            self.assertIn("what you checked yourself and what you could not check", pack)
+            self.assertEqual([line for line in pack.splitlines() if line.startswith("verdict: ")],
+                             [f"verdict: {v}" for v in VERDICTS])
+
+    def test_no_repository_only_paths_and_hashes_and_no_exit_code(self):
+        with Sandbox() as box:
+            fixture(box)
+            ws, output = plain(box, agent="claude")
+            self.assertIn("files changed", output)
+            pack = preview(box, ws)
+            self.assertIn("added.txt", pack)
+            self.assertIn(hashlib.sha256(b"new").hexdigest(), pack)
+            self.assertIn("no exit code reported", pack)
+            self.assertNotIn("Untracked content", pack)
+            self.assertNotIn("diff --git", pack)
+
+    def test_scoped_book_repeats_scope_note_and_uses_each_project(self):
+        with Sandbox() as box:
+            large_folder(box.workspace)
+            places(box.workspace)
+            ws, _ = plain(box, "bookplaces")
+            saved = book(box)
+            self.assertEqual(saved["method"], "where-the-reply-worked")
+            pack = preview(box, ws)
+            self.assertIn(saved["notes"][0], pack)
+            self.assertIn("diff --git a/edit.txt b/edit.txt", pack)
+            self.assertIn("diff --git a/shell.txt b/shell.txt", pack)
+            self.assertIn("changed plain project/literal.txt · SHA-256", pack)
+            self.assertNotIn("plain project/literal.txt\nUntracked content:", pack)
+
+    def test_bounds_and_cut_marks_in_every_variable_part(self):
+        with Sandbox(FAKE_BOOK_REVIEW="1") as box:
+            fixture(box)
+            repo(box.workspace, "note.txt", "removed.txt")
+            ws, _ = plain(box)
+            turn = ws.turn_id
+            (box.workspace / "added.txt").write_text("new file line\n" * 90_000)
+            payloads = dict(history.turn_events(box.db, turn))
+            payloads["user"]["text"] = "owner line\n" * 20_000
+            payloads["text"]["text"] = "old claim line\n" * 20_000 + "last claim line"
+            commands = payloads["chat_evidence"]["commands"]
+            commands[0].update(check=True, stale=True)
+            commands.extend([commands[0]] * 1000)
+            with box.db:
+                for kind in ("user", "text", "chat_evidence"):
+                    box.db.execute("UPDATE turn_events SET payload=? WHERE turn_id=? AND kind=?",
+                                   (json.dumps(payloads[kind]), turn, kind))
+                box.db.execute("UPDATE turn_events SET payload=json_set(payload, '$.output', ?) "
+                               "WHERE turn_id=? AND kind='tool_end' AND json_extract(payload, '$.exit_code')=7",
+                               ("early output\n" * 200 + "last failure line", turn))
+            pack = preview(box, ws)
+            self.assertLess(len(pack), 60_000)
+            for first, last in zip(HEADINGS, HEADINGS[1:]):
+                section = pack[pack.index(first):pack.index(last)]
+                self.assertRegex(section, r"cut here: [1-9][0-9]* more lines")
+            claim = pack.split(HEADINGS[1] + "\n", 1)[1]
+            self.assertTrue(claim.startswith("cut here:"))
+            self.assertIn("last claim line", claim)
+            self.assertIn("check · stale", pack)
+            self.assertIn("last failure line", pack)
+
+            with box.db:
+                box.db.execute("UPDATE turn_events SET payload=json_set(payload, '$.text', ?) "
+                               "WHERE turn_id=? AND kind='text' AND json_extract(payload, '$.partial') IS NOT TRUE",
+                               ("first claim words " + "x" * 20_000 + " last claim words", turn))
+            claim = preview(box, ws).split(HEADINGS[1] + "\n", 1)[1].split("\n\n", 1)[0]
+            self.assertIn("cut here: 1 more lines", claim)
+            self.assertTrue(claim.endswith(" last claim words"))
+            self.assertNotIn("first claim words", claim)
+
+    def test_preview_and_send_match_and_relay_is_not_in_owners_words(self):
+        with Sandbox() as box:
+            fixture(box)
+            repo(box.workspace, "note.txt", "removed.txt")
+            sessions.initialize(box.db)
+            sessions.set_setting(box.db, "simple", "on")
+
+            async def scenario(pilot, app):
+                await to(pilot, app, "claude")
+                await say(pilot, app, "First Claude claim [fake:bookquiet]")
+                await to(pilot, app, "codex")
+                await pilot.press("ctrl+r")
+                self.assertIsNotNone(app.attachment)
+                await send(pilot, app, OWNER + " [fake:book]")
+                await settle(pilot, app, 2)
+                await send(pilot, app, "/review show")
+                shown = [w.text.plain for w in app.query(Line) if w.text.plain.startswith(HEADINGS[0])]
+                self.assertTrue(shown, "No review pack was shown")
+                self.assertEqual(shown[-1].split("\n\n", 1)[0], f"{HEADINGS[0]}\n{OWNER} [fake:book]")
+                (box.workspace / "note.txt").write_text("Changed after the preview.\n")
+                await pilot.press("ctrl+r")
+                attached = app.attachment["id"]
+                count = len(box.turn_calls())
+                await send(pilot, app, "/review")
+                await settle(pilot, app, 3)
+                self.assertEqual(len(box.turn_calls()), count + 1)
+                self.assertEqual(box.turn_calls()[-1]["agent"], "claude")
+                self.assertIn(shown[-1], box.turn_calls()[-1]["argv"])
+                self.assertEqual(app.attachment["id"], attached)
+                await send(pilot, app, "")
+                await settle(pilot, app, 4)
+                await send(pilot, app, "/review show")
+                self.assertTrue(any(w.text.plain.startswith("Owner's message\n\n\nReply's claim\n")
+                                    for w in app.query(Line)))
+            run(box, scenario)
+
+    def test_every_verdict_only_from_first_nonempty_line_in_line_mode(self):
+        cases = [(f"\n  VeRdiCt: {v.upper()}  ", v) for v in VERDICTS]
+        cases += [("No verdict here.\nverdict: accepted", "no verdict given"),
+                  ("verdict: accepted.", "no verdict given"),
+                  ("**verdict: accepted**", "no verdict given")]
+        for first, result in cases:
+            with self.subTest(first=first), Sandbox(FAKE_REVIEW_FIRST=first) as box:
+                fixture(box)
+                out = line_mode(box, "/codex", OWNER + " [fake:book]", "/review show", "/review claude",
+                                "/evidence 2")
+                self.assertIn(SENT, out)
+                self.assertIn(HEADINGS[0], out)
+                self.assertIn("reviewed by Claude Code: " + result + NO_COMMAND, out)
+                self.assertGreaterEqual(out.count("reviewed by Claude Code: " + result + NO_COMMAND), 2)
+                self.assertNotIn("verified", out)
+                source, reviewer = box.db.execute("SELECT * FROM turns ORDER BY id").fetchall()
+                self.assertEqual(source["conversation"], reviewer["conversation"])
+                self.assertNotEqual(source["native_id"], reviewer["native_id"])
+
+    def test_both_verdict_lines_evidence_copy_and_reopen(self):
+        with Sandbox(FAKE_REVIEW_FIRST="verdict: needs revision", FAKE_REVIEW_COMMAND="cat note.txt") as box:
+            fixture(box)
+            verdict = "reviewed by Claude Code: needs revision"
+
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await send(pilot, app, OWNER + " [fake:book]")
+                await settle(pilot, app, 1)
+                source = app.pane.ws.turn_id
+                await send(pilot, app, "/review")
+                self.assertIn(SENT, plain_screen(app))
+                await settle(pilot, app, 2)
+                self.assertEqual(app.current, "codex")
+                self.assertEqual(plain_screen(app).count(verdict), 2)
+                await app.show_reply_evidence(source)
+                await pilot.pause(.25)
+                self.assertIn(verdict, plain_screen(app))
+                await app.resume_conversation(app.thread.id)
+                await pilot.pause(.4)
+                screen = plain_screen(app)
+                self.assertEqual(screen.count(verdict), 2)
+                self.assertNotIn(HEADINGS[0], screen)
+                widgets = [line.query_one(".main", Static) for line in app.query(Line) if line.text.plain == verdict]
+                app.screen.selections = dict.fromkeys(widgets, SELECT_ALL)
+                self.assertEqual(app.selected_text().splitlines(), [verdict, verdict])
+                self.assertTrue(book(box)["look_only"])
+                self.assertEqual(len(book(box)["commands"]), 1)
+                saved = scrollback.render(box.db, [p.ws.session for p in app.panes.values() if p.ws.session], 0, False)
+                self.assertEqual(saved.count(verdict), 2)
+                self.assertNotIn(HEADINGS[0], saved)
+            run(box, scenario, size=(146, 44))
+
+    def test_reviewer_change_has_look_only_book_and_own_line(self):
+        with Sandbox(FAKE_REVIEW_WRITE="1", FAKE_REVIEW_FIRST="verdict: incorrect conclusion") as box:
+            fixture(box)
+            output = line_mode(box, "/codex", "Implement the notes. [fake:book]", "/review claude")
+            self.assertIn("the reviewer changed 1 file although asked to look only", output)
+            self.assertIn("reviewed by Claude Code: incorrect conclusion" + NO_COMMAND, output)
+            self.assertTrue(book(box)["look_only"])
+            self.assertEqual([f["path"] for f in book(box)["files"]], ["reviewer.txt"])
+
+    def test_no_reply_no_second_entry_and_same_entry(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await send(pilot, app, "/review")
+                self.assertIn("No finished reply to review.", plain_screen(app))
+                await say(pilot, app, "Some owner work. [fake:bookquiet]")
+                await send(pilot, app, "/review codex")
+                self.assertIn("Choose a different agent session to review this reply.", plain_screen(app))
+                await to(pilot, app, "claude")
+                await send(pilot, app, "/close")
+                await send(pilot, app, "/review")
+                self.assertIn("No second agent is open for review.", plain_screen(app))
+                self.assertEqual(len(box.turn_calls()), 1)
+            run(box, scenario)
+
+    def test_esc_stops_the_reviewer_without_putting_the_pack_in_the_input(self):
+        with Sandbox(FAKE_REVIEW_COMMAND="sleep 3") as box:
+            fixture(box)
+
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await say(pilot, app, OWNER + " [fake:book]")
+                await send(pilot, app, "/review")
+                self.assertIn(SENT, plain_screen(app))
+                await until(pilot, lambda: app.panes["claude"].ws.turn is not None)
+                await pilot.press("escape")
+                await settle(pilot, app, 2)
+                self.assertFalse(app.composer.text)
+                self.assertFalse(box.db.execute("SELECT 1 FROM turn_events WHERE kind='chat_review'").fetchone())
+            run(box, scenario)
+
+    def test_busy_reviewer_and_still_replying_source_send_nothing(self):
+        with Sandbox() as box:
+            gate = box.dir / "gate"
+            os.environ["FAKE_GATE"] = str(gate)
+
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await say(pilot, app, "Finished owner work. [fake:bookquiet]")
+                await to(pilot, app, "claude")
+                await send(pilot, app, "Other work. [fake:gate]")
+                await until(pilot, lambda: app.panes["claude"].ws.turn is not None)
+                await to(pilot, app, "codex")
+                await send(pilot, app, "/review")
+                self.assertIn("Claude Code is busy. No review was sent.", plain_screen(app))
+                await send(pilot, app, "More owner work. [fake:gate]")
+                await until(pilot, lambda: app.panes["codex"].ws.turn is not None)
+                await send(pilot, app, "/review")
+                self.assertIn("Codex is still replying.", plain_screen(app))
+                self.assertEqual(len(box.turn_calls()), 3)
+                gate.touch()
+                await settle(pilot, app, 3)
+            run(box, scenario, size=(146, 44))
+
+    def test_partner_precedence_named_override_and_unsure_picker(self):
+        with Sandbox(RELAY_TEST_KEY="stand-in-only") as box:
+            ids = generated_profiles(box, enable=True)
+
+            async def scenario(pilot, app):
+                await send(pilot, app, "/provider-mythos")
+                await say(pilot, app, "Mythos owner message [fake:bookquiet]")
+                await send(pilot, app, "/claude")
+                await say(pilot, app, "Claude owner message [fake:bookquiet]")
+                await send(pilot, app, "/provider-mythos")
+                await send(pilot, app, "/codex")
+                await say(pilot, app, "Work to review [fake:bookquiet]")
+                await send(pilot, app, "/review")
+                self.assertIn("/review → mythos", plain_screen(app))
+                await settle(pilot, app, 4)
+                await send(pilot, app, "/review claude")
+                self.assertIn("/review → Claude Code", plain_screen(app))
+                await settle(pilot, app, 5)
+                app.previous_entry = None
+                await send(pilot, app, "/review")
+                self.assertIn("/review → Claude Code", plain_screen(app))
+                await settle(pilot, app, 6)
+                # Reopen with neither candidate having a saved owner message.
+                with box.db:
+                    box.db.execute("UPDATE turn_events SET payload=json_set(payload, '$.plan', 1) "
+                                   "WHERE kind='user' AND turn_id IN "
+                                   "(SELECT id FROM turns WHERE agent IN ('claude', ?)) "
+                                   "AND json_extract(payload, '$.review_turn') IS NULL", (ids["mythos"],))
+                await app.resume_conversation(app.thread.id)
+                await to(pilot, app, "codex")
+                app.previous_entry = None
+                await send(pilot, app, "/review")
+                self.assertTrue(app.chooser.is_open)
+                self.assertIn("Choose a reviewer for Codex's reply", app.chooser.picker.title)
+                self.assertEqual({choice.cells[0][0] for choice in app.chooser.picker.choices},
+                                 {"Claude Code", "mythos"})
+                await pilot.press("enter")
+                await settle(pilot, app, 7)
+            run(box, scenario, size=(146, 44))
+
+    def test_old_readers_open_same_generated_chat(self):
+        with Sandbox() as box:
+            fixture(box)
+            output = line_mode(box, "/codex", OWNER + " [fake:book]", "/review claude")
+            self.assertIn(SENT, output)
+            review = box.db.execute("SELECT turn_id, payload FROM turn_events WHERE kind='chat_review'").fetchone()
+            self.assertIsNotNone(review)
+            data = json.loads(review["payload"])
+            source_id, reviewer_id = (row[0] for row in box.db.execute("SELECT id FROM turns ORDER BY id"))
+            self.assertEqual(review["turn_id"], source_id)
+            self.assertEqual(data["reviewer_turn"], reviewer_id)
+            self.assertEqual(data["agent"], "claude")
+            self.assertTrue(data["model"])
+            self.assertEqual(data["verdict"], "accepted")
+            self.assertGreater(data["time"], 0)
+            for revision in ("3f63a00", START):
+                with self.subTest(revision=revision):
+                    old = box.dir / revision
+                    old.mkdir()
+                    archive = subprocess.check_output(["git", "archive", revision], cwd=ROOT)
+                    subprocess.run(["tar", "-xf", "-"], input=archive, cwd=old, check=True)
+                    child = subprocess.run([sys.executable, "-c", """
+import sys
+from pathlib import Path
+from cli import open_workspace_db
+from history import load_conversation
+from scrollback import render
+from ui.app import render_turn
+from ui.items import UserMessage
+from ui.theme import Glyphs
+
+db, error = open_workspace_db(Path(sys.argv[1]))
+assert db is not None, error
+conversation, = db.execute('SELECT DISTINCT conversation FROM turns').fetchone()
+(source, reviewer), _ = load_conversation(db, conversation)
+assert any(kind == 'chat_review' for kind, data in source[1])
+for row, logged in (source, reviewer):
+    items = render_turn(Glyphs(True), row, logged)
+    assert len([item for item in items if isinstance(item, UserMessage)]) == 1
+    assert all('reviewed by' not in getattr(getattr(item, 'text', None), 'plain', '') for item in items)
+print(render(db, [source[0]['native_id'], reviewer[0]['native_id']], 0, False))
+db.close()
+""", str(box.db_path)], cwd=old, capture_output=True, text=True)
+                    self.assertEqual(child.returncode, 0, child.stderr)
+                    self.assertIn(REPLY, child.stdout)
+                    self.assertIn(SENT, child.stdout)
+                    self.assertIn("I read the saved changes.", child.stdout)
+                    self.assertNotIn("reviewed by", child.stdout)
+                    self.assertNotIn(HEADINGS[0], child.stdout)
