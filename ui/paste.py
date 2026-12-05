@@ -18,11 +18,13 @@ over a slow link the OSC 11 answer came after the start-up probe had stopped wai
 was typed into the input as "]11;rgb:3030/0a0a/2424", one Enter away from the agent.
 """
 
+import os
+import selectors
 import time
+from threading import local
 
 from textual import _xterm_parser
 from textual import constants
-from textual.drivers import linux_driver
 
 START = "\x1b[200~"
 END = "\x1b[201~"
@@ -32,6 +34,38 @@ PLACEHOLDER = ""        # a private-use character: stands for an ESC inside a
 ESC = "\x1b"
 INTRODUCERS = {"]": "]", "P": "P", "_": "_", "\x9d": "]", "\x90": "P", "\x9f": "_"}
 HOLD_PARTIAL = 1.0          # seconds an unfinished reply is held before it counts as typed
+_input_thread = local()
+
+
+class _EscapeSelector(selectors.SelectSelector):
+    """Let the driver tick at the lone Esc deadline, even if the terminal goes quiet."""
+
+    def __init__(self):
+        super().__init__()
+        self.parser = None
+        _input_thread.selector = self
+
+    def select(self, timeout=None):
+        parser = self.parser
+        if parser is not None and parser._replies.pending == ESC:
+            remaining = max(0.0, parser._replies.since + constants.ESCAPE_DELAY - time.monotonic())
+            timeout = remaining if timeout is None else min(timeout, remaining)
+        return super().select(timeout)
+
+    def close(self):
+        if getattr(_input_thread, "selector", None) is self:
+            del _input_thread.selector
+        self.parser = None
+        super().close()
+
+
+class _EscapeSelectors:
+    """Replace SelectSelector for the Textual Linux module only."""
+
+    SelectSelector = _EscapeSelector
+
+    def __getattr__(self, name):
+        return getattr(selectors, name)
 
 
 class TerminalReplies:
@@ -140,6 +174,10 @@ class SafePasteParser(_xterm_parser.XTermParser):
         self._inside = False
         self._carry = ""
         self._replies = TerminalReplies()
+        selector = getattr(_input_thread, "selector", None)
+        self._fast_escape = selector is not None and hasattr(self, "_timeout_time")
+        if self._fast_escape:
+            selector.parser = self
 
     def feed(self, data):
         if not data:
@@ -158,6 +196,10 @@ class SafePasteParser(_xterm_parser.XTermParser):
         late = self._replies.expired()
         if late:
             yield from super().feed(late)
+            if late == ESC and self._fast_escape and self._timeout_time is not None:
+                # Textual just started its own Esc timer. The same byte already
+                # waited out that delay in the reply guard, so let this tick use it.
+                self._timeout_time -= constants.ESCAPE_DELAY
         yield from super().tick()
 
     def _guard(self, data):
@@ -198,4 +240,24 @@ def _partial(text, marker):
 
 
 def install():
-    linux_driver.XTermParser = SafePasteParser
+    try:
+        from textual.drivers import linux_driver
+    except ImportError:
+        return
+
+    parser = getattr(linux_driver, "XTermParser", None)
+    if parser is _xterm_parser.XTermParser:
+        linux_driver.XTermParser = SafePasteParser
+    elif parser is not SafePasteParser:
+        return
+
+    # A slow link or an unknown terminal can pause after the first byte of
+    # a key or a reply. Keep the old waits outside the local Tilix path.
+    if not os.environ.get("TILIX_ID") or os.environ.get("SSH_CONNECTION"):
+        return
+
+    driver = getattr(linux_driver, "LinuxDriver", None)
+    run = getattr(getattr(driver, "run_input_thread", None), "__code__", None)
+    if (getattr(linux_driver, "selectors", None) is selectors and run is not None
+            and {"selectors", "SelectSelector", "XTermParser", "tick"}.issubset(run.co_names)):
+        linux_driver.selectors = _EscapeSelectors()

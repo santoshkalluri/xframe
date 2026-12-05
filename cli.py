@@ -210,6 +210,7 @@ def interactive(db):
     profiles.load(db)
     plain = os.environ.get("TERM", "dumb") == "dumb" or os.environ.get("XFRAME_PLAIN")
     if not plain:
+        os.environ.setdefault("ESCDELAY", "30")         # Textual reads this at import time
         try:
             import termprobe
             background, typeahead = termprobe.probe_background()

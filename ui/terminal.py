@@ -20,6 +20,7 @@ from textual.containers import Vertical
 from textual.widgets import Static
 
 from textsafe import StreamCleaner
+from ui.items import STOPPING
 
 MAX_LINES = 400
 MAX_BYTES = 200_000
@@ -77,6 +78,7 @@ class CommandOutput(Vertical):
         self.partial = ""
         self.started = time.monotonic()
         self.stored_end = end
+        self.stopping = False
 
     def compose(self):
         yield Static(self.render_output(), classes="out")
@@ -136,11 +138,16 @@ class CommandOutput(Vertical):
         except Exception:
             pass
 
+    def tick(self):
+        if not self.stopping:
+            self.show_end("running")
+
     def show_end(self, state, seconds=None, code=None):
-        """state: None/"running", "done", "exit", "stopped"; or a stored text."""
+        """state: None/"running", "stopping", "done", "exit", "stopped"; or a stored text."""
         from ui.app import meta_style
         from ui.theme import DIM
         g = self.glyphs
+        self.stopping = state == "stopping"
         if isinstance(state, Text):
             line = state
         else:
@@ -148,10 +155,12 @@ class CommandOutput(Vertical):
             colour = {"done": "grey", "stopped": "grey", "exit": "red"}.get(state or "", "green")
             line = Text(" ")
             line.append(g.dot_on, style=meta_style(colour))
-            line.append("  terminal", style=meta_style("green", bold=True) if state in (None, "running")
+            line.append("  terminal", style=meta_style("green", bold=True) if state in (None, "running", "stopping")
                         else Style(bold=True))
             if state in (None, "running"):
                 line.append(f"  running {int(seconds)}s", style=meta_style("green"))
+            elif self.stopping:
+                line.append(f"  {STOPPING}", style=meta_style("green"))
             else:
                 from ui.app import duration
                 line.append(f"  {duration(seconds)}", style=DIM)

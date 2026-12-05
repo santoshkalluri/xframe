@@ -17,7 +17,7 @@ from controller import plan as planning
 from controller.store import Refused, VerificationRefused, evidence_integrity, hold_try_lock
 from textsafe import one_line, path_from_key
 from ui.chooser import Choice, Picker
-from ui.items import Line
+from ui.items import STOPPING, Line
 from ui.theme import ACCENT, BOLD, DIM, DIMMER, ERROR, PLAIN, WARN, agent_style
 
 ENOUGH = 5            # /team record says nothing about a model with fewer tries than this
@@ -425,7 +425,15 @@ class Team:
                     clean = event.code == 0 and not event.interrupted and done is not None and done.ok
         except Exception:                             # it never reached the agent, or broke
             clean = False
+        finally:
+            if pane.stopping:
+                pane.stopping = False
+                self.refresh_status()
         return (answer or stream).strip(), done, clean
+
+    def advice_stopping(self, attempt_id):
+        pane = self.panes.get(self.advice_waiting.get(attempt_id))
+        return pane is not None and pane.stopping
 
     @staticmethod
     def turn_tokens(done):
@@ -563,7 +571,9 @@ class Team:
             if job_id in self.supervisor_waits:
                 text.append(waits, style=DIM)
             elif job_id in self.end_writing:
-                text.append(" · the supervisor is writing its summary …", style=DIM)
+                pane = self.panes.get(self.supervisor_key(team))
+                text.append(f" · {STOPPING}" if pane is not None and pane.stopping
+                            else " · the supervisor is writing its summary …", style=DIM)
         else:
             text.append("◐ ", style=WARN)
             task = next((t for t in tasks if t["state"] in ("running", "awaiting_review", "interrupted", "failed")),
@@ -575,13 +585,17 @@ class Team:
                 label = self.try_label(task, attempt) if attempt else "try 1"
                 words = f"team job · task {self.position(task)} of {len(tasks)} · {label}"
                 if task["state"] == "running" and attempt is not None:
-                    seconds = int(time.time() - attempt["started"])
-                    words += f" · {self.task_worker(task)} working {seconds // 60}m {seconds % 60:02d}s"
-                    words += self.step_tail(words)
+                    words += f" · {self.task_worker(task)}"
+                    if self.job_stopping is not None and task["id"] == self.job_stopping.task_id:
+                        words += f" {STOPPING}"
+                    else:
+                        seconds = int(time.time() - attempt["started"])
+                        words += f" working {seconds // 60}m {seconds % 60:02d}s"
+                        words += self.step_tail(words)
                 elif task["state"] == "awaiting_review" and job_id in self.supervisor_waits:
                     words += waits
                 elif task["state"] == "awaiting_review" and attempt is not None and attempt["id"] in self.advice_pending:
-                    words += " · the supervisor is looking at it …"
+                    words += f" · {STOPPING}" if self.advice_stopping(attempt["id"]) else " · the supervisor is looking at it …"
                 elif task["state"] == "awaiting_review":
                     words += " · waits for you"
                 else:

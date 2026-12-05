@@ -43,7 +43,7 @@ from ui.composer import Composer
 from ui.actions import Actions
 from ui.jobs import JobPanel, Jobs
 from ui.team import Team
-from ui.items import (OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, CompactionFooter, Gutter, Line, QuietScrollBar, Rule, ToolRow, Transcript,
+from ui.items import (STOPPING, OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, CompactionFooter, Gutter, Line, QuietScrollBar, Rule, ToolRow, Transcript,
                       ReplyBlock, ReplyText, ToolState, UserMessage, Welcome, block_row, item_row, agent_error, config_line, cut, error_line, footer_line,
                       info_line, warn_line)
 from ui.transcript_window import Row, Rows
@@ -151,7 +151,7 @@ def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, contex
     quiet = DIM
     if model and agent and agents.known(agent):
         model = agents.get(agent).display_model(model)          # "claude-opus-4-8" -> "opus 4.8"
-    circle = Text(g.dot_on, style=meta_style({"working": "green", "compacting": "green",
+    circle = Text(g.dot_on, style=meta_style({"working": "green", "compacting": "green", "stopping": "green",
                                              "failed": "red"}.get(state, "grey")))
     text = Text()
     text.append("  " + name, style=agent_style(agent, bold=True) if agent else BOLD)   # two: wide circles
@@ -159,8 +159,8 @@ def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, contex
         text.append("  " + model, style=meta_style("violet"))
     if state == "working":
         text.append(f"  working {int(seconds)}s", style=meta_style("green"))
-    elif state == "compacting":
-        text.append(f"  {COMPACTING}", style=meta_style("green"))
+    elif state in ("compacting", "stopping"):
+        text.append(f"  {STOPPING if state == 'stopping' else COMPACTING}", style=meta_style("green"))
     elif state == "failed":
         text.append(f"  failed {duration(seconds)}", style=meta_style("red"))
     elif state == "stopped":
@@ -424,7 +424,7 @@ class StatusLine(OutsideSelection, Static):
             state.append(" ")
             # Slow folder work before the agent starts says so (Esc still stops it).
             pane = running[0]
-            activity = COMPACTING if pane.compacting else pane.activity
+            activity = STOPPING if pane.stopping else COMPACTING if pane.compacting else pane.activity
             state.append(ws.phase if ws.phase and activity == "starting" else activity, style=ACCENT)
             state.append(" " + duration(time.monotonic() - pane.busy_since), style=DIM)
         elif ws.phase:
@@ -582,6 +582,7 @@ class Pane:
         self.busy_since = None
         self.activity = ""
         self.compacting = False
+        self.stopping = False
         self.turn_reported_model = ""
         self.turn_over = True
         self.job_turn = False         # its running turn is xframe's (a plan or the supervisor's advice)
@@ -629,7 +630,7 @@ class AgentsLine(OutsideSelection, Static):
         out = []
         for key, pane in app.panes.items():
             agent = pane.agent
-            working = pane.replying
+            working = pane.replying or pane.stopping
             chip = Text(no_wrap=True)
             if key in app.windows:
                 chip.append("⧉" if g.fancy else "#", style=DIM)
@@ -654,7 +655,9 @@ class AgentsLine(OutsideSelection, Static):
             new = app.unread_count(key)
             if new:
                 chip.append(f"  {new} new", style=PLAIN if plain_look else meta_style("yellow", bold=True))
-            if working:
+            if pane.stopping:
+                chip.append(f" {STOPPING}", style=meta_style("green"))
+            elif working:
                 seconds = int(time.monotonic() - pane.busy_since)
                 activity = f" {COMPACTING}" if pane.compacting and level < 2 else (
                     f" working {seconds}s" if not pane.compacting and level < 4 else f" {seconds}s")
@@ -740,7 +743,8 @@ class RunningLine(OutsideSelection, Static):
         context = sessions.context_of(ws.db, ws.session)
         if point and context and history.context_model(ws.db, ws.session) != reported_model:
             context = None
-        circle, rest = meta_line(g, agent, agents.name(agent), "compacting" if self.pane.compacting else "working",
+        state = "stopping" if self.pane.stopping else "compacting" if self.pane.compacting else "working"
+        circle, rest = meta_line(g, agent, agents.name(agent), state,
                                  model, seconds, context=context, compaction_point=point, width=self.size.width)
         text = Text(" ", no_wrap=True, overflow="ellipsis")
         text.append_text(circle)
@@ -754,7 +758,7 @@ class LookLine(RunningLine):
 
     def render(self):
         pane = self.pane
-        if pane.compacting:
+        if pane.compacting and not pane.stopping:
             return super().render()
         seconds = int(time.monotonic() - pane.busy_since) if pane.busy_since is not None else 0
         steps = len(pane.look_steps)
@@ -762,7 +766,8 @@ class LookLine(RunningLine):
         text.append("◐ ", style=agent_style(pane.agent))
         doing = ("the supervisor is writing the plan …" if pane.activity == "making the list" else
                  "the supervisor is looking at the folder first …")
-        text.append(f"{doing} · {steps} step{'s' if steps != 1 else ''} · {seconds} s", style=DIM)
+        text.append(f"{STOPPING if pane.stopping else doing} · {steps} step{'s' if steps != 1 else ''} · {seconds} s",
+                    style=DIM)
         return text
 
 
@@ -842,7 +847,8 @@ class Fold(OutsideSelection, Static):
             seconds = int(time.monotonic() - pane.busy_since) if pane.busy_since is not None else 0
             text.append(g.dot_on, style=look("green"))
             text.append("  " + name, style=agent_style(agent, bold=True))
-            text.append(f" {COMPACTING}" if pane.compacting else f" working {seconds}s", style=look("green"))
+            activity = STOPPING if pane.stopping else COMPACTING if pane.compacting else f"working {seconds}s"
+            text.append(f" {activity}", style=look("green"))
             quote, tail = (ex.band.text if ex.band is not None else ""), []
         else:
             failed = ex.state == "failed"
@@ -2277,12 +2283,14 @@ class XframeApp(Team, Jobs, Actions, App):
             self.cancel_ask()
         elif self.auto is not None:
             self.stop_auto("you pressed esc")
+        elif self.escape_stop_pending():
+            return
         elif self.composer.text:
             self.escape_tapped()                    # two quick taps clear the input; one acts after the window
         else:
             self.escape_now()
 
-    ESC_DOUBLE = 0.4          # two Esc taps within this many seconds: the input is cleared
+    ESC_DOUBLE = 0.3          # two Esc taps within this many seconds: the input is cleared
 
     def escape_tapped(self):
         """Text in the input: a second Esc within ESC_DOUBLE clears it (it goes into the input
@@ -2308,8 +2316,13 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def escape_now(self, pressed_at=None):
         """What one Esc does when no list, question or mode takes it."""
+        if self.escape_stop_pending():
+            return
         if self.terminal_run is not None:
-            self.terminal_run.stop()                # a running command stops first
+            run = self.terminal_run
+            run.stop()                              # a running command stops first
+            if run.stopped:
+                run.output.show_end("stopping")
         elif self.selected_waiting() is not None and self.composer.document.text:
             # Text in the input: nothing is taken back (it would have nowhere to go); said once.
             if not self.takeback_hinted:
@@ -2334,13 +2347,19 @@ class XframeApp(Team, Jobs, Actions, App):
                                           "Esc again to stop the reply."))
                 return
             # Stop the chosen agent's reply; if it is not replying and exactly one other is, that one.
-            running = self.replying_panes
-            chosen = [p for p in running if p.key == self.current]
-            target = chosen[0] if chosen else (running[0] if len(running) == 1 else None)
+            target = self.stop_target()
             if target is not None:
-                target.ws.interrupt()
+                self.stop_reply(target)
             elif self.job_run is not None:
-                self.job_stop_now()                  # a task's try stops the way a reply does
+                self.job_stop_now(show_stopping=True)
+
+    def escape_stop_pending(self):
+        if self.terminal_run is not None:
+            return self.terminal_run.output.stopping
+        target = self.stop_target()
+        if target is not None:
+            return target.stopping
+        return self.job_stopping is not None
 
     def esc_stops_task(self):
         """One Esc now stops the running task's try (action_escape, then escape_now's last case):
@@ -3540,6 +3559,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if block is not None and block.is_attached and not block.rows.entries:
                 block.remove()                     # nothing was shown for this turn
             pane.busy_since = None
+            pane.stopping = False
             pane.turn_user = None
             pane.tool_rows.clear()
             pane.running_tools.clear()
@@ -3974,6 +3994,18 @@ class XframeApp(Team, Jobs, Actions, App):
         chosen = [p for p in running if p.key == self.current]
         return chosen[0] if chosen else (running[0] if len(running) == 1 else None)
 
+    def stop_reply(self, pane):
+        if pane.ws.interrupt():
+            pane.stopping = True
+            if pane.running_line is not None:
+                pane.running_line.refresh()
+            if pane.exchange is not None and pane.exchange.fold is not None:
+                pane.exchange.fold.refresh()
+            if not pane.replying:              # a quiet supervisor turn uses the job's line
+                self.job_lines_update()
+                self.refresh_panel()
+            self.refresh_status()
+
     def action_stop_and_hear(self):
         """alt+x: stop that reply now; his waiting message for it goes out at once (no pause), text
         in the input stays there. No reply running: a task's try stops, as Esc stops it. A menu or
@@ -3986,9 +4018,9 @@ class XframeApp(Team, Jobs, Actions, App):
             self.run_worker(self.note("The supervisor is working for the team job; Alt+T has its stop rows."))
         elif target is not None:
             self.stop_and_hear = self.stop_and_hear | {target.key}
-            target.ws.interrupt()
+            self.stop_reply(target)
         elif self.job_run is not None:
-            self.job_stop_now()
+            self.job_stop_now(show_stopping=True)
 
     MID_SENT = "sent while it works · it reads it at its next step"
     SEND_NOW_CHAT_ONLY = "Alt+S works on a chat reply only."
@@ -4563,7 +4595,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     @work(group="terminal")
     async def command_worker(self, run):
-        ticker = self.set_interval(1.0, lambda: run.output.show_end("running"))
+        ticker = self.set_interval(1.0, run.output.tick)
         try:
             state, code = await run.go()
         finally:

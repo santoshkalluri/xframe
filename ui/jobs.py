@@ -20,7 +20,7 @@ from controller.run import TryRun
 from controller.store import Refused, evidence_integrity, open_store
 from textsafe import one_line, path_from_key
 from ui.chooser import Choice, Picker, cell_pad
-from ui.items import Line, OutsideSelection, Reply, ReplyBlock, ReplyText, ToolState, item_row, agent_error, error_line, info_line, warn_line
+from ui.items import STOPPING, Line, OutsideSelection, Reply, ReplyBlock, ReplyText, ToolState, item_row, agent_error, error_line, info_line, warn_line
 from ui.theme import ACCENT, BOLD, DIM, DIMMER, ERROR, PLAIN, WARN, agent_style
 
 BY = "you"                      # who approves, reviews and says "again" at this screen
@@ -115,6 +115,7 @@ class JobPanel(OutsideSelection, Static):
 
 class Jobs:
     job_run = None              # the TryRun now running in this window
+    job_stopping = None         # the TryRun whose stop has been requested from the keyboard
     panel_job = None            # the job whose panel is shown
     plan_wait = None            # the plan card waiting for Enter / e / Esc: {text, tasks, answer, agent}
     job_card = None             # (kind, task id) of the card waiting for the owner
@@ -253,12 +254,16 @@ class Jobs:
         """(mark, mark style, words, words style) for one panel row."""
         state = task["state"]
         if state == "running":
+            if self.job_stopping is not None and task["id"] == self.job_stopping.task_id:
+                return "◐", WARN, STOPPING, WARN
             attempt = self.jobs.newest_attempt(task["id"])
             seconds = int(time.time() - attempt["started"]) if attempt else 0
             return "◐", WARN, f"working {seconds // 60}m {seconds % 60:02d}s", WARN
         if state == "awaiting_review":
             attempt = self.jobs.newest_attempt(task["id"])
             if attempt is not None and attempt["id"] in self.advice_pending:     # a team try: not his turn yet
+                if self.advice_stopping(attempt["id"]):
+                    return "◐", WARN, STOPPING, WARN
                 return "◐", WARN, ("waiting for the supervisor" if task["job_id"] in self.supervisor_waits
                                    else "the supervisor looks at it"), WARN
             return "◆", BOLD, "waits for you", BOLD
@@ -615,6 +620,7 @@ class Jobs:
         finally:
             await stream.aclose()          # a cancelled worker (leaving) still ends the try
             self.job_run = None
+            self.job_stopping = None
         if self.leaving:
             return
         if block.is_attached:
@@ -656,6 +662,7 @@ class Jobs:
         finally:
             await stream.aclose()
             self.job_run = None
+            self.job_stopping = None
             self.try_steps = {}
         if self.leaving:
             return
@@ -669,13 +676,17 @@ class Jobs:
         if runner.outcome is not None:
             await self.show_card(task_id, by_itself=True)
 
-    def job_stop_now(self):
+    def job_stop_now(self, show_stopping=False):
         """Leaving or Esc: stop the running try the way a turn is stopped. Returns its turn."""
         run = self.job_run
         if run is None or run.ws is None:
             return None
         turn = run.ws.turn
         run.stop()
+        if show_stopping:
+            self.job_stopping = run
+            self.refresh_panel()
+            self.job_lines_update()
         return turn
 
     # -- cards -------------------------------------------------------------------------------
