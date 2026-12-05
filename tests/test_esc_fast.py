@@ -1,10 +1,12 @@
 """Stop feedback, using generated turns and the same stand-ins as the terminal replay."""
 import os
+import selectors
 import shlex
 import subprocess
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 from helpers import FAKES, ROOT, Sandbox
 from test_app import plain_screen, until
@@ -28,6 +30,87 @@ async def reply(pilot, app, box, agent):
     await to(pilot, app, agent)
     await send(pilot, app, "Hold this reply [fake:hang]")
     await until(pilot, lambda: (box.dir / f"ready-{agent}").exists())
+
+
+class EscapeInputWait(unittest.TestCase):
+    def test_linux_driver_waits_for_only_the_held_lone_escape(self):
+        from textual import constants
+        from textual.drivers import linux_driver
+        from ui import paste
+
+        with patch.multiple(linux_driver, selectors=selectors, XTermParser=linux_driver.XTermParser), \
+                patch.dict(os.environ, {"TILIX_ID": "test"}):
+            os.environ.pop("SSH_CONNECTION", None)
+            paste.install()
+            self.assertIs(linux_driver.XTermParser, paste.SafePasteParser)
+            self.assertIsNot(linux_driver.selectors, selectors)
+            paste.install()
+            with linux_driver.selectors.SelectSelector() as selector:
+                parser = linux_driver.XTermParser()
+                with patch.object(constants, "ESCAPE_DELAY", 0.03), patch.object(
+                    paste.time, "monotonic", return_value=10.0
+                ) as clock, patch.object(selectors.SelectSelector, "select", return_value=[]) as wait:
+                    selector.select(0.1)
+                    wait.assert_called_with(0.1)
+                    self.assertEqual(list(parser.feed("\x1b")), [])
+                    clock.return_value = 10.01
+                    selector.select(0.1)
+                    self.assertAlmostEqual(wait.call_args.args[0], 0.02)
+                    self.assertEqual(list(parser.tick()), [])
+                    clock.return_value = 10.031
+                    self.assertEqual([event.key for event in parser.tick()], ["escape"])
+                    selector.select(0.1)
+                    wait.assert_called_with(0.1)
+                    self.assertEqual(list(parser.feed("\x1b")), [])
+                    clock.return_value = 10.05
+                    self.assertEqual([event.key for event in parser.feed("[A")], ["up"])
+                    selector.select(0.1)
+                    wait.assert_called_with(0.1)
+                    self.assertEqual(list(parser.feed("\x1b]11;rgb:00")), [])
+                    selector.select(0.1)
+                    wait.assert_called_with(0.1)
+
+    def test_unknown_or_remote_terminal_keeps_the_old_wait(self):
+        from textual.drivers import linux_driver
+        from ui import paste
+
+        with patch.multiple(linux_driver, selectors=selectors, XTermParser=linux_driver.XTermParser), \
+                patch.dict(os.environ, {}, clear=True):
+            paste.install()
+            self.assertIs(linux_driver.selectors, selectors)
+            os.environ.update(TILIX_ID="test", SSH_CONNECTION="remote")
+            paste.install()
+            self.assertIs(linux_driver.selectors, selectors)
+
+    def test_cli_starts_silently_without_the_linux_selector_hook(self):
+        code = """
+import selectors
+from unittest.mock import patch
+
+import cli
+import termprobe
+from agents import profiles
+from textual.drivers import linux_driver
+from ui import app, paste
+
+with patch.object(linux_driver.LinuxDriver, 'run_input_thread', lambda self: None), \\
+     patch.object(termprobe, 'probe_background', return_value=('', '')), \\
+     patch.object(profiles, 'load'), patch.object(app, 'XframeApp') as make_app:
+    instance = make_app.return_value
+    instance.return_code = 0
+    instance.groups_to_stop = ()
+    instance.closing_transcript = None
+    assert cli.interactive(None) == 0
+    instance.run.assert_called_once()
+    assert linux_driver.selectors is selectors
+    assert linux_driver.XTermParser is paste.SafePasteParser
+"""
+        env = dict(os.environ, TERM="xterm-256color", TILIX_ID="test")
+        for name in ("XFRAME_PLAIN", "SSH_CONNECTION"):
+            env.pop(name, None)
+        fallback = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, text=True,
+                                  stdin=subprocess.DEVNULL, capture_output=True, check=True)
+        self.assertEqual((fallback.stdout, fallback.stderr), ("", ""))
 
 
 class FastEscape(unittest.TestCase):
