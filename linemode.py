@@ -9,6 +9,8 @@ import time
 
 import agents
 from agents import base as events
+import chat_evidence
+import history
 import sessions
 from sessions import ProtocolError
 from textsafe import clean, one_line, out
@@ -18,13 +20,14 @@ from workspace import SessionStarted, Workspace, relative_time, tilde
 HELP = """  /new               start a new chat
   /AGENT             switch agent: {agents}
   /sessions          list saved chats
+  /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
   /trust             what this folder would load and whether each agent trusts it
   /exit              leave"""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/resume", "/native", "/trust", "/exit", "/quit", "/agent",
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/evidence", "/resume", "/native", "/trust", "/exit", "/quit", "/agent",
                  "/agents"}
 
 
@@ -41,6 +44,8 @@ def show(event):
                 out("      " + line)
     elif isinstance(event, events.Notice):
         out(f"\n  {'warning: ' if event.level == 'warn' else ''}{event.text}")
+    elif isinstance(event, chat_evidence.Recorded):
+        out(f"  {event.text}")
     elif isinstance(event, events.Error):
         out(f"\n  error: {event.text}")
         if event.detail:
@@ -51,6 +56,7 @@ def show(event):
 
 async def turn(ws, prompt):
     streamed = False
+    ws.observe_replies = True
     async for event in ws.send(prompt):
         if isinstance(event, SessionStarted):
             continue
@@ -136,6 +142,23 @@ def run(db):
                     row = ws.resume(matches[0]["native_id"])
                     name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
                     out(f"  resumed {agents.name(row['agent'])}: {one_line(name, 60)}")
+            elif command == "/evidence":
+                if not argument or argument.isdecimal() and len(argument) < 10:
+                    number = int(argument or "1")
+                    replies = history.evidence_replies(db, ws.thread.id, limit=number)
+                    if 1 <= number <= len(replies):
+                        book = history.reply_evidence(db, replies[number - 1]["id"])
+                        if book is None:
+                            out("  xframe has no saved evidence for this reply.")
+                        else:
+                            for title, rows in chat_evidence.details(book):
+                                out("  " + title)
+                                for label, value in rows:
+                                    out(f"    {label}  {value}")
+                    else:
+                        out("  No finished reply at that position.")
+                else:
+                    out("  Use /evidence or /evidence N (1 = last reply).")
             elif command == "/trust":
                 trust(ws)
             elif command == "/native":

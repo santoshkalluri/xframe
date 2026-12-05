@@ -140,6 +140,37 @@ def turn_events(db, turn_id):
         "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (turn_id,))]
 
 
+def command_events(db, turn_id):
+    """Saved observations, including when xframe received each tool event."""
+    for kind, stamp, payload in db.execute(
+            "SELECT kind, stamp, json_remove(payload, '$.output') FROM turn_events WHERE turn_id=? "
+            "AND kind IN ('tool_start', 'tool_end') AND json_extract(payload, '$.name') IN ('Bash', 'Shell') "
+            "ORDER BY seq", (turn_id,)):
+        yield kind, stamp, textsafe.stored(json.loads(payload))
+
+
+def evidence_replies(db, conversation, limit=-1):
+    """Reply identities and first owner message for the evidence picker."""
+    return db.execute("""
+        SELECT t.id, t.agent, t.started,
+               (SELECT substr(json_extract(u.payload, '$.text'), 1, 200) FROM turn_events u
+                WHERE u.turn_id=t.id AND u.kind='user' ORDER BY u.seq LIMIT 1) AS prompt
+        FROM turns t
+        WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
+               (SELECT native_id FROM agent_sessions WHERE conversation=?)))
+          AND t.task_id IS NULL AND t.outcome NOT IN ('running', 'native')
+          AND NOT EXISTS (SELECT 1 FROM turn_events u WHERE u.turn_id=t.id AND u.kind='user'
+               AND (json_extract(u.payload, '$.plan') OR json_extract(u.payload, '$.advice')))
+        ORDER BY COALESCE(t.finished, t.started) DESC, t.id DESC LIMIT ?
+        """, (conversation, conversation, limit)).fetchall()
+
+
+def reply_evidence(db, turn_id):
+    row = db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='chat_evidence'",
+                     (turn_id,)).fetchone()
+    return textsafe.stored(json.loads(row[0])) if row else None
+
+
 _FILLER = {"hi", "hello", "hey", "boss", "yo", "ok", "okay", "test", "clear"}
 _COMMAND = re.compile(r"^/[\w-]+(?![\w/-])")
 _WORD = re.compile(r"[^\W_]+")

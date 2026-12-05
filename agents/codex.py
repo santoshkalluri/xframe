@@ -30,7 +30,7 @@ from pathlib import Path
 from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Compacted, Compacting, Done, Error, Exit, Model, Notice, Steered,
                          ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, Context, die_with_parent,
                          closed_names, first_error_line, kept, model_options, neutral_folder, no, short_path,
-                         token_counts, token_total, valid_token_count, yes)
+                         token_counts, token_total, tool_path, valid_token_count, yes)
 from textsafe import clean, one_line
 import redact
 import trust
@@ -56,6 +56,23 @@ def unwrap_command(command):
         except ValueError:
             pass
     return command or ""
+
+
+def file_paths(changes, workspace):
+    """Codex reports apply_patch as a file-change item, with a path and kind per change."""
+    kinds = {"add": "new", "update": "changed", "modify": "changed", "delete": "removed"}
+    paths = []
+    for change in changes:
+        if not isinstance(change, dict) or not (path := tool_path(change.get("path"), workspace)):
+            continue
+        kind = change.get("kind")
+        if isinstance(kind, dict):
+            if moved := tool_path(kind.get("movePath") or kind.get("move_path"), workspace):
+                paths.extend(((path, "removed"), (moved, "new")))
+                continue
+            kind = kind.get("type")
+        paths.append((path, kinds.get(kind, "written") if isinstance(kind, str) else "written"))
+    return tuple(paths)
 
 
 def usage_from(snapshot):
@@ -204,12 +221,16 @@ class Parser:
         if kind not in self.TOOL_TYPES:
             return []
         status = item.get("status")
+        code, command, cwd, paths = None, None, None, ()
         if kind == "command_execution":
-            summary = one_line(unwrap_command(item.get("command")), 400)
+            command = unwrap_command(item.get("command"))
+            summary = one_line(command, 400)
+            cwd = tool_path(item.get("cwd"), self.workspace)
             code = item.get("exit_code")
             failed = status == "failed" or (code not in (None, 0))
         elif kind == "file_change":
             changes = item.get("changes") or []
+            paths = file_paths(changes, self.workspace)
             summary = one_line(", ".join(short_path(c.get("path", ""), self.workspace)
                                          for c in changes if isinstance(c, dict)), 400)
             failed = status == "failed"
@@ -231,19 +252,33 @@ class Parser:
         if kind == "mcp_tool_call" and item.get("error"):
             error = item["error"]
             output = error.get("message", "") if isinstance(error, dict) else str(error)
-        return [Tool(item.get("id", ""), self.TOOL_TYPES[kind], summary, state, clean(output))]
+        return [Tool(item.get("id", ""), self.TOOL_TYPES[kind], summary, state, clean(output),
+                     exit_code=code if type(code) is int else None, cwd=cwd, command=command, file_paths=paths)]
+
+
+def _seconds(milliseconds):
+    return milliseconds / 1000 if type(milliseconds) is int and 0 <= milliseconds < 10**16 else None
 
 
 def tool_from_item(item, workspace, completed):
     """A Tool event from an app-server ThreadItem (camelCase fields), or None for other items."""
     kind = item.get("type")
     status = item.get("status")
+    timing = {}
+    command, cwd, paths = None, None, ()
     if kind == "commandExecution":
-        name, summary = "Shell", one_line(unwrap_command(item.get("command")), 400)
+        command = unwrap_command(item.get("command"))
+        name, summary = "Shell", one_line(command, 400)
+        cwd = tool_path(item.get("cwd"), workspace)
         failed = status in ("failed", "declined") or item.get("exitCode") not in (None, 0)
         output = item.get("aggregatedOutput") or ""
+        code = item.get("exitCode")
+        timing = {"exit_code": code if type(code) is int else None,
+                  "started": _seconds(item.get("startedAtMs")), "ended": _seconds(item.get("completedAtMs")),
+                  "duration": _seconds(item.get("durationMs"))}
     elif kind == "fileChange":
         changes = item.get("changes") or []
+        paths = file_paths(changes, workspace)
         name = "Edit"
         summary = one_line(", ".join(short_path(c.get("path", ""), workspace)
                                      for c in changes if isinstance(c, dict)), 400)
@@ -264,7 +299,8 @@ def tool_from_item(item, workspace, completed):
         state = "denied"            # not approved (by the user's policy or by XFRAME declining)
     else:
         state = "error" if failed else "ok"
-    return Tool(item.get("id", ""), name, summary, state, clean(output))
+    return Tool(item.get("id", ""), name, summary, state, clean(output),
+                cwd=cwd, command=command, file_paths=paths, **timing)
 
 
 class AppServerTurn(Turn):
@@ -405,6 +441,7 @@ class AppServerTurn(Turn):
             if self.interrupted:
                 raise _Stopped()
             try:
+                self.sent_at_ns = time.time_ns()
                 self.sent = True             # from here on Codex has the message
                 turn_id = ((await rpc.call("turn/start", params)).get("turn") or {}).get("id")
                 self._rpc, self._turn_id = rpc, turn_id      # steer() may add a message now

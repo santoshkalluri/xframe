@@ -25,7 +25,7 @@ import uuid
 
 from agents.base import (AgentAdapter, Capabilities, Compacted, Compacting, Context, ContextWindow, Done, Error, Model, Notice, ProtocolMismatch, Steered,
                          Text, TextDelta, Tool, Usage, first_error_line, model_options, neutral_folder, no, short_path,
-                         token_counts, token_total, valid_token_count, yes)
+                         token_counts, token_total, tool_path, valid_token_count, yes)
 from textsafe import clean, one_line
 import redact
 import sessions
@@ -232,8 +232,19 @@ class Parser:
             elif block.get("type") == "tool_use" and block.get("id"):
                 name = block.get("name", "tool")
                 self.tools[block["id"]] = name
+                data = block.get("input")
+                paths, command = (), None
+                if isinstance(data, dict):
+                    if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                        path = tool_path(data.get("file_path") or data.get("notebook_path")
+                                         or data.get("path"), self.workspace)
+                        if path:
+                            paths = ((path, "written" if name == "Write" else "changed"),)
+                    elif name == "Bash" and isinstance(data.get("command"), str):
+                        command = data["command"]
                 out.append(Tool(block["id"], one_line(name, 60),
-                                summarize_input(name, block.get("input"), self.workspace)))
+                                summarize_input(name, data, self.workspace),
+                                command=command, file_paths=paths))
         return out + ([reading] if reading is not None else [])
 
     def _tool_results(self, event):

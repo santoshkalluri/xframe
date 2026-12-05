@@ -66,7 +66,8 @@ class EchoSeamTest(unittest.TestCase):
             turns, _ = history.load(box.db, session)
             row, logged = turns[0]
             self.assertEqual((row["agent"], row["outcome"]), ("echo", "completed"))
-            self.assertEqual([k for k, _ in logged], ["user", "text", "result", "exit"])
+            self.assertEqual([k for k, _ in logged], ["user", "text", "result", "exit", "chat_evidence"])
+            self.assertEqual(logged[-1][1]["text"], "")
             # what Echo cannot do is not offered, and refused with Echo's own reason when asked
             for hidden in ("/model", "/effort", "/native", "/usage"):
                 self.assertNotIn(hidden, palette_names)

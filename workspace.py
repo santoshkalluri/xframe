@@ -14,6 +14,8 @@ import time
 
 import agents
 from agents import base as events
+import chat_evidence
+import folder_snapshot
 import history
 import sessions
 import trust
@@ -50,6 +52,7 @@ class Workspace:
         history.initialize(db)
         sessions.migrate_conversations(db)
         usage.initialize(db)
+        self.observe_replies = False   # ordinary chat entry points opt in
         self.task = None             # id of the task the conversation works on
         self.session = None          # native id of the active conversation
         self.fresh = False           # True until the first turn or native run on a new id
@@ -534,7 +537,10 @@ class Workspace:
                   **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
                   **({"style": style} if style else {}))
         sent = f"{prompt}\n\n{style}" if style else prompt
-        recorder = Recorder(log)
+        observe = self.observe_replies and not plan and self.task is None and log.turn_id is not None
+        recorder = Recorder(log, command_details=observe)
+        observation = None
+        evidence_line = ""
         code, interrupted, done = None, False, None
         warned = False
         errors = 0
@@ -546,6 +552,10 @@ class Workspace:
         try:
             adapter = self.adapter
             self.turn_agent = self.agent
+            folder = self._session_workspace()
+            if observe:
+                observation = chat_evidence.FolderObservation(
+                    Path(folder).resolve(), folder_snapshot.ignored_paths(self.db, sessions.state_dir()))
             # The lock handles are not passed down: the agent dies with XFRAME (parent-death
             # signal), and anything it leaves running in the background must not hold the lock.
             # How far the agent's own record had got: after an Esc, it tells whether the
@@ -553,7 +563,7 @@ class Workspace:
             before = (await asyncio.to_thread(adapter.record_size, native_id)
                       if adapter.session_record_supported else None)
             answered = False
-            self.turn = adapter.send_message(native_id, self.fresh, sent, self._session_workspace(), (),
+            self.turn = adapter.send_message(native_id, self.fresh, sent, folder, (),
                                              self.model() if caps.model else None,
                                              self.effort() if caps.effort else None)
             if token_usage is not None:
@@ -562,6 +572,12 @@ class Workspace:
                 self.turn.permission_handler = permission_handler
             async for event in adapter.stream_events(self.turn):
                 point = None
+                if observation is not None:
+                    if isinstance(event, events.Tool):
+                        observation.saw_tool(event)
+                    elif isinstance(event, events.Exit):
+                        observation.sent_at_ns = getattr(self.turn, "sent_at_ns", None)
+                        observation.end()
                 if isinstance(event, (events.TextDelta, events.Text, events.Tool)):
                     answered = True
                 if isinstance(event, events.Exit) and event.interrupted:
@@ -644,6 +660,13 @@ class Workspace:
         finally:
             recorder.flush()
             log.finish(code, history.outcome(code, interrupted, done))
+            if observation is not None and not log.error:
+                try:
+                    observation.sent_at_ns = getattr(self.turn, "sent_at_ns", None)
+                    evidence_line = await observation.save(log)
+                except (sqlite3.Error, asyncio.CancelledError):
+                    # Closing can cancel the look while the session still has to be released.
+                    pass
             if not interrupted:
                 self.adapter.note_turn_result(error_texts, bool(done and done.ok and not error_texts))
             # From here on the id may exist. If it does not, an adapter that can tell
@@ -656,6 +679,8 @@ class Workspace:
                 sessions.finish_session(self.db, native_id, code)
             except sqlite3.Error:
                 pass
+        if evidence_line and not log.error:
+            yield chat_evidence.Recorded(evidence_line)
 
     async def _delivered(self, adapter, native_id, before):
         """After an Esc: True when the agent has the message. Not handed over at all (Esc
@@ -838,8 +863,9 @@ class Recorder:
     """Turns the event stream into log rows: final text per segment, tool starts and ends."""
     TEXT_LIMIT = 1_000_000
 
-    def __init__(self, log):
+    def __init__(self, log, command_details=False):
         self.log = log
+        self.command_details = command_details
         self.buffer = []
         self.tools = {}
         self.dropped = None      # the answer it was writing when a mid-run message was read (kept once)
@@ -867,13 +893,27 @@ class Recorder:
             seen = self.tools.setdefault(event.id, {"name": "", "summary": ""})
             seen["name"] = event.name or seen["name"]
             seen["summary"] = event.summary or seen["summary"]
+            places = {}
+            if self.command_details:
+                if event.cwd:
+                    seen["cwd"] = event.cwd
+                if event.file_paths:
+                    seen["paths"] = [{"path": path, "kind": kind} for path, kind in event.file_paths]
+                places = {key: seen[key] for key in ("cwd", "paths") if key in seen}
             if event.state == "running":
-                if (seen["name"], seen["summary"]) != seen.get("logged"):
-                    seen["logged"] = (seen["name"], seen["summary"])
-                    log.event("tool_start", id=event.id, name=seen["name"], summary=seen["summary"])
+                fields = (seen["name"], seen["summary"], places)
+                if fields != seen.get("logged"):
+                    seen["logged"] = fields
+                    timing = {"started": event.started} if self.command_details and event.started is not None else {}
+                    log.event("tool_start", id=event.id, name=seen["name"], summary=seen["summary"],
+                              **places, **timing)
             else:
+                timing = {}
+                if self.command_details:
+                    timing = {name: value for name in ("exit_code", "started", "ended", "duration")
+                              if (value := getattr(event, name)) is not None}
                 log.event("tool_end", id=event.id, name=seen["name"], summary=seen["summary"],
-                          state=event.state, output=event.output[:4000])
+                          state=event.state, output=event.output[:4000], **places, **timing)
         elif isinstance(event, events.Steered) and event.state == "read":
             self.dropped = "".join(self.buffer).strip() or None
             self.flush()                     # what it had written so far comes before it

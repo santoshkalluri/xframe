@@ -239,6 +239,28 @@ def delay():
     return float(os.environ.get("FAKE_DELAY", "0.02"))
 
 
+def book_commands():
+    """Generated commands only. The first changes the fixture files, the next tests failure."""
+    codes = [int(code) for code in os.getenv("FAKE_BOOK_CODES", "0,7").split(",")]
+    for index, code in enumerate(codes, 1):
+        action = ("printf new > added.txt; printf changed > note.txt; rm -f removed.txt; "
+                  "mkdir -p __pycache__; touch __pycache__/ignored.pyc; " if index == 1 else
+                  "API_KEY=generated_book_secret; ")
+        yield f"book_{index}", f"{action}exit {code}"
+
+
+BOOK_REPLY = "Finished the generated reply."
+
+
+def book_places(root, write, command):
+    write(root / "xframe" / "edit.txt", "update", b"file tool")
+    write(root / "xframe" / ".venv" / "keep.txt", "add", b"ignored file")
+    write(root / "xframe" / "remove.txt", "delete", None)
+    command("printf shell > shell.txt", root / "council")
+    command("cd 'plain project' && printf cd > literal.txt", None)
+    command("printf top > top.txt", None)
+
+
 def work_steps():
     """FAKE_WORK_STEPS=N: a worker's try (a report turn) makes N tool steps before its report, each
     running FAKE_STEP_GAP seconds (default 0.3): enough to watch them."""
@@ -833,6 +855,45 @@ def claude_turn(native_id, mode):
         sys.stdout.flush()
         os.kill(os.getpid(), signal.SIGKILL)
     emit(init)
+    if mode == "booktoolpaths":
+        directory = Path.cwd() / "xframe" / ("a" * 200) / ("b" * 200)
+        directory.mkdir(parents=True)
+        for name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            path = directory / f"{name}-API_KEY=generated_book_path_secret"
+            path.write_text(name)
+            key = "notebook_path" if name == "NotebookEdit" else "file_path"
+            tool(name, name, {key: str(path)}, "", False)
+        stream_text(BOOK_REPLY)
+        result(BOOK_REPLY)
+        return
+    if mode == "bookplaces":
+        root = Path.cwd()
+
+        def write(path, kind, content):
+            if content is None:
+                path.unlink()
+                return  # Claude has no file deletion tool
+            path.write_bytes(content)
+            tool(kind, "Write" if kind == "add" else "Edit", {"file_path": str(path)}, "", False)
+
+        def command(text, cwd):
+            if cwd is not None:
+                text = f"cd {cwd.name} && {text}"
+            code = subprocess.run(text, shell=True).returncode
+            tool(text, "Bash", {"command": text}, "", code != 0)
+
+        book_places(root, write, command)
+        stream_text(BOOK_REPLY)
+        result(BOOK_REPLY)
+        return
+    if mode in ("book", "bookquiet"):
+        if mode == "book":
+            for key, command in book_commands():
+                code = subprocess.run(command, shell=True).returncode
+                tool(key, "Bash", {"command": command}, "", code != 0)
+        stream_text(BOOK_REPLY)
+        result(BOOK_REPLY)
+        return
     if mode in ("compactauto", "compactmanual", "compactbad", "fill", "low", "near"):
         def system(subtype, **data):
             emit({"type": "system", "subtype": subtype, "session_id": native_id,
@@ -1367,6 +1428,73 @@ def appserver_turn(out, stop, thread, turn, mode):
                 return False
         return item("agentMessage", {"id": key, "text": text})
 
+    if mode in ("bookplaces", "bookcommand", "bookbounds", "bookcommit"):
+        root = Path.cwd()
+
+        def write(path, kind, content):
+            data = {"id": str(path), "changes": [{"path": str(path), "kind": {"type": kind}}]}
+            item("fileChange", {**data, "status": "inProgress"}, started=True)
+            if content is None:
+                path.unlink()
+            else:
+                path.write_bytes(content)
+            item("fileChange", {**data, "status": "completed"})
+
+        def command(text, cwd):
+            data = {"id": str(cwd) + text, "command": text}
+            if cwd is not None:
+                data["cwd"] = str(cwd)
+            item("commandExecution", {**data, "status": "inProgress"}, started=True)
+            code = subprocess.run(text, shell=True, cwd=cwd).returncode
+            item("commandExecution", {**data, "exitCode": code, "status": "failed" if code else "completed"})
+
+        if mode == "bookplaces":
+            book_places(root, write, command)
+            if gate := os.getenv("FAKE_BOOK_GATE"):
+                Path(gate).with_suffix(".ready").touch()
+                while not Path(gate).exists():
+                    if stop.wait(.02):
+                        return interrupted()
+        elif mode == "bookbounds":
+            for n in range(8):
+                command("printf work > touched.txt", root / f"project-{n}")
+        elif mode == "bookcommit":
+            command("sleep 1.1 && printf commit > shell.txt && "
+                    "git -c user.name=Fixture -c user.email=fixture@example.test commit -qam Generated "
+                    "&& sleep 1.1", root / "council")
+        else:
+            command("exit 7", None)
+        message(BOOK_REPLY)
+        return completed()
+
+    if mode in ("book", "bookquiet", "bookfail", "bookwait", "bookexternal"):
+        if mode in ("book", "bookfail", "bookwait"):
+            for key, command in book_commands():
+                data = {"id": key, "command": command, "status": "inProgress"}
+                item("commandExecution", data, started=True)
+                code = subprocess.run(command, shell=True).returncode
+                item("commandExecution", {**data, "exitCode": code, "status": "failed" if code else "completed"})
+        if mode in ("bookwait", "bookexternal"):
+            gate = Path(os.environ["FAKE_BOOK_GATE"])
+            sleeper = None
+            try:
+                if mode == "bookwait":
+                    sleeper = subprocess.Popen(["sleep", "30"])
+                    item("commandExecution", {"id": "book_wait", "command": "sleep 30",
+                                              "status": "inProgress"}, started=True)
+                gate.with_suffix(".ready").touch()
+                while not gate.exists():
+                    if stop.wait(.02):
+                        return interrupted()
+            finally:
+                if sleeper is not None:
+                    sleeper.terminate()
+                    sleeper.wait()
+        message(BOOK_REPLY)
+        if mode == "bookfail":
+            return completed("failed", {"message": "Generated failure."})
+        return completed()
+
     if mode in ("tokensteps", "tokenrace", "tokenfinish"):
         def counts(input_tokens, output_tokens):
             return {"inputTokens": input_tokens, "outputTokens": output_tokens,
@@ -1549,7 +1677,6 @@ def appserver_turn(out, stop, thread, turn, mode):
         stop.wait()
         return interrupted()
     if mode in ("hang", "stubborn"):
-        import subprocess
         child = subprocess.Popen(["sleep", "600"])
         target = os.environ.get("FAKE_LOG")
         if target:
@@ -1613,7 +1740,37 @@ def codex_turn(thread, mode):
         os.kill(os.getpid(), signal.SIGKILL)
     emit(started)
     emit({"type": "turn.started"})
-    if mode == "markdown":
+    if mode == "bookplaces":
+        def write(path, kind, content):
+            data = {"id": str(path), "changes": [{"path": str(path), "kind": kind}]}
+            item("file_change", {**data, "status": "in_progress"}, done=False)
+            if content is None:
+                path.unlink()
+            else:
+                path.write_bytes(content)
+            item("file_change", {**data, "status": "completed"})
+
+        def command(text, cwd):
+            data = {"id": str(cwd) + text, "command": text}
+            if cwd is not None:
+                data["cwd"] = str(cwd)
+            item("command_execution", {**data, "status": "in_progress"}, done=False)
+            code = subprocess.run(text, shell=True, cwd=cwd).returncode
+            item("command_execution", {**data, "exit_code": code, "status": "completed"})
+
+        book_places(Path.cwd(), write, command)
+        item("agent_message", {"id": "msg_book", "text": BOOK_REPLY})
+        completed()
+    elif mode in ("book", "bookquiet"):
+        if mode == "book":
+            for key, command in book_commands():
+                data = {"id": key, "command": command, "status": "in_progress"}
+                item("command_execution", data, done=False)
+                code = subprocess.run(command, shell=True).returncode
+                item("command_execution", {**data, "exit_code": code, "status": "failed" if code else "completed"})
+        item("agent_message", {"id": "msg_book", "text": BOOK_REPLY})
+        completed()
+    elif mode == "markdown":
         item("agent_message", {"id": "item_1", "text": LONG_MARKDOWN})
         completed()
     elif mode == "toolfail":
