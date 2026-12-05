@@ -555,7 +555,8 @@ class Workspace:
             folder = self._session_workspace()
             if observe:
                 observation = chat_evidence.FolderObservation(
-                    Path(folder).resolve(), folder_snapshot.ignored_paths(self.db, sessions.state_dir()))
+                    Path(folder).resolve(), folder_snapshot.ignored_paths(self.db, sessions.state_dir()),
+                    getattr(prompt, "shown", str(prompt)))
             # The lock handles are not passed down: the agent dies with XFRAME (parent-death
             # signal), and anything it leaves running in the background must not hold the lock.
             # How far the agent's own record had got: after an Esc, it tells whether the

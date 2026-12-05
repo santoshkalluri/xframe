@@ -3,7 +3,10 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import chain
 import os
+import re
+import shlex
 import time
 from pathlib import Path
 
@@ -15,6 +18,51 @@ from textsafe import one_line
 LOOK_SECONDS = .12
 END_SECONDS = .285
 HOME_NOTE = "Hidden files and folders at the top of your home folder are left out."
+STALE_NOTE = "Stale means the command ended before the last change xframe saw."
+_COMMAND_LIMIT = 4096
+
+# Deliberately small: these are the commands that can establish a test run.
+_CHECKS = {
+    ("pytest",), ("python", "-m", "pytest"), ("python", "-m", "unittest"), ("unittest",),
+    ("npm", "test"), ("yarn", "test"), ("pnpm", "test"), ("cargo", "test"), ("go", "test"),
+    ("make", "test"), ("make", "check"), ("tox",), ("nox",), ("ctest",), ("mvn", "test"),
+    ("gradle", "test"), ("jest",), ("vitest",), ("phpunit",), ("rspec",),
+}
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
+_TIMEOUT = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)[smhd]?")
+_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
+_SOURCE_EXTENSIONS = frozenset(".c .cc .cpp .h .hpp .cs .go .java .kt .rs .swift .m .mm .py .rb .php "
+                               ".js .jsx .ts .tsx .sh .bash .zsh .lua .ex .exs .vue .svelte .css .html".split())
+_RUNNER_MENTION = re.compile(r"\b(?:" + "|".join(
+    sorted(r"\s+".join(check) for check in _CHECKS if check[0] != "python")) + r")\b", re.I)
+_TEST_NAME = re.compile(r"(?:^|[^a-z0-9])(?:tests?|specs?|checks?)(?:$|[^a-z0-9])", re.I)
+_SHELLS = {"bash", "sh"}
+_SCRIPT_INTERPRETERS = _SHELLS | {"dash", "zsh", "node", "ruby", "perl", "php", "deno", "bun"}
+_PACKAGE_MANAGERS = {"npm", "yarn", "pnpm"}
+_REDIRECT = {"<", ">", ">>", "<>", "<&", ">&", "&>", "&>>", "<<<"}
+_PIPE = {"|", "|&"}
+_NO_COMMAND_AFTER = _PIPE | {"&", ")", "}"}
+_SHELL_PART = re.compile(
+    r"(?P<space>[ \t\r]+)|(?P<join>\\\n)|(?P<quoted>'[^']*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`|\\.)|"
+    r"(?P<expansion>\$[({]|[<>]\(|\(\(|\[\[(?=\s|$))|(?P<close>\]\](?=\s|[;&|)]|$))|"
+    r"(?P<op>&&|\|\||\|&|<<<|<<-?|>>|<>|[<>]&|&>>?|[\n;|&()<>])|"
+    r"[^\s\\'\"`$#;|&(){}<>]+|.", re.S)
+
+# Read only the owner's words. These are cues, with a small allowance for typing slips.
+_LOOK = ("check", "review", "look at", "audit", "inspect", "verify", "what do you think", "is it ok",
+         "is it okay", "don't change", "dont change", "do not change", "don't touch", "dont touch",
+         "just look", "read only", "without changing", "no changes")
+_CHANGE = ("fix", "change", "update", "implement", "add", "write", "remove", "delete", "refactor",
+           "make it", "build", "create", "install", "commit")
+_WORK = ("do it", "doit", "go ahead", "proceed", "continue", "start", "finish", "run", "test", "try",
+         "work on", "supervise", "send", "push", "merge", "set up", "setup", "configure", "clean", "move",
+         "rename", "replace", "apply", "improve", "speed up", "hunt", "get", "deploy", "launch", "restart",
+         "enable", "disable", "save", "record", "report to", "tell it", "ask it", "stop", "turn off", "turn on", "kill", "close it", "open it", "undo", "revert", "reset")
+_NEGATE = ("don't", "dont", "do not", "without", "no")
+_COMMON_SHORT_WORDS = {"ads", "aid", "and", "fax", "fib", "fig", "fin", "fir", "fit", "fox", "mix", "odd", "six"}
+_OWNER_WORD = re.compile(r"[a-z]+(?:'[a-z]+)?|[.!?,;:\n]")
+_RELAY_MARK = re.compile(r"\[reply from\b", re.I)
+_RELAY_HEADER = re.compile(r"\[Reply from [^\]\n]+:\][ \t]*(?:\r?\n|$)", re.I)
 # Plain mode runs each reply in its own event loop. Its loop shutdown must not
 # wait for a folder read that already exceeded the evidence deadline.
 _LOOK_WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="chat-evidence")
@@ -23,6 +71,186 @@ _LOOK_WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="chat-evide
 @dataclass
 class Recorded:
     text: str
+
+
+def _shell_tokens(text):
+    """Keep quoted words intact and read shell separators without expanding anything."""
+    word, expansion = [], []
+    end = 0
+    while end < len(text):
+        part = _SHELL_PART.match(text, end)
+        token, kind, end = part[0], part.lastgroup, part.end()
+        if kind == "expansion" or expansion:
+            if kind == "expansion" or token in ("(", "{"):
+                if not expansion:
+                    word.append("$")  # Opaque shell text, including inside assignments.
+                expansion.extend({"((": [")", ")"], "[[": ["]]"]}.get(
+                    token, [")" if token.endswith("(") else "}"]))
+            elif token == expansion[-1]:
+                expansion.pop()
+            elif token == "#" and text[part.start() - 1] in " \t\r\n(;|&":
+                end = text.find("\n", end)
+                if end == -1:
+                    break
+            continue
+        if kind == "join":
+            continue
+        if token == "#" and not word:
+            end = text.find("\n", end)
+            if end == -1:
+                break
+        elif kind in ("space", "op"):
+            if word:
+                yield "".join(word), False
+                word.clear()
+            if kind == "op":
+                yield token, True
+        else:
+            word.append(token)
+    if word:
+        yield "".join(word), False
+
+
+def _launch_words(raw):
+    """Peel the recognized wrapper prefixes and keep the original quotes for shell -c."""
+    try:
+        words = shlex.split(" ".join(raw))
+    except ValueError:
+        return [], []
+    index = 0
+    while index < len(words):
+        name = words[index].rsplit("/", 1)[-1]
+        tail = words[index + 1:index + 3]
+        arg = tail[0] if tail else ""
+        if _ASSIGNMENT.match(raw[index]):
+            index += 1
+        elif name in ("env", "time", "nohup", "nice"):
+            index += 1
+            if name == "nice" and arg == "-n" and len(tail) == 2 and re.fullmatch(r"[+-]?\d+", tail[1]):
+                index += 2
+            elif arg == "--" or name == "time" and arg == "-p" or name == "nice" and re.fullmatch(
+                    r"(?:--adjustment=[+-]?|-)[0-9]+", arg):
+                index += 1
+        elif (name in ("uv", "poetry") and arg == "run") or (name == "timeout" and _TIMEOUT.fullmatch(arg)):
+            index += 2
+        elif name == "frostkeep" and tail == ["run", "--"]:
+            index += 3
+        else:
+            break
+    return words[index:], raw[index:]
+
+
+def _command_positions(text):
+    words, allowed = [], [True]
+    previous = None
+    for token, operator in chain(_shell_tokens(text), [("\n", True)]):
+        if (not operator and token not in ("{", "}")) or token in _REDIRECT:
+            if words or token not in ("do", "then"):
+                words.append(token)
+            continue
+        if token == "\n" and previous in _PIPE and not words:
+            continue  # A newline after a pipe can continue the same pipeline.
+        active = allowed[-1] and previous not in _NO_COMMAND_AFTER
+        if words:
+            yield words, active
+        if token in ("<<", "<<-"):
+            return  # The following lines may be here-document data.
+        if token in ("(", "{"):
+            allowed.append(active and not _launch_words(words)[0])
+        elif token in (")", "}") and len(allowed) > 1:
+            allowed.pop()
+        previous, words = token, []
+
+
+def _check_reading(command):
+    """True for a runner, None for a possible test, False for neither."""
+    uncertain = bool(_RUNNER_MENTION.search(command))
+    scripts = [(command, True)]
+    while scripts:
+        text, allowed = scripts.pop()
+        for raw, active in _command_positions(text):
+            words, raw = _launch_words(raw)
+            if not words:
+                continue
+            name = words[0].rsplit("/", 1)[-1]
+            python = _PYTHON.fullmatch(name)
+            prefix = ("python" if python else name, *words[1:3])
+            if any(prefix[:size] in _CHECKS for size in (1, 2, 3)):
+                if allowed and active:
+                    return True
+                uncertain = True
+            if name in _SHELLS and words[1:2] in (["-c"], ["-lc"]) and len(words) > 2 and raw[2][0] in "'\"":
+                scripts.append((words[2], allowed and active))
+            elif name == "make" or name in _PACKAGE_MANAGERS and words[1:2] == ["run"]:
+                uncertain |= "verify" in words[1:] or any(_TEST_NAME.search(arg) for arg in words[1:])
+            elif python or name in _SCRIPT_INTERPRETERS:
+                uncertain |= any(_TEST_NAME.search(arg) for arg in words[1:] if not arg.startswith("-"))
+            elif words[0] != "test":  # Plain shell `test` checks a condition.
+                uncertain |= bool(_TEST_NAME.search(words[0]))
+    return None if uncertain else False
+
+
+def is_check(command):
+    return _check_reading(command) is True
+
+
+def _word_matches(word, expected, *, short_substitutions=True):
+    if word == expected:
+        return True
+    if len(expected) <= 2 or (not word.isalpha() and "'" not in word):
+        return False
+    short, long = sorted((word, expected), key=len)
+    if len(long) == len(short) + 1:
+        # Leave ordinary plurals and past tense alone ("review the changes").
+        return word not in (expected + "s", expected + "d") and any(
+            short == long[:i] + long[i + 1:] for i in range(len(long)))
+    if len(long) != len(short):
+        return False
+    mismatches = [i for i, (a, b) in enumerate(zip(word, expected)) if a != b]
+    if len(mismatches) == 1:
+        # Don't read ordinary words like "and", "dont" or "mode" as work cues.
+        return (short_substitutions or len(expected) > 4) and word not in _COMMON_SHORT_WORDS
+    if len(mismatches) == 2:
+        first, second = mismatches
+        return second == first + 1 and word[first] == expected[second] and word[second] == expected[first]
+    return False
+
+
+def look_only(message):
+    message = str(message)
+    if relay := _RELAY_MARK.search(message):
+        start = relay.start()
+        if not start or message[start - 1] != "\n" or not _RELAY_HEADER.match(message, start):
+            return False
+        message = message[:start]
+    words = _OWNER_WORD.findall(message.lower().replace("’", "'"))
+
+    def matches(start, phrase, *, short_substitutions=True):
+        cue = phrase.split()
+        return (0 <= start <= len(words) - len(cue)
+                and all(_word_matches(words[start + offset], word, short_substitutions=short_substitutions)
+                        for offset, word in enumerate(cue)))
+
+    def negated(start):
+        return any(matches(start - len(phrase.split()), phrase) for phrase in _NEGATE)
+
+    look, negated_change = False, False
+    for index, word in enumerate(words):
+        if not word[0].isalpha() or word in ("and", "but", "then"):
+            negated_change = False
+            continue
+        for phrase in _CHANGE + _WORK:
+            if matches(index, phrase, short_substitutions=phrase not in _WORK):
+                if phrase == "get" and words[index - 2:index] == ["when", "you"] and words[index + 1:index + 3] in (
+                        ["a", "sec"], ["a", "second"], ["a", "minute"], ["a", "moment"]):
+                    continue
+                joined = negated_change and index > 0 and words[index - 1] == "or"
+                if not joined and not negated(index):
+                    return False
+                negated_change = True
+        if not look:
+            look = any(matches(index, phrase) for phrase in _LOOK) and not negated(index)
+    return look
 
 
 def _look(folder, ignored, deadline):
@@ -104,6 +332,7 @@ def _files(folder, before, after, deadline):
     paths = folders.changes(before, after)
     pruned = set(before.get("pruned", ())) | set(after.get("pruned", ()))
     result = []
+    parents = {}
     for path in paths:
         if pruned and path.split("/", 1)[0] in pruned:
             continue
@@ -115,7 +344,14 @@ def _files(folder, before, after, deadline):
                 note, digest = folders.describe(folder / path, expected=info, deadline=deadline)
             else:
                 note = "xframe ran out of time to hash it"
+        elif time.monotonic() < deadline:
+            parent = (folder / path).parent
+            if parent not in parents:
+                directory = reply_places._directory(folder, parent)
+                parents[parent] = folders._stat(directory, strict=True) if directory is not None else None
+            info = parents[parent]
         result.append({"path": path, "kind": kind, "hash": digest,
+                       **folders.change_times(info),
                        **({"note": note} if note and digest is None else {})})
     return result
 
@@ -136,7 +372,7 @@ def _finish_safely(*args):
 class FolderObservation:
     """Start both looks off the event loop. Never await the first before sending."""
 
-    def __init__(self, folder, ignored):
+    def __init__(self, folder, ignored, owner_message=""):
         self.folder, self.ignored = folder, ignored
         self.loop = asyncio.get_running_loop()
         self.before = self.loop.run_in_executor(
@@ -147,6 +383,7 @@ class FolderObservation:
         self.sent_at_ns = None
         self.tools = {}
         self.tool_limit = False
+        self.owner_message = owner_message
 
     def saw_reply(self):
         if not self.started:
@@ -164,7 +401,7 @@ class FolderObservation:
                 prior = {path: "reported" if event.state == "ok" else kind for path, kind in paths}
                 paths = tuple((prior | dict(event.file_paths)).items())
             self.tools[event.id] = (paths, event.cwd or cwd,
-                                    event.command[:4096] if event.command else command, event.state)
+                                    event.command[:_COMMAND_LIMIT] if event.command else command, event.state)
 
     def end(self):
         if self.after is None:
@@ -186,15 +423,18 @@ class FolderObservation:
             book = {"method": reply_places.METHOD, "files": [], "source": {}, "projects": [],
                     "cutoff": _cutoff(self.before_look) or "time",
                     "notes": ["xframe ran out of time to look in the named folders."]}
-        book["commands"] = commands(log.db, log.turn_id)
+        book["commands"], uncertain = commands(log.db, log.turn_id, self.tools)
+        book["look_only"] = look_only(self.owner_message)
         if book["method"] == reply_places.METHOD:
             _scope_note(book)
-        book["text"] = summary(book)
+        changed = [row for row in book["files"] if row["kind"] != "reported"]
+        newest = _mark_commands(book["commands"], changed)
+        book["text"] = summary(book, changed, newest, uncertain)
         log.event("chat_evidence", **book)
         return book["text"]
 
 
-def commands(db, turn_id):
+def commands(db, turn_id, tools):
     by_id = {}
     for kind, stamp, data in history.command_events(db, turn_id):
         row = by_id.setdefault(data["id"], {"command": "", "start": None, "end": None,
@@ -213,8 +453,48 @@ def commands(db, turn_id):
                 row["start"] = data["started"]
             row.update(end=data.get("ended", stamp), exit_code=data.get("exit_code"),
                        state=data.get("state"), duration=data.get("duration"))
-    return [row for row in by_id.values()
-            if row["command"] and (row["state"] != "denied" or row["exit_code"] is not None)]
+    rows, uncertain = [], False
+    for tool_id, row in by_id.items():
+        if not row["command"] or row["state"] == "denied" and row["exit_code"] is None:
+            continue
+        # Use the observed shell text for reading and the saved one-line summary for display.
+        command = tools[tool_id][2] if tool_id in tools else None
+        reading = _check_reading(command) if command else None
+        row["check"] = reading is True
+        uncertain |= reading is None or (reading is False and len(command) == _COMMAND_LIMIT)
+        rows.append(row)
+    return rows, uncertain
+
+
+def _mark_commands(commands, changed):
+    newest = max((max(row["mtime_ns"], row["ctime_ns"]) // 10**9
+                  for row in changed if "ctime_ns" in row), default=None)
+    for cmd in commands:
+        cmd["stale"] = newest is not None and cmd["end"] is not None and int(cmd["end"]) < newest
+    return newest
+
+
+def _failed(cmd):
+    return cmd["state"] == "error" or cmd["exit_code"] not in (0, None)
+
+
+def _test_parts(commands, changed, newest, scoped, uncertain):
+    if not any(Path(row["path"]).suffix.lower() in _SOURCE_EXTENSIONS for row in changed):
+        return []
+    checks = [cmd for cmd in commands if cmd["check"]]
+    if not checks:
+        return [] if uncertain else ["no test run seen"]
+    last = max((cmd for cmd in reversed(checks) if cmd["end"] is not None),
+               key=lambda cmd: cmd["end"], default=None)
+    if last is None:
+        return []
+    parts = ["last test run failed"] if _failed(last) else []
+    suffix = " xframe saw" if scoped else ""
+    if last["stale"]:
+        parts.append("tests last ran before the last change" + suffix)
+    elif newest is not None and int(last["end"]) > newest and all("ctime_ns" in row for row in changed):
+        parts.append("tests ran after the last change" + suffix)
+    return parts
 
 
 def _count(number, noun):
@@ -237,12 +517,11 @@ def _scope_note(book):
     book["notes"].insert(0, cutoff + scope + " A change elsewhere, and most removed files, are not seen.")
 
 
-def summary(book):
+def summary(book, changed, newest, uncertain):
     parts = []
     if book.get("files_note"):
         parts.append(book["files_note"])
     elif book["files"]:
-        changed = [row for row in book["files"] if row["kind"] != "reported"]
         if changed:
             text = _count(len(changed), "file") + " changed"
             if book.get("method") == reply_places.METHOD:
@@ -253,8 +532,12 @@ def summary(book):
         else:
             parts.append(_count(len(book["files"]), "file tool path") + " reported")
     if book["commands"]:
-        failed = sum(cmd["state"] == "error" or cmd["exit_code"] not in (0, None) for cmd in book["commands"])
+        failed = sum(_failed(cmd) for cmd in book["commands"])
         parts.append(_count(len(book["commands"]), "command") + (f", {failed:,} failed" if failed else ""))
+    if changed:
+        parts.extend(_test_parts(book["commands"], changed, newest, book["method"] == reply_places.METHOD, uncertain))
+        if book["look_only"]:
+            return " · ".join(["you asked for a check", *parts])
     if not parts and book.get("method") != reply_places.METHOD and any(
             note.startswith("xframe could not") for note in book["notes"]):
         parts.append("see /evidence for what could not be read")
@@ -291,8 +574,11 @@ def details(book):
             if seconds is None and cmd["start"] is not None and cmd["end"] is not None:
                 seconds = cmd["end"] - cmd["start"]
             took = f"{seconds:.3f} s" if seconds is not None and seconds >= 0 else "time unknown"
-            rows.append((code, f"{took} · {cmd['command']}"))
+            marks = [mark for mark in ("check", "stale") if cmd.get(mark)]
+            rows.append((code, " · ".join([took, *marks, cmd["command"]])))
         sections.append(("Commands in this reply", rows))
+        if any(cmd.get("stale") for cmd in book["commands"]):
+            sections.append((STALE_NOTE, []))
     if not book["files"] and not book["commands"] and not book.get("files_note"):
         sections.append(("No file changes or commands observed.", []))
     if not scoped:

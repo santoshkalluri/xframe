@@ -16,7 +16,9 @@ METHOD = "where-the-reply-worked"
 TOOL_LIMIT = folders.FOLDER_FILES
 
 # Accept a single literal shell word. No substitutions, globbing, or shell evaluation.
-_CD = re.compile(r"""^[ \t]*cd[ \t]+(?:--[ \t]+)?((?:'[^'\n]*'|"(?:\\.|[^"\\\n$`])*"|\\[^\n]|[^\s'"\\$`~*?\[\]{}<>|;&()#!])+)[ \t]*&&""")
+_CD = re.compile(r"""^[ \t]*cd[ \t]+(?:--[ \t]+)?((?:~/)?(?:'[^'\n]*'|"(?:\\.|[^"\\\n$`])*"|\\[^\n]|[^\s'"\\$`~*?\[\]{}<>|;&()#!])+|~/?)[ \t]*&&""")
+_SHELL_TOKENS = re.compile(r"""#[^\n]*|(?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|`[^`\n]*`|\\[^\n]|[^\s'"`\\<>|;&()])+|[^\s]""")
+_LITERAL_PATH = re.compile(r"""(?:'[^'\n]*'|"(?:\\.|[^"\\\n$`])*"|\\[^\n]|[^\s'"\\$`*?\[\]{}<>|;&()])+""")
 
 
 def label(project):
@@ -28,12 +30,42 @@ def cutoff_note(reason):
             else "The whole-folder look ran out of time.")
 
 
-def _literal_cd(command):
+def _leading_cd(command):
     match = _CD.match(command[:4096])
     if match:
         path, = shlex.split(match[1])
         if path and not path.startswith("-"):
-            return path
+            return path, command[match.end():]
+    return None, command
+
+
+def _literal_paths(command):
+    depth, expansion_at = 0, -1
+    for match in _SHELL_TOKENS.finditer(command):
+        raw = match[0]
+        if raw == "(" and (depth or match.start() == expansion_at):
+            depth += 1
+        elif raw == ")" and depth:
+            depth -= 1
+        elif not depth:
+            if raw in ("'", '"', "`", "\\"):
+                break
+            if not raw.startswith("#") and _LITERAL_PATH.fullmatch(raw):
+                # shlex only removes shell quoting. No expansion or word splitting.
+                word, = shlex.split(raw)
+                if word:
+                    yield word
+        expansion_at = match.end() if raw.endswith(("$", "@", "?", "*", "+", "!", "<", ">")) else -1
+
+
+def _from_working_folder(directory, path):
+    if path == "~":
+        return Path.home()
+    if path.startswith("~/"):
+        return Path.home() / path[2:]
+    if Path(path).is_absolute():
+        return Path(path)
+    return directory / path if directory is not None and not path.startswith("~") else None
 
 
 def _directory(root, path):
@@ -86,18 +118,41 @@ def _tool_places(root, tools, deadline, notes):
             projects.setdefault(place, None)
             prior = paths.get(path, (None, "reported"))[1]
             paths[path] = (place, kind if state == "ok" else prior)
+    commands = []
     for _, cwd, command, state in tools:
         if state == "denied" or not (cwd or command):
             continue
         if time.monotonic() >= deadline:
             notes.append("xframe ran out of time to read command working folders.")
-            break
+            return projects, paths
         directory = _directory(root, cwd) if cwd else root
-        leading = _literal_cd(command) if command else None
-        for place in (directory if cwd else None, _directory(root, directory / leading)
-                      if directory is not None and leading else None):
+        leading, rest = _leading_cd(command or "")
+        target = _from_working_folder(directory, leading) if leading else None
+        entered = _directory(root, target) if target is not None else None
+        for place in (directory if cwd else None, entered):
             if place is not None and place.is_dir():
                 projects.setdefault(project(place), None)
+        if rest:
+            commands.append((entered if leading else directory, rest))
+    # Keep the existing folder priorities and stop once there is a place over the limit.
+    seen = set()
+    for directory, command in commands:
+        if time.monotonic() >= deadline:
+            notes.append("xframe ran out of time to read paths named by commands.")
+            break
+        for word in _literal_paths(command):
+            if len(projects) - (root in projects) > PROJECT_LIMIT:
+                return projects, paths
+            if time.monotonic() >= deadline:
+                notes.append("xframe ran out of time to read paths named by commands.")
+                return projects, paths
+            target = _from_working_folder(directory, word)
+            if target is None or target in seen:
+                continue
+            seen.add(target)
+            place = _directory(root, target)
+            if place is not None and place.exists():
+                projects.setdefault(project(place if place.is_dir() else place.parent), None)
     return projects, paths
 
 
@@ -166,7 +221,7 @@ def _plain_candidates(project, root, deadline, notes):
                 yield entry.name, "changed"
 
 
-def _file(project, path, kind, info, deadline, note=""):
+def _file(project, path, kind, info, deadline, note="", removed_parent=None):
     digest = None
     if info is not None and time.monotonic() < deadline:
         description, digest = folders.describe(path, expected=info, deadline=deadline)
@@ -174,6 +229,7 @@ def _file(project, path, kind, info, deadline, note=""):
     elif info is not None:
         note = "xframe ran out of time to hash it"
     return {"project": project, "path": path.name, "kind": kind, "hash": digest,
+            **(folders.change_times(info or removed_parent) if kind != "reported" else {}),
             **({"note": note} if note else {})}
 
 
@@ -197,9 +253,10 @@ def _scan(project, root, ignored, start, end, deadline, source, notes, found):
                 continue
             info = folders._stat(path, strict=True)
             if info is None:
-                if kind == "removed" and _ctime(folders._stat(path.parent, strict=True), start, end):
+                parent = folders._stat(path.parent, strict=True) if kind == "removed" else None
+                if _ctime(parent, start, end):
                     found[path] = _file(name, path, kind, None, deadline,
-                                        "Git lists it as deleted and its parent changed during this reply")
+                                        "Git lists it as deleted and its parent changed during this reply", parent)
             elif not stat.S_ISDIR(info[4]) and _ctime(info, start, end):
                 found[path] = _file(name, path, "changed" if kind == "removed" else kind, info, deadline)
         if source.get("commit") and (commits := _commits(git, start, end)):
@@ -239,7 +296,8 @@ def look(root, ignored, tools, start, end, deadline, reason, tool_limit=False):
         elif kind in ("reported", "removed"):
             kind = "removed" if info is None else "changed"
         note = "file unavailable while xframe was reading it" if info is None and kind != "removed" else ""
-        found[path] = _file(str(project.relative_to(root)), path, kind, info, deadline, note)
+        parent = folders._stat(path.parent, strict=True) if kind == "removed" else None
+        found[path] = _file(str(project.relative_to(root)), path, kind, info, deadline, note, parent)
     for project in (*selected, root):
         if start is None:
             break
