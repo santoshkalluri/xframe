@@ -221,7 +221,7 @@ def _plain_candidates(project, root, deadline, notes):
                 yield entry.name, "changed"
 
 
-def _file(project, path, kind, info, deadline, note="", removed_parent=None):
+def _file(project, path, kind, info, deadline, note=""):
     digest = None
     if info is not None and time.monotonic() < deadline:
         description, digest = folders.describe(path, expected=info, deadline=deadline)
@@ -229,7 +229,7 @@ def _file(project, path, kind, info, deadline, note="", removed_parent=None):
     elif info is not None:
         note = "xframe ran out of time to hash it"
     return {"project": project, "path": path.name, "kind": kind, "hash": digest,
-            **(folders.change_times(info or removed_parent) if kind != "reported" else {}),
+            **(folders.change_times(info) if kind != "reported" else {}),
             **({"note": note} if note else {})}
 
 
@@ -252,12 +252,7 @@ def _scan(project, root, ignored, start, end, deadline, source, notes, found):
                     or path in found or path.parent != project and _directory(project, path.parent) != path.parent):
                 continue
             info = folders._stat(path, strict=True)
-            if info is None:
-                parent = folders._stat(path.parent, strict=True) if kind == "removed" else None
-                if _ctime(parent, start, end):
-                    found[path] = _file(name, path, kind, None, deadline,
-                                        "Git lists it as deleted and its parent changed during this reply", parent)
-            elif not stat.S_ISDIR(info[4]) and _ctime(info, start, end):
+            if _ctime(info, start, end) and not stat.S_ISDIR(info[4]):
                 found[path] = _file(name, path, "changed" if kind == "removed" else kind, info, deadline)
         if source.get("commit") and (commits := _commits(git, start, end)):
             source["commits"] = commits
@@ -296,8 +291,7 @@ def look(root, ignored, tools, start, end, deadline, reason, tool_limit=False):
         elif kind in ("reported", "removed"):
             kind = "removed" if info is None else "changed"
         note = "file unavailable while xframe was reading it" if info is None and kind != "removed" else ""
-        parent = folders._stat(path.parent, strict=True) if kind == "removed" else None
-        found[path] = _file(str(project.relative_to(root)), path, kind, info, deadline, note, parent)
+        found[path] = _file(str(project.relative_to(root)), path, kind, info, deadline, note)
     for project in (*selected, root):
         if start is None:
             break

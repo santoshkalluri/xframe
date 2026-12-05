@@ -41,11 +41,13 @@ _SCRIPT_INTERPRETERS = _SHELLS | {"dash", "zsh", "node", "ruby", "perl", "php", 
 _PACKAGE_MANAGERS = {"npm", "yarn", "pnpm"}
 _REDIRECT = {"<", ">", ">>", "<>", "<&", ">&", "&>", "&>>", "<<<"}
 _PIPE = {"|", "|&"}
-_NO_COMMAND_AFTER = _PIPE | {"&", ")", "}"}
+_NO_COMMAND_AFTER = _PIPE | {"&", ")", "}", "||"}
+_CONTINUATION = _PIPE | {"&&", "||"}
+_CASE_SEPARATOR = {";;", ";&", ";;&"}
 _SHELL_PART = re.compile(
     r"(?P<space>[ \t\r]+)|(?P<join>\\\n)|(?P<quoted>'[^']*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`|\\.)|"
     r"(?P<expansion>\$[({]|[<>]\(|\(\(|\[\[(?=\s|$))|(?P<close>\]\](?=\s|[;&|)]|$))|"
-    r"(?P<op>&&|\|\||\|&|<<<|<<-?|>>|<>|[<>]&|&>>?|[\n;|&()<>])|"
+    r"(?P<op>&&|\|\||\|&|;;&|;;|;&|<<<|<<-?|>>|<>|[<>]&|&>>?|[\n;|&()<>])|"
     r"[^\s\\'\"`$#;|&(){}<>]+|.", re.S)
 
 # Read only the owner's words. These are cues, with a small allowance for typing slips.
@@ -57,7 +59,11 @@ _CHANGE = ("fix", "change", "update", "implement", "add", "write", "remove", "de
 _WORK = ("do it", "doit", "go ahead", "proceed", "continue", "start", "finish", "run", "test", "try",
          "work on", "supervise", "send", "push", "merge", "set up", "setup", "configure", "clean", "move",
          "rename", "replace", "apply", "improve", "speed up", "hunt", "get", "deploy", "launch", "restart",
-         "enable", "disable", "save", "record", "report to", "tell it", "ask it", "stop", "turn off", "turn on", "kill", "close it", "open it", "undo", "revert", "reset")
+         "enable", "disable", "save", "record", "report to", "tell it", "ask it", "stop", "turn off", "turn on",
+         "kill", "close", "open it", "undo", "revert", "reset", "check out", "checkout", "check off", "check in",
+         "mark", "tick", "complete it", "as complete", "sign off", "approve", "open a", "file a", "submit",
+         "check the box", "check all boxes")
+_CHECK_NOUN = {"the", "a", "this", "that", "each"}
 _NEGATE = ("don't", "dont", "do not", "without", "no")
 _COMMON_SHORT_WORDS = {"ads", "aid", "and", "fax", "fib", "fig", "fin", "fir", "fit", "fox", "mix", "odd", "six"}
 _OWNER_WORD = re.compile(r"[a-z]+(?:'[a-z]+)?|[.!?,;:\n]")
@@ -140,35 +146,64 @@ def _launch_words(raw):
     return words[index:], raw[index:]
 
 
-def _command_positions(text):
+def _command_positions(text, exit_code):
     words, allowed = [], [True]
+    branches, cases = [], []
     previous = None
-    for token, operator in chain(_shell_tokens(text), [("\n", True)]):
+    tokens = list(_shell_tokens(text.rstrip()))
+    for index, (token, operator) in enumerate(chain(tokens, [("", True)])):
         if (not operator and token not in ("{", "}")) or token in _REDIRECT:
-            if words or token not in ("do", "then"):
-                words.append(token)
+            if cases and cases[-1] == "header" and token == "in" and words != ["case"]:
+                cases[-1] = "pattern"
+                words.clear()
+                continue
+            if not words:
+                if token == "case" and (not cases or cases[-1] == "body"):
+                    cases.append("header")
+                elif token == "esac" and cases and (cases[-1] == "body" or previous not in ("(", "|")):
+                    cases.pop()
+                elif not cases:
+                    if token == "if":
+                        branches.append(False)
+                    elif token == "fi" and branches:
+                        branches.pop()
+                    elif token in ("then", "else", "elif") and branches:
+                        branches[-1] = True
+                        continue
+                    elif token == "do":
+                        continue
+            words.append(token)
             continue
-        if token == "\n" and previous in _PIPE and not words:
-            continue  # A newline after a pipe can continue the same pipeline.
-        active = allowed[-1] and previous not in _NO_COMMAND_AFTER
+        if token == "\n" and previous in _CONTINUATION and not words:
+            continue
+        active = (allowed[-1] and not cases and not any(branches)
+                  and previous not in _NO_COMMAND_AFTER and (previous != "&&" or exit_code == 0))
         if words:
-            yield words, active
+            final = index == len(tokens) or token == "&" and index == len(tokens) - 1
+            yield words, active, final
         if token in ("<<", "<<-"):
             return  # The following lines may be here-document data.
-        if token in ("(", "{"):
+        if cases:
+            # Pattern parentheses are part of the case syntax, not a command group.
+            if token == ")" and cases[-1] == "pattern":
+                cases[-1] = "body"
+            elif token in _CASE_SEPARATOR:
+                cases[-1] = "pattern"
+        elif token in ("(", "{"):
             allowed.append(active and not _launch_words(words)[0])
         elif token in (")", "}") and len(allowed) > 1:
             allowed.pop()
         previous, words = token, []
 
 
-def _check_reading(command):
-    """True for a runner, None for a possible test, False for neither."""
+def _read_checks(command, exit_code):
+    """Read whether a runner was reached and whether it supplied the shell status."""
     uncertain = bool(_RUNNER_MENTION.search(command))
-    scripts = [(command, True)]
+    seen, supplies_status = False, False
+    scripts = [(command, True, len(command) < _COMMAND_LIMIT)]
     while scripts:
-        text, allowed = scripts.pop()
-        for raw, active in _command_positions(text):
+        text, allowed, can_supply_status = scripts.pop()
+        for raw, active, final in _command_positions(text, exit_code):
             words, raw = _launch_words(raw)
             if not words:
                 continue
@@ -177,21 +212,27 @@ def _check_reading(command):
             prefix = ("python" if python else name, *words[1:3])
             if any(prefix[:size] in _CHECKS for size in (1, 2, 3)):
                 if allowed and active:
-                    return True
+                    seen = True
+                    supplies_status |= final and can_supply_status
                 uncertain = True
             if name in _SHELLS and words[1:2] in (["-c"], ["-lc"]) and len(words) > 2 and raw[2][0] in "'\"":
-                scripts.append((words[2], allowed and active))
+                scripts.append((words[2], allowed and active, final and can_supply_status))
             elif name == "make" or name in _PACKAGE_MANAGERS and words[1:2] == ["run"]:
                 uncertain |= "verify" in words[1:] or any(_TEST_NAME.search(arg) for arg in words[1:])
             elif python or name in _SCRIPT_INTERPRETERS:
                 uncertain |= any(_TEST_NAME.search(arg) for arg in words[1:] if not arg.startswith("-"))
             elif words[0] != "test":  # Plain shell `test` checks a condition.
                 uncertain |= bool(_TEST_NAME.search(words[0]))
-    return None if uncertain else False
+    return (True if seen else None if uncertain else False), supplies_status
 
 
-def is_check(command):
-    return _check_reading(command) is True
+def _check_reading(command, exit_code=None):
+    """True for a runner, None for a possible test, False for neither."""
+    return _read_checks(command, exit_code)[0]
+
+
+def is_check(command, exit_code=None):
+    return _check_reading(command, exit_code) is True
 
 
 def _word_matches(word, expected, *, short_substitutions=True):
@@ -238,6 +279,8 @@ def look_only(message):
     for index, word in enumerate(words):
         if not word[0].isalpha() or word in ("and", "but", "then"):
             negated_change = False
+            continue
+        if word == "check" and index and words[index - 1] in _CHECK_NOUN:
             continue
         for phrase in _CHANGE + _WORK:
             if matches(index, phrase, short_substitutions=phrase not in _WORK):
@@ -332,7 +375,6 @@ def _files(folder, before, after, deadline):
     paths = folders.changes(before, after)
     pruned = set(before.get("pruned", ())) | set(after.get("pruned", ()))
     result = []
-    parents = {}
     for path in paths:
         if pruned and path.split("/", 1)[0] in pruned:
             continue
@@ -344,12 +386,6 @@ def _files(folder, before, after, deadline):
                 note, digest = folders.describe(folder / path, expected=info, deadline=deadline)
             else:
                 note = "xframe ran out of time to hash it"
-        elif time.monotonic() < deadline:
-            parent = (folder / path).parent
-            if parent not in parents:
-                directory = reply_places._directory(folder, parent)
-                parents[parent] = folders._stat(directory, strict=True) if directory is not None else None
-            info = parents[parent]
         result.append({"path": path, "kind": kind, "hash": digest,
                        **folders.change_times(info),
                        **({"note": note} if note and digest is None else {})})
@@ -423,13 +459,14 @@ class FolderObservation:
             book = {"method": reply_places.METHOD, "files": [], "source": {}, "projects": [],
                     "cutoff": _cutoff(self.before_look) or "time",
                     "notes": ["xframe ran out of time to look in the named folders."]}
-        book["commands"], uncertain = commands(log.db, log.turn_id, self.tools)
+        book["commands"], last_check = commands(log.db, log.turn_id, self.tools)
         book["look_only"] = look_only(self.owner_message)
         if book["method"] == reply_places.METHOD:
             _scope_note(book)
         changed = [row for row in book["files"] if row["kind"] != "reported"]
         newest = _mark_commands(book["commands"], changed)
-        book["text"] = summary(book, changed, newest, uncertain)
+        active = book["files"] or book["commands"] or any(paths for paths, *_ in self.tools.values())
+        book["text"] = summary(book, changed, newest, last_check) if active else ""
         log.event("chat_evidence", **book)
         return book["text"]
 
@@ -453,22 +490,24 @@ def commands(db, turn_id, tools):
                 row["start"] = data["started"]
             row.update(end=data.get("ended", stamp), exit_code=data.get("exit_code"),
                        state=data.get("state"), duration=data.get("duration"))
-    rows, uncertain = [], False
+    rows, last_check = [], None
     for tool_id, row in by_id.items():
         if not row["command"] or row["state"] == "denied" and row["exit_code"] is None:
             continue
         # Use the observed shell text for reading and the saved one-line summary for display.
         command = tools[tool_id][2] if tool_id in tools else None
-        reading = _check_reading(command) if command else None
+        code = row["exit_code"]
+        reading, supplies_status = _read_checks(command, code) if command else (None, False)
         row["check"] = reading is True
-        uncertain |= reading is None or (reading is False and len(command) == _COMMAND_LIMIT)
+        if row["check"] and row["end"] is not None and (last_check is None or row["end"] >= last_check[0]["end"]):
+            last_check = row, supplies_status and code not in (None, 0)
         rows.append(row)
-    return rows, uncertain
+    return rows, last_check
 
 
 def _mark_commands(commands, changed):
     newest = max((max(row["mtime_ns"], row["ctime_ns"]) // 10**9
-                  for row in changed if "ctime_ns" in row), default=None)
+                  for row in changed if row["kind"] != "removed" and "ctime_ns" in row), default=None)
     for cmd in commands:
         cmd["stale"] = newest is not None and cmd["end"] is not None and int(cmd["end"]) < newest
     return newest
@@ -478,21 +517,16 @@ def _failed(cmd):
     return cmd["state"] == "error" or cmd["exit_code"] not in (0, None)
 
 
-def _test_parts(commands, changed, newest, scoped, uncertain):
-    if not any(Path(row["path"]).suffix.lower() in _SOURCE_EXTENSIONS for row in changed):
+def _test_parts(last_check, changed, newest, scoped):
+    if last_check is None or not any(Path(row["path"]).suffix.lower() in _SOURCE_EXTENSIONS for row in changed):
         return []
-    checks = [cmd for cmd in commands if cmd["check"]]
-    if not checks:
-        return [] if uncertain else ["no test run seen"]
-    last = max((cmd for cmd in reversed(checks) if cmd["end"] is not None),
-               key=lambda cmd: cmd["end"], default=None)
-    if last is None:
-        return []
-    parts = ["last test run failed"] if _failed(last) else []
+    last, failed = last_check
+    parts = ["last test run failed"] if failed else []
     suffix = " xframe saw" if scoped else ""
     if last["stale"]:
         parts.append("tests last ran before the last change" + suffix)
-    elif newest is not None and int(last["end"]) > newest and all("ctime_ns" in row for row in changed):
+    elif (newest is not None and last["start"] is not None and int(last["start"]) > newest
+          and all(row["kind"] != "removed" and "ctime_ns" in row for row in changed)):
         parts.append("tests ran after the last change" + suffix)
     return parts
 
@@ -514,10 +548,11 @@ def _scope_note(book):
                   else "The whole-folder look ran out of time before xframe saw what the commands changed.")
     scope = (" xframe looked only where this reply's tools and commands worked and at the chat folder's "
              "top level when time allowed (" + ", ".join(named) + ")." if named else "")
-    book["notes"].insert(0, cutoff + scope + " A change elsewhere, and most removed files, are not seen.")
+    book["notes"].insert(0, cutoff + scope + " A change elsewhere, and most removed files, are not seen."
+                            " Files that Git ignores are listed only when a file tool named them.")
 
 
-def summary(book, changed, newest, uncertain):
+def summary(book, changed, newest, last_check):
     parts = []
     if book.get("files_note"):
         parts.append(book["files_note"])
@@ -535,7 +570,7 @@ def summary(book, changed, newest, uncertain):
         failed = sum(_failed(cmd) for cmd in book["commands"])
         parts.append(_count(len(book["commands"]), "command") + (f", {failed:,} failed" if failed else ""))
     if changed:
-        parts.extend(_test_parts(book["commands"], changed, newest, book["method"] == reply_places.METHOD, uncertain))
+        parts.extend(_test_parts(last_check, changed, newest, book["method"] == reply_places.METHOD))
         if book["look_only"]:
             return " · ".join(["you asked for a check", *parts])
     if not parts and book.get("method") != reply_places.METHOD and any(

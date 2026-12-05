@@ -103,6 +103,48 @@ class ChatEvidence(unittest.TestCase):
             self.assertEqual(book(box)["commands"], [])
             self.assertNotIn("xframe saw:", output)
 
+    def test_quiet_reply_with_unreadable_folder_keeps_reason_in_evidence(self):
+        with Sandbox() as box, patch.object(
+                chat_evidence, "_look", return_value={"error": "xframe could not look at the folder"}):
+            _, output = plain(box, "bookquiet")
+            saved = book(box)
+        self.assertNotIn("xframe saw:", output)
+        self.assertEqual(saved["text"], "")
+        self.assertIn("xframe could not look at the folder. Changed files were not compared.",
+                      dict(chat_evidence.details(saved)))
+
+    def test_saved_reply_drops_the_retired_no_test_suffix(self):
+        with Sandbox() as box:
+            ws, _ = plain(box, "booknocheck")
+            turn = box.db.execute("SELECT id FROM turns").fetchone()[0]
+            old_line = "xframe saw: 1 file changed · no test run seen"
+            box.db.execute("UPDATE turn_events SET payload=json_set(payload, '$.text', ?) "
+                           "WHERE turn_id=? AND kind='chat_evidence'", (old_line, turn))
+            line = "xframe saw: 1 file changed"
+            self.assertEqual(history.reply_evidence(box.db, turn)["text"], line)
+            self.assertEqual(book(box)["text"], line)
+            self.assertIn(line + "\n", scrollback.render(box.db, [ws.session], 0, False))
+
+    def test_plain_evidence_earlier_lists_the_latest_five_numbered_replies(self):
+        with Sandbox() as box:
+            ws = Workspace(box.db, box.workspace)
+            ws.set_agent("codex")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                for number in range(1, 7):
+                    asyncio.run(linemode.turn(ws, f"Generated reply {number} [fake:bookquiet]"))
+            output = io.StringIO()
+            with patch.object(linemode, "Workspace", return_value=ws), \
+                    patch.object(linemode, "check_agents"), redirect_stdout(output), \
+                    patch("builtins.input", side_effect=["/evidence earlier", "/evidence 2", "/exit"]):
+                linemode.run(box.db)
+        lines = output.getvalue().splitlines()
+        usage = lines.index("  Use /evidence or /evidence N (1 = last reply).")
+        self.assertEqual(lines[usage + 1:usage + 6], [
+            f"  {number}  Generated reply {7 - number} [fake:bookquiet]" for number in range(1, 6)
+        ])
+        self.assertEqual(lines[usage + 6], "  No file changes or commands observed.")
+
     def test_interrupted_reply_keeps_observations(self):
         with Sandbox() as box:
             fixture(box)
@@ -298,6 +340,24 @@ def places(root):
 
 
 class WhereTheReplyWorked(unittest.TestCase):
+    def test_scoped_deletions_require_a_file_tool_report(self):
+        with Sandbox() as box:
+            large_folder(box.workspace)
+            places(box.workspace)
+            project = box.workspace / "xframe"
+            old = project / "already-gone.py"
+            old.touch()
+            repo(project, old.name)
+            old.unlink()
+            _, output = plain(box, "bookplaces")
+            saved = book(box)
+        self.assertIn("6 files changed in", output)
+        removed, = [row for row in saved["files"] if row["kind"] == "removed"]
+        self.assertEqual(removed["path"], "remove.txt")
+        self.assertNotIn("ctime_ns", removed)
+        self.assertNotIn("mtime_ns", removed)
+        self.assertIn("Files that Git ignores are listed only when a file tool named them.", saved["notes"][0])
+
     def test_stream_paths_projects_hashes_and_reopen(self):
         with Sandbox() as box:
             large_folder(box.workspace)
@@ -352,7 +412,8 @@ class WhereTheReplyWorked(unittest.TestCase):
                 large_folder(box.workspace)
                 places(box.workspace)
                 _, output = plain(box, "bookplaces", agent=agent)
-                self.assertIn("6 files changed in", output)
+                files = 5 if agent == "claude" else 6
+                self.assertIn(f"{files} files changed in", output)
                 turn = box.db.execute("SELECT max(id) FROM turns").fetchone()[0]
                 tool = next(data for kind, data in history.turn_events(box.db, turn)
                             if kind == "tool_start" and data["name"] == "Edit" and data["summary"])
