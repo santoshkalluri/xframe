@@ -54,6 +54,10 @@ def _stat_values(info):
     return (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_mode)
 
 
+def change_times(info):
+    return {"mtime_ns": info[1], "ctime_ns": info[2]} if info is not None else {}
+
+
 def _stat(path, strict=False):
     try:
         info = os.lstat(path)

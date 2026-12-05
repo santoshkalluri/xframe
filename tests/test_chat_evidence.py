@@ -187,9 +187,10 @@ class ChatEvidence(unittest.TestCase):
                 await app.resume_conversation(turn["conversation"])
                 await until(pilot, lambda: LINE in plain_screen(app))
                 self.assertLess(plain_screen(app).index(REPLY), plain_screen(app).index(LINE))
-                widget = next(line for line in app.query(Line) if line.text.plain == LINE)
+                saved_line = LINE
+                widget = next(line for line in app.query(Line) if line.text.plain == saved_line)
                 app.screen.selections = {widget.query_one(".main", Static): Selection(None, None)}
-                self.assertEqual(app.selected_text().strip(), LINE)
+                self.assertEqual(app.selected_text().strip(), saved_line)
 
             run(box, scenario)
 

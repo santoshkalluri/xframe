@@ -252,6 +252,45 @@ def book_commands():
 BOOK_REPLY = "Finished the generated reply."
 
 
+def stale_book(mode, command):
+    """Report fixture command results around real edits to the generated workspace."""
+    path = Path("note.txt" if mode in ("booknotes", "booknotestest") else "sample.py")
+    if mode in ("bookstale", "bookremoved"):
+        command("pwd", 0)
+        command("FAKE_CHECK=1 uv run pytest -q", 0)
+        time.sleep(1.05)
+    elif mode == "booksame":
+        # Start early enough in a second for the write and the recorded end to share it.
+        while time.time() % 1 > .45:
+            time.sleep(.01)
+    elif mode == "bookcheckfail":
+        command("pytest -q", 0)
+    elif mode == "bookuncertain":
+        command("python3 tests/run_all.py", 0)
+        time.sleep(1.05)
+    if mode == "bookremoved":
+        path.unlink()
+    elif mode != "bookcheckonly":
+        path.write_text("changed for stale evidence")
+    if mode in ("bookfresh", "bookcheckfail"):
+        time.sleep(1.05)
+        command("python -m unittest", 7 if mode == "bookcheckfail" else 0)
+    elif mode in ("booksame", "bookcheckonly"):
+        command("cargo test", 0)
+    elif mode in ("bookwrapped", "booknotestest"):
+        time.sleep(1.05)
+        command("cd ~/proj/sub; CARGO_TARGET_DIR=../target timeout 1500 cargo test -j6 -p some-crate --test name"
+                if mode == "bookwrapped" else "pytest -q", 0)
+    elif mode == "bookmultiline":
+        time.sleep(1.05)
+        command("pwd # " + "x" * 420 + "\npython3.12 -m unittest", 0)
+
+
+STALE_BOOK_MODES = ("bookstale", "bookfresh", "bookcheckfail", "booknocheck",
+                    "bookcheckonly", "booksame", "bookremoved", "bookwrapped",
+                    "bookuncertain", "booknotes", "booknotestest", "bookmultiline")
+
+
 def book_places(root, write, command):
     write(root / "xframe" / "edit.txt", "update", b"file tool")
     write(root / "xframe" / ".venv" / "keep.txt", "add", b"ignored file")
@@ -886,6 +925,11 @@ def claude_turn(native_id, mode):
         stream_text(BOOK_REPLY)
         result(BOOK_REPLY)
         return
+    if mode in STALE_BOOK_MODES:
+        stale_book(mode, lambda text, code: tool(text, "Bash", {"command": text}, "", code != 0))
+        stream_text(BOOK_REPLY)
+        result(BOOK_REPLY)
+        return
     if mode in ("book", "bookquiet"):
         if mode == "book":
             for key, command in book_commands():
@@ -1427,6 +1471,26 @@ def appserver_turn(out, stop, thread, turn, mode):
             if not note("item/agentMessage/delta", {"itemId": key, "delta": text[start:start + size]}):
                 return False
         return item("agentMessage", {"id": key, "text": text})
+
+    if mode in STALE_BOOK_MODES:
+        def command(text, code):
+            data = {"id": text, "command": text}
+            item("commandExecution", {**data, "status": "inProgress"}, started=True)
+            item("commandExecution", {**data, "exitCode": code, "status": "failed" if code else "completed",
+                                      "completedAtMs": time.time_ns() // 1_000_000})
+
+        stale_book(mode, command)
+        message(BOOK_REPLY)
+        return completed()
+
+    if mode == "bookliteral":
+        for index, (command, cwd) in enumerate(json.loads(os.environ["FAKE_BOOK_LITERAL"])):
+            data = {"id": str(index), "command": command, "cwd": cwd}
+            item("commandExecution", {**data, "status": "inProgress"}, started=True)
+            code = subprocess.run(command, shell=True, cwd=cwd).returncode
+            item("commandExecution", {**data, "exitCode": code, "status": "failed" if code else "completed"})
+        message(BOOK_REPLY)
+        return completed()
 
     if mode in ("bookplaces", "bookcommand", "bookbounds", "bookcommit"):
         root = Path.cwd()
