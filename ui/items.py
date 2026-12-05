@@ -42,6 +42,9 @@ from version import VERSION
 from workspace import relative_time, tilde
 
 
+STOPPING = "stopping…"
+
+
 # How a stored task state looks: (label, style). Unknown states show as stored, dim.
 TASK_LOOK = {"open": ("open", ACCENT), "closed": ("done", DIMMER)}
 

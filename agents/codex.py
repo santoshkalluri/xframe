@@ -423,7 +423,9 @@ class AppServerTurn(Turn):
                 # reported until it ends the process, regardless of how busy the stream is.
                 timeout = None
                 if interrupt_sent and not self.token_stop_requested:
-                    timeout = max(.05, deadline - time.monotonic())
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        break        # even a busy stream cannot extend this wait
                 message = await rpc.next(None if interrupt_sent else self._stop, timeout,
                                          closed_is_end=self.token_stop_requested)
                 if message is None:
