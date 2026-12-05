@@ -326,26 +326,57 @@ def received(db, native_id, item):
     return False
 
 
+def last_owner_recipient(db, session_ids):
+    """The last owner message to these sessions, including a message read mid-reply."""
+    if not session_ids:
+        return None
+    placeholders = ",".join("?" for _ in session_ids)
+    for native_id, raw in db.execute(
+            f"SELECT t.native_id, e.payload FROM turns t JOIN turn_events e ON e.turn_id=t.id "
+            f"WHERE t.native_id IN ({placeholders}) AND e.kind='user' ORDER BY e.id DESC", session_ids):
+        try:
+            asked = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(asked, dict) or asked.get("plan") or asked.get("advice"):
+            continue
+        if asked.get("relay") and not asked.get("shown") and "\n\n(xframe auto:" in asked.get("text", ""):
+            continue
+        return native_id
+    return None
+
+
 def finished_replies(db, conversation, limit=20, chat_only=False):
     """The last `limit` finished (completed) replies of a conversation, newest first:
     [{"id", "agent", "model", "text", "finished"}], the text being only the agent's words (no
     tools, no meta line). chat_only: never a turn xframe asked for itself (a plan, the
     supervisor's advice, a job's task try): only replies to the owner's messages and relays."""
+    return list(_finished_replies(db, conversation, limit, chat_only))
+
+
+def has_chat_reply(db, conversation, session):
+    return next(_finished_replies(db, conversation, -1, True, session), None) is not None
+
+
+def _finished_replies(db, conversation, limit, chat_only, session=None):
     where = ("(conversation=? OR (conversation IS NULL AND native_id IN "
              "(SELECT native_id FROM agent_sessions WHERE conversation=?)))")
+    params = (conversation, conversation)
+    if session is not None:
+        where += " AND native_id=?"
+        params += (session,)
     try:
         rows = db.execute(f"SELECT * FROM turns WHERE {where} AND outcome='completed' "
                           "ORDER BY COALESCE(finished, started) DESC, id DESC LIMIT ?",
-                          (conversation, conversation, limit)).fetchall()
+                          (*params, limit))
     except sqlite3.Error:
-        return []
+        return
     asked_by_xframe = set()
     if chat_only:
         try:
             asked_by_xframe = {turn for (turn,) in db.execute("SELECT turn_id FROM attempts WHERE turn_id IS NOT NULL")}
         except sqlite3.Error:
             pass                                       # no jobs yet
-    found = []
     for row in rows:
         if chat_only:
             if row["id"] in asked_by_xframe:
@@ -363,10 +394,9 @@ def finished_replies(db, conversation, limit=20, chat_only=False):
         whole = [s.get("text", "") for s in said if not s.get("partial")] or [s.get("text", "") for s in said]
         text = "\n\n".join(t for t in whole if t.strip()).strip()
         if text:
-            found.append({"id": row["id"], "agent": row["agent"], "finished": row["finished"],
-                          "session": row["native_id"],
-                          "model": (row["model"] or "").partition(" · ")[0], "text": text})
-    return found
+            yield {"id": row["id"], "agent": row["agent"], "finished": row["finished"],
+                   "session": row["native_id"],
+                   "model": (row["model"] or "").partition(" · ")[0], "text": text}
 
 
 def last_model(db, native_id=None, agent=None, since=0.0):

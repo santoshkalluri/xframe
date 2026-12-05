@@ -288,13 +288,20 @@ class Actions(ProviderMenu):
         existing = self.entry_for(pane.agent, value)
         if existing is not None and existing != self.current:
             self.select(existing)
-            await self.note(f"{self.entry_name(existing)} already runs that model here: selected it (it has its "
-                            f"own session). Close it first (/close) to give this chat that model instead.")
+            name = self.entry_name(existing)
+            if self.ws.session:
+                await self.note(f"{name} already runs that model here: selected it (it has its own session). "
+                                "Close it first (/close) to give this chat that model instead.")
+            else:
+                await self.note(f"{name} is already open here: selected it. "
+                                "Close it first (/close) to give this entry that model instead.")
             return
         pane.ws.set_model(value)                     # the same entry and session, another model
+        self.remember_entries()
         if pane.replying:
             self.model_changed[self.current] = True     # the running reply keeps its own
         self.reported_model[pane.ws.session] = ""
+        self.update_attachment_target()
         self.update_placeholder()
         self.refresh_status()
         await self.note(f"Model for this chat with {agents.name(pane.agent)}: "
@@ -308,6 +315,7 @@ class Actions(ProviderMenu):
             await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"))
             return
         self.ws.set_effort(value)
+        self.remember_entries()
         if self.running:
             self.model_changed[self.current] = True     # the running reply keeps its own
         self.reported_model[self.ws.session] = ""

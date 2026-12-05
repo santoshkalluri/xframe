@@ -294,8 +294,8 @@ class CloseKeepsMessagesWithTheirAgent(unittest.TestCase):
         self.assertEqual(current, panes[0])
 
 
-class RefusedModelIsNotRemembered(unittest.TestCase):
-    def test_configured_default_survives_another_model_finishing_a_turn(self):
+class NewChatModels(unittest.TestCase):
+    def test_new_chat_uses_the_open_entry_model_after_a_turn(self):
         import sessions
         with Sandbox() as box:
             sessions.initialize(box.db)
@@ -312,9 +312,9 @@ class RefusedModelIsNotRemembered(unittest.TestCase):
                 self.assertEqual(app.pane.ws.model(), "sonnet")
                 await send(pilot, app, "/new")
                 return app.panes["claude"].ws.model()
-            self.assertEqual(run(box, scenario), "claude-opus-5-5")
+            self.assertEqual(run(box, scenario), "sonnet")
 
-    def test_a_model_the_agent_refused_never_becomes_the_default_of_a_new_chat(self):
+    def test_a_refused_model_is_a_chosen_entry_model_but_not_a_successful_model(self):
         import sessions
         with Sandbox() as box:
             async def scenario(pilot, app):
@@ -332,7 +332,7 @@ class RefusedModelIsNotRemembered(unittest.TestCase):
                 return refused, after_refused, app.panes["claude"].ws.entry_model
             refused, after_refused, after_good = run(box, scenario)
         self.assertNotEqual(refused, "bogus-zz")
-        self.assertEqual(after_refused, "")
+        self.assertEqual(after_refused, "bogus-zz")
         self.assertEqual(after_good, "sonnet")                             # a model that worked is kept
 
 

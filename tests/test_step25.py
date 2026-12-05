@@ -50,9 +50,9 @@ class Attach(unittest.TestCase):
         self.assertIsNone(none)
         self.assertIn("No finished reply from another agent to attach yet.", empty_screen)
         newest, older, wrapped, again = seen
-        self.assertRegex(newest[1][0], r"^  ↪ Codex's last reply is attached  \".+\" \(\d+ lines?\)$")
+        self.assertRegex(newest[1][0], r"^  ↪ Codex's last reply is attached → Claude Code  \".+\" \(\d+ lines?\)$")
         self.assertEqual(newest[1][1].strip(), "ctrl+r again: an older reply or another agent's · esc: drop it")
-        self.assertRegex(older[1][0], r"^  ↪ An older reply of Codex is attached  ")
+        self.assertRegex(older[1][0], r"^  ↪ An older reply of Codex is attached → Claude Code  ")
         self.assertNotEqual(newest[0], older[0])
         self.assertEqual(wrapped, (None, []))                             # then nothing attached
         self.assertEqual(again[0], newest[0])

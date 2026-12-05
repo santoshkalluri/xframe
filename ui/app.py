@@ -1,6 +1,7 @@
 """The XFRAME workspace: transcript / input / status line, top to bottom."""
 
 import asyncio
+import json
 import os
 import re
 from pathlib import Path
@@ -25,6 +26,7 @@ from textual.worker import get_current_worker
 
 import agents
 from agents import base as events
+from agents.profiles import Provider
 import history
 import redact
 import sessions
@@ -454,8 +456,13 @@ class StatusLine(OutsideSelection, Static):
         if time.monotonic() - app.copied_at < app.COPIED_SECONDS:
             chat = Text("copied", style=DIM)                        # quiet, for a moment
         auto = app.auto
+        auto_label = ""
+        if auto:
+            source, target = (app.entry_name(key) for key in auto["keys"])
+            auto_label = f"auto: {source} {'⇄' if g.fancy else '<->'} {target} {g.dot} "
+            auto_label += f"{auto['done']} of {auto['max']} {g.dot} esc stops"
         items = [  # in display order; (priority: lower is kept longer, text)
-            (0, Text(f"auto {auto['done']} of {auto['max']} {g.dot} esc stops", style=ACCENT_BOLD) if auto else None),
+            (0, Text(auto_label, style=ACCENT_BOLD) if auto else None),
             (5, chat),                                              # the chat's title, never its id
             (4, Text(f"task #{ws.task}", style=DIM) if ws.task else None),
             (1, state),
@@ -552,6 +559,10 @@ def tab_order():
     return sorted(ids, key=lambda key: (agents.get(key).tab_position, ids.index(key)))
 
 
+def native_tab_order():
+    return [key for key in tab_order() if not isinstance(agents.get(key), Provider)]
+
+
 class Pane:
     """One ENTRY of the window's conversation: an agent + a model + its own workspace, which
     holds the entry's own session (made the first time the entry gets a message here). The
@@ -563,6 +574,7 @@ class Pane:
         self.agent = agent or key
         self.ws = ws
         self.pending = False          # shown on the agents line, not used yet (no message sent)
+        self.browsed_model = False     # a pending entry added by the owner's model browsing
         self.needs = None             # "trust" / "login" / "start": its agent needs the owner first
         self.closing = None           # /close is ending it: [messages given back meanwhile]
         self.last_used = 0.0          # when a message last went to it
@@ -909,9 +921,8 @@ class XframeApp(Team, Jobs, Actions, App):
         self.first_ws = first
         self.entry_db, self.entry_path = db, path
         self.panes = {}
-        for key in tab_order():
-            self.make_pane(key, key, ws=first if key == first.agent else None)
-        self.current = first.agent if first.agent in self.panes else tab_order()[0]   # the selected agent
+        self.current = first.agent
+        self.reset_entries(self.start_entries())
         # The window's one running reply (only one at a time) and its one queue.
         self.last_item = None
         self.advice_pending, self.advice_waiting = {}, {}   # team mode: advice on its way; turns asked
@@ -1005,6 +1016,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     # -- entries (an agent + a model + its own session) ---------------------------
     MAX_ENTRIES = 8
+    START_ENTRIES = "chat.entries"
 
     def make_pane(self, key, agent, ws=None, model=None, effort=None, pending=False):
         """A new entry at the end of the line (its workspace shares the window's conversation)."""
@@ -1097,16 +1109,17 @@ class XframeApp(Team, Jobs, Actions, App):
         return out
 
     def entry_for(self, agent, model):
-        """The used entry of that agent with that model, or None: the same choice, or the
+        """The open entry of that agent with that model, or None: the same choice, or the
         same model under another name (the alias "opus" for an entry that reports
         "claude-opus-5-5"), so there are never two entries for one model."""
         adapter = agents.get(agent)
         for key, pane in self.panes.items():
-            if pane.agent != agent or pane.pending or not pane.ws.session:
+            if pane.agent != agent or pane.pending:
                 continue
             if (pane.ws.entry_model or "") == (model or ""):
                 return key
-            if model and adapter.same_model(model, self.next_model(key)[0].partition(" · ")[0]):
+            if model and (pane.ws.session or pane.ws.entry_model) and adapter.same_model(
+                    model, self.next_model(key)[0].partition(" · ")[0]):
                 return key
         return None
 
@@ -1115,29 +1128,56 @@ class XframeApp(Team, Jobs, Actions, App):
         keys = self.entries_of(agent)
         return max(keys, key=lambda k: (self.panes[k].last_used, -keys.index(k))) if keys else None
 
-    def reset_entries(self):
-        """One entry per agent again (a new chat): its last chosen model, no session."""
-        for key, pane in list(self.panes.items()):
-            if key != pane.agent:
-                del self.panes[key]
-        for agent in tab_order():
-            if agent not in self.panes:
-                self.make_pane(agent, agent)          # a closed first entry comes back fresh
-        self.panes = {key: self.panes[key] for key in tab_order() if key in self.panes}
-        for key, pane in self.panes.items():
+    def default_entries(self):
+        """Start with the native adapters. A chosen model takes precedence over a remembered default."""
+        db = self.entry_db
+        return [(agent, agent, sessions.setting(db, f"model:{agent}", self.first_ws.starting_model(agent)) or "",
+                 sessions.setting(db, f"effort:{agent}") or "")
+                for agent in native_tab_order()]
+
+    def start_entries(self):
+        try:
+            entries = json.loads(sessions.setting(self.entry_db, self.START_ENTRIES) or "[]")
+        except ValueError:
+            entries = []
+        if not isinstance(entries, list):
+            return self.default_entries()
+        return [row for row in entries if isinstance(row, list) and len(row) == 4
+                and all(isinstance(value, str) for value in row) and agents.known(row[1])
+                and not getattr(agents.get(row[1]), "retired", False)] or self.default_entries()
+
+    def remember_entries(self):
+        entries = [(key, p.agent, p.ws.entry_model, p.ws.entry_effort) for key, p in self.panes.items()]
+        sessions.set_setting(self.entry_db, self.START_ENTRIES, json.dumps(entries))
+
+    def reset_entries(self, entries):
+        old, self.panes = self.panes, {}
+        self.previous_entry = None
+        for key, agent, model, effort in entries:
+            pane = old.get(key)
+            if pane is None:
+                ws = self.first_ws if not old and key == self.current else None
+                pane = self.make_pane(key, agent, ws=ws, model=model, effort=effort)
+            else:
+                self.panes[key] = pane
+                pane.ws.entry_model, pane.ws.entry_effort = model, effort
             pane.pending = False
+            pane.browsed_model = False
             pane.last_used = 0.0
-            pane.ws.entry_model = pane.ws.starting_model(key) or ""
-            pane.ws.entry_effort = sessions.setting(pane.ws.db, f"effort:{key}") or ""
         if self.current not in self.panes:
             self.current = next(iter(self.panes))
 
     def restore_entries(self, entries):
-        """A saved chat's entries, each on its own session (at most MAX_ENTRIES; an agent of the
-        chat XFRAME does not have is left out); agents not in it get one fresh entry. On the
-        line: each agent's first entry in its usual place, then the rest as first used.
+        """A saved chat's entries on their own sessions, with the usual fresh native entries
+        for agents absent from the chat. Put first entries in tab order, then the rest as used.
         Returns {session: entry key}."""
-        self.reset_entries()
+        saved_agents = {entry["agent"] for entry in entries
+                        if not sessions.setting(self.entry_db, f"closed:{entry['session']}")}
+        base = self.default_entries()
+        base += [(agent, agent, self.first_ws.starting_model(agent) or "",
+                  sessions.setting(self.entry_db, f"effort:{agent}") or "") for agent in tab_order()
+                 if agent in saved_agents and isinstance(agents.get(agent), Provider)]
+        self.reset_entries(base)
         firsts = {key: pane for key, pane in self.panes.items()}
         for pane in firsts.values():
             pane.ws.session, pane.ws.fresh, pane.ws.task = None, False, None
@@ -1167,10 +1207,14 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def drop_unused(self, keep=None):
         """A not-yet-used entry that was left again without a message disappears."""
+        remember = False
         for key, pane in list(self.panes.items()):
             if pane.pending and key != keep and not pane.replying and not pane.ws.busy \
                     and key not in self.windows and not any(a == key for a, _ in self.queue):
                 del self.panes[key]
+                remember |= pane.browsed_model
+        if remember:
+            self.remember_entries()
 
     @property
     def welcome(self):
@@ -1746,7 +1790,7 @@ class XframeApp(Team, Jobs, Actions, App):
         if self.ask is not None:
             return [f"{g.enter} save", "esc cancel"]
         if self.switch_mode:
-            order = tab_order()
+            order = native_tab_order()
             left, right = ("←", "→") if g.fancy else ("left", "right")
             return [f"{left} {agents.name(order[0])} window", f"{right} {agents.name(order[-1])} window",
                     f"{g.up_down} model", "esc done"]
@@ -2485,7 +2529,7 @@ class XframeApp(Team, Jobs, Actions, App):
         stays as it is. The selection does not change."""
         if not self.switch_browsed:
             self.back_to_origin()
-        order = tab_order()
+        order = native_tab_order()
         agent = order[0] if key == "left" else order[-1]
         # The selected entry when it is that agent's, else that agent's most recently used one.
         target = self.current if self.pane.agent == agent else self.bring_back(agent)
@@ -2524,8 +2568,7 @@ class XframeApp(Team, Jobs, Actions, App):
             self.drop_unused(keep=self.current)
             self.update_placeholder()            # an unused entry left behind is gone: its name too
             self.refold()          # where the Tab left the selection
-            if self.attachment is not None and self.attachment.get("session") == self.ws.session:
-                self.move_attachment()
+            self.update_attachment_target()
             self.refresh_status()
 
     def select(self, key):
@@ -2534,14 +2577,16 @@ class XframeApp(Team, Jobs, Actions, App):
         reply runs (it only decides what is sent next)."""
         if key == self.current or key not in self.panes:
             return
-        self.current = key
+        self.previous_entry, self.current = self.current, key
         if not self.switch_mode:
             self.drop_unused(keep=key)       # (while Tab is down a tap may still be taken back)
         self.transcript.refresh_band_labels()
         sessions.set_setting(self.ws.db, "last_agent", self.agent_of(key))
         self.exit_armed = 0.0
-        if self.attachment is not None and self.attachment.get("session") == self.ws.session and not self.switch_mode:
-            self.move_attachment()
+        if not self.switch_mode:
+            self.update_attachment_target()
+        elif self.attachment is not None:
+            self.show_relay()
         if not self.switch_mode:
             self.refold()          # its folded exchanges open; another's running one folds
         self.update_placeholder()
@@ -2620,6 +2665,8 @@ class XframeApp(Team, Jobs, Actions, App):
                   and not any(a == self.current for a, _ in self.queue) and self.current not in self.windows)
         if unused:
             pane.ws.set_model(value)                   # nothing said yet: the same entry, another model
+            self.remember_entries()
+            self.update_attachment_target()
             self.update_placeholder()                  # "Message Claude Code opus": every step
             self.refresh_status()
             return "changed"
@@ -2628,8 +2675,9 @@ class XframeApp(Team, Jobs, Actions, App):
             self.run_worker(self.note(f"At most {self.MAX_ENTRIES} models in one chat: no new one is added."))
             return "refused"
         key = self.new_entry_key(agent)
-        self.make_pane(key, agent, model=value, effort=pane.ws.entry_effort, pending=True)
+        self.make_pane(key, agent, model=value, effort=pane.ws.entry_effort, pending=True).browsed_model = True
         self.select(key)
+        self.remember_entries()
         self.refresh_status()
         return "new"
 
@@ -2702,6 +2750,10 @@ class XframeApp(Team, Jobs, Actions, App):
             self.select(value)
         elif kind == "sessions":
             await self.resume_conversation(value)
+        elif kind == "relay-partner":
+            target, source = value
+            if target == self.current:
+                await self.start_auto(source)
         elif kind == "didyoumean":
             action, command, argument = value
             if action == "run":
@@ -2753,6 +2805,8 @@ class XframeApp(Team, Jobs, Actions, App):
             self.select(last)
         elif self.current not in self.panes:
             self.current = next(iter(self.panes))
+        self.previous_entry = None          # reopening selected the last speaker on its own
+        self.set_attachment(None)
         self.queue.clear()
         for pane in self.panes.values():
             pane.paused = False
@@ -2924,7 +2978,8 @@ class XframeApp(Team, Jobs, Actions, App):
     async def new_conversation(self):
         """/new: the window is cleared and starts a fresh conversation; each agent gets a new
         session the first time it is sent a message."""
-        self.reset_entries()
+        self.reset_entries(self.start_entries())
+        self.set_attachment(None)
         for pane in self.panes.values():
             pane.ws.new_conversation()
         self.order = []
@@ -3094,6 +3149,9 @@ class XframeApp(Team, Jobs, Actions, App):
             if aliases.get(name):
                 value.append(f"  (also {', '.join(aliases[name])})", style=DIMMER)
             rows.append((name, value))
+            if name == "/new":
+                rows.append(("", Text("New chats reuse your open entries, models and effort. F2 adds an API entry. /close removes an entry.",
+                                      style=DIM)))
             if name == "/terminal":
                 rows.append(("", Text("each command starts fresh (cd is kept, variables are not); "
                                       "full-screen programs need a real terminal window", style=DIM)))
@@ -3758,6 +3816,8 @@ class XframeApp(Team, Jobs, Actions, App):
                 return
             armed.pop(key, None)
         # From here on nothing of it is sent or paused, and nothing it says goes elsewhere.
+        if self.auto is not None and key in self.auto["keys"]:
+            self.stop_auto("one of the two was closed")
         pane.closing = []
         self.queue = [(agent, text) for agent, text in self.queue if agent != key]
         pane.paused = False
@@ -3793,10 +3853,14 @@ class XframeApp(Team, Jobs, Actions, App):
         same = [k for k in others if self.panes[k].agent == pane.agent]
         target = (same[0] if same else others[0]) if was_current else self.current
         del self.panes[key]
+        if self.previous_entry == key or was_current:
+            self.previous_entry = None
         self.order = [k for k in self.order if k != key]
         self.reorder()
         self.current = target
         self.drop_unused(keep=target)
+        if why is None:
+            self.remember_entries()
         self.select_refresh()
         window = " (its window too)" if said else ""
         if why and not back:
@@ -3823,6 +3887,7 @@ class XframeApp(Team, Jobs, Actions, App):
     def select_refresh(self):
         """After the selection changed without select(): the same refreshes."""
         sessions.set_setting(self.ws.db, "last_agent", self.agent_of(self.current))
+        self.update_attachment_target()
         self.transcript.refresh_band_labels()
         self.refold()
         self.update_placeholder()
@@ -3843,23 +3908,46 @@ class XframeApp(Team, Jobs, Actions, App):
             return self.latest_entry(agent)
         self.make_pane(agent, agent)
         self.reorder()
+        self.remember_entries()
         return agent
 
     # -- Ctrl+R: another agent's reply with the next message -----------------------
     RELAY_LIMIT = 20
 
-    def relay_candidates(self):
-        """Finished replies of agents other than the selected one, newest first (of the last
-        RELAY_LIMIT replies of this conversation)."""
+    def relay_replies(self):
         conversation = getattr(getattr(self, "thread", None), "id", None)
-        if not conversation:
-            return []
-        return [r for r in history.finished_replies(self.ws.db, conversation, self.RELAY_LIMIT, chat_only=True)
-                if r["session"] != self.ws.session]
+        return (history.finished_replies(self.ws.db, conversation, self.RELAY_LIMIT, chat_only=True)
+                if conversation else [])
+
+    def relay_partners(self, replies):
+        """Other open entries with a chat reply, including one still answering."""
+        conversation = self.thread.id
+        finished = {reply["session"] for reply in replies}
+        return [key for key, pane in self.panes.items() if key != self.current and (
+            (pane.replying and not pane.job_turn) or pane.ws.session in finished
+            or (conversation and pane.ws.session and history.has_chat_reply(
+                self.ws.db, conversation, pane.ws.session)))]
+
+    def relay_partner(self, candidates):
+        if self.previous_entry in candidates:
+            return self.previous_entry
+        if len(candidates) <= 1:
+            return candidates[0] if candidates else None
+        sessions_to_keys = {self.panes[key].ws.session: key for key in candidates if self.panes[key].ws.session}
+        return sessions_to_keys.get(history.last_owner_recipient(self.ws.db, tuple(sessions_to_keys)))
+
+    def relay_candidates(self):
+        """The partner's replies first, then the rest. Each group is newest first."""
+        replies = self.relay_replies()
+        partner = self.relay_partner(self.relay_partners(replies))
+        other = [reply for reply in replies if reply["session"] != self.ws.session]
+        if partner is not None:
+            session = self.panes[partner].ws.session
+            other.sort(key=lambda reply: reply["session"] != session)
+        return other
 
     def action_relay(self):
-        """Ctrl+R: attach the newest finished reply of another agent; again: the next older
-        one (any other agent), then nothing attached."""
+        """Ctrl+R: attach a finished reply; again: cycle to the next one, then detach."""
         self.finish_intro()
         if self.terminal_mode:
             self.run_worker(self.note("Ctrl+R attaches a reply to a message: /terminal goes back to messages."))
@@ -4093,20 +4181,25 @@ class XframeApp(Team, Jobs, Actions, App):
         except ValueError:
             return 6
 
-    async def start_auto(self):
+    async def start_auto(self, source=None):
         """The selected entry and the other one pass ONE ball: the newest finished chat reply of
         either that the other has not been given yet (by ctrl+r or an earlier pass) goes to the
         other; from then on only the answer to the pass goes on, up to auto.passes (6). Nothing
         unseen but one of them answering now: that reply is the first pass, when it ends."""
         target = self.current
-        conversation = getattr(self.thread, "id", None)
-        replies = [r for r in history.finished_replies(self.ws.db, conversation, self.RELAY_LIMIT, chat_only=True)
-                   ] if conversation else []
+        if self.auto is not None:
+            return
+        replies = self.relay_replies()
+        candidates = self.relay_partners(replies)
+        if source is not None and source not in candidates:
+            return
+        source = source or self.relay_partner(candidates)
+        if source is None and candidates:
+            choices = [Choice((target, key), [(self.entry_name(key), PLAIN)]) for key in candidates]
+            self.open_chooser(Picker("relay-partner", f"pass replies between {self.entry_name(target)} and …",
+                                     choices, keeps_input=True))
+            return
         key_of = {p.ws.session: k for k, p in self.panes.items() if p.ws.session}
-        source = next((key_of.get(r["session"]) for r in replies
-                       if key_of.get(r["session"]) not in (None, target)), None)
-        if source is None:                       # no finished reply of another entry: one answering now
-            source = next((k for k, p in self.panes.items() if k != target and p.replying and not p.job_turn), None)
         if source is None:
             await self.note("Nothing to pass yet: no finished reply from another agent in this chat. Auto stays off.")
             return
@@ -4120,6 +4213,8 @@ class XframeApp(Team, Jobs, Actions, App):
                             "Auto stays off.")
             return
         self.auto = {"keys": (source, target), "done": 0, "max": self.auto_limit(), "proposal": None, "ball": None}
+        active = self.auto
+        self.refresh_status()
         names = f"{self.entry_name(source)} and {self.entry_name(target)}"
         if unseen is None:
             # Its running reply (to your own message) is the ball: it goes on when it ends.
@@ -4130,7 +4225,8 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         await self.note(f"Auto on: {names} pass their replies to each other until both agree they are done "
                         f"(safety limit {self.auto['max']} passes). esc stops it.")
-        await self.auto_pass(*unseen)
+        if self.auto is active:
+            await self.auto_pass(*unseen)
 
     AUTO_NOTE = ("(xframe auto: you are working on this with {other}. Question its work, push back, ask what is "
                  "missing. When you think nothing is left to do, end your reply with a line `[done?] <why>`. If {other} "
@@ -4151,6 +4247,13 @@ class XframeApp(Team, Jobs, Actions, App):
 
     async def auto_pass(self, item, target):
         """The ball: the one pass in flight (it waits in the line or is being answered)."""
+        active = self.auto
+        if active["done"] == 0:
+            painted = asyncio.get_running_loop().create_future()
+            self.call_after_refresh(lambda: painted.done() or painted.set_result(None))
+            await painted
+            if self.auto is not active:
+                return
         other = self.relay_name(item)
         text = Outgoing(relay_prompt("", item) + "\n\n" + self.AUTO_NOTE.format(other=other), "", other, item)
         self.auto["ball"] = text
@@ -4265,6 +4368,13 @@ class XframeApp(Team, Jobs, Actions, App):
         self.attachment = item
         self.show_relay()
 
+    def update_attachment_target(self):
+        if self.attachment is not None:
+            if self.attachment["session"] == self.ws.session:
+                self.move_attachment()
+            else:
+                self.show_relay()
+
     def show_relay(self):
         try:
             line = self.query_one("#relay", RelayLine)
@@ -4277,12 +4387,14 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         from ui.theme import meta_style
         g = self.glyphs
-        name = self.relay_name(item)
-        newest = next((r for r in self.relay_candidates() if r["session"] == item["session"]), None)
+        source = next((key for key, pane in self.panes.items() if pane.ws.session == item["session"]), None)
+        name = self.entry_name(source) if source is not None else self.relay_name(item)
+        newest = next((r for r in self.relay_replies() if r["session"] == item["session"]), None)
         which = f"{name}'s last reply" if newest is None or newest["id"] == item["id"] else f"An older reply of {name}"
         count = len(item["text"].splitlines())
         size = f" ({count} line{'s' if count != 1 else ''})"
-        head = f"  {'↪' if g.fancy else '->'} {which} is attached  "
+        arrow = '→' if g.fancy else '->'
+        head = f"  {'↪' if g.fancy else '->'} {which} is attached {arrow} {self.entry_name(self.current)}  "
         room = max(8, (self.size.width or 100) - len(head) - len(size) - 4)
         words = " ".join(clean(plain_words(item["text"])).split())
         if len(words) > room:
