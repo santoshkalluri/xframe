@@ -17,6 +17,7 @@ from agents import base as events
 import chat_evidence
 import folder_snapshot
 import history
+import review
 import sessions
 import trust
 import tasks
@@ -481,10 +482,14 @@ class Workspace:
         if self.sending:
             raise ProtocolError(BUSY)
         self.sending, self.stop_requested = True, False
+        path = self.path
+        if isinstance(prompt, review.Request) and self.session is None:
+            self.path = str(prompt.folder)
         try:
             async for event in self._send(prompt, permission_handler, token_usage):
                 yield event
         finally:
+            self.path = path
             self.sending = False
 
     def _stopped_before_start(self):
@@ -524,14 +529,16 @@ class Workspace:
         log = history.TurnLog(self.db, native_id, self.agent, self.task)
         self.turn_id = log.turn_id
         relay = getattr(prompt, "relay", None)        # a message with another agent's reply attached
+        reviewing = isinstance(prompt, review.Request)
         plan = getattr(prompt, "plan", None) is not None    # /tasks: the plan prompt (it must answer JSON only)
         # The plan prompt asks for JSON only: no style line. The supervisor's advice is talk to the
         # owner (a short report): his style line goes with it.
         advice = plan and prompt.plan.get("advice") is not None
-        style = "" if plan and not advice else simple_line(self.db)
+        style = "" if reviewing or (plan and not advice) else simple_line(self.db)
         # What is stored as your message is your own words; the added style line is kept apart.
         item = getattr(prompt, "item", None)          # the attached reply: which turn it was (never sent twice)
-        log.event("user", text=getattr(prompt, "shown", str(prompt)) if plan else str(prompt),
+        log.event("user", text=prompt.shown if plan or reviewing else str(prompt),
+                  **({"review_turn": prompt.source_id} if reviewing else {}),
                   **({"shown": prompt.shown, "relay": relay} if relay else {}),
                   **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
                   **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
@@ -540,7 +547,7 @@ class Workspace:
         observe = self.observe_replies and not plan and self.task is None and log.turn_id is not None
         recorder = Recorder(log, command_details=observe)
         observation = None
-        evidence_line = ""
+        book = None
         code, interrupted, done = None, False, None
         warned = False
         errors = 0
@@ -556,7 +563,7 @@ class Workspace:
             if observe:
                 observation = chat_evidence.FolderObservation(
                     Path(folder).resolve(), folder_snapshot.ignored_paths(self.db, sessions.state_dir()),
-                    getattr(prompt, "shown", str(prompt)))
+                    getattr(prompt, "shown", str(prompt)), reviewing=reviewing)
             # The lock handles are not passed down: the agent dies with XFRAME (parent-death
             # signal), and anything it leaves running in the background must not hold the lock.
             # How far the agent's own record had got: after an Esc, it tells whether the
@@ -586,8 +593,10 @@ class Workspace:
                     event = dataclasses.replace(event, delivered=delivered)
                     if not delivered:
                         not_sent = True
-                        notice = events.Notice(f"Stopped before {self.name} had your message: nothing was sent. "
-                                               f"Your message is back in the input.", "xframe")
+                        text = ("Review stopped before it was sent." if reviewing else
+                                f"Stopped before {self.name} had your message: nothing was sent. "
+                                "Your message is back in the input.")
+                        notice = events.Notice(text, "xframe")
                     elif not answered:
                         notice = events.Notice(f"It reached {self.name} before the stop: {self.name} has your "
                                                f"message (it is in the conversation), so it is not put back in "
@@ -660,11 +669,12 @@ class Workspace:
             raise
         finally:
             recorder.flush()
-            log.finish(code, history.outcome(code, interrupted, done))
+            result = history.outcome(code, interrupted, done)
+            log.finish(code, result)
             if observation is not None and not log.error:
                 try:
                     observation.sent_at_ns = getattr(self.turn, "sent_at_ns", None)
-                    evidence_line = await observation.save(log)
+                    book = await observation.save(log)
                 except (sqlite3.Error, asyncio.CancelledError):
                     # Closing can cancel the look while the session still has to be released.
                     pass
@@ -680,8 +690,17 @@ class Workspace:
                 sessions.finish_session(self.db, native_id, code)
             except sqlite3.Error:
                 pass
-        if evidence_line and not log.error:
-            yield chat_evidence.Recorded(evidence_line)
+        verdict_line = ""
+        if reviewing and result == "completed" and log.turn_id is not None and not log.error:
+            try:
+                model = (reported_model or self.model() or "").partition(" · ")[0]
+                verdict_line = review.record(log, prompt, self.agent, model, book)
+            except sqlite3.Error as exc:
+                yield events.Notice(f"History is not being saved: {exc}")
+        if book and book["text"] and not log.error:
+            yield chat_evidence.Recorded(book["text"])
+        if verdict_line and not log.error:
+            yield review.Recorded(prompt.source_id, verdict_line)
 
     async def _delivered(self, adapter, native_id, before):
         """After an Esc: True when the agent has the message. Not handed over at all (Esc

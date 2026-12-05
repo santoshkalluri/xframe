@@ -30,6 +30,7 @@ from agents.profiles import Provider
 import chat_evidence
 import history
 import redact
+import review
 import sessions
 import tasks
 import usage as usage_mod
@@ -59,6 +60,7 @@ COMMANDS = [
     ("/new", "Start a new chat", "clear fresh reset conversation"),
     ("/sessions", "Open a saved chat", "resume history conversation"),
     ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply.", "files commands observed"),
+    ("/review", "Ask another agent to review the last reply. /review show previews the request.", "verdict second opinion"),
     ("/providers", "API providers (F2)", "endpoint key model silk"),
     ("/model", "Which model the agent uses", "models alias"),
     ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
@@ -356,7 +358,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
         if kind == "user":
             plan = "advice" if data.get("advice") else bool(data.get("plan"))
             items.append(UserMessage(data.get("shown", data.get("text", "")) if data.get("relay") else data.get("text", ""),
-                                     g, row["agent"] if agents.known(row["agent"]) else None,
+                                     g, row["agent"] if not data.get("review_turn") and agents.known(row["agent"]) else None,
                                      relay=data.get("relay"), label=label))
         elif kind == "text":
             items.append(ReplyText(source=data.get("text", "")).row)
@@ -1962,7 +1964,8 @@ class XframeApp(Team, Jobs, Actions, App):
         if not parts:
             return
         at_bottom = transcript.scroll_y >= transcript.max_scroll_y - 1
-        if ex is not None and self.collapsing() and ex.agent != self.current:
+        if (ex is not None and self.collapsing() and ex.agent != self.current
+                and not isinstance(pane.turn_prompt, review.Request)):
             self.drop_fold(ex)
             ex.finished_text = ex.reply_text()
             ex.saved_parts = self.archive_exchange(ex)
@@ -1995,6 +1998,8 @@ class XframeApp(Team, Jobs, Actions, App):
         records = []
         for widget in ex.parts():
             row = widget.archive_row() if isinstance(widget, ReplyBlock) else item_row(widget)
+            if isinstance(widget, ReplyBlock):
+                row.data = ex.pane.ws.turn_id
             records.append(self.transcript.archive(widget, row))
         if ex in self.exchanges:
             self.exchanges.remove(ex)
@@ -2032,7 +2037,7 @@ class XframeApp(Team, Jobs, Actions, App):
         for ex in self.exchanges:
             if ex.quiet:
                 continue                             # the team plan's quiet line stays open
-            mine = ex.agent == self.current or not active
+            mine = ex.agent == self.current or not active or isinstance(ex.pane.turn_prompt, review.Request)
             if mine and ex.fold is not None:
                 self.drop_fold(ex)
                 for widget in ex.parts():
@@ -2813,12 +2818,12 @@ class XframeApp(Team, Jobs, Actions, App):
 
     async def show_reply_evidence(self, turn_id):
         book = history.reply_evidence(self.ws.db, turn_id)
-        if book is None:
-            await self.note("xframe has no saved evidence for this reply.")
-        else:
-            sections = [(Text(title, style=DIM), [(label, Text(value, style=DIM)) for label, value in rows])
-                        for title, rows in chat_evidence.details(book)]
-            await self.add(Line("", _flat(sections), body=columns(sections, label_width=7)))
+        details = chat_evidence.details(book) if book is not None else [("xframe has no saved evidence for this reply.", [])]
+        logged = history.turn_events(self.ws.db, turn_id)
+        details.extend((line, []) for line in review.lines(self.ws.db, turn_id, logged))
+        sections = [(Text(title, style=DIM), [(label, Text(value, style=DIM)) for label, value in rows])
+                    for title, rows in details]
+        await self.add(Line("", _flat(sections), body=columns(sections, label_width=7)))
 
     async def evidence_command(self, argument):
         replies = history.evidence_replies(self.ws.db, self.thread.id, limit=-1 if argument else 1)
@@ -2916,6 +2921,7 @@ class XframeApp(Team, Jobs, Actions, App):
                     label = f"{agents.name(row['agent'])} {adapter.display_model(model) if model else 'default'}"
             items = render_turn(g, row, logged, billed[row["agent"]],
                                 seen=self.seen_notices, label=label)
+            items.extend(Line("", text, style=DIM, tight=True) for text in review.lines(self.ws.db, row["id"], logged))
             asked = [item_row(w) for w in items if isinstance(w, UserMessage)]
             said = [item_row(w) if isinstance(w, Widget) else w for w in items
                     if not isinstance(w, UserMessage)]
@@ -2924,7 +2930,9 @@ class XframeApp(Team, Jobs, Actions, App):
             elif said:
                 rows = Rows(first_tight=True)
                 rows.register(said)
-                asked.append(block_row(row["agent"], g, rows))
+                block = block_row(row["agent"], g, rows)
+                block.data = row["id"]
+                asked.append(block)
             pieces.append((row["finished"] or row["started"], asked))
         transcript = self.transcript
         transcript.initial_end = True
@@ -3361,7 +3369,8 @@ class XframeApp(Team, Jobs, Actions, App):
         # A new exchange goes at the very bottom, under the ones still running.
         if pane.band_label is None:
             pane.band_label = EntryLabel(self, agent)
-        pane.turn_user = UserMessage(getattr(text, "shown", text), self.glyphs, pane.agent,
+        pane.turn_user = UserMessage(getattr(text, "shown", text), self.glyphs,
+                                     None if isinstance(text, review.Request) else pane.agent,
                                      relay=getattr(text, "relay", None), label=pane.band_label)
         # Textual registers the widgets immediately. Keep the pane reserved
         # before yielding, including when a message just left the queue.
@@ -3522,6 +3531,16 @@ class XframeApp(Team, Jobs, Actions, App):
                     await self.mid_message(pane, event)
                 elif isinstance(event, chat_evidence.Recorded):
                     await add(Line("", event.text, style=DIM, single=True, tight=True))
+                elif isinstance(event, review.Recorded):
+                    def verdict_line():
+                        return Line("", event.text, style=DIM, tight=True)
+
+                    original = next((row for row in self.transcript.rows.entries if row.data == event.source_id), None)
+                    if original is not None and original.nested is not None:
+                        original.nested.register([item_row(verdict_line())])
+                        original.invalid = True
+                        self.transcript.refresh(layout=True)
+                    await add(verdict_line())
                 elif isinstance(event, events.Exit):
                     ended_turn = ws.turn
                     pane.turn_over = True
@@ -3554,7 +3573,10 @@ class XframeApp(Team, Jobs, Actions, App):
             self.drop_user_band(pane)
             from workspace import NeedsTrust, StoppedBeforeStart
             from sessions import StaleSession
-            if isinstance(exc, NeedsTrust):
+            if isinstance(prompt, review.Request):
+                message = "Review stopped before it was sent." if isinstance(exc, StoppedBeforeStart) else str(exc)
+                await self.note(message, in_turn=pane)
+            elif isinstance(exc, NeedsTrust):
                 # It waits at the front of its entry's line until the owner answered the agent.
                 self.queue.insert(next((i for i, (a, _) in enumerate(self.queue) if a == pane.key),
                                        len(self.queue)), (pane.key, prompt))
@@ -3566,7 +3588,7 @@ class XframeApp(Team, Jobs, Actions, App):
                 await add(error_line(self.glyphs, str(exc)))
             if not isinstance(exc, NeedsTrust):
                 self.give_back(prompt, pane.key)
-            if isinstance(exc, StaleSession):
+            if isinstance(exc, StaleSession) and not isinstance(prompt, review.Request):
                 self.ask_new_conversation()
         except Exception as exc:  # keep the app alive; show what broke
             await add(error_line(self.glyphs, f"Turn failed inside XFRAME: {exc.__class__.__name__}",
@@ -3652,6 +3674,8 @@ class XframeApp(Team, Jobs, Actions, App):
     def give_back(self, prompt, agent=None):
         """Put a message that never ran back in the input (in front of anything typed since).
         Into an empty input it comes back with its agent selected again."""
+        if isinstance(prompt, review.Request):
+            return
         pane = self.panes.get(agent) if agent else None
         if pane is not None and pane.closing is not None:
             pane.closing.append(prompt)              # /close puts it back with the others
@@ -3977,11 +4001,12 @@ class XframeApp(Team, Jobs, Actions, App):
         return (history.finished_replies(self.ws.db, conversation, self.RELAY_LIMIT, chat_only=True)
                 if conversation else [])
 
-    def relay_partners(self, replies):
+    def relay_partners(self, replies, *, current=None):
         """Other open entries with a chat reply, including one still answering."""
         conversation = self.thread.id
         finished = {reply["session"] for reply in replies}
-        return [key for key, pane in self.panes.items() if key != self.current and (
+        current = self.current if current is None else current
+        return [key for key, pane in self.panes.items() if key != current and (
             (pane.replying and not pane.job_turn) or pane.ws.session in finished
             or (conversation and pane.ws.session and history.has_chat_reply(
                 self.ws.db, conversation, pane.ws.session)))]

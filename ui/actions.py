@@ -4,6 +4,7 @@ Mixed into XframeApp; uses its add/note/open_chooser/ask plumbing.
 """
 
 import argparse
+import asyncio
 from datetime import datetime
 import json
 import time
@@ -13,6 +14,7 @@ from rich.text import Text
 import bench
 import tasks
 import agents
+import review
 import textsafe
 from textsafe import clean, one_line
 from ui.chooser import Choice, Picker
@@ -32,6 +34,9 @@ def short_stamp(stamp):
 class Actions(ProviderMenu):
     # -- dispatch -------------------------------------------------------------
     async def extra_command(self, name, argument):
+        if name == "/review":
+            await self.review_command(argument)
+            return True
         if name == "/providers":
             self.action_providers()
             return True
@@ -99,7 +104,10 @@ class Actions(ProviderMenu):
             await self.set_model(value)
 
     async def extra_picked(self, kind, value, picker):
-        if kind == "provider-permission":
+        if kind == "review-partner":
+            turn_id, target = value
+            await self.review_command("", choice=target, expected=turn_id)
+        elif kind == "provider-permission":
             answer, allowed = value
             if not answer.done():
                 answer.set_result(allowed)
@@ -127,6 +135,77 @@ class Actions(ProviderMenu):
                 await self.set_model(value)
         elif kind == "effort":
             await self.set_effort(value)
+
+    async def review_command(self, argument, *, choice=None, expected=None):
+        if self.terminal_mode or self.ws.task is not None:
+            await self.note("/review is for chat replies.")
+            return
+        source = review.latest(self.ws.db, self.thread.id, self.ws.run_folder())
+        source_key = next((key for key, p in self.panes.items() if source and p.ws.session == source.session), None)
+        writer = self.panes.get(source_key) if source else self.pane
+        if writer and (writer.replying or writer.ws.busy):
+            await self.note(f"{self.entry_name(writer.key)} is still replying.")
+            return
+        if source is None:
+            await self.note(review.NO_REPLY)
+            return
+        if expected is not None and source.id != expected:
+            await self.note("The last reply changed. Run /review again.")
+            return
+        preview = self.__dict__.setdefault("review_preview", review.Preview())
+        if argument.casefold() == "show":
+            text = await asyncio.to_thread(preview.get, source, show=True)
+            await self.add(Line("", Text(text)))
+            return
+
+        source_name = self.entry_name(source_key) if source_key else agents.name(source.agent)
+        available = [key for key, p in self.panes.items() if key != source_key and p.ws.status().installed]
+        if argument:
+            matches = [key for key in available if review.named(argument, self.agent_of(key), key, self.entry_name(key))]
+            if not matches:
+                same = source_key and review.named(argument, source.agent, source_key, source_name)
+                await self.note(review.SAME_SESSION if same else f"No open agent named {one_line(argument, 60)}.")
+                return
+        elif choice is not None:
+            matches = [choice] if choice in available else []
+        else:
+            partners = self.relay_partners(self.relay_replies(), current=source_key or "")
+            matches = [key for key in partners if key in available] or available
+        if not matches:
+            await self.note(review.NO_AGENT)
+            return
+
+        target = self.relay_partner(matches) if not argument else matches[0] if len(matches) == 1 else None
+        if target is None:
+            choices = [Choice((source.id, key), [(self.entry_name(key), PLAIN)]) for key in matches]
+            self.open_chooser(Picker("review-partner", f"Choose a reviewer for {source_name}'s reply", choices))
+            return
+
+        pane = self.panes[target]
+        reviewer_name = self.entry_name(target)
+        def busy():
+            return (pane.replying or pane.ws.busy or target in self.windows or pane.closing is not None
+                    or any(key == target for key, _ in self.queue))
+
+        if busy():
+            await self.note(f"{reviewer_name} is busy. No review was sent.")
+            return
+        if await self.provider_blocked(pane) or (pane.ws.session and await self.check_needs(target)):
+            return
+        pack = await asyncio.to_thread(preview.get, source)
+        if self.panes.get(target) is not pane:
+            await self.note(review.NO_AGENT)
+            return
+        if busy():
+            await self.note(f"{reviewer_name} is busy. No review was sent.")
+            return
+        if writer and (writer.replying or writer.ws.busy):
+            await self.note(f"{source_name} is still replying.")
+            return
+        pane.pending = False
+        pane.last_used = time.monotonic()
+        await self.start_turn(review.Request(pack, source, source_name, reviewer_name), target)
+        preview.saved = None
 
     # -- tasks ----------------------------------------------------------------
     async def create_task(self, objective):
