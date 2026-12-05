@@ -85,7 +85,7 @@ class Band(unittest.TestCase):
 
 
 def meta_lines(app):
-    """The plain text of every reply's last line (finished ones and a running one)."""
+    """The plain text of every reply's footer or running line."""
     from ui.app import RunningLine
     from ui.items import Line
     out = []
@@ -93,7 +93,7 @@ def meta_lines(app):
         for widget in block.children:
             if isinstance(widget, RunningLine):
                 out.append(widget.render().plain)
-            elif isinstance(widget, Line) and widget is block.children[-1]:
+            elif isinstance(widget, Line) and widget.meta:
                 out.append(widget.glyph.plain + widget.text.plain)
     return out
 

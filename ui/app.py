@@ -27,6 +27,7 @@ from textual.worker import get_current_worker
 import agents
 from agents import base as events
 from agents.profiles import Provider
+import chat_evidence
 import history
 import redact
 import sessions
@@ -57,6 +58,7 @@ SEND_NOW_OPTION = "Send waiting messages now when you send a second one (on/off)
 COMMANDS = [
     ("/new", "Start a new chat", "clear fresh reset conversation"),
     ("/sessions", "Open a saved chat", "resume history conversation"),
+    ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply.", "files commands observed"),
     ("/providers", "API providers (F2)", "endpoint key model silk"),
     ("/model", "Which model the agent uses", "models alias"),
     ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
@@ -335,6 +337,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
         return [info_line(g, window_closed(name, model, visit.get("ran")))]
     items, tools, done, end, reading = [], {}, None, None, None
     compaction_point = None
+    evidence_line = ""
     plan, proposed = False, False
     for kind, data in logged:
         if kind == "text" and plan:
@@ -375,6 +378,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             items.append(make(g, data.get("text", "")))
         elif kind == "error":
             items.append(agent_error(g, data.get("text", ""), data.get("detail", ""), row["agent"]))
+        elif kind == "chat_evidence":
+            evidence_line = data.get("text", "")
         elif kind == "result":
             done = events.Done(bool(data.get("ok")), data.get("seconds"), data.get("cost"),
                                  data.get("tokens_in"), data.get("tokens_out"))
@@ -396,6 +401,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             items.append(line)
     elif row["outcome"] == "interrupted":
         items.append(warn_line(g, "This turn never finished: XFRAME stopped while it ran."))
+    if evidence_line:
+        items.append(Line("", evidence_line, style=DIM, single=True, tight=True))
     return items
 
 
@@ -1028,6 +1035,7 @@ class XframeApp(Team, Jobs, Actions, App):
         """A new entry at the end of the line (its workspace shares the window's conversation)."""
         first = self.first_ws
         ws = ws or Workspace(self.entry_db, self.entry_path)
+        ws.observe_replies = True
         ws.agent = agent
         ws._views = first._views              # what folders change is known once, for every entry
         ws.switch_pane = self.select
@@ -2773,6 +2781,8 @@ class XframeApp(Team, Jobs, Actions, App):
             target, source = value
             if target == self.current:
                 await self.start_auto(source)
+        elif kind == "evidence":
+            await self.show_reply_evidence(value)
         elif kind == "didyoumean":
             action, command, argument = value
             if action == "run":
@@ -2800,6 +2810,30 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.add(error_line(self.glyphs, "Unknown XFRAME session."))
             return
         await self.resume_conversation(conversation)
+
+    async def show_reply_evidence(self, turn_id):
+        book = history.reply_evidence(self.ws.db, turn_id)
+        if book is None:
+            await self.note("xframe has no saved evidence for this reply.")
+        else:
+            sections = [(Text(title, style=DIM), [(label, Text(value, style=DIM)) for label, value in rows])
+                        for title, rows in chat_evidence.details(book)]
+            await self.add(Line("", _flat(sections), body=columns(sections, label_width=7)))
+
+    async def evidence_command(self, argument):
+        replies = history.evidence_replies(self.ws.db, self.thread.id, limit=-1 if argument else 1)
+        if not replies:
+            await self.note("No finished replies in this chat.")
+        elif not argument:
+            await self.show_reply_evidence(replies[0]["id"])
+        elif argument == "earlier":
+            choices = [Choice(row["id"], [(one_line(row["prompt"] or "", 100), PLAIN),
+                                          (agents.name(row["agent"]), DIM),
+                                          (relative_time(row["started"]), DIM)])
+                       for row in replies[1:]]
+            self.open_chooser(Picker("evidence", "Choose an earlier reply", choices, empty="No earlier replies."))
+        else:
+            await self.note("Use /evidence or /evidence earlier.")
 
     async def resume_conversation(self, conversation):
         """Open a saved conversation in this window: its stream in time order, each agent back
@@ -2946,6 +2980,8 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.new_conversation()
         elif name == "/sessions":
             self.open_chooser(self.sessions_picker())
+        elif name == "/evidence":
+            await self.evidence_command(argument)
         elif switch:
             await self.switch_agent(switch)
         elif name == "/native":
@@ -3484,6 +3520,8 @@ class XframeApp(Team, Jobs, Actions, App):
                     await add(agent_error(self.glyphs, event.text, event.detail, turn_agent))
                 elif isinstance(event, events.Steered):
                     await self.mid_message(pane, event)
+                elif isinstance(event, chat_evidence.Recorded):
+                    await add(Line("", event.text, style=DIM, single=True, tight=True))
                 elif isinstance(event, events.Exit):
                     ended_turn = ws.turn
                     pane.turn_over = True

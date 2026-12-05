@@ -41,7 +41,7 @@ class AtTheSameTime(unittest.TestCase):
                 await all_done(pilot, app, 2)
                 await to(pilot, app, "claude")        # read its folded reply before inspecting the footer
                 await pilot.pause(.3)
-                blocks = [(b.agent, [w.glyph.plain + w.text.plain for w in b.query("Line")][-1])
+                blocks = [(b.agent, next(w.glyph.plain + w.text.plain for w in b.query("Line") if w.meta))
                           for b in app.query(ReplyBlock)]
                 return both, blocks
             (claude_running, queue, screen), blocks = run(box, scenario, size=(146, 60))

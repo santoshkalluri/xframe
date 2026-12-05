@@ -94,6 +94,13 @@ class Tool:
     summary: str = ""
     state: str = "running"   # running, ok, error, denied
     output: str = ""
+    exit_code: int | None = None
+    started: float | None = None
+    ended: float | None = None
+    duration: float | None = None
+    cwd: str | None = None
+    command: str | None = None
+    file_paths: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -333,6 +340,12 @@ def short_path(value, workspace):
     except (TypeError, ValueError):
         pass
     return str(value)
+
+
+def tool_path(value, workspace):
+    """Keep the full path apart from the shortened tool label."""
+    if isinstance(value, str) and value and "\0" not in value:
+        return os.path.join(workspace, value) if workspace else value
 
 
 # -- the adapter base ----------------------------------------------------------
@@ -802,6 +815,7 @@ class Turn:
         self.process = None
         self.interrupted = False
         self.sent = False            # the message was handed to the agent (stdin written, or turn/start)
+        self.sent_at_ns = None
         self.steered = []            # messages handed over mid-run (steer) that the agent has not read yet
         self._stdin_open = False     # stdin_stream: open for one more message
         self._echoed = False         # stdin_stream: the agent's own echo of the first message was seen
@@ -936,6 +950,8 @@ class Turn:
         try:
             argv, report = kept(self.argv())
             self.reports.append(report)
+            if not on_stdin:
+                self.sent_at_ns = time.time_ns()
             self.process = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=self.workspace, env=self.adapter.process_env(),
@@ -944,6 +960,7 @@ class Turn:
                 start_new_session=True, pass_fds=self.lock_fds, limit=LINE_LIMIT,
                 preexec_fn=die_with_parent)
         except OSError as exc:
+            self.sent_at_ns = None
             yield Error(f"Could not start {name}: {exc}")
             yield Exit(None, time.monotonic() - started)
             return
@@ -1089,7 +1106,9 @@ class Turn:
             if self.interrupted:         # Esc came first: the message is never handed over
                 keep_open = False
                 return
-            self.process.stdin.write(text if isinstance(text, bytes) else text.encode("utf-8", "surrogateescape"))
+            data = text if isinstance(text, bytes) else text.encode("utf-8", "surrogateescape")
+            self.sent_at_ns = time.time_ns()
+            self.process.stdin.write(data)
             self.sent = True
             await self.process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):

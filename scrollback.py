@@ -32,6 +32,7 @@ def render(db, native_ids, since, colour=True):
                 say(f"  ({'continued' if grew else 'opened'} in {name}'s terminal)", "2")
                 continue
             tools = {}
+            evidence = ""
             for kind, data in logged:
                 if kind == "user" and data.get("mid"):
                     say("  > " + data.get("text", "") + "  (sent while it worked; read here)", "2")
@@ -47,7 +48,11 @@ def render(db, native_ids, since, colour=True):
                     say("  error: " + data.get("text", ""), "31")
                 elif kind == "notice" and data.get("compaction"):
                     say("  " + data.get("text", ""), "2")
+                elif kind == "chat_evidence":
+                    evidence = data.get("text", "")
             say(f"  ({name} · {row['outcome']})", "2")
+            if evidence:
+                say("  " + evidence, "2")
             out.append("")
     if len(out) > LIMIT:
         hidden = len(out) - LIMIT
