@@ -159,6 +159,9 @@ def run(db):
                         out("  No finished reply at that position.")
                 else:
                     out("  Use /evidence or /evidence N (1 = last reply).")
+                    if argument == "earlier":
+                        for number, reply in enumerate(history.evidence_replies(db, ws.thread.id, limit=5), 1):
+                            out(f"  {number}  {one_line(reply['prompt'] or '', 80)}")
             elif command == "/trust":
                 trust(ws)
             elif command == "/native":

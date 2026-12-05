@@ -120,6 +120,14 @@ def interrupt_running_turn(db, turn_id, finished):
                    (finished, turn_id))
 
 
+def _event_payload(kind, payload):
+    # A database from before storage cleaning may hold escapes.
+    data = textsafe.stored(json.loads(payload))
+    if kind == "chat_evidence" and isinstance(data.get("text"), str):
+        data["text"] = data["text"].removesuffix(" · no test run seen")
+    return data
+
+
 def load(db, native_id, max_turns=40):
     """The last max_turns turns: [(turn row, [(kind, payload)])], and how many older ones were left out."""
     total = db.execute("SELECT count(*) FROM turns WHERE native_id=?", (native_id,)).fetchone()[0]
@@ -127,16 +135,12 @@ def load(db, native_id, max_turns=40):
                       (native_id, max_turns)).fetchall()[::-1]
     result = []
     for row in rows:
-        # Cleaned again on the way out: a database from before storage cleaning may hold escapes.
-        events = [(kind, textsafe.stored(json.loads(payload))) for kind, payload in db.execute(
-            "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (row["id"],))]
-        result.append((row, events))
+        result.append((row, turn_events(db, row["id"])))
     return result, max(0, total - len(rows))
 
 
 def turn_events(db, turn_id):
-    # A database from before storage cleaning may hold escapes.
-    return [(kind, textsafe.stored(json.loads(payload))) for kind, payload in db.execute(
+    return [(kind, _event_payload(kind, payload)) for kind, payload in db.execute(
         "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (turn_id,))]
 
 
@@ -168,7 +172,7 @@ def evidence_replies(db, conversation, limit=-1):
 def reply_evidence(db, turn_id):
     row = db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='chat_evidence'",
                      (turn_id,)).fetchone()
-    return textsafe.stored(json.loads(row[0])) if row else None
+    return _event_payload("chat_evidence", row[0]) if row else None
 
 
 _FILLER = {"hi", "hello", "hey", "boss", "yo", "ok", "okay", "test", "clear"}
