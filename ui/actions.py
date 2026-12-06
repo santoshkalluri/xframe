@@ -141,28 +141,31 @@ class Actions(ProviderMenu):
         elif kind == "effort":
             await self.set_effort(value)
 
+    def catchup_context(self):
+        names = {pane.ws.session: self.entry_name(key) for key, pane in self.panes.items() if pane.ws.session}
+        # Leave a reply out until its change record has been saved as well as its exit.
+        pending = {pane.ws.turn_id for pane in self.panes.values() if pane.ws.turn is not None}
+        return names, pending
+
     async def catchup_command(self, argument):
-        if argument != "show":
+        words = catchup.send_words(argument)
+        if argument != "show" and words is None:
             await self.note(catchup.USAGE)
             return
         if self.terminal_mode or self.ws.task is not None:
             await self.note(catchup.CHAT_ONLY)
             return
         writer = self.pane
+        if words is not None:
+            await self.route(catchup.Send(words, self.entry_name(writer.key), writer.ws, self.catchup_context),
+                             writer.key)
+            return
         conversation = self.thread.id
-        names = {pane.ws.session: self.entry_name(key) for key, pane in self.panes.items() if pane.ws.session}
-        # The exit is logged before the book finishes saving. Leave that turn out until both are ready.
-        pending = {pane.ws.turn_id for pane in self.panes.values() if pane.ws.turn is not None}
-        db = writer.ws.db
-        path = db.execute("PRAGMA database_list").fetchone()[2]
-        args = conversation, writer.ws.session, self.entry_name(writer.key)
-        if path:
-            text = await asyncio.to_thread(catchup.from_database, path, *args, names=names, pending=pending)
-        else:
-            preview = catchup.load(db, *args, names=names, pending=pending)
-            text = await asyncio.to_thread(catchup.pack, preview)
+        names, pending = self.catchup_context()
+        pack = await catchup.read(writer.ws.db, conversation, writer.ws.session, self.entry_name(writer.key),
+                                  names=names, pending=pending)
         if self.thread.id == conversation and self.panes.get(writer.key) is writer:
-            await self.add(Line("", Text(text)))
+            await self.add(Line("", Text(pack.text)))
 
     def start_review(self, argument, *, choice=None, expected=None):
         self.cancel_review()

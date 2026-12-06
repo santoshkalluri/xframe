@@ -475,19 +475,20 @@ class UserMessage(Widget):
     DEFAULT_CSS = "UserMessage { height: auto; width: 1fr; margin-top: 1; }"
     SHOWN_LINES = 6
 
-    def __init__(self, text, glyphs, agent=None, terminal=False, relay=None, label=None):
+    def __init__(self, text, glyphs, agent=None, terminal=False, relay=None, label=None, *, single=False):
         super().__init__()
         self.text = text
         self.label = label              # the entry's name when it is not just the agent's ("Codex gpt-6.2-sol")
         self.relay = relay              # "Codex": "↪ with Codex's reply" after the text, in yellow
         self.glyphs = glyphs
+        self.single = single
         self.agent = agent              # who it went to: "→ Codex" at the right of the first line
         self.terminal = terminal        # a terminal-mode command: "$ " and "terminal", in green
 
     def shown_text(self):
         """The message as drawn (cleaned: nothing in it reaches the terminal as a control)."""
         from ui.composer import is_large, size_words
-        if is_large(self.text):
+        if not self.single and is_large(self.text):
             head = "\n".join(self.text[:4000].splitlines()[:self.SHOWN_LINES])
             return clean(head), f"{self.glyphs.ellipsis} {size_words(self.text)} in all, sent in full"
         return clean(self.text), ""
@@ -545,6 +546,8 @@ class UserMessage(Widget):
                         style=meta_style("yellow") + (looks[0] if looks else PLAIN))
         first_room = max(4, width - 2 - tag.cell_len - 2 - mark.cell_len)
         rest_room = max(4, width - 2)
+        if self.single:
+            text = cut(text, first_room, g.ellipsis)
         rows = []                       # plain text of each visual line
         for paragraph in text.split("\n"):
             remaining = paragraph
@@ -2341,7 +2344,7 @@ def item_row(widget):
         return row
     if isinstance(widget, UserMessage):
         make = partial(UserMessage, widget.text, widget.glyphs, widget.agent, widget.terminal,
-                       widget.relay, widget.label)
+                       widget.relay, widget.label, single=widget.single)
         return Row(make=make, top=top)
     from ui.terminal import CommandOutput
     if isinstance(widget, CommandOutput) and widget.stored_end is not None:

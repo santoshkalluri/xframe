@@ -1,5 +1,6 @@
-"""Build a local preview of the chat a particular entry has missed."""
+"""Build and send the same catch-up text for a chat entry."""
 
+import asyncio
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -18,6 +19,9 @@ INTRO = ("xframe catch-up: what happened in this chat since you last replied. Bu
          "records; the other agent's own words are marked as its account.")
 USAGE = "Use /catchup show."
 CHAT_ONLY = "/catchup is for chat replies."
+EMPTY_WITH_WORDS = "There is nothing to catch up on"
+ENDING = "Read this catch-up and answer in two or three lines about what you understood. Change nothing."
+OWNER_ENDING = "\n\nWhat to do now\n"
 
 PACK_LIMIT = 40_000
 RUNNING_LIMIT = 1_000
@@ -38,6 +42,7 @@ class Preview:
     running: list = field(default_factory=list)
     unfinished: list = field(default_factory=list)
     turns: list = field(default_factory=list)
+    included: list[int] = field(default_factory=list)
     messages: list = field(default_factory=list)
     books: list = field(default_factory=list)
     commands: list = field(default_factory=list)
@@ -48,7 +53,85 @@ class Preview:
     answer: dict | None = None
 
 
-def load(db, conversation, native_id, name, *, names=None, pending=()):
+@dataclass(frozen=True)
+class Pack:
+    text: str
+    focus: str
+    included: tuple[int, ...] = ()
+    running: tuple[str, ...] = ()
+    counts: tuple[int, int, int] = (0, 0, 0)
+
+
+@dataclass(frozen=True)
+class NothingToSend:
+    text: str
+
+
+def send_words(argument):
+    """Return the owner's words (possibly empty), or None for another subcommand."""
+    parts = argument.split(maxsplit=1)
+    if not parts or parts[0] != "send":
+        return None
+    return parts[1] if len(parts) == 2 else ""
+
+
+class Send(str):
+    """A waiting message whose pack is built when its turn starts."""
+    def __new__(cls, words, name, ws, context=None):
+        request = super().__new__(cls, f"/catchup send {words}".rstrip())
+        request.typed = str(request)
+        request.words, request.name, request.context = words, name, context
+        request.shown = _short(f"catch-up to {name}", words)
+        # Keep the selected entry's starting point while its queued replies finish.
+        active = ws.turn_id if ws.turn is not None else None
+        latest = ws.db.execute(
+            "SELECT finished, id FROM turns WHERE native_id=? AND task_id IS NULL AND outcome='completed' "
+            "AND finished IS NOT NULL AND id != ? ORDER BY finished DESC, id DESC LIMIT 1",
+            (ws.session, active or 0)).fetchone()
+        request.through = tuple(latest) if latest is not None else (float("-inf"), 0)
+        return request
+
+    async def prepare(self, db, conversation, session):
+        names, pending = self.context() if self.context else ({}, ())
+        pack = await read(db, conversation, session, self.name, names=names, pending=pending, through=self.through)
+        if not pack.included:
+            return NothingToSend(pack.text)
+        return Request(pack, self.words)
+
+
+class Request(str):
+    """The prepared prompt with the short line and the turn IDs it covers."""
+    def __new__(cls, pack, words):
+        ending = OWNER_ENDING + words if words else "\n\n" + ENDING
+        request = super().__new__(cls, pack.text + ending)
+        request.included, request.words = pack.included, words
+        counts = " · ".join(f"{count} {noun}{'' if count == 1 else 's'}"
+                            for count, noun in zip(pack.counts, ("turn", "file", "command")))
+        notices = [f"{who} is still replying, that turn is not included" for who in pack.running]
+        request.shown = _short(" · ".join([f"catch-up sent to {pack.focus}: {counts}", *notices]), words)
+        return request
+
+
+def _short(label, words):
+    return one_line(reply_pack.safe(f"{label} · {words}" if words else label))
+
+
+def _sent_words(asked):
+    if "catchup_words" in asked:
+        return asked["catchup_words"]
+    # Older sends saved the whole prompt and its one-line summary. Use the summary
+    # to identify the owner's ending even if the heading appears inside the prompt.
+    prompt = asked.get("catchup_prompt", "")
+    shown = asked.get("text", "")
+    end = len(prompt)
+    while (end := prompt.rfind(OWNER_ENDING, 0, end)) >= 0:
+        words = prompt[end + len(OWNER_ENDING):]
+        if shown.endswith(" · " + one_line(reply_pack.safe(words))):
+            return words
+    return ""
+
+
+def load(db, conversation, native_id, name, *, names=None, pending=(), through=None):
     """Read the saved records on the caller's SQLite thread. The file look happens in pack()."""
     preview = Preview(reply_pack.safe(name))
     if not conversation:
@@ -91,6 +174,7 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
     # The transcript is ordered by finish time. Running turns can have started before the cutoff.
     missed, running, unfinished = [], {}, {}
     cutoff = False
+    covered = set()
     for row in reversed(turns):
         session = row["native_id"]
         if row["task_id"] is not None or row["outcome"] not in {*OUTCOMES, "running"}:
@@ -99,12 +183,18 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
         incomplete = active or row["finished"] is None or row["outcome"] == "running"
         if (cutoff and not incomplete) or (session == native_id and (incomplete or row["outcome"] != "completed")):
             continue
+        if session == native_id and through is not None and (row["finished"], row["id"]) > through:
+            continue
         prompts = list(history.user_messages(db, row["id"]))
         first = prompts[0][1] if prompts else {}
         if first.get("plan") or first.get("advice"):
             continue
         if session == native_id:
-            cutoff = True
+            # A catch-up covers its own snapshot. Other replies may have finished while it ran.
+            if included := first.get("catchup_turns"):
+                covered.update(included)
+            else:
+                cutoff = True
         elif active:
             running[session] = entry_name(session, row["agent"])
         elif incomplete:
@@ -117,9 +207,13 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
     newest_ordinary = None
     for row, prompts in reversed(missed):
         turn_id, session = row["id"], row["native_id"]
+        if turn_id in covered:
+            continue
+        preview.included.append(turn_id)
         who = entry_name(session, row["agent"])
         ended = OUTCOMES[row["outcome"]]
         finished = row["finished"] or row["started"]
+        catching_up = prompts and prompts[0][1].get("catchup_turns")
         request = prompts[0][1].get("review_turn") if prompts else None
         for result in history.chat_reviews(db, turn_id):
             preview.reviews[result["reviewer_turn"]] = result
@@ -132,12 +226,13 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
             if result or history.final_answer(db, turn_id):
                 preview.turns.append((finished, turn_id, f"{who}'s review: {review.verdict_label(result)} · {ended}"))
         else:
-            preview.turns.append((finished, turn_id, f"{who}: {ended}"))
+            line = f"catch-up sent to {who}: {ended}" if catching_up else f"{who}: {ended}"
+            preview.turns.append((finished, turn_id, line))
             newest_ordinary = turn_id
         for stamp, asked in prompts:
             if asked.get("review_turn"):
                 continue
-            words = reply_pack.owner_words(asked)
+            words = _sent_words(asked) if asked.get("catchup_turns") else reply_pack.owner_words(asked)
             attachment = reply_pack.attachment_note(asked)
             message = "\n".join(filter(None, (words if words.strip() else "", attachment)))
             if message:
@@ -167,13 +262,20 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
     return preview
 
 
-def from_database(path, *args, **kwargs):
+def _from_database(path, *args, **kwargs):
     """Read one snapshot with a connection owned by the preview thread."""
     with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         preview = load(db, *args, **kwargs)
-    return pack(preview)
+    return _build(preview)
+
+
+async def read(db, *args, **kwargs):
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    if path:
+        return await asyncio.to_thread(_from_database, path, *args, **kwargs)
+    return await asyncio.to_thread(_build, load(db, *args, **kwargs))
 
 
 def _owner_messages(messages):
@@ -229,22 +331,31 @@ def _files(preview):
         coverage.insert(0, chat_evidence.scope_note(
             scoped[0].get("cutoff"), projects.values(),
             commands_only=not any(book["files"] for book in scoped) and any(book["commands"] for book in scoped)))
-    listed, changes = reply_pack.file_lines(union.values())
-    listed = [*dict.fromkeys(coverage), *listed]
+    summaries, changes = reply_pack.file_summaries(union.values())
+    before = list(dict.fromkeys(notes))
+    if changes:
+        before.extend((reply_pack.DIFF_NOTE, ""))
+    before.extend(dict.fromkeys(coverage))
+    lines = reply_pack.safe("\n".join(before)).split("\n") if before else []
+    file_rows = []
+    for summary in summaries:
+        file_rows.append(len(lines))
+        lines.extend(reply_pack.safe("\n".join(summary)).split("\n"))
     if not union and preview.books:
         missing = any(book.get("files_note") for _, book in preview.books)
         if missing:
-            listed.append("No file list available.")
+            lines.append("No file list available.")
         elif not preview.missing_books:
-            listed.append("No file changes observed.")
+            lines.append("No file changes observed.")
     if changes:
-        listed = [reply_pack.DIFF_NOTE, "", *listed, "", *changes]
-    return "\n".join([*dict.fromkeys(notes), *listed])
+        lines.extend(("", *reply_pack.safe("\n".join(changes)).split("\n")))
+    text, kept = reply_pack.bounded_prefix(lines, FILES_LIMIT)
+    return text, sum(index < kept for index in file_rows)
 
 
 def _commands(preview):
     if not preview.commands:
-        return "No commands observed." if preview.books else "No saved command evidence for these turns."
+        return ("No commands observed." if preview.books else "No saved command evidence for these turns."), 0
     ordered = sorted(preview.commands, key=lambda row: row[0])
     newest = reversed(list(enumerate(ordered)))
     priority, regular = [], []
@@ -273,7 +384,7 @@ def _commands(preview):
     lines = [kept[index] for index in sorted(kept)]
     if remaining:
         lines.append(f"cut here: {remaining} more lines")
-    return "\n".join(lines)
+    return "\n".join(lines), len(kept)
 
 
 def _answer(claim):
@@ -283,26 +394,37 @@ def _answer(claim):
 
 
 def pack(preview):
+    return _build(preview).text
+
+
+def _build(preview):
     notices = [f"{who} is still replying; that turn is not included." for who in preview.running]
     notices.extend(f"{who} has an unfinished turn; it is not included." for who in preview.unfinished)
     running = reply_pack.bounded("\n".join(notices), RUNNING_LIMIT)
     if not preview.turns:
-        return running or reply_pack.bounded(
+        text = running or reply_pack.bounded(
             f"Nothing to catch up: {preview.focus} has seen every turn of this chat.", TURNS_LIMIT)
+        return Pack(text, preview.focus)
 
     parts = [INTRO]
     if running:
         parts.append(running)
     turns = sorted(preview.turns, key=lambda turn: turn[:2])
+    turns_text, kept = reply_pack.bounded_prefix([one_line(reply_pack.safe(line)) for _, _, line in turns],
+                                                TURNS_LIMIT)
+    turn_count = len({turn_id for _, turn_id, _ in turns[:kept]})
+    files_text, file_count = _files(preview)
+    commands_text, command_count = _commands(preview)
     parts.extend((
-        "Turns you missed\n" + reply_pack.bounded("\n".join(line for _, _, line in turns), TURNS_LIMIT),
+        "Turns you missed\n" + turns_text,
         "The owner's messages\n" + _owner_messages(preview.messages),
-        "Files xframe saw change\n" + reply_pack.bounded(_files(preview), FILES_LIMIT),
-        "Commands xframe saw\n" + _commands(preview),
+        "Files xframe saw change\n" + files_text,
+        "Commands xframe saw\n" + commands_text,
     ))
     if preview.reviews:
         verdicts = sorted(preview.reviews.values(), key=lambda result: result.get("time", 0))
         parts.append("Reviews\n" + reply_pack.bounded("\n".join(map(review.line, verdicts)), REVIEWS_LIMIT))
     parts.append("The other agent's last answer (its account, not evidence)\n"
                  + reply_pack.bounded(_answer(preview.answer), ANSWER_LIMIT, tail=True))
-    return "\n\n".join(parts)
+    return Pack("\n\n".join(parts), preview.focus, tuple(preview.included), tuple(preview.running),
+                (turn_count, file_count, command_count))
