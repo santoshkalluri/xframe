@@ -12,7 +12,6 @@ of it (what is sent), and Backspace or Delete next to the piece removes all of i
 
 import re
 
-from textual.message import Message
 from textual.widgets import TextArea
 
 LARGE_CHARS = 2000
@@ -48,11 +47,6 @@ class Composer(TextArea):
     Composer .text-area--placeholder { color: $xf-quiet-color; text-style: $xf-quiet-style; }
     Composer .text-area--selection { text-style: reverse; background: ansi_default; }
     """
-
-    class Submitted(Message):
-        def __init__(self, text):
-            super().__init__()
-            self.text = text
 
     def __init__(self, **kwargs):
         super().__init__(compact=True, highlight_cursor_line=False, soft_wrap=True,
@@ -148,7 +142,7 @@ class Composer(TextArea):
         self.app.finish_intro()
         event.prevent_default()
         event.stop()
-        text = clean(event.text.replace(PLACEHOLDER, "\x1b"), tab=4)
+        text = clean(event.text.replace(PLACEHOLDER, "\x1b"), tab=None)
         if is_large(text):
             text = self._hold(text)              # one piece in the input; sent in full
         if result := self._replace_via_keyboard(text, *self.selection):
@@ -170,7 +164,7 @@ class Composer(TextArea):
             if column > 0 and line[:column].endswith("\\"):
                 self.replace("\n", (row, column - 1), (row, column))
                 return
-            self.post_message(self.Submitted(self.text))
+            self.app.submit_composer()
             return
         if key in ("backspace", "delete") and self.pastes and self.selection.is_empty:
             row, column = self.cursor_location

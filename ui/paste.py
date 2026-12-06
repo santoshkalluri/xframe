@@ -24,7 +24,7 @@ import time
 from threading import local
 
 from textual import _xterm_parser
-from textual import constants
+from textual import constants, events
 
 START = "\x1b[200~"
 END = "\x1b[201~"
@@ -179,6 +179,12 @@ class SafePasteParser(_xterm_parser.XTermParser):
         if self._fast_escape:
             selector.parser = self
 
+    def _sequence_to_key_events(self, sequence, alt=False):
+        if sequence == ESC + "\r":
+            yield events.Key("alt+enter", None)
+        else:
+            yield from super()._sequence_to_key_events(sequence, alt=alt)
+
     def feed(self, data):
         if not data:
             rest = self._replies.pending
@@ -188,19 +194,27 @@ class SafePasteParser(_xterm_parser.XTermParser):
                 self._carry = ""
             yield from super().feed(data)
             return
+        if data.startswith("\r") and self._replies.pending == ESC and self._replies.expired():
+            # A CR in a later read only joins Esc within the usual escape delay.
+            yield from self._feed_expired_escape()
+            yield from super().tick()
         guarded = self._guard(self._carry + data)
         if guarded:                           # "" would tell Textual's parser the input ended
             yield from super().feed(guarded)
 
     def tick(self):
         late = self._replies.expired()
-        if late:
+        if late == ESC and self._fast_escape:
+            yield from self._feed_expired_escape()
+        elif late:
             yield from super().feed(late)
-            if late == ESC and self._fast_escape and self._timeout_time is not None:
-                # Textual just started its own Esc timer. The same byte already
-                # waited out that delay in the reply guard, so let this tick use it.
-                self._timeout_time -= constants.ESCAPE_DELAY
         yield from super().tick()
+
+    def _feed_expired_escape(self):
+        yield from super().feed(ESC)
+        if self._timeout_time is not None:
+            # The byte already waited out the delay in the reply guard.
+            self._timeout_time -= constants.ESCAPE_DELAY
 
     def _guard(self, data):
         out = []
