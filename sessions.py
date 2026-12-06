@@ -4,6 +4,7 @@ Agent-neutral: everything specific to one agent CLI lives in its adapter (agents
 This module does no printing. Callers decide how to show results.
 """
 import fcntl
+import json
 import os
 from pathlib import Path
 import signal
@@ -134,6 +135,19 @@ def set_entry(db, native_id, model=None, effort=None):
                 db.execute("UPDATE agent_sessions SET effort=? WHERE native_id=?", (effort, native_id))
     except sqlite3.Error:
         pass
+
+
+def unused_entries(db, conversation):
+    prefix = f"chat.unused:{conversation}:"
+    rows = db.execute("SELECT key, value FROM settings WHERE substr(key, 1, ?)=? ORDER BY rowid",
+                      (len(prefix), prefix))
+    for key, value in rows:
+        try:
+            entry = json.loads(value)
+        except ValueError:
+            continue
+        if isinstance(entry, list) and len(entry) == 3 and all(isinstance(v, str) for v in entry):
+            yield key, *entry
 
 
 def conversation_of(db, native_id):
@@ -363,7 +377,7 @@ def title_for(prompt, name):
 
 
 def create_session(db, agent, workspace, title, task_id=None, native_id=None, conversation=None,
-                   model=None, effort=None):
+                   model=None, effort=None, entry_choice=None):
     """Save a native ID the agent's adapter reserved (agents.get(agent).start_session), in a
     conversation (its own when none is named), with the model and effort of its entry."""
     if native_id is None:
@@ -374,11 +388,13 @@ def create_session(db, agent, workspace, title, task_id=None, native_id=None, co
                    "conversation, model, effort) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
                    stored((native_id, agent, path_key(workspace), title, task_id, time.time(),
                            conversation or native_id, model or "", effort or "")))
+        if entry_choice:
+            db.execute("DELETE FROM settings WHERE key=?", (entry_choice,))
     return native_id
 
 
 async def save_session(db, agent, workspace, title, task_id, native_id, attempts=20, conversation=None,
-                       model=None, effort=None):
+                       model=None, effort=None, entry_choice=None):
     """create_session, but patient with a database another process holds: short busy waits
     between pauses that let the screen keep working. Raises ProtocolError in plain words."""
     import asyncio
@@ -387,7 +403,8 @@ async def save_session(db, agent, workspace, title, task_id, native_id, attempts
     try:
         for attempt in range(attempts):
             try:
-                return create_session(db, agent, workspace, title, task_id, native_id, conversation, model, effort)
+                return create_session(db, agent, workspace, title, task_id, native_id, conversation,
+                                      model, effort, entry_choice)
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) and "busy" not in str(exc):
                     raise ProtocolError(f"The conversation could not be saved: {exc}.") from exc

@@ -1217,6 +1217,7 @@ class XframeApp(Team, Jobs, Actions, App):
             pane.pending = False
             pane.browsed_model = False
             pane.last_used = 0.0
+            pane.ws.entry_choice = None
         if self.current not in self.panes:
             self.current = next(iter(self.panes))
 
@@ -1226,10 +1227,12 @@ class XframeApp(Team, Jobs, Actions, App):
         Returns {session: entry key}."""
         open_entries = [entry for entry in entries
                         if not sessions.setting(self.entry_db, f"closed:{entry['session']}")]
+        unused = [row for row in sessions.unused_entries(self.entry_db, conversation) if row[1] in tab_order()]
         saved_agents = {entry["agent"] for entry in open_entries}
         closed_agents = ({entry["agent"] for entry in entries}
                          | {agent for agent in tab_order() if sessions.setting(
                              self.entry_db, f"closed-unused:{conversation}:{agent}")}) - saved_agents
+        closed_agents.difference_update(agent for _, agent, _, _ in unused)
         base = [entry for entry in self.default_entries() if entry[1] not in closed_agents]
         base += [(agent, agent, self.first_ws.starting_model(agent) or "",
                   sessions.setting(self.entry_db, f"effort:{agent}") or "") for agent in tab_order()
@@ -1256,6 +1259,15 @@ class XframeApp(Team, Jobs, Actions, App):
             self.panes[key].last_used = len(order) + 1.0      # the order they were used in
             placed[entry["session"]] = key
             order.append(key)
+        for choice, agent, model, effort in unused:
+            pane = self.panes.get(agent)
+            if pane is None or pane.ws.session or pane.ws.entry_choice:
+                if len(self.panes) >= self.MAX_ENTRIES:
+                    break
+                key = self.new_entry_key(agent) if pane else agent
+                pane = self.make_pane(key, agent)
+            pane.ws.entry_model, pane.ws.entry_effort = model, effort
+            pane.ws.entry_choice = choice
         # The line (and Tab) always starts with each agent's first entry in its own place (Codex,
         # then Claude Code: Tab+Left / Tab+Right never flip), then the others as first used.
         firsts_order = [key for key in tab_order() if key in self.panes]
@@ -1264,12 +1276,14 @@ class XframeApp(Team, Jobs, Actions, App):
         self.panes = {key: self.panes[key] for key in order}
         return placed
 
-    def drop_unused(self, keep=None):
-        """A not-yet-used entry that was left again without a message disappears."""
+    def drop_unused(self, keep=None, discard=None):
+        """Drop unused previews, keeping choices unless model browsing replaced them."""
         remember = False
         for key, pane in list(self.panes.items()):
             if pane.pending and key != keep and not pane.replying and not pane.ws.busy \
+                    and (pane.ws.entry_choice is None or key == discard) \
                     and key not in self.windows and not any(a == key for a, _ in self.queue):
+                pane.ws.discard_entry_choice()
                 del self.panes[key]
                 remember |= pane.browsed_model
         if remember:
@@ -2766,7 +2780,8 @@ class XframeApp(Team, Jobs, Actions, App):
             return "same"                            # this entry already runs that model
         if existing is not None:
             self.select(existing)
-            self.drop_unused(keep=existing)          # an unused one made while browsing goes
+            discard = pane.key if self.switch_mode and pane.browsed_model else None
+            self.drop_unused(keep=existing, discard=discard)
             return "selected"
         unused = (not pane.ws.session and not pane.replying and not pane.ws.busy
                   and not any(a == self.current for a, _ in self.queue) and self.current not in self.windows)
@@ -2782,7 +2797,9 @@ class XframeApp(Team, Jobs, Actions, App):
             self.run_worker(self.note(f"At most {self.MAX_ENTRIES} models in one chat: no new one is added."))
             return "refused"
         key = self.new_entry_key(agent)
-        self.make_pane(key, agent, model=value, effort=pane.ws.entry_effort, pending=True).browsed_model = True
+        added = self.make_pane(key, agent, model=value, effort=pane.ws.entry_effort, pending=True)
+        added.browsed_model = True
+        added.ws.save_entry_choice(extra=True)
         self.select(key)
         self.remember_entries()
         self.refresh_status()
@@ -4117,6 +4134,7 @@ class XframeApp(Team, Jobs, Actions, App):
             sessions.set_setting(pane.ws.db, f"closed:{pane.ws.session}", "1")   # not an entry again
         elif self.thread.id:
             sessions.set_setting(pane.ws.db, f"closed-unused:{self.thread.id}:{pane.agent}", "1")
+            pane.ws.discard_entry_choice()
         # Its bands keep the name it had ("→ Claude Code custom-1"), never its key.
         self.closed_names[key] = name
         if pane.band_label is not None:
