@@ -10,6 +10,7 @@ import tempfile
 import time
 
 FOLDER_FILES = 5000
+GIT_FILES = 50_000             # paths Git may list for a folder too large to walk (each is one stat, no content read)
 LISTED_FILES = 200
 HASH_BYTES = 50 << 20
 HOME_HIDDEN = "Hidden folders at the top of your home folder are left out: they are other programs' own (.codex, ...)."
@@ -178,7 +179,7 @@ def snapshot(folder, ignored=None, *, file_limit=FOLDER_FILES, walk_seconds=WALK
             return walked
         if ignored is not None:  # the coarse git look cannot establish that files stayed the same
             return {"kind": "none", "root": str(folder), "files": {}, "over": True}
-        return _git_look(folder, started + snapshot_seconds, file_limit, snapshot_seconds)
+        return _git_look(folder, started + snapshot_seconds, snapshot_seconds)
     except FolderLook as exc:
         return {"kind": "none", "root": str(folder), "files": {}, "error": str(exc)}
 
@@ -273,7 +274,9 @@ def _walk(folder, deadline, ignored, file_limit, chat, pruned=()):
     return {"kind": "walk", "root": str(folder), "files": files, **({"pruned": pruned} if pruned else {})}
 
 
-def _git_look(folder, deadline, file_limit, snapshot_seconds):
+def _git_look(folder, deadline, snapshot_seconds):
+    # The walk's limit counts ignored files too (a .venv); Git's list does not, and has its own, larger limit:
+    # a repository with more tracked files than the walk allows is exactly the folder this look is for.
     def git(*args):
         return git_result(folder, *args, deadline=deadline, snapshot_seconds=snapshot_seconds)
 
@@ -287,8 +290,8 @@ def _git_look(folder, deadline, file_limit, snapshot_seconds):
     listed = git_paths(git, directories=True)
     if listed.returncode:
         raise FolderLook("xframe could not list the folder's Git paths")
-    entries = listed.stdout.split(b"\0", file_limit + 1)
-    if len(entries) > file_limit + 1:
+    entries = listed.stdout.split(b"\0", GIT_FILES + 1)
+    if len(entries) > GIT_FILES + 1:
         return {"kind": "none", "root": str(folder), "files": {}, "over": True}
     files = {}
     for entry in entries:
