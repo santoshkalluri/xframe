@@ -33,7 +33,9 @@ from workspace import Workspace
 
 START = "3a3645348a3e20a70c80f05c174a1101f9e87e4a"
 OWNER = "Update the generated notes."
-HEADINGS = ("Owner's message", "Reply's claim", "Files xframe saw", "Commands xframe saw", "Review instructions")
+HEADINGS = ("Owner's message", "Review instructions", "Files xframe saw",
+            "Commands xframe saw (run by the first agent)", "The first agent's account (not evidence)")
+CLAIM = HEADINGS[-1]
 VERDICTS = ("accepted", "needs revision", "insufficient evidence", "incorrect conclusion", "blocked",
             "human judgment required")
 SENT = "/review → Claude Code: Codex's reply · 3 files · 2 commands"
@@ -52,8 +54,7 @@ def pack_in(output):
     start = output.find(HEADINGS[0] + "\n")
     if start == -1:
         raise AssertionError("No review pack was shown")
-    end = output.index("verdict: human judgment required", start) + len("verdict: human judgment required")
-    return output[start:end]
+    return output[start:].rstrip()  # /review show is the last thing these runs print
 
 
 def preview(box, ws):
@@ -109,8 +110,8 @@ class Review(unittest.TestCase):
                            "generated_tracked_secret"):
                 self.assertNotIn(secret, pack)
             self.assertIn("[redacted: secret]", pack)
-            self.assertIn("Look only. Do not change any file.", pack)
-            self.assertIn("what you checked yourself and what you could not check", pack)
+            self.assertIn("Look only. Do not change any file of the project.", pack)
+            self.assertIn("The verdict is about the owner's points only", pack)
             self.assertEqual([line for line in pack.splitlines() if line.startswith("verdict: ")],
                              [f"verdict: {v}" for v in VERDICTS])
 
@@ -163,9 +164,11 @@ class Review(unittest.TestCase):
             pack = preview(box, ws)
             self.assertLess(len(pack), 60_000)
             for first, last in zip(HEADINGS, HEADINGS[1:]):
+                if first == "Review instructions":  # fixed words, never cut
+                    continue
                 section = pack[pack.index(first):pack.index(last)]
                 self.assertRegex(section, r"cut here: [1-9][0-9]* more lines")
-            claim = pack.split(HEADINGS[1] + "\n", 1)[1]
+            claim = pack.split(CLAIM + "\n", 1)[1]
             self.assertTrue(claim.startswith("cut here:"))
             self.assertIn("last claim line", claim)
             self.assertIn("check · stale", pack)
@@ -175,7 +178,7 @@ class Review(unittest.TestCase):
                 box.db.execute("UPDATE turn_events SET payload=json_set(payload, '$.text', ?) "
                                "WHERE turn_id=? AND kind='text' AND json_extract(payload, '$.partial') IS NOT TRUE",
                                ("first claim words " + "x" * 20_000 + " last claim words", turn))
-            claim = preview(box, ws).split(HEADINGS[1] + "\n", 1)[1].split("\n\n", 1)[0]
+            claim = preview(box, ws).split(CLAIM + "\n", 1)[1].split("\n\n", 1)[0]
             self.assertIn("cut here: 1 more lines", claim)
             self.assertTrue(claim.endswith(" last claim words"))
             self.assertNotIn("first claim words", claim)
@@ -214,7 +217,7 @@ class Review(unittest.TestCase):
                 await send(pilot, app, "")
                 await settle(pilot, app, 4)
                 await send(pilot, app, "/review show")
-                self.assertTrue(any(w.text.plain.startswith("Owner's message\n\n\nReply's claim\n")
+                self.assertTrue(any(w.text.plain.startswith("Owner's message\n\n\nReview instructions\n")
                                     for w in app.query(Line)))
             run(box, scenario)
 

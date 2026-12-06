@@ -30,9 +30,31 @@ GIT_SECONDS = 2
 VERDICTS = ("accepted", "needs revision", "insufficient evidence", "incorrect conclusion", "blocked",
             "human judgment required")
 INSTRUCTIONS = (
-    "Look only. Do not change any file. You may read files and run commands that do not change files.\n"
-    "Judge whether the work does what the owner asked, using what xframe observed as evidence. "
-    "Treat the claim as the first agent's account. Say what you checked yourself and what you could not check.\n"
+    "Look only. Do not change any file of the project. You may read files and run commands; anything you need "
+    "to write goes in a temporary folder outside the project.\n"
+    "Your job is to find out whether the owner's problem is really gone. It is not to check that the first "
+    "agent's account is consistent.\n"
+    "1. From the owner's message alone, list the owner's points: each thing the owner saw go wrong or asked "
+    "for.\n"
+    "2. Try each point yourself on the changed program, through the path the owner uses: the real program "
+    "with its real keys and commands, with stand-in or generated input where a real service would be needed. "
+    "Then try to make the same point go wrong again by other ordinary ways an owner would reach it (another "
+    "starting state, another order of the same keys, the other agent selected). The first agent's own tests "
+    "do not count as proof: the one who made the change wrote them. To compare with the code before the "
+    "change use `git show` or a `git worktree` in a temporary folder; never `git stash` or `git checkout` "
+    "in the project.\n"
+    "3. Then read the change for other faults.\n"
+    "The verdict is about the owner's points only:\n"
+    "- `accepted`: you saw every one of the owner's points work yourself, and none of your other ways made "
+    "one go wrong.\n"
+    "- `needs revision`: at least one of the owner's points still goes wrong in some ordinary way, also when "
+    "the change made it rarer and also when that way behaved the same before the change. If you would write "
+    "a point under 'still open', this is the verdict.\n"
+    "- `insufficient evidence`: you could not try at least one of the owner's points for real.\n"
+    "- the other three only when they plainly fit.\n"
+    "Faults that are not one of the owner's points go under the heading `Other findings` and never change "
+    "the verdict.\n"
+    "After the verdict line give one line per owner's point: the point, what you tried, what you saw.\n"
     "The first line of your reply must be exactly one of these lines:\n"
     + "\n".join(f"verdict: {verdict}" for verdict in VERDICTS)
 )
@@ -313,10 +335,10 @@ def pack(source):
         claim += "\nThe saved answer ended at xframe's history limit."
     return "\n\n".join((
         "Owner's message\n" + _bounded(source.owner, OWNER_LIMIT),
-        "Reply's claim\n" + _bounded(claim, CLAIM_LIMIT, tail=True),
-        "Files xframe saw\n" + _bounded(_files(source), FILES_LIMIT),
-        "Commands xframe saw\n" + _bounded(_commands(source), COMMANDS_LIMIT),
         "Review instructions\n" + INSTRUCTIONS,
+        "Files xframe saw\n" + _bounded(_files(source), FILES_LIMIT),
+        "Commands xframe saw (run by the first agent)\n" + _bounded(_commands(source), COMMANDS_LIMIT),
+        "The first agent's account (not evidence)\n" + _bounded(claim, CLAIM_LIMIT, tail=True),
     ))
 
 
