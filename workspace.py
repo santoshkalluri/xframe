@@ -4,6 +4,7 @@ Shared by the full-screen app and the plain line mode. No printing here.
 """
 
 import asyncio
+import json
 import os
 import uuid
 import sqlite3
@@ -34,8 +35,7 @@ class SessionStarted:
 
 
 class Thread:
-    """The id of the conversation a window is in, shared by its agents' workspaces (None until
-    the first session of a new conversation is made)."""
+    """The conversation id shared by a window's workspaces, allocated when first needed."""
     def __init__(self):
         self.id = None
 
@@ -73,6 +73,7 @@ class Workspace:
         # ("" = the agent's default). None: not an entry, the agent's chosen model applies.
         self.entry_model = None
         self.entry_effort = None
+        self.entry_choice = None     # settings key while an explicitly chosen entry has no session
         self.agent = self._initial_agent()
 
     # -- agents ---------------------------------------------------------------
@@ -162,6 +163,8 @@ class Workspace:
             self.entry_model = value or ""
             if self.session:
                 sessions.set_entry(self.db, self.session, model=self.entry_model)
+            else:
+                self.save_entry_choice()
             # (A new chat starts with an entry's model only once a reply with it succeeded:
             # a name the agent refused is never remembered as the default.)
             sessions.set_setting(self.db, f"model-seen-after:{key or self.agent}", str(time.time()))
@@ -175,7 +178,27 @@ class Workspace:
             self.entry_effort = value or ""
             if self.session:
                 sessions.set_entry(self.db, self.session, effort=self.entry_effort)
+            else:
+                self.save_entry_choice()
         sessions.set_setting(self.db, f"effort:{key or self.agent}", value or "")
+
+    def save_entry_choice(self, *, extra=False):
+        if self.thread.id is None:
+            self.thread.id = str(uuid.uuid4())
+        if self.entry_choice is None:
+            entry = uuid.uuid4() if extra else self.agent
+            self.entry_choice = f"chat.unused:{self.thread.id}:{entry}"
+        sessions.set_setting(self.db, self.entry_choice,
+                             json.dumps([self.agent, self.entry_model, self.entry_effort]))
+
+    def discard_entry_choice(self):
+        if self.entry_choice:
+            try:
+                with self.db:
+                    self.db.execute("DELETE FROM settings WHERE key=?", (self.entry_choice,))
+                self.entry_choice = None
+            except sqlite3.Error:
+                pass
 
     def set_agent(self, key):
         if self.switch_pane is not None:
@@ -186,6 +209,7 @@ class Workspace:
         if key != self.agent:
             self.session, self.fresh, self.task = None, False, None
             self.thread.id = None
+            self.entry_choice = None
         self.agent = key
         sessions.set_setting(self.db, "last_agent", key)
 
@@ -195,6 +219,7 @@ class Workspace:
             raise ProtocolError(BUSY)
         self.session, self.fresh, self.task = None, False, None
         self.thread.id = None
+        self.entry_choice = None
 
     def resume(self, native_id):
         if self.busy:
@@ -209,6 +234,7 @@ class Workspace:
         if not agents.known(row["agent"]):
             raise ProtocolError(f"No agent adapter for {row['agent']!r} is registered.")
         self.session = agents.get(row["agent"]).resume_session(native_id)
+        self.entry_choice = None
         self.thread.id = row["conversation"] or native_id
         self.fresh = False
         self.task = row["task_id"]
@@ -464,10 +490,11 @@ class Workspace:
         native_id = await asyncio.to_thread(self.adapter.start_session, workspace, title)
         self._stopped_before_start()     # Esc while the session was being created: keep nothing
         if self.thread.id is None:
-            self.thread.id = str(uuid.uuid4())       # the conversation starts with its first session
+            self.thread.id = str(uuid.uuid4())
+        model = self.entry_model if self.entry_choice else self.model()
         await sessions.save_session(self.db, self.agent, workspace, title, self.task, native_id,
                                     conversation=self.thread.id,
-                                    model=self.model() or "", effort=self.effort() or "")
+                                    model=model, effort=self.effort(), entry_choice=self.entry_choice)
         if task:
             try:
                 with self.db:
@@ -821,6 +848,8 @@ class Workspace:
             # Nothing was ever said in this conversation: do not leave a dead entry behind.
             sessions.forget_session(self.db, self.session)
             self.session, self.fresh = None, False
+            if self.entry_choice:
+                self.save_entry_choice()
         return grew, lock.log.error
 
 

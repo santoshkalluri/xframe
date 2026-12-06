@@ -202,6 +202,11 @@ def run(db):
                             session = next((sid for (sid,) in rows if not sessions.setting(db, f"closed:{sid}")), None)
                             if session is not None:
                                 ws.resume(session)
+                            else:
+                                choice = next((row for row in sessions.unused_entries(db, conversation)
+                                               if row[1] == key), None)
+                                if choice is not None:
+                                    ws.entry_choice, _, ws.entry_model, ws.entry_effort = choice
                     out(f"  agent: {ws.name}")
             elif command == "/sessions":
                 for row in ws.all_sessions()[:20]:
