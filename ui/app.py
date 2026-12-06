@@ -1075,6 +1075,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.order = []                  # agents in the order they joined this conversation
         self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
         self.takeback_hinted = False     # "Clear the input to take back..." said once
+        self.terminal_takeback_hinted = False
         self.evidence_building = False
         self.evidence_request = None
         self.evidence_turn = None
@@ -1952,13 +1953,18 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def hints(self):
         g = self.glyphs
-        esc = ("esc needs empty input to take back waiting" if self.composer.text else
-               "esc take back last waiting") if self.queue else "esc interrupt"
+        if self.escape_stop_pending():
+            esc = None                   # a stop is under way: Esc does nothing more until it ends
+        elif self.queue:
+            esc = ("esc needs empty input to take back waiting" if self.composer.text else
+                   "esc take back last waiting")
+        else:                            # with the automatic relay on, its own label says "esc stops"
+            esc = "esc interrupt" if self.auto is None else None
         if self.exit_armed:
             return ["ctrl+c again to exit"]
         if self.terminal_mode and not self.chooser.is_open and self.ask is None and not self.switch_mode:
-            return [f"{g.enter} run", esc if self.queue else "esc stop a running command",
-                    "/terminal back to messages"]
+            # The input is a shell prompt here: Esc never puts a waiting message into it.
+            return [f"{g.enter} run", "esc stop a running command", "/terminal back to messages"]
         if self.chooser.is_open:
             if self.chooser.picker.kind == "palette":
                 return [f"{g.up_down} move", "tab complete", f"{g.enter} run", "esc close"]
@@ -1980,13 +1986,13 @@ class XframeApp(Team, Jobs, Actions, App):
         send = ["alt+s send now"] if now is not None and now[1] is not None and not now[0].job_turn else []
         if self.running:
             if self.composer.text.strip():
-                return [f"{g.enter} queues", esc, *send, *hear]
-            return [esc, *send, *hear, *switch, f"tab+{g.up_down} model"]
+                return [f"{g.enter} queues", *filter(None, [esc]), *send, *hear]
+            return [*filter(None, [esc]), *send, *hear, *switch, f"tab+{g.up_down} model"]
         if self.queue:
             sendable = any(agent not in self.windows and not getattr(self.panes.get(agent), "needs", None)
                            for agent, _ in self.queue)     # not held by a window or by the owner
             return [*([f"{g.enter} sends the next"] if sendable else []),
-                    esc, *stop, *switch]
+                    *filter(None, [esc]), *stop, *switch]
         if self.composer.text.strip():
             return [f"{g.enter} send", *switch, "ctrl+j newline"]
         return [*stop, "F2 API providers", *switch, f"tab+{g.up_down} model", "/ commands"]
@@ -2520,6 +2526,18 @@ class XframeApp(Team, Jobs, Actions, App):
         """What one Esc does when no list, question or mode takes it."""
         if self.escape_stop_pending():
             return                                  # a stop is already under way: a second Esc takes nothing back
+        if self.terminal_mode and (self.terminal_run is not None or self.queue):
+            # /terminal: the input is a shell prompt, so a waiting message is never put into it
+            # (Enter would run it as a command). Esc stops the running command, nothing else.
+            run = self.terminal_run
+            if run is not None:
+                run.stop()
+                if run.stopped:
+                    run.output.show_end("stopping")
+            elif not self.terminal_takeback_hinted:
+                self.terminal_takeback_hinted = True
+                self.run_worker(self.note("Messages are waiting: leave /terminal first, then esc takes one back."))
+            return
         if self.queue and self.composer.document.text:
             # Text in the input: nothing is taken back (it would have nowhere to go); said once.
             if not self.takeback_hinted:

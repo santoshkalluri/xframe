@@ -113,6 +113,21 @@ def _mask_quoted_assignment(match):
     return match["key"] + match["quote"] + MARK.format("secret") + (match["closing"] or "")
 
 
+# In a reply, a file or a diff, `password = input()` and `token=self.token` are code, not secrets.
+# Left as written: a call or a subscript (name( or name[), a dotted name without digits, and a
+# value that is the key's own name (password=password). A literal after the key is still masked.
+_CODE_CALL = re.compile(r"[A-Za-z_][\w.]*[(\[]")
+_CODE_NAME = re.compile(r"[A-Za-z_]+(?:\.[A-Za-z_]+)+[)\]}:]*\Z")
+_KEY_WORD = re.compile(r"[A-Za-z][A-Za-z_-]*")
+
+
+def _code_value(match):
+    value = match.group(2)
+    if _CODE_CALL.match(value) or _CODE_NAME.match(value):
+        return True
+    return value.rstrip(")]}:") == _KEY_WORD.match(match.group(1)).group()
+
+
 PATTERNS = [
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S),
      lambda m: MARK.format("private key")),
@@ -149,7 +164,8 @@ PATTERNS = [
      lambda m: m.group(1) + m.group(2) + m.group(3) + ":" + MARK.format("password")),
     (re.compile(r"(?i)((?:password|passwd|secret|api[_-]?key|auth[_-]?token|access[_-]?key|token)"
                 r"[\"']?\s*[:=]\s*)((?!\x60)[^\s\"',;]{6,})"),
-     lambda m: m.group(1) + (m.group(2) if m.group(2).startswith("[redacted") else MARK.format("secret"))),
+     lambda m: m.group(1) + (m.group(2) if m.group(2).startswith("[redacted") or _code_value(m)
+                             else MARK.format("secret"))),
 ]
 
 
