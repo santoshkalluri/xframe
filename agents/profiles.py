@@ -246,7 +246,7 @@ class Provider:
             return {}
         return super().check(workspace)
 
-    def current_model(self, db):
+    def current_model(self, db, *, use_choices=True):
         return self.profile_model, "", "provider profile"
 
     @property

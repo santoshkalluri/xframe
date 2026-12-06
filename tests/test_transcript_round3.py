@@ -20,7 +20,7 @@ class LiveTranscriptTests(unittest.TestCase):
                 for line in range(90)
             )
 
-            async def send(_prompt, *, permission_handler=None, save_status=None):
+            async def send(_prompt, *, permission_handler=None, save_status=None, settings=None):
                 if with_tool:
                     yield Tool("step", "Shell", "generated tool", "running")
                     yield Tool("step", "Shell", "generated tool", "ok")
@@ -68,7 +68,7 @@ class LiveTranscriptTests(unittest.TestCase):
             next_step = asyncio.Event()
             stop = asyncio.Event()
 
-            async def codex(_prompt, *, permission_handler=None, save_status=None):
+            async def codex(_prompt, *, permission_handler=None, save_status=None, settings=None):
                 for step in range(50):
                     yield Tool(str(step), "Shell", f"qc-step-{step:04}", "ok")
                 first_steps.set()
@@ -76,7 +76,7 @@ class LiveTranscriptTests(unittest.TestCase):
                 yield Tool("50", "Shell", "qc-step-0050", "running")
                 await stop.wait()
 
-            async def claude(_prompt, *, permission_handler=None, save_status=None):
+            async def claude(_prompt, *, permission_handler=None, save_status=None, settings=None):
                 await stop.wait()
                 yield Text("QC Claude gate released")
 
@@ -126,7 +126,7 @@ class MarkdownTranscriptTests(unittest.TestCase):
             release = asyncio.Event()
             text = "\n\n".join(f"paragraph {n:04} with **emphasis**" for n in range(500))
 
-            async def send(_prompt, *, permission_handler=None, save_status=None):
+            async def send(_prompt, *, permission_handler=None, save_status=None, settings=None):
                 yield TextDelta(text)
                 await release.wait()
                 yield Text(text)

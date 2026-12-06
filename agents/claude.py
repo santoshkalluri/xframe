@@ -716,13 +716,13 @@ class Claude(AgentAdapter):
         # A message adds a "user" line; opening and leaving adds none.
         return self._count_lines(native_id, b'"type":"user"')
 
-    def current_model(self, db):
+    def current_model(self, db, *, use_choices=True):
         """What the next turn really uses, with where it comes from: your choice in XFRAME
         (passed as --model), else ANTHROPIC_MODEL in the environment, else your own Claude
         settings (settings.json in Claude's config folder: "model", "effortLevel"), read
         only. Else nothing: Claude picks its default, known only once a turn reports it. A
         model seen in an earlier turn is history, never shown as the next turn's."""
-        model, effort, source = super().current_model(db)
+        model, effort, source = super().current_model(db, use_choices=use_choices)
         own = _json(self._config_dir() / "settings.json") or {}
         own_effort = str(own.get("effortLevel") or "") if not effort else ""
         if model:

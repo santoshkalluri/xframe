@@ -174,7 +174,7 @@ COMPACTING = "compacting the chat…"
 
 
 def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, context=None, extra="", cost="",
-              compaction_point=None, width=None, silent_minutes=0):
+              compaction_point=None, width=None, silent_minutes=0, effort=""):
     """The parts of a reply's last line, two spaces apart: (circle Text, the rest as Text).
     state: working (green circle, "working Ns" green), ok (grey circle, the time dim), failed
     (red circle, "failed Ns" red), stopped (grey circle, "interrupted Ns" dim)."""
@@ -191,6 +191,8 @@ def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, contex
     text.append("  " + name, style=agent_style(agent, bold=True) if agent else BOLD)   # two: wide circles
     if model:
         text.append("  " + model, style=meta_style("violet"))
+    if effort:
+        text.append(" " + effort, style=quiet)
     if state == "working":
         text.append(f"  working {working_elapsed(seconds)}", style=meta_style("green"))
         if silent_minutes:
@@ -852,7 +854,7 @@ class RunningLine(OutsideSelection, Static):
         g = app.glyphs
         key = self.pane.key
         agent = self.pane.agent
-        model, _ = app.next_model(key)
+        model, effort = self.pane.turn_model or app.next_model(key)
         model = model.partition(" · ")[0]
         ws = self.pane.ws
         now = time.monotonic()
@@ -863,7 +865,7 @@ class RunningLine(OutsideSelection, Static):
         state = "stopping" if self.pane.stopping else "compacting" if self.pane.compacting and not quiet else "working"
         circle, rest = meta_line(g, agent, agents.name(agent), state,
                                  model, seconds, context=self.pane.live_context, compaction_point=point,
-                                 width=self.size.width, silent_minutes=quiet)
+                                 width=self.size.width, silent_minutes=quiet, effort=effort)
         text = Text(" ", no_wrap=True, overflow="ellipsis")
         text.append_text(circle)
         text.append_text(rest)
@@ -1051,7 +1053,14 @@ class XframeApp(Team, Jobs, Actions, App):
         self.entry_db, self.entry_path = db, path
         self.panes = {}
         self.current = first.agent
-        self.reset_entries(self.start_entries())
+        entries = self.start_entries()
+        self.reset_entries(entries)
+        selected = sessions.setting(db, self.START_ENTRY)
+        for entry in entries:
+            key, agent, _, _ = entry
+            if agent == first.agent and json.dumps(entry) == selected:
+                self.current = key
+                break
         # The window's one running reply (only one at a time) and its one queue.
         self.last_item = None
         self.advice_pending, self.advice_waiting = {}, {}   # team mode: advice on its way; turns asked
@@ -1106,7 +1115,6 @@ class XframeApp(Team, Jobs, Actions, App):
         self.turns_finished = 0
         self.seen_notices = set()
         self.ask = None
-        self.reported_model = {}     # session id -> model the stream reported
         self.flow = None
         self.leave_armed = 0.0
         self.unknown_once = None     # (entry, text) for an unknown /word submitted once
@@ -1117,7 +1125,6 @@ class XframeApp(Team, Jobs, Actions, App):
         self.groups_to_stop = set()  # process groups of turns stopped on the way out
         self.leaving = False
         self.closing_transcript = []     # sessions this run touched, printed after exit
-        self.model_changed = {}          # agent -> True: chosen during a reply, shown for the next one
         self.switch_mode = False         # Tab held or tapped: arrows open a program or change the model
         self.switch_browsed = False      # an arrow already stepped the model in this hold
         self.switch_timer = None
@@ -1159,6 +1166,7 @@ class XframeApp(Team, Jobs, Actions, App):
     # -- entries (an agent + a model + its own session) ---------------------------
     MAX_ENTRIES = 8
     START_ENTRIES = "chat.entries"
+    START_ENTRY = "chat.start-entry"
 
     def make_pane(self, key, agent, ws=None, model=None, effort=None, pending=False):
         """A new entry at the end of the line (its workspace shares the window's conversation)."""
@@ -1292,6 +1300,20 @@ class XframeApp(Team, Jobs, Actions, App):
     def remember_entries(self):
         entries = [(key, p.agent, p.ws.entry_model, p.ws.entry_effort) for key, p in self.panes.items()]
         sessions.set_setting(self.entry_db, self.START_ENTRIES, json.dumps(entries))
+
+    def remember_target(self, *, keep_used=False):
+        """Save the selected entry by session or by its saved choice before the first send."""
+        if not self.thread.id:
+            return
+        ws = self.ws
+        key = f"chat.target:{self.thread.id}"
+        previous = sessions.setting(self.entry_db, key) or ""
+        if ws.session:
+            target = ws.session if keep_used or ws.session == previous else ""
+        else:
+            target = ws.entry_choice or ""
+        if target != previous:
+            sessions.set_setting(self.entry_db, key, target)
 
     def reset_entries(self, entries):
         old, self.panes = self.panes, {}
@@ -1750,6 +1772,13 @@ class XframeApp(Team, Jobs, Actions, App):
         for pane in self.panes.values():
             pane.ws.save_growing_reply()
         self.save_draft()
+        self.remember_target(keep_used=True)
+        selected = ""
+        if not self.ws.session and self.ws.entry_choice:
+            ws = self.ws
+            selected = json.dumps([self.current, ws.agent, ws.entry_model, ws.entry_effort])
+        if selected or sessions.setting(self.entry_db, self.START_ENTRY):
+            sessions.set_setting(self.entry_db, self.START_ENTRY, selected)
         super().exit(result, return_code, message)
 
     def facts(self, probe=True):
@@ -1808,6 +1837,7 @@ class XframeApp(Team, Jobs, Actions, App):
             self.welcome.set_facts(facts)
         else:
             self.welcome.facts = facts          # gone with the first message; facts still read
+        self.update_placeholder()
         self.refresh_status()
 
     @work(group="view", exclusive=True)
@@ -1896,60 +1926,23 @@ class XframeApp(Team, Jobs, Actions, App):
         except NoMatches:
             pass            # the screen is gone (leaving while a late check finished): nothing to draw
 
-    def shown_model(self, agent=None, status=None):
-        """What the next turn will really use, in plain words: "fable · high effort". Your
-        choice when you made one (it is passed to the agent), else, for an agent whose chat
-        keeps its model (Codex), what this chat last reported, else the agent's own default
-        when XFRAME can read it, else the model this agent last reported for its default.
-        Never blank: "default" until the agent has said which model that is."""
-        model, effort = self.next_model(agent, status)
+    def shown_model(self, agent=None):
+        """The next turn's model and effort in plain words, for example "fable · high effort"."""
+        model, effort = self.next_model(agent)
         key = agent or self.current
         has_models = self.panes[key].ws.agent_info(self.agent_of(key)).model if key in self.panes else True
         if model and agents.known(self.agent_of(key)):
             model = agents.get(self.agent_of(key)).model_label(model)
         return plain_model(model or ("default" if has_models else ""), effort)
 
-    def next_model(self, agent=None, status=None):
-        """(model, effort) the next turn uses, each "" when not known. While this agent's reply
-        runs: the model that reply started with (or reported), until it ends."""
+    def next_model(self, agent=None):
+        """(model, effort) for the next send, each "" when unknown."""
         key = agent or self.current
         if key not in self.panes and self.entries_of(key):
             key = self.latest_entry(key)         # an agent id whose first entry was closed
         if key not in self.panes:
             return "", ""                        # that agent has no entry here now
-        pane = self.panes[key]
-        agent = pane.agent                       # the key is an entry; models belong to its agent
-        ws = pane.ws
-        if pane.replying and pane.turn_model is not None:
-            return pane.turn_model
-        adapter = agents.get(agent)
-        caps = ws.agent_info(agent)
-        chosen = ws.model(agent) if caps.model else None          # only what is really passed
-        chosen_effort = ws.effort(agent) if caps.effort else None
-        reported = None
-        if (pane.replying and ws.session
-                and not self.model_changed.get(pane.key)):
-            reported = self.reported_model.get(ws.session)     # the running turn's own report
-        elif adapter.conversation_keeps_model and ws.session:
-            if ws.session not in self.reported_model:
-                self.reported_model[ws.session] = history.last_model(ws.db, ws.session)
-            reported = self.reported_model.get(ws.session)
-        said_model, _, said_effort = (reported or "").partition(" · ")
-        status = status or ws.status(agent)
-        # The entry's own choice is `chosen`: the agent-wide choice the status reports is not
-        # what this entry uses.
-        agent_choice = (sessions.setting(ws.db, f"model:{agent}") or "",
-                        sessions.setting(ws.db, f"effort:{agent}") or "")
-        status_model = ("" if ws.entry_model is not None and agent_choice[0] and status.model == agent_choice[0]
-                        else status.model)
-        status_effort = ("" if ws.entry_effort is not None and agent_choice[1] and status.effort == agent_choice[1]
-                         else status.effort)
-        # Your default, once the agent has said which model it is (kept per agent).
-        remembered = "" if chosen else (sessions.setting(ws.db, f"default-model:{agent}") or "")
-        model = chosen or said_model or status_model or remembered or ""
-        effort = chosen_effort or (said_effort if said_model and (not chosen or chosen == said_model) else "") \
-            or status_effort or ""
-        return model, effort
+        return self.panes[key].ws.turn_settings().shown
 
     def hints(self):
         g = self.glyphs
@@ -2842,31 +2835,25 @@ class XframeApp(Team, Jobs, Actions, App):
             self.bell()
             return
         values, current = self.model_choices()
-        # "Default" shows the agent's own model: known while nothing is chosen, kept for later.
-        status = self.ws.status()
-        own = getattr(self, "own_default", {})
-        self.own_default = own
-        agent = self.pane.agent
-        if status.model_source not in ("", "your choice"):
-            own[agent] = status.model
-        default = (own.get(agent) or sessions.setting(self.ws.db, f"default-model:{agent}")
+        configured, _, _ = self.ws.model_defaults()
+        default = (sessions.setting(self.ws.db, f"default-model:{self.pane.agent}") or configured
                    or "default")
 
         def shown(value):
             return value or default
-        adapter = agents.get(agent)
-        running = self.next_model(self.current)[0].partition(" · ")[0]
+        adapter = self.ws.adapter
+        selected_model = self.next_model(self.current)[0].partition(" · ")[0]
         index = values.index(current) if current in values else 0
         landed = getattr(self, "browse_value", None)
         if self.switch_mode and self.switch_browsed and landed in values and landed != current \
-                and adapter.same_model(landed, running):
+                and adapter.same_model(landed, selected_model):
             index = values.index(landed)     # went on from "haiku", landed on the entry running it
         for _ in range(len(values)):
             index = (index + step) % len(values)
             value = values[index]
             # A step always changes the model: the same name, or the same model under another
             # name ("opus" for an entry running "claude-opus-5-5"), is passed over.
-            if shown(value) != shown(current) and not adapter.same_model(value, running):
+            if shown(value) != shown(current) and not adapter.same_model(value, selected_model):
                 break
         else:
             self.bell()                      # only one model to choose from
@@ -3085,8 +3072,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     async def resume_conversation(self, conversation):
         """Open a saved conversation in this window: its stream in time order, each agent back
-        on its own session of it (an agent that was not in it starts fresh when used), and the
-        agent that spoke last selected. The top of the window is just the chat."""
+        on its own session of it, with the saved recipient or the last speaker selected."""
         if self.running:
             await self.note("A reply is running. Press esc to stop it first.")
             return
@@ -3095,6 +3081,7 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.add(error_line(self.glyphs, "Unknown XFRAME conversation."))
             return
         self.save_draft()
+        self.remember_target()
         try:
             placed = self.restore_entries(conversation, found["entries"])
         except ProtocolError as exc:
@@ -3103,7 +3090,10 @@ class XframeApp(Team, Jobs, Actions, App):
         self.thread.id = conversation
         self.attachment = None
         self.order = list(placed.values())
-        last = placed.get(found.get("last_session"))
+        target = sessions.setting(self.entry_db, f"chat.target:{conversation}")
+        last = placed.get(target) or next((key for key, pane in self.panes.items()
+                                          if target and pane.ws.entry_choice == target), None)
+        last = last or placed.get(found.get("last_session"))
         if last is not None:
             self.select(last)
         elif self.current not in self.panes:
@@ -3291,6 +3281,7 @@ class XframeApp(Team, Jobs, Actions, App):
         """/new: the window is cleared and starts a fresh conversation; each agent gets a new
         session the first time it is sent a message."""
         self.save_draft()
+        self.remember_target()
         self.reset_entries(self.start_entries())
         for pane in self.panes.values():
             pane.ws.new_conversation()
@@ -3503,7 +3494,7 @@ class XframeApp(Team, Jobs, Actions, App):
             status = pane.ws.status(pane.agent)
             state = self.help_agent_state(pane, status)
             value = Text(state, style=DIM)
-            model, effort = self.next_model(key, status)
+            model, effort = self.next_model(key)
             shown = self.display_model(key)
             if not shown and pane.ws.agent_info(pane.agent).model:
                 shown = "default"
@@ -3707,8 +3698,8 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def run_turn(self, prompt, pane):
         """This agent's reply; each agent's runs in a worker of its own, at the same time."""
-        pane.turn_model = None
-        pane.turn_model = self.next_model(pane.key)      # shown for this reply until it ends
+        settings = pane.ws.turn_settings()
+        pane.turn_model = settings.shown      # shown for this reply until it ends
         pane.busy_since = time.monotonic()      # busy from now (the worker starts a moment later)
         pane.activity = "starting"
         pane.compacting = False
@@ -3718,16 +3709,15 @@ class XframeApp(Team, Jobs, Actions, App):
         pane.job_turn = getattr(prompt, "plan", None) is not None
         pane.mid_sent = []
         pane.auto_send_started = pane.auto_send_refused = False
-        self.run_worker(self._run_turn(prompt, pane), group=f"turn-{pane.key}", exclusive=True)
+        self.run_worker(self._run_turn(prompt, pane, settings), group=f"turn-{pane.key}", exclusive=True)
 
-    async def _run_turn(self, prompt, pane):
+    async def _run_turn(self, prompt, pane, settings):
         ws = pane.ws
         pane.busy_since = time.monotonic()
         turn_agent = ws.agent                    # the turn keeps its own agent
         pane.activity = "starting"           # until the agent says anything
         pane.tool_rows = {}
         pane.running_tools = {}
-        self.model_changed.pop(pane.key, None)
         self.update_placeholder()
         self.refresh_status()
         reply = None
@@ -3758,7 +3748,8 @@ class XframeApp(Team, Jobs, Actions, App):
         try:
             permission_handler = self.prompt_provider_permission if plan is None else None
             last_event = pane.busy_since
-            async for event in ws.send(prompt, permission_handler=permission_handler, save_status=save_status):
+            async for event in ws.send(prompt, permission_handler=permission_handler, save_status=save_status,
+                                       settings=settings):
                 if ws.last_event_at is not None:
                     if ws.last_event_at - last_event >= 120:
                         self.refresh_status()
@@ -3783,22 +3774,21 @@ class XframeApp(Team, Jobs, Actions, App):
                 elif isinstance(event, events.Model):
                     if event.name != pane.turn_reported_model:
                         pane.live_context = None
-                    self.reported_model[ws.session] = one_line(event.name, 80)
-                    pane.turn_reported_model = self.reported_model[ws.session]
+                    pane.turn_reported_model = one_line(event.name, 80)
                     turn_model = one_line(event.name, 60)
                     said, _, said_effort = turn_model.partition(" · ")
                     pane.turn_model = (said, said_effort or (pane.turn_model or ("", ""))[1])
-                    if not ws.model():                     # the default: now we know its name
+                    if not settings.model:                 # the default: now we know its name
                         sessions.set_setting(ws.db, f"default-model:{pane.agent}", said)
-                    elif hasattr(ws.adapter, "alias_seen") and not ws.model().startswith("claude-"):
+                    elif hasattr(ws.adapter, "alias_seen") and not settings.model.startswith("claude-"):
                         # What an alias stands for, as Claude Code itself said it ("opus 5.5").
-                        ws.adapter.alias_seen[ws.model()] = said
-                        sessions.set_setting(ws.db, f"alias-model:{pane.agent}:{ws.model()}", said)
+                        ws.adapter.alias_seen[settings.model] = said
+                        sessions.set_setting(ws.db, f"alias-model:{pane.agent}:{settings.model}", said)
                 elif isinstance(event, events.Context):
                     if event.size is not None:
                         turn_context = (event.used, event.size)
                     if not isinstance(event, FinishedContext):
-                        model = turn_model.partition(" · ")[0] or self.next_model(pane.key)[0].partition(" · ")[0]
+                        model = (pane.turn_model or settings.shown)[0]
                         size = event.size or history.reported_context_window(ws.db, pane.agent, model)
                         pane.live_context = (event.used, size)
                         if pane.running_line is not None:
@@ -3987,8 +3977,6 @@ class XframeApp(Team, Jobs, Actions, App):
         if closing:
             return
         if not clean_end:
-            # A model named by a turn that did not complete is not "the model in use".
-            self.reported_model.pop(ws.session, None)
             if pane.turn_over:
                 # It ran and failed: the login or the agent may have changed under it. Ask again.
                 self.check_agents([turn_agent], again=True)

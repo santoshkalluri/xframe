@@ -401,19 +401,15 @@ class Actions(ProviderMenu):
     def default_choice(self, what):
         """What "Default" means when XFRAME can read it (the agent's own setting), else plainly
         that it is the agent's own setting: "fable", "your Claude Code setting"."""
-        status = self.ws.status()
-        value = status.model if what == "model" else status.effort
-        own = status.model_source not in ("", "your choice")
-        if value and own:
-            return value
-        return f"your {self.ws.name} setting"
+        model, effort, _ = self.ws.model_defaults()
+        return (model if what == "model" else effort) or f"your {self.ws.name} setting"
 
     def effort_picker(self):
         info = self.ws.agent_info()
         current = self.ws.effort() or ""
         rows = [Choice("", [("Default", PLAIN), (self.default_choice("effort"), DIM),
                             ("current" if not current else "", DIMMER)])]
-        for level in self.ws.adapter.effort_levels_for(self.ws.model() or None, info):
+        for level in self.ws.adapter.effort_levels_for(self.next_model()[0] or None, info):
             rows.append(Choice(level, [(level, PLAIN), ("current" if level == current else "", DIMMER)]))
         return Picker("effort", f"effort for {info.name}", rows)
 
@@ -443,9 +439,6 @@ class Actions(ProviderMenu):
             return
         pane.ws.set_model(value)                     # the same entry and session, another model
         self.remember_entries()
-        if pane.replying:
-            self.model_changed[self.current] = True     # the running reply keeps its own
-        self.reported_model[pane.ws.session] = ""
         self.update_attachment_target()
         self.update_placeholder()
         self.refresh_status()
@@ -455,15 +448,12 @@ class Actions(ProviderMenu):
 
     async def set_effort(self, value):
         # The levels the chosen model supports (Codex says so per model), not every level.
-        levels = self.ws.adapter.effort_levels_for(self.ws.model() or None, self.ws.agent_info())
+        levels = self.ws.adapter.effort_levels_for(self.next_model()[0] or None, self.ws.agent_info())
         if value and value not in levels:
             await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"))
             return
         self.ws.set_effort(value)
         self.remember_entries()
-        if self.running:
-            self.model_changed[self.current] = True     # the running reply keeps its own
-        self.reported_model[self.ws.session] = ""
         self.refresh_status()
         await self.note(f"Effort for {self.entry_name(self.current)}: {value or 'default'}, from your next message.")
 
