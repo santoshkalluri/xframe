@@ -22,8 +22,8 @@ the footer is short of room the key hints go first; the agent and its model stay
 A chat with no message yet shows the wordmark and an overview of the workspace:
 the path, each agent with its detected version (or "not installed"), task
 counts and recent tasks, and recent chats here (a dot per agent that took part,
-the first message, its age). Empty sections are left out. With the first message
-the overview is removed from the window (not scrolled away); `/new` brings it back.
+the first message, its age). Empty sections are left out. The overview stays at the
+top of the chat and scrolls away with it; `/new` shows it again.
 
 ## External provider profiles
 
