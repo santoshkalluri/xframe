@@ -157,7 +157,6 @@ def text(value):
     if not isinstance(value, str) or not value:
         return value
     value = _QUOTED_ASSIGNMENT.sub(_mask_quoted_assignment, value)
-    value = _mask_shell_secrets(value)
     for pattern, replace in PATTERNS:
         value = pattern.sub(replace, value)
     return value
@@ -168,6 +167,21 @@ def terminal(value):
     masked = text(value)
     cleaned = clean(masked, tab=None)
     return masked if cleaned == masked else text(cleaned)
+
+
+def command(value):
+    """Mask a shell command line. On top of terminal(): the value of every key-like flag or
+    assignment (--api-key x, DB_PASSWORD=z), short ones too. Only for command lines: in a reply,
+    a file or a diff the same shapes are ordinary code (sorted(rows, key=len))."""
+    if not isinstance(value, str) or not value:
+        return value
+
+    def mask(part):
+        return text(_mask_shell_secrets(_QUOTED_ASSIGNMENT.sub(_mask_quoted_assignment, part)))
+
+    masked = mask(value)
+    cleaned = clean(masked, tab=None)
+    return masked if cleaned == masked else mask(cleaned)
 
 
 def deep(value):

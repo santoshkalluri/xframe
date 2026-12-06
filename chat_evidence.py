@@ -575,7 +575,7 @@ def scope_note(reason, projects, *, commands_only=False):
 
 def command_label(command):
     # Old books saved a shortened, whitespace-folded summary with no exact shell text.
-    text = redact.terminal(command.get("shell", "")).replace("\n", "↵").replace("\t", "⇥")
+    text = redact.command(command.get("shell", "")).replace("\n", "↵").replace("\t", "⇥")
     if len(text) <= _COMMAND_LIMIT:
         return text
     omitted = len(text) - _COMMAND_LIMIT

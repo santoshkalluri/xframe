@@ -242,7 +242,7 @@ class Parser:
                             paths = ((path, "written" if name == "Write" else "changed"),)
                     elif name == "Bash" and isinstance(data.get("command"), str):
                         command = data["command"]
-                summary = one_line(redact.terminal(command), 400) if command else summarize_input(
+                summary = one_line(redact.command(command), 400) if command else summarize_input(
                     name, data, self.workspace)
                 out.append(Tool(block["id"], one_line(name, 60), summary,
                                 command=command, file_paths=paths))

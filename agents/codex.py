@@ -224,7 +224,7 @@ class Parser:
         code, command, cwd, paths = None, None, None, ()
         if kind == "command_execution":
             command = unwrap_command(item.get("command"))
-            summary = one_line(redact.terminal(command), 400)
+            summary = one_line(redact.command(command), 400)
             cwd = tool_path(item.get("cwd"), self.workspace)
             code = item.get("exit_code")
             failed = status == "failed" or (code not in (None, 0))
@@ -268,7 +268,7 @@ def tool_from_item(item, workspace, completed):
     command, cwd, paths = None, None, ()
     if kind == "commandExecution":
         command = unwrap_command(item.get("command"))
-        name, summary = "Shell", one_line(redact.terminal(command), 400)
+        name, summary = "Shell", one_line(redact.command(command), 400)
         cwd = tool_path(item.get("cwd"), workspace)
         failed = status in ("failed", "declined") or item.get("exitCode") not in (None, 0)
         output = item.get("aggregatedOutput") or ""

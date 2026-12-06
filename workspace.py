@@ -919,7 +919,7 @@ class Recorder:
             places = {}
             if self.command_details:
                 if event.command:
-                    seen["shell"] = redact.terminal(event.command)
+                    seen["shell"] = redact.command(event.command)
                 if event.cwd:
                     seen["cwd"] = event.cwd
                 if event.file_paths:

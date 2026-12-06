@@ -27,3 +27,11 @@ class QuotedAssignments(unittest.TestCase):
 
         self.assertEqual(redact.text('label="first second"'), 'label="first second"')
         self.assertEqual(redact.text("password=first`second"), "password=[redacted: secret]")
+
+    def test_code_is_not_masked_as_a_command(self):
+        for code in ("posts.sort(key=lambda post: post.date, reverse=True)", "max(xs, key=len)",
+                     "d = dict(key=value, token=tok)", "keys=list(d)"):
+            with self.subTest(code=code):
+                self.assertEqual(redact.terminal(code), code)
+        self.assertEqual(redact.command("cli --api-key mango DB_PASSWORD=z"),
+                         "cli --api-key [redacted: secret] DB_PASSWORD=[redacted: secret]")

@@ -189,7 +189,7 @@ class StaleEvidence(unittest.TestCase):
                "--passwd=a --auth-header \"Bearer short\" --keyboard us --author Alice "
                "--tokenizer-path model.json")
         command = "APP_KEY=x PRIVATE_TOKEN='two words' DB_PASSWORD=z " + cli
-        masked = redact.terminal(command)
+        masked = redact.command(command)
         for name, value in (("APP_KEY=", "x"), ("PRIVATE_TOKEN=", "'two words'"), ("DB_PASSWORD=", "z"),
                             ("--api-key ", "mango"), ("--refreshTOKEN=", "'r two'"), ("--db-secret ", "'-x'"),
                             ("--password ", "5"), ("--passwd=", "a"), ("--auth-header ", '"Bearer short"')):
@@ -199,9 +199,9 @@ class StaleEvidence(unittest.TestCase):
                 mark = "'[redacted: secret]'" if name.endswith("=") and value.startswith("'") else "[redacted: secret]"
                 self.assertIn(name + mark, masked)
         self.assertIn("--keyboard us --author Alice --tokenizer-path model.json", masked)
-        self.assertEqual(redact.terminal(masked), masked)
+        self.assertEqual(redact.command(masked), masked)
         self.assertEqual(
-            redact.terminal("""cli "--api-key=my fake key" '--secret' 'a b' --auth=$(echo "$(echo seed)")"""),
+            redact.command("""cli "--api-key=my fake key" '--secret' 'a b' --auth=$(echo "$(echo seed)")"""),
             """cli "--api-key=[redacted: secret]" '--secret' [redacted: secret] --auth=[redacted: secret]""")
         long = "echo " + "a" * 4050 + "; cli --api-key " + "b" * 300
         label = chat_evidence.command_label({"shell": long})
