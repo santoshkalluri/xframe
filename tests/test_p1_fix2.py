@@ -91,7 +91,7 @@ class ChatBasics(unittest.TestCase):
 
             run(box, scenario)
 
-    def test_stopped_message_returns_to_its_own_draft(self):
+    def test_stopped_message_waits_for_an_empty_input(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "claude")
@@ -102,24 +102,25 @@ class ChatBasics(unittest.TestCase):
                 await pilot.pause()
                 self.assertEqual(app.current, "claude")
                 self.assertEqual(app.composer.text, claude_draft)
-                notice = "your message to Codex was not sent; it is back in Codex's input"
+                notice = "your message to Codex was not sent; press Up on an empty input to get it back"
                 await until(pilot, lambda: notice in plain_screen(app))
                 self.assertEqual(plain_screen(app).count(notice), 1)
                 await to(pilot, app, "codex")
-                self.assertEqual(app.composer.text, stopped)
+                self.assertEqual(app.composer.text, claude_draft)
                 await to(pilot, app, "claude")
                 self.assertEqual(app.composer.text, claude_draft)
                 await keys_in_one_burst(app, "enter")
                 await settle(pilot, app, 1)
                 self.assertEqual(deliveries(box), [("claude", claude_draft)])
-                await to(pilot, app, "codex")
+                await pilot.press("up")
                 self.assertEqual(app.composer.text, stopped)
 
+                app.composer.set_value("")
                 app.start_ask("task", "A question over the input")
                 app.give_back(stopped, "codex")
+                self.assertEqual(app.composer.text, "")
                 app.cancel_ask()
-                await to(pilot, app, "claude")
-                await to(pilot, app, "codex")
+                await pilot.press("up")
                 self.assertEqual(app.composer.text, stopped)
 
             run(box, scenario)

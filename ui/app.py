@@ -1,6 +1,7 @@
 """The XFRAME workspace: transcript / input / status line, top to bottom."""
 
 import asyncio
+from collections import deque
 import json
 import os
 import re
@@ -616,8 +617,6 @@ class Pane:
         self.turn_user = None         # the band of the message it is answering
         self.exchange = None          # that band and block as one Exchange
         self.paused = False           # its last reply did not end cleanly: its queue waits
-        self.draft = ""
-        self.draft_attachment = None  # a reply attached to a returned message for this entry
 
     @property
     def replying(self):
@@ -952,6 +951,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.owner_typed_at = self.owner_sent_at = 0.0       # when he last typed / sent a chat message
         self.idle_state = "ready"
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
+        self.unsent = deque()            # returned messages waiting for an empty input
         self.auto_send_now = sessions.setting(db, "autosend") == "on"
         self.order = []                  # agents in the order they joined this conversation
         self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
@@ -1184,8 +1184,6 @@ class XframeApp(Team, Jobs, Actions, App):
             pane.pending = False
             pane.browsed_model = False
             pane.last_used = 0.0
-            pane.draft = ""
-            pane.draft_attachment = None
         if self.current not in self.panes:
             self.current = next(iter(self.panes))
 
@@ -1237,8 +1235,7 @@ class XframeApp(Team, Jobs, Actions, App):
         """A not-yet-used entry that was left again without a message disappears."""
         remember = False
         for key, pane in list(self.panes.items()):
-            if pane.pending and key != keep and not pane.draft and not pane.draft_attachment \
-                    and not pane.replying and not pane.ws.busy \
+            if pane.pending and key != keep and not pane.replying and not pane.ws.busy \
                     and key not in self.windows and not any(a == key for a, _ in self.queue):
                 del self.panes[key]
                 remember |= pane.browsed_model
@@ -2155,6 +2152,9 @@ class XframeApp(Team, Jobs, Actions, App):
                 return True
             if key == "tab":
                 return True                          # in a question Tab does nothing
+            if key == "up" and self.unsent and self.input_free_for_return():
+                self.restore_unsent(*self.unsent.popleft())
+                return True
             return False
         shortcut = chooser.picker.keys.get(key, None) if not self.composer.text else None
         if shortcut is not None:                     # a card's one-letter keys (a, r, v, s, l, e)
@@ -2627,32 +2627,20 @@ class XframeApp(Team, Jobs, Actions, App):
             self.refresh_status()
 
     def select(self, key):
-        """Select the next recipient and show that entry's draft, even while a reply runs."""
+        """Select the recipient of the next message, even while a reply runs."""
         if key == self.current or key not in self.panes:
             return
         self.cancel_review()
-        swap_draft = self.ask is None and not self.chooser.is_open and not self.terminal_mode
-        if swap_draft:
-            # An undelivered message can already be parked here while a question was open.
-            self.pane.draft = "\n".join(filter(None, (self.pane.draft, self.composer.text)))
-            if self.attachment is self.pane.draft_attachment:
-                self.attachment = None
         self.previous_entry, self.current = self.current, key
-        if swap_draft:
-            draft, self.pane.draft = self.pane.draft, ""
-            if draft != self.composer.text:
-                self.composer.set_value(draft)
-            if self.attachment is None:
-                self.attachment = self.pane.draft_attachment
         if not self.switch_mode:
             self.drop_unused(keep=key)       # (while Tab is down a tap may still be taken back)
         self.transcript.refresh_band_labels()
         sessions.set_setting(self.ws.db, "last_agent", self.agent_of(key))
         self.exit_armed = 0.0
-        if self.switch_mode or self.attachment is None:
-            self.show_relay()
-        else:
+        if not self.switch_mode:
             self.update_attachment_target()
+        elif self.attachment is not None:
+            self.show_relay()
         if not self.switch_mode:
             self.refold()          # its folded exchanges open; another's running one folds
         self.update_placeholder()
@@ -3001,7 +2989,7 @@ class XframeApp(Team, Jobs, Actions, App):
             else:
                 await self.note(f"Messages are waiting: {name} waits until they are sent (enter) or "
                                 f"taken back (esc).")
-            if not self.composer.text.strip():
+            if not self.composer.text:
                 self.composer.set_value(f"{name} {argument}".rstrip() + " ")     # kept for when it ends
             return
         if name == "/exit" and self.leaving_needs_asking():
@@ -3054,7 +3042,8 @@ class XframeApp(Team, Jobs, Actions, App):
             if name in self.ws.adapter.native_commands:
                 await self.note(f"{name} belongs to {self.ws.name}'s own terminal: press ctrl+t, then "
                                 f"type {name} there.")
-                self.composer.set_value(f"{name} {argument}".rstrip() + " ")     # typed text is never lost
+                if not self.composer.text:
+                    self.composer.set_value(f"{name} {argument}".rstrip() + " ")
             else:
                 await self.note(f"Unknown command {name}. Type / to see the list, "
                                 "or start with // to send a message that begins with /.")
@@ -3367,8 +3356,8 @@ class XframeApp(Team, Jobs, Actions, App):
         in typing order. Nothing is cut off or replaced."""
         from_composer = agent is not None
         agent = agent or self.current
-        pane = self.panes[agent]
-        if await self.provider_blocked(pane):
+        pane = self.panes.get(agent)
+        if pane is None or await self.provider_blocked(pane):
             self.give_back(text, agent)
             return
         if getattr(text, "plan", None) is None:
@@ -3381,12 +3370,16 @@ class XframeApp(Team, Jobs, Actions, App):
         self.action_to_bottom()                 # what you send is never out of sight
         if not (pane.replying or pane.ws.busy or pane.paused or agent in self.windows):
             await self.check_needs(agent)            # the agent needs the owner first: it waits
+        if self.panes.get(agent) is not pane:
+            self.give_back(text, agent)
+            return
         if pane.replying or pane.ws.busy or pane.paused or agent in self.windows or pane.needs \
+                or pane.closing is not None \
                 or any(a == agent for a, _ in self.queue):
             if len(self.queue) >= QUEUE_CAP:
                 self.give_back(text, agent)
                 self.bell()
-                await self.note(f"{QUEUE_CAP} messages are already waiting: this one stays in the input.")
+                await self.note(f"{QUEUE_CAP} messages are already waiting.")
                 return
             self.queue.append((agent, text))     # never two programs on one session: the waiting
             self.show_queue()                    # row says it goes out when that window is closed
@@ -3715,8 +3708,18 @@ class XframeApp(Team, Jobs, Actions, App):
         if band is not None and band.is_attached:
             band.remove()
 
+    def input_free_for_return(self):
+        return (not self.composer.text and self.attachment is None and self.ask is None
+                and not self.chooser.is_open and not self.terminal_mode)
+
+    def restore_unsent(self, text, item):
+        self.composer.position = None
+        self.composer.set_value(text)
+        if item is not None:
+            self.set_attachment(item)
+
     def give_back(self, prompt, agent=None):
-        """Return an unsent message to its own entry, ahead of that entry's draft."""
+        """Put an unsent message in the shared input or park it until Up."""
         if isinstance(prompt, review.Request):
             return
         agent = agent or self.current
@@ -3726,25 +3729,17 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         item = getattr(prompt, "item", None)
         prompt = getattr(prompt, "shown", prompt)
-        if pane is None or (not prompt and item is None):
+        if not prompt and item is None:
             return
-        chat_input = self.ask is None and not self.chooser.is_open and not self.terminal_mode
-        if chat_input and not self.composer.text:
-            self.select(agent)
-        visible = chat_input and self.current == agent
-        draft = self.composer.text if visible else pane.draft
-        returned = f"{prompt}\n{draft}" if prompt and draft else prompt or draft
-        if visible:
-            self.composer.set_value(returned)
-            if item is not None and self.attachment is None:
-                self.set_attachment(item)
-                pane.draft_attachment = item
+        if self.input_free_for_return():
+            self.restore_unsent(prompt, item)
+            if agent == self.current:
+                return
+            where = "it is back in the input"
         else:
-            pane.draft = returned
-            if item is not None:
-                pane.draft_attachment = item
-            name = self.entry_name(agent)
-            self.run_worker(self.note(f"your message to {name} was not sent; it is back in {name}'s input"))
+            self.unsent.append((prompt, item))
+            where = "press Up on an empty input to get it back"
+        self.run_worker(self.note(f"your message to {self.entry_name(agent)} was not sent; {where}"))
 
     async def after_turn(self, clean_end, pane):
         """After a clean reply each free agent starts its oldest waiting message by itself;
@@ -3929,8 +3924,8 @@ class XframeApp(Team, Jobs, Actions, App):
     CLOSE_AGAIN_SECONDS = 10
 
     async def close_entry(self, key=None, why=None):
-        """/close: every message of the selected entry comes back into the input (none is ever
-        dropped), its own window closes, it leaves the agents line; what it said stays in the
+        """/close: the selected entry's unsent messages come back, its own window closes,
+        it leaves the agents line; what it said stays in the
         chat and its session stays saved. While its reply runs, the first /close only says so;
         a second one within 10 s stops it first. key/why: xframe closes that entry itself (a team
         job's supervisor when the job is done); why goes in the one line that says so."""
@@ -3947,8 +3942,8 @@ class XframeApp(Team, Jobs, Actions, App):
             self.close_armed = armed
             if time.monotonic() - armed.get(key, 0.0) > self.CLOSE_AGAIN_SECONDS:
                 armed[key] = time.monotonic()
-                also = (f" Its {len(waiting)} waiting message{'s come' if len(waiting) != 1 else ' comes'} back "
-                        f"into the input." if waiting else "")
+                also = (f" Its {len(waiting)} waiting message{'s come' if len(waiting) != 1 else ' comes'} back."
+                        if waiting else "")
                 await self.note(f"{name} is still working. /close again to stop it and close.{also}")
                 return
             armed.pop(key, None)
@@ -3965,18 +3960,15 @@ class XframeApp(Team, Jobs, Actions, App):
             while (pane.replying or pane.ws.busy) and time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
             await asyncio.sleep(0.1)                 # the stopped reply's last steps
-        # Every message of it comes back, nothing dropped: the stopped one first (if the agent
-        # did not have it), then the waiting ones, oldest first, one per line, in front of
-        # whatever is typed.
-        back = [getattr(t, "shown", t) for t in pane.closing + waiting]
-        back = [t for t in back if t.strip()]
-        said = []
-        if back:
-            typed = self.composer.text
-            self.composer.set_value("\n".join(back) + ("\n" + typed if typed.strip() else ""))
+        window = ""
         if key in self.windows:
             await self.close_window(key)
-            said.append("window")
+            window = " (its window too)"
+        # The stopped send comes back first. Unread steers go back to the queue
+        # during the stop, before the messages that were already waiting.
+        back = pane.closing + [text for agent, text in self.queue if agent == key] + waiting
+        self.queue = [(agent, text) for agent, text in self.queue if agent != key]
+        self.show_queue()
         self.unfold_entry(key)
         if pane.ws.session:
             sessions.set_setting(pane.ws.db, f"closed:{pane.ws.session}", "1")   # not an entry again
@@ -3986,8 +3978,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.closed_names[key] = name
         if pane.band_label is not None:
             pane.band_label.closed_name = name
-        # Next: another entry of the same agent (its messages are back in the input and are
-        # meant for that agent), else the first entry on the line.
+        # Next: another entry of the same agent, else the first entry on the line.
         others = [k for k in self.panes if k != key]
         same = [k for k in others if self.panes[k].agent == pane.agent]
         target = (same[0] if same else others[0]) if was_current else self.current
@@ -4001,13 +3992,10 @@ class XframeApp(Team, Jobs, Actions, App):
         if why is None:
             self.remember_entries()
         self.select_refresh()
-        window = " (its window too)" if said else ""
+        for prompt in back:
+            self.give_back(prompt, key)
         if why and not back:
             await self.note(f"{name} closed here{window}: {why}. Its chat is kept (/sessions).")
-        elif back:
-            count = len(back)
-            await self.note(f"{name} closed here{window}. Its {count} message{'s are' if count != 1 else ' is'} "
-                            f"back in the input. Next message goes to {self.entry_name(self.current)}.")
         else:
             await self.note(f"{name} closed here{window}. Its chat is kept (/sessions). "
                             f"Next message goes to {self.entry_name(self.current)}.")
@@ -4517,8 +4505,6 @@ class XframeApp(Team, Jobs, Actions, App):
                                       "it would go back to its own author."))
 
     def set_attachment(self, item):
-        if self.attachment is not None and self.attachment is self.pane.draft_attachment:
-            self.pane.draft_attachment = None
         self.attachment = item
         self.show_relay()
 

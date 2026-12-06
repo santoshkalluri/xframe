@@ -81,7 +81,7 @@ class Actions(ProviderMenu):
     def start_ask(self, kind, placeholder, context=None):
         from ui.app import Ask
         self.ask = Ask(kind, placeholder, context)
-        self.composer.set_value("")
+        # Enter already took the command or picker query. New keys may be the answer.
         self.update_placeholder()
         self.refresh_status()
 

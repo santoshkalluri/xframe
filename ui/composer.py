@@ -110,8 +110,7 @@ class Composer(TextArea):
         self.position = None
 
     def snapshot(self):
-        """(what the input shows, the pastes it holds): one pane's draft, kept while another
-        pane is shown."""
+        """Keep the visible draft and its held pastes while a form uses the input."""
         return self.document.text, dict(self.pastes)
 
     def restore(self, draft):
@@ -193,7 +192,12 @@ class Composer(TextArea):
             event.prevent_default()
             self.history_step(1)
             return
-        # Everything else: Textual calls TextArea._on_key next (it walks the class tree).
+        # Textual inserts printable keys here but dispatches bindings after they bubble
+        # to the app. Run editing bindings here too, before the next key can insert text.
+        if not event.is_printable and await self.app._check_bindings(key):
+            event.stop()
+            event.prevent_default()
+        # Printable keys are handled next by TextArea._on_key.
 
     def history_step(self, step):
         if self.position is None:

@@ -116,17 +116,21 @@ class Close(unittest.TestCase):
                 await send(pilot, app, "/close")
                 await until(pilot, lambda: "codex~2" not in app.panes, timeout=10)
                 await pilot.pause(0.3)
-                return first, list(app.panes), app.composer.text, list(app.queue), plain_screen(app)
+                visible, screen = app.composer.text, plain_screen(app)
+                app.composer.set_value("")
+                await pilot.press("up")
+                return first, list(app.panes), (visible, app.composer.text), list(app.queue), screen
             (before, said, running), panes, text, queue, screen = run(box, scenario, size=(146, 40))
             outcome = box.db.execute("SELECT outcome FROM turns ORDER BY id DESC LIMIT 1").fetchone()[0]
         self.assertTrue(running)
         self.assertIn("codex~2", before)                                  # the first /close closes nothing
         self.assertIn("Codex gpt-6.2-sol is still working. /close again to stop it and close. "
-                      "Its 2 waiting messages come back into the input.", said)
+                      "Its 2 waiting messages come back.", said)
         self.assertEqual(panes, ["codex", "claude"])
-        self.assertEqual(text, "waiting one\nwaiting two")                # every one, oldest first
+        self.assertEqual(text, ("waiting one", "waiting two"))            # separately, oldest first
         self.assertEqual(queue, [])
-        self.assertIn("Codex gpt-6.2-sol closed here. Its 2 messages are back in the input.", screen)
+        self.assertIn("Codex gpt-6.2-sol closed here. Its chat is kept (/sessions).", screen)
+        self.assertIn("press Up on an empty input to get it back", screen)
         self.assertNotIn("waiting · enter sends the next", screen)        # no stray pause line
         self.assertNotIn("dropped", screen)
         self.assertNotEqual(outcome, "completed")                         # the reply was stopped
@@ -199,13 +203,18 @@ class CloseKeepsEverything(unittest.TestCase):
                 await app.close_entry()                                  # again: stop it and close
                 await until(pilot, lambda: len(app.panes) == 2, timeout=15)
                 await pilot.pause(1.0)
-                return app.composer.text, plain_screen(app), list(app.queue), app.current
+                drafts, screen = [app.composer.text], plain_screen(app)
+                for _ in range(2):
+                    app.composer.set_value("")
+                    await pilot.press("up")
+                    drafts.append(app.composer.text)
+                return drafts, screen, list(app.queue), app.current
             text, screen, queue, current = run(box, scenario, size=(146, 40))
             prompts = [c["argv"][-1] for c in box.turn_calls()]
-        self.assertEqual(text, "never had it\nstill waiting\ntyped meanwhile")   # nothing lost
+        self.assertEqual(text, ["typed meanwhile", "never had it", "still waiting"])
         self.assertEqual(queue, [])
         self.assertEqual(current, "claude")
-        self.assertRegex(screen, r"Claude Code \S+ closed here\. Its 2 messages are back in the input\.")
+        self.assertRegex(screen, r"Claude Code \S+ closed here\. Its chat is kept \(/sessions\)\.")
         self.assertNotIn("enter sends the next", screen)                 # no stray line for anyone
         self.assertNotIn("dropped", screen)
         self.assertNotIn("still waiting", " ".join(prompts))              # never sent
