@@ -125,6 +125,25 @@ class Catchup(unittest.TestCase):
             self.assertIn(expected, part(show(box, focus), HEADINGS[3]))
             self.assertIn(expected, line_mode(box, f"/resume {codex.session}", "/evidence"))
 
+    def test_commands_from_saved_events_when_the_book_is_missing(self):
+        with Sandbox() as box:
+            codex = plain_source(box, "First generated turn [fake:bookquiet]")
+            with generated_failure_output():
+                literal(box, codex, "printf  success >/dev/null", "exit 7")
+            focus = add_entry(box, codex, "claude")
+            commands = part(show(box, focus), HEADINGS[3])
+            self.assertIn("printf  success >/dev/null · exit 0", commands)
+            self.assertIn("exit 7 · exit 7", commands)
+            self.assertIn("Saved failure output:", commands)
+            with box.db:
+                box.db.execute("DELETE FROM turn_events WHERE kind='chat_evidence'")
+            preview = show(box, focus)
+            self.assertIn("of the missed turns have no record of changes.", part(preview, HEADINGS[2]))
+            self.assertEqual(part(preview, HEADINGS[3]), commands)
+            with box.db:
+                box.db.execute("DELETE FROM turn_events WHERE kind IN ('tool_start', 'tool_end')")
+            self.assertEqual(part(show(box, focus), HEADINGS[3]), "No saved command evidence for these turns.")
+
     def test_plain_switch_uses_the_selected_entry_in_the_resumed_chat(self):
         with Sandbox() as box:
             codex = plain_source(box, "First generated Codex turn [fake:bookquiet]")
@@ -263,6 +282,36 @@ class Catchup(unittest.TestCase):
             self.assertNotIn("A failed attempt by the focused entry", pack)
             self.assertIn(OVERLAP, pack)
 
+    def test_overlap_requires_saved_end_or_a_turn_running_in_this_window(self):
+        with Sandbox() as box:
+            fixture(box)
+            focus = plain_source(box, "First generated turn [fake:bookquiet]")
+            writer = add_entry(box, focus, "claude")
+            with box.db:
+                abandoned = box.db.execute(
+                    "INSERT INTO turns(native_id, agent, started, outcome, conversation) "
+                    "SELECT native_id, agent, finished, 'running', conversation FROM turns WHERE id=?",
+                    (focus.turn_id,)).lastrowid
+            finished = talk(writer, "Work after the crash [fake:book]")
+            self.assertNotIn(OVERLAP, book(box, finished)["notes"])
+
+            # Older books could record a warning based on the abandoned turn.
+            payload(box, finished, "chat_evidence", "notes", [OVERLAP])
+            self.assertNotIn(OVERLAP, part(show(box, focus), HEADINGS[2]))
+            local = catchup.load(box.db, focus.thread.id, focus.session, focus.name, pending=(abandoned,))
+            self.assertTrue(local.overlap)
+
+            with box.db:
+                box.db.execute(
+                    "UPDATE turns SET finished=(SELECT started FROM turns WHERE id=?), outcome='completed' "
+                    "WHERE id=?", (finished, abandoned))
+            self.assertNotIn(OVERLAP, part(show(box, focus), HEADINGS[2]))
+            with box.db:
+                box.db.execute(
+                    "UPDATE turns SET finished=(SELECT started FROM turns WHERE id=?)+0.001 WHERE id=?",
+                    (finished, abandoned))
+            self.assertIn(OVERLAP, part(show(box, focus), HEADINGS[2]))
+
     def test_owner_words_exclude_attached_reply_review_request_and_style(self):
         with Sandbox() as box:
             codex = plain_source(box, "Owner before the review [fake:bookquiet]")
@@ -353,6 +402,26 @@ class Catchup(unittest.TestCase):
             pack = show(box, claude)
             self.assertIn(book(box, scoped)["notes"][0], part(pack, HEADINGS[2]))
             self.assertIn("diff --git a/edit.txt b/edit.txt", pack)
+
+    def test_plain_folder_shows_current_contents_after_each_file_state(self):
+        with Sandbox() as box:
+            fixture(box)
+            codex = plain_source(box, "Change generated files. [fake:book]")
+            focus = add_entry(box, codex, "claude")
+            files = part(show(box, focus), HEADINGS[2])
+            self.assertIn("added.txt\nUntracked content:\nnew", files)
+            self.assertIn("note.txt\nUntracked content:\nchanged", files)
+
+            literal(box, codex, "printf second > added.txt", "printf second > note.txt")
+            (box.workspace / "added.txt").write_text("current new")
+            (box.workspace / "note.txt").write_text("current changed")
+            (box.workspace / "removed.txt").write_text("current recreated")
+            files = part(show(box, focus), HEADINGS[2])
+            self.assertIn("changed note.txt", files)
+            self.assertIn("no earlier copy to compare with", files)
+            self.assertIn("added.txt\nchanged again since the reply\nUntracked content:\ncurrent new", files)
+            self.assertIn("note.txt\nchanged again since the reply\nUntracked content:\ncurrent changed", files)
+            self.assertIn("removed.txt\nthere again now\nUntracked content:\ncurrent recreated", files)
 
     def test_command_cap_priority_order_output_and_marks(self):
         with Sandbox(FAKE_BOOK_REVIEW="1") as box:

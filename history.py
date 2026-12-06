@@ -16,6 +16,7 @@ import json
 import re
 import sqlite3
 import time
+from weakref import WeakValueDictionary
 
 import redact
 import textsafe
@@ -63,12 +64,22 @@ def outcome(code, interrupted, done):
 class TurnLog:
     """Writes one turn. Every method swallows database errors and remembers the first one."""
 
+    # The window shares one connection for its turns. A row left open by another
+    # connection or by a previous process does not have a live log here.
+    _active = WeakValueDictionary()
+
     def __init__(self, db, native_id, agent, task_id=None, kind="interactive"):
         self.db = db
         self.turn_id = None
         self.seq = 0
         self.error = None
         self._try(lambda: self._open(native_id, agent, task_id, kind))
+        if self.turn_id is not None and task_id is None and kind != "native":
+            self._active[db, self.turn_id] = self
+
+    @classmethod
+    def active_turns(cls, db):
+        return {turn_id for connection, turn_id in list(cls._active) if connection is db}
 
     def _open(self, native_id, agent, task_id, kind):
         with self.db:
@@ -127,6 +138,7 @@ class TurnLog:
 
     def finish(self, code, result):
         if self.turn_id is not None:
+            self._active.pop((self.db, self.turn_id), None)
             self._try(lambda: self._update("finished=?, exit_code=?, outcome=?", time.time(), code, result))
 
     def _update(self, columns, *values):
@@ -141,17 +153,17 @@ def interrupt_running_turn(db, turn_id, finished):
                    (finished, turn_id))
 
 
-def overlapping_turn(db, turn_id):
-    """Did a different entry have a turn open during this saved turn?"""
+def overlapping_turn(db, turn_id, *, pending=()):
+    """Check saved time ranges and unfinished turns known to be running in this window."""
     if not isinstance(turn_id, int):
         return False
-    return db.execute("""
-        SELECT 1 FROM turns t JOIN turns other
+    rows = db.execute("""
+        SELECT other.id, other.finished FROM turns t JOIN turns other
           ON other.conversation = t.conversation AND other.native_id != t.native_id
-        WHERE t.id = ? AND other.task_id IS NULL AND other.started < t.finished
-          AND (other.finished IS NULL OR other.finished > t.started)
-        LIMIT 1
-        """, (turn_id,)).fetchone() is not None
+        WHERE t.id = ? AND t.started < t.finished AND other.task_id IS NULL AND other.started < t.finished
+          AND (other.finished IS NULL OR (other.finished > t.started AND other.finished > other.started))
+        """, (turn_id,))
+    return any(finished is not None or other in pending for other, finished in rows)
 
 
 def _evidence_paths(book):

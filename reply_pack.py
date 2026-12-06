@@ -165,7 +165,7 @@ def _change(root, name, row, repos, deadline):
                 raise folder_snapshot.FolderLook("repository lookup failed")
         repo = repos[folder]
         if repo is None:
-            if row["kind"] == "new" and info is not None:
+            if info is not None:
                 lines.append("Untracked file content unavailable for this file type." if not stat.S_ISREG(info.st_mode)
                              else _untracked(path, deadline))
             return "\n".join(lines), row["kind"] == "changed"
