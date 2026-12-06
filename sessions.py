@@ -276,6 +276,22 @@ def set_setting(db, key, value):
         return False
 
 
+def write_draft(db, key, value, moved_from=None):
+    """Write or clear a draft, optionally clearing its old slot if nobody else saved there."""
+    try:
+        with db:
+            if value is None:
+                db.execute("DELETE FROM settings WHERE key=?", (key,))
+            else:
+                db.execute("INSERT INTO settings(key, value) VALUES (?, ?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+            if moved_from is not None:
+                db.execute("DELETE FROM settings WHERE key=? AND value=?", moved_from)
+        return True
+    except sqlite3.Error:
+        return False
+
+
 def history(db, workspace, limit=200):
     rows = db.execute("SELECT text FROM input_history WHERE workspace=? ORDER BY id DESC LIMIT ?",
                       (path_key(workspace), limit)).fetchall()

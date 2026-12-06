@@ -450,10 +450,16 @@ def load_conversation(db, conversation, max_turns=40):
 
 
 def received(db, native_id, item):
-    """Whether the session native_id was already given the reply `item` (by Ctrl+R or an auto
-    pass): a message of that session carried it (its turn id, or for older records its text)."""
-    for (payload,) in db.execute("SELECT e.payload FROM turn_events e JOIN turns t ON t.id = e.turn_id "
-                                 "WHERE t.native_id=? AND e.kind='user'", (native_id,)):
+    """A reply is delivered only when the receiving turn completes."""
+    return relay_delivery(db, native_id, item) == "completed"
+
+
+def relay_delivery(db, native_id, item):
+    """A completed delivery wins over retries. Otherwise return the latest attempt's outcome."""
+    for payload, outcome in db.execute(
+            "SELECT e.payload, t.outcome FROM turn_events e JOIN turns t ON t.id = e.turn_id "
+            "WHERE t.native_id=? AND e.kind='user' ORDER BY (t.outcome='completed') DESC, t.id DESC",
+            (native_id,)):
         try:
             asked = json.loads(payload)
         except ValueError:
@@ -462,8 +468,8 @@ def received(db, native_id, item):
             continue
         if asked.get("relay_turn") == item["id"] or ("relay_turn" not in asked and item["text"]
                                                       and item["text"] in textsafe.stored(asked.get("text", ""))):
-            return True
-    return False
+            return outcome
+    return None
 
 
 def last_owner_recipient(db, session_ids):

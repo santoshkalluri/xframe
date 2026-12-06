@@ -19,6 +19,7 @@ was typed into the input as "]11;rgb:3030/0a0a/2424", one Enter away from the ag
 """
 
 import os
+import re
 import selectors
 import time
 from threading import local
@@ -32,6 +33,7 @@ PLACEHOLDER = ""        # a private-use character: stands for an ESC inside a
 
 
 ESC = "\x1b"
+CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 INTRODUCERS = {"]": "]", "P": "P", "_": "_", "\x9d": "]", "\x90": "P", "\x9f": "_"}
 HOLD_PARTIAL = 1.0          # seconds an unfinished reply is held before it counts as typed
 _input_thread = local()
@@ -175,15 +177,37 @@ class SafePasteParser(_xterm_parser.XTermParser):
         self._carry = ""
         self._replies = TerminalReplies()
         selector = getattr(_input_thread, "selector", None)
-        self._fast_escape = selector is not None and hasattr(self, "_timeout_time")
-        if self._fast_escape:
+        if selector is not None:
             selector.parser = self
 
     def _sequence_to_key_events(self, sequence, alt=False):
         if sequence == ESC + "\r":
             yield events.Key("alt+enter", None)
-        else:
-            yield from super()._sequence_to_key_events(sequence, alt=alt)
+            return
+        if sequence == ESC:
+            # Textual emits a real Esc separately. This path is its fallback for an
+            # unknown sequence, where it would replace the ESC byte with a printable ^.
+            return
+        mapped = list(super()._sequence_to_key_events(sequence, alt=alt))
+        for key in mapped:
+            if key.key.startswith("alt+"):
+                yield events.Key(key.key, None)
+            elif not alt or not key.is_printable:
+                yield key
+        if mapped:
+            return
+        if len(sequence) == 2 and sequence[0] == ESC:
+            letter = sequence[1]
+            # SS3 (Esc O) still introduces arrows and function keys.
+            if letter.isalpha() and letter != "O":
+                modifier = "shift+" if letter.isupper() else ""
+                yield events.Key(f"alt+{modifier}{letter.lower()}", None)
+        elif CSI.fullmatch(sequence) and sequence not in (ESC + "[[", ESC + "[M"):
+            # Textual checks mouse and mode reports after key mappings. An unknown
+            # complete CSI key must not fall through to retyping its raw bytes.
+            if not (_xterm_parser._re_mouse_event.match(sequence)
+                    or _xterm_parser._re_terminal_mode_response.match(sequence)):
+                yield events.Key(_xterm_parser.Keys.Ignore, sequence)
 
     def feed(self, data):
         if not data:
@@ -194,8 +218,8 @@ class SafePasteParser(_xterm_parser.XTermParser):
                 self._carry = ""
             yield from super().feed(data)
             return
-        if data.startswith("\r") and self._replies.pending == ESC and self._replies.expired():
-            # A CR in a later read only joins Esc within the usual escape delay.
+        if self._replies.pending == ESC and self._replies.expired():
+            # A key in a later read only joins Esc within the usual escape delay.
             yield from self._feed_expired_escape()
             yield from super().tick()
         guarded = self._guard(self._carry + data)
@@ -204,7 +228,7 @@ class SafePasteParser(_xterm_parser.XTermParser):
 
     def tick(self):
         late = self._replies.expired()
-        if late == ESC and self._fast_escape:
+        if late == ESC:
             yield from self._feed_expired_escape()
         elif late:
             yield from super().feed(late)

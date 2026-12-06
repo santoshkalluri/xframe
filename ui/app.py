@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from dataclasses import dataclass
 import functools
+from hashlib import sha256
 import shutil
 import signal
 import sqlite3
@@ -954,6 +955,10 @@ class XframeApp(Team, Jobs, Actions, App):
         self.idle_state = "ready"
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
         self.unsent = deque()            # returned messages waiting for an empty input
+        self.draft_timer = None
+        self.draft_slot = None
+        self.draft_value = None
+        self.draft_snapshot = None
         self.auto_send_now = sessions.setting(db, "autosend") == "on"
         self.order = []                  # agents in the order they joined this conversation
         self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
@@ -1343,6 +1348,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.update_prompt()
         self.composer.set_history(self.ws.history())
         self.composer.cursor_blink = False
+        self.load_draft()
         self.update_placeholder()
         self.composer.focus()
         if self.typeahead:
@@ -1586,6 +1592,7 @@ class XframeApp(Team, Jobs, Actions, App):
         """Leave while a turn may run: SIGTERM its process group, give it up to 1.5 s, then
         SIGKILL what is left, all before the screen's loop closes (a process still running
         when the loop is gone makes asyncio print errors on the way out)."""
+        self.save_draft()
         turns = [pane.ws.turn for pane in self.panes.values()]
         if self.job_run is not None and self.job_run.ws is not None:
             turns.append(self.job_run.ws.turn)    # a task's try stops the same way
@@ -1607,6 +1614,10 @@ class XframeApp(Team, Jobs, Actions, App):
             self.workers.cancel_group(self, f"turn-{key}")
         self.workers.cancel_group(self, "job-try")        # its try is ended (cut off) on the way out
         self.exit(return_code=code)
+
+    def exit(self, result=None, return_code=0, message=None):
+        self.save_draft()
+        super().exit(result, return_code, message)
 
     def facts(self, probe=True):
         """What the welcome block shows; per agent, so one slow or broken agent hides nothing."""
@@ -2260,6 +2271,7 @@ class XframeApp(Team, Jobs, Actions, App):
             self.close_chooser()
 
     def on_text_area_changed(self, event):
+        self.save_draft_later()
         self.follow_input()
         if self.exit_armed:
             self.exit_armed = 0.0
@@ -2816,7 +2828,7 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.show_reply_evidence(value)
         elif kind == "newconv":
             if value == "yes":
-                await self.new_conversation()
+                await self.new_conversation(carry=self.composer.text)
                 await self.note(f"New chat {self.glyphs.dot} the previous chat is in /sessions "
                                 f"{self.glyphs.dot} enter sends your message")
         else:
@@ -2866,12 +2878,14 @@ class XframeApp(Team, Jobs, Actions, App):
         if found is None:
             await self.add(error_line(self.glyphs, "Unknown XFRAME conversation."))
             return
+        self.save_draft()
         try:
             placed = self.restore_entries(conversation, found["entries"])
         except ProtocolError as exc:
             await self.add(error_line(self.glyphs, str(exc)))
             return
         self.thread.id = conversation
+        self.attachment = None
         self.order = list(placed.values())
         last = placed.get(found.get("last_session"))
         if last is not None:
@@ -2879,7 +2893,7 @@ class XframeApp(Team, Jobs, Actions, App):
         elif self.current not in self.panes:
             self.current = next(iter(self.panes))
         self.previous_entry = None          # reopening selected the last speaker on its own
-        self.set_attachment(None)
+        self.load_draft()
         self.queue.clear()
         for pane in self.panes.values():
             pane.paused = False
@@ -3054,13 +3068,19 @@ class XframeApp(Team, Jobs, Actions, App):
         self.update_placeholder()
         self.refresh_status()
 
-    async def new_conversation(self):
+    async def new_conversation(self, *, carry=""):
         """/new: the window is cleared and starts a fresh conversation; each agent gets a new
         session the first time it is sent a message."""
+        self.save_draft()
         self.reset_entries(self.start_entries())
-        self.set_attachment(None)
         for pane in self.panes.values():
             pane.ws.new_conversation()
+        self.load_draft()
+        if carry:
+            if self.composer.text:
+                self.unsent.appendleft((self.composer.text, self.attachment))
+            self.set_attachment(None)
+            self.composer.set_value(carry)
         self.order = []
         self.seen_notices = set()
         self.queue.clear()
@@ -3257,17 +3277,38 @@ class XframeApp(Team, Jobs, Actions, App):
         ]
         sections.append((Text("\njobs", style=BOLD), [(key, Text(about, style=DIM)) for key, about in jobs]))
         rows = []
-        for key in agents.ids():
-            status = self.ws.status(key)
-            value = Text(f"{status.state}" + (f" {g.dash} {status.reason}" if status.reason else ""), style=DIM)
-            if status.model or status.effort:       # where the default comes from: told here only
-                value.append(f"  model {plain_model(status.model, status.effort)}"
-                             + (f" (from {status.model_source})" if status.model_source else ""), style=DIMMER)
+        for key, pane in self.panes.items():
+            status = pane.ws.status(pane.agent)
+            state = self.help_agent_state(pane, status)
+            value = Text(state, style=DIM)
+            model, effort = self.next_model(key, status)
+            shown = self.display_model(key)
+            if not shown and pane.ws.agent_info(pane.agent).model:
+                shown = "default"
+            if shown or effort:
+                value.append(f"  model {plain_model(shown, effort)}", style=DIMMER)
+                if pane.ws.model() and pane.ws.model() == model:
+                    value.append(" (from your choice)", style=DIMMER)
+                elif not pane.replying and model and model == status.model and status.model_source:
+                    value.append(f" (from {status.model_source})", style=DIMMER)
             if status.folder_login:
                 value.append(f"  {status.folder_login}", style=DIMMER)
             rows.append((status.name, value))
         sections.append((Text("\nagents", style=BOLD), rows))
         return _flat(sections), columns(sections, label_width=12)
+
+    def help_agent_state(self, pane, status):
+        if pane.needs:
+            return "needs you"
+        if pane.stopping:
+            return STOPPING
+        if pane.replying:
+            return "working"
+        if any(key == pane.key for key, _ in self.queue):
+            return "waiting"
+        if pane.key in self.windows:
+            return "in its own window"
+        return status.state + (f" {self.glyphs.dash} {status.reason}" if status.reason else "")
 
     # -- sending --------------------------------------------------------------
     def submit_composer(self):
@@ -3343,6 +3384,7 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         self.pane.pending = False                # keep the entry if the next key switches away
         text = self.take_attachment(text, typed if escape_slash else text)
+        self.save_draft()
         self.call_later(self.route, text, agent)
 
     def take_attachment(self, text, shown):
@@ -3402,6 +3444,11 @@ class XframeApp(Team, Jobs, Actions, App):
                               (agent, text))
             self.show_queue()
             return
+        if self.auto is not None and text is self.auto.get("ball") and pane.ws.session:
+            item = getattr(text, "item", None)
+            if item and history.received(pane.ws.db, pane.ws.session, item):
+                self.stop_auto(f"{self.entry_name(agent)} already got that reply")
+                return
         if agent not in self.order:
             self.order.append(agent)
         self.finish_intro()                          # the welcome stays; it scrolls up as the chat grows
@@ -3483,6 +3530,7 @@ class XframeApp(Team, Jobs, Actions, App):
                 if pane.activity == "starting" and not isinstance(event, SessionStarted):
                     pane.activity = "working"        # the agent has answered
                 if isinstance(event, SessionStarted):
+                    self.save_draft()
                     if ws.session not in self.closing_transcript:
                         self.closing_transcript.append(ws.session)
                 elif isinstance(event, events.Model):
@@ -3716,6 +3764,58 @@ class XframeApp(Team, Jobs, Actions, App):
         return (not self.composer.text and self.attachment is None and self.ask is None
                 and not self.chooser.is_open and not self.terminal_mode)
 
+    def draft_key(self):
+        conversation = self.thread.id
+        # A reserved session can be forgotten if its native window never sent anything.
+        if conversation is not None and self.entry_db.execute(
+                "SELECT 1 FROM agent_sessions WHERE conversation=? LIMIT 1", (conversation,)).fetchone():
+            return f"draft:chat:{conversation}"
+        folder = sha256(os.fsencode(self.first_ws.path)).hexdigest()
+        return f"draft:folder:{folder}"
+
+    def current_draft(self):
+        return {"text": self.composer.text, "attachment": self.attachment,
+                "parked": [list(message) for message in self.unsent]}
+
+    def load_draft(self):
+        self.draft_slot = self.draft_key()
+        self.draft_value = sessions.setting(self.entry_db, self.draft_slot)
+        empty = {"text": "", "attachment": None, "parked": []}
+        try:
+            saved = json.loads(self.draft_value) if self.draft_value is not None else empty
+        except ValueError:
+            saved = empty
+        self.draft_snapshot = saved
+        self.unsent = deque(saved["parked"])
+        self.composer.position = None
+        self.composer.set_value(saved["text"])
+        self.set_attachment(saved["attachment"])
+        if not saved["text"] and saved["attachment"] is None and self.unsent:
+            self.restore_unsent(*self.unsent.popleft())
+
+    def save_draft_later(self):
+        if self.draft_timer is not None:
+            self.draft_timer.stop()
+        self.draft_timer = self.set_timer(0.25, self.save_draft)
+
+    def save_draft(self):
+        if self.draft_timer is not None:
+            self.draft_timer.stop()
+            self.draft_timer = None
+        if self.draft_slot is None:
+            return
+        slot = self.draft_key()
+        draft = self.current_draft() if self.is_mounted_input() else self.draft_snapshot
+        if slot == self.draft_slot and draft == self.draft_snapshot:
+            return
+        value = json.dumps(textsafe.stored(redact.deep(draft))) if any(draft.values()) else None
+        # A new chat gets its id on its first send. Leave another window's folder draft alone.
+        previous = (self.draft_slot, self.draft_value) if slot != self.draft_slot and self.draft_value else None
+        if sessions.write_draft(self.entry_db, slot, value, previous):
+            self.draft_slot, self.draft_value, self.draft_snapshot = slot, value, draft
+        elif not (self.leaving or self._closing or self._closed):
+            self.save_draft_later()
+
     def restore_unsent(self, text, item):
         self.composer.position = None
         self.composer.set_value(text)
@@ -3742,6 +3842,7 @@ class XframeApp(Team, Jobs, Actions, App):
             where = "it is back in the input"
         else:
             self.unsent.append((prompt, item))
+            self.save_draft_later()
             where = "press Up on an empty input to get it back"
         self.run_worker(self.note(f"your message to {self.entry_name(agent)} was not sent; {where}"))
 
@@ -3851,6 +3952,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.stop_terminal()                         # also when XFRAME ends some other way
         self.stop_voice()
         self.close_windows_now()                     # and every window it opened
+        self.save_draft()                            # an empty native visit may have been forgotten
 
     # -- "needs you": the agent cannot go on without the owner -------------------------
     async def provider_blocked(self, pane):
@@ -4348,9 +4450,20 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.note("Nothing to pass yet: no finished reply from another agent in this chat. Auto stays off.")
             return
         pair = {source: target, target: source}
-        unseen = next(((r, pair[key_of[r["session"]]]) for r in replies if key_of.get(r["session"]) in pair
-                       and not (self.panes[pair[key_of[r["session"]]]].ws.session and history.received(
-                           self.ws.db, self.panes[pair[key_of[r["session"]]]].ws.session, r))), None)
+        unseen = None
+        retry = False
+        for item in replies:
+            receiver = pair.get(key_of.get(item["session"]))
+            if receiver is None:
+                continue
+            pane = self.panes[receiver]
+            outcome = history.relay_delivery(self.ws.db, pane.ws.session, item) if pane.ws.session else None
+            in_flight = getattr(pane.turn_prompt, "item", None) if pane.replying else None
+            if outcome == "completed" or (in_flight and in_flight["id"] == item["id"]):
+                continue
+            unseen = item, receiver
+            retry = outcome is not None
+            break
         running = next((k for k in (source, target) if self.panes[k].replying and not self.panes[k].job_turn), None)
         if unseen is None and running is None:
             await self.note("Nothing to pass yet: each of the two already has the other's newest reply. "
@@ -4367,8 +4480,13 @@ class XframeApp(Team, Jobs, Actions, App):
                             f"(safety limit {self.auto['max']} passes). The first pass is {self.entry_name(running)}'s "
                             f"reply that is running now, when it ends. esc stops it.")
             return
-        await self.note(f"Auto on: {names} pass their replies to each other until both agree they are done "
-                        f"(safety limit {self.auto['max']} passes). esc stops it.")
+        if retry:
+            item, receiver = unseen
+            await self.note(f"Auto on: {self.entry_name(receiver)} gets {self.relay_name(item)}'s reply again "
+                            "(its last turn did not finish)")
+        else:
+            await self.note(f"Auto on: {names} pass their replies to each other until both agree they are done "
+                            f"(safety limit {self.auto['max']} passes). esc stops it.")
         if self.auto is active:
             await self.auto_pass(*unseen)
 
@@ -4510,6 +4628,8 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def set_attachment(self, item):
         self.attachment = item
+        if self.draft_slot is not None:
+            self.save_draft_later()
         self.show_relay()
 
     def update_attachment_target(self):
