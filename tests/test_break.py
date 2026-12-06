@@ -400,7 +400,7 @@ class StorageAttacks(unittest.TestCase):
             box.db.execute(f"PRAGMA max_page_count={pages}")
             got = asyncio.run(self._drain(ws, "a long reply that needs space " + "x" * 20000))
             self.assertTrue(any(isinstance(e, ev.Done) for e in got))
-            self.assertTrue(any(isinstance(e, ev.Notice) and "not being saved" in e.text for e in got))
+            self.assertTrue(any(isinstance(e, ev.Notice) and "could not save this reply" in e.text for e in got))
             box.db.execute("PRAGMA max_page_count=1073741823")
             # locked by another process for the whole turn
             locker = sqlite3.connect(box.db_path)
