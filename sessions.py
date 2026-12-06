@@ -343,7 +343,7 @@ class SessionLock:
 
 def title_for(prompt, name):
     import redact
-    return " ".join(redact.text(prompt[:400]).split())[:72] or f"{name} session"
+    return " ".join(redact.terminal(prompt)[:400].split())[:72] or f"{name} session"
 
 
 def create_session(db, agent, workspace, title, task_id=None, native_id=None, conversation=None,

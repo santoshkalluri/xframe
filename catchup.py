@@ -1,13 +1,16 @@
 """Build a local preview of the chat a particular entry has missed."""
 
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
+import sqlite3
 
 import agents
 import chat_evidence
 import history
 import reply_pack
+import reply_places
 import review
 from textsafe import one_line, path_from_key
 
@@ -33,6 +36,7 @@ OUTCOMES = {"completed": "finished", "interrupted": "stopped", "failed": "failed
 class Preview:
     focus: str
     running: list = field(default_factory=list)
+    unfinished: list = field(default_factory=list)
     turns: list = field(default_factory=list)
     messages: list = field(default_factory=list)
     books: list = field(default_factory=list)
@@ -45,38 +49,54 @@ class Preview:
 
 def load(db, conversation, native_id, name, *, names=None, pending=()):
     """Read the saved records on the caller's SQLite thread. The file look happens in pack()."""
-    preview = Preview(name)
+    preview = Preview(reply_pack.safe(name))
     if not conversation:
         return preview
     entries = {row["native_id"]: row for row in db.execute(
-        "SELECT native_id, agent, model, workspace FROM agent_sessions WHERE conversation=?", (conversation,))}
+        "SELECT native_id, agent, model, workspace FROM agent_sessions WHERE conversation=? ORDER BY rowid",
+        (conversation,))}
+    turns = history.conversation_turns(db, conversation)
     counts = Counter(row["agent"] for row in entries.values())
     names = names or {}
 
-    def entry_name(session, agent):
-        if session in names:
-            return names[session]
+    def base_name(session, agent):
         label = agents.name(agent)
+        shown = names.get(session)
+        if shown and (shown != label or counts[agent] <= 1):
+            return reply_pack.safe(shown)
         if counts[agent] > 1:
             entry = entries.get(session)
             model = entry["model"] if entry else None
             if model and agents.known(agent):
                 model = agents.get(agent).model_label(model)
             label += f" {model or 'default'}"
-        return label
+        return reply_pack.safe(label)
+
+    appeared = dict.fromkeys(row["native_id"] for row in sorted(turns, key=lambda row: (row["started"], row["id"])))
+    labels = {sid: base_name(sid, entries[sid]["agent"]) for sid in dict.fromkeys([*appeared, *entries])
+              if sid in entries}
+    copies, numbered = Counter(labels.values()), Counter()
+    for session, label in labels.items():
+        if copies[label] > 1:
+            numbered[label] += 1
+            labels[session] = f"{label} ({numbered[label]})"
+
+    def entry_name(session, agent):
+        return labels[session] if session in labels else base_name(session, agent)
 
     if native_id in entries:
         preview.focus = entry_name(native_id, entries[native_id]["agent"])
 
     # The transcript is ordered by finish time. Running turns can have started before the cutoff.
-    missed, running = [], {}
+    missed, running, unfinished = [], {}, {}
     cutoff = False
-    for row in reversed(history.conversation_turns(db, conversation)):
+    for row in reversed(turns):
         session = row["native_id"]
-        outcome = "running" if row["id"] in pending else row["outcome"]
-        if row["task_id"] is not None or (outcome not in OUTCOMES and outcome != "running"):
+        if row["task_id"] is not None or row["outcome"] not in {*OUTCOMES, "running"}:
             continue
-        if (cutoff and outcome != "running") or (session == native_id and outcome != "completed"):
+        active = row["id"] in pending
+        incomplete = active or row["finished"] is None or row["outcome"] == "running"
+        if (cutoff and not incomplete) or (session == native_id and (incomplete or row["outcome"] != "completed")):
             continue
         prompts = list(history.user_messages(db, row["id"]))
         first = prompts[0][1] if prompts else {}
@@ -84,11 +104,14 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
             continue
         if session == native_id:
             cutoff = True
-        elif outcome == "running":
+        elif active:
             running[session] = entry_name(session, row["agent"])
+        elif incomplete:
+            unfinished[session] = entry_name(session, row["agent"])
         else:
             missed.append((row, prompts))
     preview.running = list(reversed(running.values()))
+    preview.unfinished = list(reversed(unfinished.values()))
 
     newest_ordinary = None
     for row, prompts in reversed(missed):
@@ -137,6 +160,15 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
     return preview
 
 
+def from_database(path, *args, **kwargs):
+    """Read one snapshot with a connection owned by the preview thread."""
+    with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        preview = load(db, *args, **kwargs)
+    return pack(preview)
+
+
 def _owner_messages(messages):
     if not messages:
         return "No saved owner messages in these turns."
@@ -164,20 +196,29 @@ def _owner_messages(messages):
 
 
 def _files(preview):
-    notes, coverage, union = [], [], {}
+    notes, coverage, scoped, union = [], [], [], {}
     if preview.overlap:
         notes.append(history.OVERLAP_NOTE)
     if count := preview.missing_books:
-        notes.append(f"{count} of the missed turns were made before xframe kept records of changes.")
+        notes.append(f"{count} of the missed turns have no record of changes.")
     for folder, book in preview.books:
         if note := reply_pack.look_only_note(book, review_request=book.get("reviewing")):
             notes.append(note)
-        if note := reply_pack.folder_note(book):
+        if book.get("method") == reply_places.METHOD and book.get("notes"):
+            scoped.append(book)
+        elif note := reply_pack.folder_note(book):
             coverage.append(note)
         for row in book["files"]:
             key = folder, reply_pack.file_name(row)
             if row["kind"] != "reported" or key not in union or union[key][1]["kind"] == "reported":
                 union[key] = (folder, row, book.get("exact_paths"))
+    if len(scoped) == 1:
+        coverage.insert(0, reply_pack.folder_note(scoped[0]))
+    elif scoped:
+        projects = {p["path"]: p for book in scoped for p in book.get("projects", ())}
+        coverage.insert(0, chat_evidence.scope_note(
+            scoped[0].get("cutoff"), projects.values(),
+            commands_only=not any(book["files"] for book in scoped) and any(book["commands"] for book in scoped)))
     listed, changes = reply_pack.file_lines(union.values())
     listed = [*dict.fromkeys(coverage), *listed]
     if not union and preview.books:
@@ -207,7 +248,7 @@ def _commands(preview):
             break
         text = reply_pack.safe(reply_pack.command_lines(index, command, output))
         reserve = len(f"cut here: {total - len(kept) - 1} more lines") + 1 if len(kept) + 1 < total else 0
-        if len(text) + reserve <= room:
+        if text and len(text) + reserve <= room:
             kept[index] = text
             room -= len(text) + 1
     lines = [kept[index] for index in sorted(kept)]
@@ -221,19 +262,16 @@ def _answer(claim):
         return "No missed ordinary turn."
     if not claim:
         return "No saved final answer for the newest missed ordinary turn."
-    text = claim["text"]
-    if claim.get("truncated"):
-        text += "\nThe saved answer ended at xframe's history limit."
-    return text
+    return reply_pack.answer_text(claim)
 
 
 def pack(preview):
-    running = reply_pack.bounded("\n".join(
-        f"{who} is still replying; that turn is not included." for who in preview.running), RUNNING_LIMIT)
+    notices = [f"{who} is still replying; that turn is not included." for who in preview.running]
+    notices.extend(f"{who} has an unfinished turn; it is not included." for who in preview.unfinished)
+    running = reply_pack.bounded("\n".join(notices), RUNNING_LIMIT)
     if not preview.turns:
-        nothing = reply_pack.bounded(f"Nothing to catch up: {preview.focus} has seen every turn of this chat.",
-                                    TURNS_LIMIT)
-        return "\n".join(filter(None, (nothing, running)))
+        return running or reply_pack.bounded(
+            f"Nothing to catch up: {preview.focus} has seen every turn of this chat.", TURNS_LIMIT)
 
     parts = [INTRO]
     if running:

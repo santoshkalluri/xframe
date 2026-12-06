@@ -10,13 +10,13 @@ import folder_snapshot
 import history
 import redact
 import reply_places
-from textsafe import clean
 
 CHANGE_LIMIT = 8_000
 OUTPUT_LIMIT = 1_200
 OUTPUT_LINES = 12
 FILE_READ_LIMIT = 1 << 20
 GIT_SECONDS = 2
+NO_EARLIER_COPY = "no earlier copy to compare with"
 
 DIFF_NOTE = ("A diff against the last commit can include earlier uncommitted changes. "
              "Diffs and untracked content are read from the folder when this pack is built.")
@@ -26,8 +26,11 @@ def owner_words(asked):
     owner = asked.get("text", "")
     if asked.get("relay"):
         # Older attachments may only have the assembled prompt in history.
-        owner = asked.get("shown", owner.partition("\n\n[Reply from ")[0]
-                          if "\n\n[Reply from " in owner else "")
+        shown = asked.get("shown")
+        if shown is None:
+            prefix, marker, _ = safe(owner).partition("\n\n[Reply from ")
+            shown = prefix if marker else ""
+        owner = shown
     return owner
 
 
@@ -46,11 +49,22 @@ def failed_output(db, turn_id, book):
 
 
 def safe(text):
-    return redact.text(clean(text, tab=None))
+    return redact.terminal(text)
+
+
+def answer_text(claim):
+    text = safe(claim["text"])
+    if not claim.get("truncated"):
+        return text
+    # A saved answer from an older build can end in the middle of a credential.
+    return "\n".join(filter(None, (text.rpartition("\n")[0], "The saved answer ended at xframe's history limit.")))
 
 
 def bounded(text, limit, *, tail=False, max_lines=None, omitted=0):
-    text = safe(text)
+    return _bounded(safe(text), limit, tail=tail, max_lines=max_lines, omitted=omitted)
+
+
+def _bounded(text, limit, *, tail=False, max_lines=None, omitted=0):
     lines = text.split("\n") if text else []
     if not omitted and len(text) <= limit and (max_lines is None or len(lines) <= max_lines):
         return text
@@ -79,13 +93,9 @@ def _git(folder, deadline, *args):
 
 
 def _diff_excerpt(data):
-    if len(data) <= FILE_READ_LIMIT:
-        return bounded(data.decode("utf-8", "replace").rstrip("\n"), CHANGE_LIMIT)
-    end = data.rfind(b"\n", 0, FILE_READ_LIMIT)
-    if end < 0:
+    if len(data) > FILE_READ_LIMIT and b"\n" not in data[:FILE_READ_LIMIT]:
         return f"diff too large to include ({len(data)} bytes)"
-    omitted = data.count(b"\n", end + 1) + (not data.endswith(b"\n"))
-    return bounded(data[:end].decode("utf-8", "replace"), CHANGE_LIMIT, omitted=omitted)
+    return _bounded(safe(data.decode("utf-8", "replace")).rstrip("\n"), CHANGE_LIMIT)
 
 
 def _untracked(path, deadline):
@@ -98,26 +108,20 @@ def _untracked(path, deadline):
             return "Untracked file content unavailable for this file type."
         if info.st_size > folder_snapshot.HASH_BYTES:
             return "Untracked file content unavailable above 50 MiB."
-        data = handle.read(FILE_READ_LIMIT)
-        if b"\0" in data:
-            return "Untracked file content is binary."
-        omitted = 0
-        if len(data) == FILE_READ_LIMIT and (rest := handle.read(FILE_READ_LIMIT)):
-            data = data.rpartition(b"\n")[0]
-            while rest:
-                if time.monotonic() >= deadline:
-                    return "Untracked file content could not be read in time."
-                if b"\0" in rest:
-                    return "Untracked file content is binary."
-                omitted += rest.count(b"\n")
-                last = rest[-1:]
-                rest = handle.read(FILE_READ_LIMIT)
-            omitted += last != b"\n"
+        data = bytearray()
+        while chunk := handle.read(FILE_READ_LIMIT):
+            if time.monotonic() >= deadline:
+                return "Untracked file content could not be read in time."
+            if b"\0" in chunk:
+                return "Untracked file content is binary."
+            data.extend(chunk)
+            if len(data) > folder_snapshot.HASH_BYTES:
+                return "Untracked file content unavailable above 50 MiB."
     heading = "Untracked content:\n"
-    text = data.decode("utf-8", "replace")
-    if not omitted:
-        text = text.removesuffix("\n")
-    return heading + bounded(text, CHANGE_LIMIT - len(heading), omitted=omitted)
+    text = safe(data.decode("utf-8", "replace")).removesuffix("\n")
+    if time.monotonic() >= deadline:
+        return "Untracked file content could not be read in time."
+    return heading + _bounded(text, CHANGE_LIMIT - len(heading))
 
 
 def file_name(row):
@@ -126,14 +130,15 @@ def file_name(row):
 
 
 def _change(root, name, row, repos, deadline):
-    if (any(part in ("", ".", "..") for part in name.split("/")) or "[redacted:" in name):
-        return "File details unavailable."
+    if (any(part in ("", ".", "..") for part in name.split("/")) or "[redacted:" in name
+            or redact.text(name) != name):
+        return "File details unavailable.", False
     path = root / name
     lines = []
     try:
         parent = path.parent
         if parent.resolve() != parent:
-            return "File details unavailable."
+            return "File details unavailable.", False
         try:
             info = path.lstat()
         except (FileNotFoundError, NotADirectoryError):
@@ -149,15 +154,21 @@ def _change(root, name, row, repos, deadline):
                 lines.append("File details unavailable.")
             elif digest != row["hash"]:
                 lines.append("changed again since the reply")
-        if "project" in row and not reply_places._git_marker(root / (row.get("project") or ".")):
-            return "\n".join(lines)
         folder = next((p for p in (parent, *parent.parents) if p.is_dir()), root)
         if folder not in repos:
             probe = _git(folder, deadline, "rev-parse", "--show-toplevel")
-            repos[folder] = (Path(os.fsdecode(probe.stdout.removesuffix(b"\n"))) if probe.returncode == 0 else None)
+            if probe.returncode == 0:
+                repos[folder] = Path(os.fsdecode(probe.stdout.removesuffix(b"\n")))
+            elif b"not a git repository" in probe.stderr:
+                repos[folder] = None
+            else:
+                raise folder_snapshot.FolderLook("repository lookup failed")
         repo = repos[folder]
         if repo is None:
-            return "\n".join(lines)
+            if row["kind"] == "new" and info is not None:
+                lines.append("Untracked file content unavailable for this file type." if not stat.S_ISREG(info.st_mode)
+                             else _untracked(path, deadline))
+            return "\n".join(lines), row["kind"] == "changed"
         git_name = path.relative_to(repo).as_posix()
         paths = ("--", f":(literal){git_name}", f":(exclude,literal){git_name}/")
         diff = _git(repo, deadline, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
@@ -168,11 +179,15 @@ def _change(root, name, row, repos, deadline):
             if tracked.returncode != 0:
                 lines.append("File details unavailable.")
             elif os.fsencode(git_name) not in tracked.stdout.split(b"\0"):
+                project = row.get("project")
+                if (row["kind"] == "changed" and project is not None and diff.returncode == 0
+                        and not diff.stdout and not reply_places._git_marker(root / project)):
+                    return "\n".join(filter(None, lines)), True
                 lines.append("Untracked file content unavailable for this file type." if not stat.S_ISREG(info.st_mode)
                              else _untracked(path, deadline))
     except (OSError, ValueError, RuntimeError, folder_snapshot.FolderLook):
         lines.append("File details unavailable.")
-    return "\n".join(filter(None, dict.fromkeys(lines)))
+    return "\n".join(filter(None, dict.fromkeys(lines))), False
 
 
 def look_only_note(book, *, review_request=False):
@@ -204,17 +219,22 @@ def file_lines(entries):
         listed.append(f"{row['kind']} {label}{digest}{note}")
         if row["kind"] != "reported":
             # Older books may have had control characters stripped from these labels.
-            change = (_change(root, name, row, repos, deadline) if root is not None and exact_paths
-                      else "File details unavailable.")
+            change, no_earlier_copy = (_change(root, name, row, repos, deadline)
+                                       if root is not None and exact_paths else ("File details unavailable.", False))
+            if no_earlier_copy:
+                listed.append(NO_EARLIER_COPY)
             if change:
                 changes.append(f"{label}\n{change}")
     return listed, changes
 
 
 def command_lines(index, cmd, output=""):
+    label = chat_evidence.command_label(cmd)
+    if not label:
+        return ""
     code = "no exit code reported" if cmd["exit_code"] is None else f"exit {cmd['exit_code']}"
     marks = [mark for mark in ("check", "stale") if cmd.get(mark)]
-    line = " · ".join([f"{index + 1}. {cmd['command']}", code, *marks])
-    if output := output.rstrip("\n"):
-        line += "\nSaved failure output:\n" + bounded(output, OUTPUT_LIMIT, tail=True, max_lines=OUTPUT_LINES)
+    line = " · ".join([f"{index + 1}. {label}", code, *marks])
+    if output := safe(output).rstrip("\n"):
+        line += "\nSaved failure output:\n" + _bounded(output, OUTPUT_LIMIT, tail=True, max_lines=OUTPUT_LINES)
     return line

@@ -12,6 +12,7 @@ from agents import base as events
 import catchup
 import chat_evidence
 import history
+import redact
 import review
 import sessions
 from sessions import ProtocolError
@@ -82,6 +83,9 @@ async def review_command(ws, argument):
     if ws.task is not None:
         out("  /review is for chat replies.")
         return
+    if not ws.thread.id:
+        out(f"No chat is open for {redact.terminal(ws.name)}.")
+        return
     if ws.busy:
         out(f"  {ws.name} is still replying.")
         return
@@ -97,7 +101,7 @@ async def review_command(ws, argument):
         return
     matches = [agent for agent in agents.ids() if review.named(argument, agent)]
     if len(matches) != 1:
-        out(f"  No open agent named {one_line(argument, 60)}.")
+        out(f"  No open agent named {one_line(redact.terminal(argument), 60)}.")
         return
     agent = matches[0]
     if agent == source.agent:
@@ -107,11 +111,11 @@ async def review_command(ws, argument):
                          "ORDER BY updated DESC", (ws.thread.id, agent))
     session = next((sid for (sid,) in rows if not sessions.setting(ws.db, f"closed:{sid}")), None)
     if session is None or not ws.status(agent).installed:
-        out(f"  No open agent named {one_line(argument, 60)}.")
+        out(f"  No open agent named {one_line(redact.terminal(argument), 60)}.")
         return
     pack = await asyncio.to_thread(review.pack, source)
     if sessions.setting(ws.db, f"closed:{session}"):
-        out(f"  No open agent named {one_line(argument, 60)}.")
+        out(f"  No open agent named {one_line(redact.terminal(argument), 60)}.")
         return
     reviewer = Workspace(ws.db, source.folder)
     reviewer.resume(session)
@@ -155,6 +159,7 @@ def check_agents(ws):
 
 def run(db):
     ws = Workspace(db)
+    selected = {}
     out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)")
     check_agents(ws)
     while True:
@@ -172,6 +177,7 @@ def run(db):
                 out(HELP.replace("{agents}", "  ".join(agents.commands(LINE_COMMANDS))))
             elif command == "/new":
                 ws.new_conversation()
+                selected.clear()
                 out(f"  new chat with {ws.name}")
             elif command in ("/agent", "/agents"):
                 out(f"  {command} is gone: switch agents with " + " or ".join(agents.commands(LINE_COMMANDS)))
@@ -182,7 +188,20 @@ def run(db):
                     out(f"  not switched: {agents.name(key)} is {status.state}"
                         + (f" ({status.reason})" if status.reason else ""))
                 else:
-                    ws.set_agent(key)
+                    if key != ws.agent:
+                        conversation = ws.thread.id if ws.task is None else None
+                        if conversation and ws.session:
+                            selected[ws.agent] = ws.session
+                        ws.set_agent(key)
+                        ws.entry_model = ws.entry_effort = None
+                        if conversation:
+                            ws.thread.id = conversation
+                            rows = db.execute("SELECT native_id FROM agent_sessions WHERE conversation=? AND agent=? "
+                                              "AND task_id IS NULL ORDER BY native_id=? DESC, updated DESC, rowid DESC",
+                                              (conversation, key, selected.get(key)))
+                            session = next((sid for (sid,) in rows if not sessions.setting(db, f"closed:{sid}")), None)
+                            if session is not None:
+                                ws.resume(session)
                     out(f"  agent: {ws.name}")
             elif command == "/sessions":
                 for row in ws.all_sessions()[:20]:
@@ -194,7 +213,10 @@ def run(db):
                 if len(matches) != 1:
                     out("  give a unique id prefix from /sessions")
                 else:
+                    previous = ws.thread.id
                     row = ws.resume(matches[0]["native_id"])
+                    if ws.thread.id != previous:
+                        selected.clear()
                     name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
                     out(f"  resumed {agents.name(row['agent'])}: {one_line(name, 60)}")
             elif command == "/evidence":
@@ -219,7 +241,7 @@ def run(db):
                     out("  Use /evidence or /evidence N (1 = last reply).")
                     if argument == "earlier":
                         for number, reply in enumerate(history.evidence_replies(db, ws.thread.id, limit=5), 1):
-                            out(f"  {number}  {one_line(reply['prompt'] or '', 80)}")
+                            out(f"  {number}  {one_line(redact.terminal(reply['prompt'] or ''), 80)}")
             elif command == "/review":
                 try:
                     asyncio.run(review_command(ws, argument))
@@ -230,6 +252,8 @@ def run(db):
                     out(catchup.USAGE)
                 elif ws.task is not None:
                     out(catchup.CHAT_ONLY)
+                elif not ws.thread.id:
+                    out(f"No chat is open for {redact.terminal(ws.name)}.")
                 else:
                     preview = catchup.load(db, ws.thread.id, ws.session, ws.name)
                     print(catchup.pack(preview))  # pack already uses history's cleaning and redaction

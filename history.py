@@ -230,7 +230,7 @@ def evidence_replies(db, conversation, limit=-1):
     """Reply identities and first owner message for the evidence picker."""
     return db.execute("""
         SELECT t.id, t.agent, t.started,
-               (SELECT substr(json_extract(u.payload, '$.text'), 1, 200) FROM turn_events u
+               (SELECT json_extract(u.payload, '$.text') FROM turn_events u
                 WHERE u.turn_id=t.id AND u.kind='user' ORDER BY u.seq LIMIT 1) AS prompt
         FROM turns t
         WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN

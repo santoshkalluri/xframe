@@ -10,6 +10,7 @@ import subprocess
 import sys
 import unittest
 from contextlib import chdir, redirect_stdout
+from dataclasses import replace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -19,6 +20,7 @@ import history
 import linemode
 import scrollback
 import sessions
+from agents.base import Tool
 from textual.selection import SELECT_ALL
 from textual.widgets import Static
 from agents import profiles
@@ -29,7 +31,7 @@ from test_part3 import say
 from test_start_entries import generated_profiles
 from test_step16 import run, send, settle, to
 from ui.items import Line
-from workspace import Workspace
+from workspace import Recorder, Workspace
 
 START = "3a3645348a3e20a70c80f05c174a1101f9e87e4a"
 OWNER = "Update the generated notes."
@@ -79,9 +81,39 @@ def write_during_reply(box, name, content):
     return plain(box, "bookliteral")[0]
 
 
+def generated_failure_output():
+    add = Recorder.add
+    output = "B" * 3955 + " https://generated:output-password-fixture-long-piece@example.test/"
+
+    def record(recorder, event, point=None):
+        if isinstance(event, Tool) and event.exit_code == 7:
+            event = replace(event, output=output)
+        return add(recorder, event, point)
+
+    return patch.object(Recorder, "add", record)
+
+
 class Review(unittest.TestCase):
     def setUp(self):
         self.addCleanup(profiles.unload)
+
+    def test_command_text_and_failure_output_are_masked_before_shortening(self):
+        with Sandbox() as box:
+            key = "sk-proj-FIXTUREMARKER234567890123456789"
+            commands = [
+                "printf '%s' " + "A" * 372 + " " + key,
+                "printf x > 'two  spaces.txt'\nprintf y",
+                "exit 7",
+            ]
+            os.environ["FAKE_BOOK_LITERAL"] = json.dumps([(cmd, str(box.workspace)) for cmd in commands])
+            with generated_failure_output():
+                ws, _ = plain(box, "bookliteral")
+            pack = preview(box, ws)
+            self.assertIn("[redacted: api key]", pack)
+            self.assertNotIn("sk-proj-FIXTUR", pack)
+            self.assertIn("printf x > 'two  spaces.txt'↵printf y", pack)
+            self.assertIn("[redacted: password]", pack)
+            self.assertNotIn("output-password", pack)
 
     def test_pack_five_parts_only_book_paths_and_redaction(self):
         with Sandbox(FAKE_BOOK_REVIEW="1") as box:
@@ -115,7 +147,7 @@ class Review(unittest.TestCase):
             self.assertEqual([line for line in pack.splitlines() if line.startswith("verdict: ")],
                              [f"verdict: {v}" for v in VERDICTS])
 
-    def test_no_repository_only_paths_and_hashes_and_no_exit_code(self):
+    def test_no_repository_current_contents_and_no_exit_code(self):
         with Sandbox() as box:
             fixture(box)
             ws, output = plain(box, agent="claude")
@@ -124,8 +156,15 @@ class Review(unittest.TestCase):
             self.assertIn("added.txt", pack)
             self.assertIn(hashlib.sha256(b"new").hexdigest(), pack)
             self.assertIn("no exit code reported", pack)
-            self.assertNotIn("Untracked content", pack)
+            self.assertIn("added.txt\nUntracked content:\nnew", pack)
+            self.assertIn(f"changed note.txt · SHA-256 {hashlib.sha256(b'changed').hexdigest()}\n"
+                          "no earlier copy to compare with", pack)
             self.assertNotIn("diff --git", pack)
+            (box.workspace / "added.txt").write_bytes(b"\0binary")
+            self.assertIn("Untracked file content is binary.", preview(box, ws))
+            with (box.workspace / "added.txt").open("wb") as file:
+                file.truncate((50 << 20) + 1)
+            self.assertIn("Untracked file content unavailable above 50 MiB.", preview(box, ws))
 
     def test_scoped_book_repeats_scope_note_and_uses_each_project(self):
         with Sandbox() as box:
@@ -139,7 +178,8 @@ class Review(unittest.TestCase):
             self.assertIn("diff --git a/edit.txt b/edit.txt", pack)
             self.assertIn("diff --git a/shell.txt b/shell.txt", pack)
             self.assertIn("changed plain project/literal.txt · SHA-256", pack)
-            self.assertNotIn("plain project/literal.txt\nUntracked content:", pack)
+            self.assertRegex(pack, r"changed plain project/literal.txt · SHA-256 [a-f0-9]+\n"
+                                   r"no earlier copy to compare with")
 
     def test_bounds_and_cut_marks_in_every_variable_part(self):
         with Sandbox(FAKE_BOOK_REVIEW="1") as box:

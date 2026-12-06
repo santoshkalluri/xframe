@@ -71,10 +71,10 @@ class Request(str):
         request = super().__new__(cls, pack)
         request.source_id = source.id
         request.folder = source.folder
-        request.reviewer_name = reviewer_name
+        request.reviewer_name = reply_pack.safe(reviewer_name)
         files = sum(row["kind"] != "reported" for row in source.book.get("files", ()))
         commands = len(source.book.get("commands", ()))
-        request.shown = (f"/review → {reviewer_name}: {source_name}'s reply · "
+        request.shown = (f"/review → {request.reviewer_name}: {reply_pack.safe(source_name)}'s reply · "
                          f"{files} file{'' if files == 1 else 's'} · {commands} command{'' if commands == 1 else 's'}")
         return request
 
@@ -140,13 +140,16 @@ def _commands(source):
         return "No saved command evidence for this reply."
     lines = [reply_pack.command_lines(index, cmd, source.failed_output.get(index, ""))
              for index, cmd in enumerate(source.book["commands"])]
-    return "\n".join(lines) if lines else "No commands observed."
+    if not lines:
+        return "No commands observed."
+    shown = [line for line in lines if line]
+    if omitted := len(lines) - len(shown):
+        shown.append(f"cut here: {omitted} more lines")
+    return "\n".join(shown)
 
 
 def pack(source):
-    claim = source.claim["text"]
-    if source.claim.get("truncated"):
-        claim += "\nThe saved answer ended at xframe's history limit."
+    claim = reply_pack.answer_text(source.claim)
     return "\n\n".join((
         "Owner's message\n" + reply_pack.bounded(source.owner, OWNER_LIMIT),
         "Review instructions\n" + INSTRUCTIONS,
@@ -174,7 +177,7 @@ def record(log, request, agent, model, book):
 
 def line(result):
     verdict = verdict_label(result)
-    name = result.get("name") or agents.name(result["agent"])
+    name = reply_pack.safe(result.get("name") or agents.name(result["agent"]))
     suffix = " · the reviewer ran no command" if result.get("no_command") else ""
     return f"reviewed by {name}: {verdict}{suffix}"
 

@@ -17,6 +17,7 @@ from agents import base as events
 import chat_evidence
 import folder_snapshot
 import history
+import redact
 import review
 import sessions
 import trust
@@ -893,6 +894,7 @@ class Recorder:
     def flush(self):
         text = "".join(self.buffer)
         if text.strip():
+            text = redact.terminal(text)
             self.log.event("text", text=text[:self.TEXT_LIMIT], partial=True,
                            truncated=len(text) > self.TEXT_LIMIT)
         self.buffer = []
@@ -907,7 +909,8 @@ class Recorder:
             if dropped and event.text.strip() and (dropped.startswith(event.text.strip())
                                                    or event.text.strip().startswith(dropped)):
                 return            # Codex closing the answer it dropped: already kept (partial), once
-            log.event("text", text=event.text[:self.TEXT_LIMIT], truncated=len(event.text) > self.TEXT_LIMIT)
+            text = redact.terminal(event.text)
+            log.event("text", text=text[:self.TEXT_LIMIT], truncated=len(text) > self.TEXT_LIMIT)
         elif isinstance(event, events.Tool):
             self.flush()
             seen = self.tools.setdefault(event.id, {"name": "", "summary": ""})
@@ -915,11 +918,13 @@ class Recorder:
             seen["summary"] = event.summary or seen["summary"]
             places = {}
             if self.command_details:
+                if event.command:
+                    seen["shell"] = redact.terminal(event.command)
                 if event.cwd:
                     seen["cwd"] = event.cwd
                 if event.file_paths:
                     seen["paths"] = [{"path": path, "kind": kind} for path, kind in event.file_paths]
-                places = {key: seen[key] for key in ("cwd", "paths") if key in seen}
+                places = {key: seen[key] for key in ("cwd", "paths", "shell") if key in seen}
             if event.state == "running":
                 fields = (seen["name"], seen["summary"], places)
                 if fields != seen.get("logged"):
@@ -933,7 +938,7 @@ class Recorder:
                     timing = {name: value for name in ("exit_code", "started", "ended", "duration")
                               if (value := getattr(event, name)) is not None}
                 log.event("tool_end", id=event.id, name=seen["name"], summary=seen["summary"],
-                          state=event.state, output=event.output[:4000], **places, **timing)
+                          state=event.state, output=redact.terminal(event.output)[:4000], **places, **timing)
         elif isinstance(event, events.Steered) and event.state == "read":
             self.dropped = "".join(self.buffer).strip() or None
             self.flush()                     # what it had written so far comes before it

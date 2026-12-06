@@ -23,6 +23,8 @@ query string, and anything in a format not listed.
 
 import re
 
+from textsafe import clean
+
 MARK = "[redacted: {}]"
 
 PATTERNS = [
@@ -71,6 +73,13 @@ def text(value):
     for pattern, replace in PATTERNS:
         value = pattern.sub(replace, value)
     return value
+
+
+def terminal(value):
+    """Mask terminal text while it is still whole, keeping newlines and tabs."""
+    masked = text(value)
+    cleaned = clean(masked, tab=None)
+    return masked if cleaned == masked else text(cleaned)
 
 
 def deep(value):
