@@ -3380,7 +3380,6 @@ class XframeApp(Team, Jobs, Actions, App):
                      for entry in usage_entries(self.ws.status(key), g)] + [7]) + 2
         for caps in self.ws.agents():
             key = caps.id
-            observed = self.ws.usage(key)
             status = self.status_with_balance(self.ws.status(key))
             if status.credit_balance:
                 rows.append((caps.name, Text(status.usage_note, style=DIM)))
@@ -3388,21 +3387,20 @@ class XframeApp(Team, Jobs, Actions, App):
             if not caps.usage:
                 rows.append((caps.name, Text(caps.refusal("usage"), style=DIMMER)))
                 continue
-            from ui.items import WINDOW_WORDS
-            shown = sorted([r for r in status.usage or [] if r["window"] in WINDOW_WORDS or (
-                not r.get("reset") and (r["status"] in usage_mod.LIMITED or r["percent"] >= 80))],
-                key=lambda r: (r["window"] != "7d", r["window"]))
+            shown = usage_mod.report_rows(status.usage)
             entries = usage_entries(status, g)
+            left = usage_mod.shows_left(key)
             for index, (word, percent, level, words) in enumerate(entries):
                 row = shown[index] if index < len(shown) else None
                 value = Text(f"{word:<{width}}", style=DIM)
-                value.append_text(usage_bar(g, percent, level, 20, small=True))   # rows never touch
+                value.append_text(usage_bar(g, percent, level, 20, small=True, left=left))
                 value.append("  ")
-                value.append_text(usage_reading(words, percent))
+                value.append_text(usage_reading(words, percent, level, left=left))
                 if row is not None:
                     if row.get("reset"):
+                        previous = usage_mod.percent_text(row["percent"], left, compact=True)
                         value.append(f" (reset {usage_mod.when_text(row['resets_at'])}; it was "
-                                     f"{row['percent']:.0f}% before)", style=DIMMER)
+                                     f"{previous} before)", style=DIMMER)
                     if not row.get("reset") and words.count(f" {g.dot} seen ") == 0:
                         value.append(f"  seen {relative_time(row['observed'])}", style=DIMMER)
                     if row["plan"]:
@@ -3411,6 +3409,8 @@ class XframeApp(Team, Jobs, Actions, App):
                         row["source"], f"from {row['source']}")
                     value.append(f"  {origin}", style=DIMMER)
                 rows.append((caps.name if index == 0 else "", value))
+            if credits := usage_mod.plan_credits(self.ws.db, status):
+                rows.append(("" if entries else caps.name, Text(f"credits {credits}", style=DIM)))
         heading = Text("usage", style=BOLD)
         heading.append("  as each agent reports it", style=DIMMER)
         sections = [(heading, rows)]

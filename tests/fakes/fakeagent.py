@@ -1386,6 +1386,13 @@ def app_server(threads):
             result = json.loads((FIXTURES / "codex_rate_limits_read.json").read_text())["result"]
             limits = result["rateLimits"]
             limits["primary"]["usedPercent"] = float(os.environ.get("FAKE_CODEX_USED", "18"))
+            credits = os.environ.get("FAKE_CODEX_CREDITS", "balance")
+            if credits == "unlimited":
+                limits["credits"] = {"hasCredits": True, "unlimited": True, "balance": None}
+            elif credits == "none":
+                limits["credits"] = {"hasCredits": False, "unlimited": False, "balance": None}
+            elif credits == "hidden":
+                limits["credits"]["balance"] = None
             if (limits["primary"].get("resetsAt") or 0) < time.time():
                 # The recorded week ends at a fixed moment: once that is past, it ends in 5 days.
                 limits["primary"]["resetsAt"] = int(time.time()) + 5 * 86400
@@ -1787,6 +1794,8 @@ def appserver_turn(out, stop, thread, turn, mode):
         stop.wait()
         return interrupted()
     if mode == "limit":
+        if warning := os.environ.get("FAKE_CODEX_LIMIT_WARNING"):
+            note("warning", {"message": warning})
         for attempt in (1, 2, 3):
             note("error", {"error": {"message": f"Reconnecting... {attempt}/5 (401 Unauthorized)"},
                            "willRetry": True}, 0.01)

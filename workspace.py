@@ -711,7 +711,7 @@ class Workspace:
                     observations = await asyncio.to_thread(adapter.read_usage, self.run_folder())
                     if observations:
                         usage.store(self.db, self.agent, observations, "app-server")
-                    limit = observations and usage.limit_message(self.db, self.agent, self.name)
+                    limit = len(observations or ()) and usage.limit_message(self.db, self.agent, self.name)
                     if limit:
                         recorder.add(events.Error(limit))
                         yield events.Error(limit)

@@ -113,7 +113,7 @@ class FooterUsage(unittest.TestCase):
             line = footer(welcome)
             self.assertRegex(line, r"Claude Code  week ▰{3}▱{7} 34% used · resets \w{3} \d\d:\d\d  "
                                    r"5 hours ▰▱{9} 3% used")
-            self.assertRegex(line, r"Codex  week ▰{2}▱{8} 18% used")
+            self.assertRegex(line, r"Codex  week ▰{8}▱{2} 82% left")
             agents_line = next(l for l in welcome.splitlines() if "Codex 0.167.0" in l)
             self.assertNotIn("%", agents_line)                           # numbers left the agents lines
             self.assertNotRegex(welcome, r"\b7d\b")       # (a temp folder name may hold "7d")
@@ -129,7 +129,7 @@ class FooterUsage(unittest.TestCase):
             line = run_app(box, scenario, size=(220, 40))
             self.assertIn("Claude Code  ▱▱▱▱▱▱▱▱▱▱ no reading yet", line)
             self.assertIn("week ▱▱▱▱▱▱▱▱▱▱ reset, no reading since", line)
-            self.assertRegex(line, r"5 hours ▰{10} limit reached · resets \w{3} \d\d:\d\d")
+            self.assertRegex(line, r"5 hours ▱{10} limit reached · resets \w{3} \d\d:\d\d")
             self.assertNotIn("97", line)                                 # never the old number
 
     def test_shrinks_in_order(self):
@@ -144,15 +144,15 @@ class FooterUsage(unittest.TestCase):
             seen = run_app(box, scenario, size=(160, 30))
             full = [w for w, l in seen.items() if "▰" in l and "resets" in l]
             bars = [w for w, l in seen.items() if "▰" in l and "resets" not in l]
-            words = [w for w, l in seen.items() if "▰" not in l and "18% used" in l]
-            short = [w for w, l in seen.items() if "18%" in l and "used" not in l]
+            words = [w for w, l in seen.items() if "▰" not in l and "82% left" in l and " · Codex" not in l]
+            short = [w for w, l in seen.items() if "82% left" in l and " · Codex" in l]
             self.assertTrue(full and bars and words and short, seen)
             self.assertGreater(min(full), max(bars))          # the reset times go first
             self.assertGreater(min(bars), max(words))         # then the bars
             self.assertGreater(min(words), max(short))
             for line in seen.values():
                 self.assertIn("Claude Code", line)            # always both names
-                if "18%" in line:
+                if "82%" in line:
                     self.assertIn("Codex", line)
 
     def test_ascii_and_no_colour(self):
@@ -164,9 +164,9 @@ class FooterUsage(unittest.TestCase):
                     await pilot.pause(0.3)
                     return plain_screen(app)
                 screen = run_app(box, scenario, size=(220, 40))
-                self.assertIn("Codex  week [##--------] 18% used", footer(screen))
+                self.assertIn("Codex  week [########--] 82% left", footer(screen))
                 self.assertIn("Claude Code  [----------] no reading yet", footer(screen))
-                self.assertRegex(screen, r"week\s+\[#{4}-{16}\]\s+18% used")
+                self.assertRegex(screen, r"week\s+\[#{16}-{4}\]\s+82% left")
 
 
 class SlashAlwaysWorks(unittest.TestCase):

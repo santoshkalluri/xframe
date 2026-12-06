@@ -13,6 +13,18 @@ from textsafe import one_line, stored
 
 NAMES = {"seven_day": "7d", "five_hour": "5h"}
 LIMITED = ("rejected", "limited")
+WINDOW_WORDS = {"7d": "week", "5h": "5 hours"}
+
+
+class Observations(list):
+    """Window readings plus a plan credits update. An empty balance clears it."""
+
+    def __init__(self, windows, credits):
+        super().__init__(windows)
+        self.credits = credits
+
+    def __bool__(self):
+        return True                       # a credits update on its own still gets stored
 
 
 def tokens_short(count):
@@ -61,6 +73,10 @@ def store(db, agent, observations, source):
                               source=excluded.source""",
                            stored((agent, o["window"], o["percent"], o["resets_at"], o["status"], o["plan"],
                                    now, source)))
+            if isinstance(observations, Observations):
+                db.execute("""INSERT INTO settings(key, value) VALUES (?, ?)
+                              ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                           (f"plan-credits:{agent}", observations.credits))
         return True
     except sqlite3.Error:
         return False
@@ -100,6 +116,48 @@ def level(row):
     if row["percent"] >= 80:
         return "warn"
     return "ok"
+
+
+def shows_left(agent):
+    import agents
+    return agents.known(agent) and agents.get(agent).shows_usage_left
+
+
+def percent_left(used):
+    return min(100, max(0, 100 - used))
+
+
+def percent_text(used, left, *, compact=False):
+    if left:
+        return f"{percent_left(used):.0f}% left"
+    return f"{used:.0f}%" + ("" if compact else " used")
+
+
+def reached(row):
+    return row["status"] in LIMITED or row["percent"] >= 100
+
+
+def window_word(window):
+    if window in WINDOW_WORDS:
+        return WINDOW_WORDS[window]
+    return f"other limit ({str(window).replace(' ', '_')})"
+
+
+def report_rows(rows):
+    """The usual windows and any other active warnings, with the week first."""
+    return sorted((r for r in (rows or ()) if r["window"] in WINDOW_WORDS or (
+        not r.get("reset") and (r["status"] in LIMITED or r["percent"] >= 80))),
+        key=lambda r: (r["window"] != "7d", r["window"]))
+
+
+def plan_credits(db, status):
+    if status.folder_login or (status.account or {}).get("billed") is True:
+        return ""
+    try:
+        row = db.execute("SELECT value FROM settings WHERE key=?", (f"plan-credits:{status.id}",)).fetchone()
+    except sqlite3.Error:
+        return ""
+    return one_line(row[0]) if row else ""
 
 
 def limit_message(db, agent, name):

@@ -247,8 +247,8 @@ they are sent: a crash loses them.
                         text" still creates one directly but is not listed
     /benchmark          start or reopen a benchmark trial
     /native             open the agent's own terminal (also /open)
-    /usage              plan usage per agent: the same bars, reset time, when it was seen, plan,
-                        and whether it came from the agent's replies or from the agent itself
+    /usage              plan usage per agent, with reset times, where and when it was seen,
+                        and Codex credits when reported
     /evidence           what xframe saw in the last finished reply; /evidence earlier picks one,
                         and /evidence all shows the full list
     /trust              what this folder would load and whether each agent trusts it (changes nothing)
@@ -269,20 +269,19 @@ plain text, and their hint says so.
 
 ## Plan usage
 
-The second footer line always shows every agent's weekly (and, when reported,
-5-hour) plan usage, each with its name:
+The footer and `/usage` match each CLI for weekly and 5-hour readings. Codex shows percent left, and Claude Code shows percent used.
+`/usage` also shows the plan, where and when it was seen, and available Codex credits.
 
-    Claude Code  week ▰▰▰▱▱▱▱▱▱▱ 34% used · resets Mon 20:00     Codex  week ▰▰▱▱▱▱▱▱▱▱ 19% used · resets Wed 05:35
+    Claude Code  week ▰▰▰▱▱▱▱▱▱▱ 34% used · resets Mon 20:00     Codex  week ▰▰▰▰▰▰▰▰▱▱ 81% left · resets Wed 05:35
 
 When space is short the reset times go first, then the bars, leaving "Claude
-Code week 34% · Codex week 19%". `/usage` shows the same bars with the plan,
-when it was seen and where it came from. The bars and percentages are green below 50%,
-amber from 50%, and red from 80% or when the CLI says the limit is reached.
-The bar is honest at the edges: 0% fills nothing, any use
-above 0 fills at least one cell, and it is full only at 100% or a reached limit.
-No reading yet: an empty bar and "no reading yet" (`/usage` says why: Claude
-reports it only after its first turn); a limit: a full bar, "limit reached" and
-the reset time. Without fancy glyphs or with `NO_COLOR` a bar is "[##--------]",
+Code week 34% · Codex week 81% left". Codex bars fill with the share left and turn
+amber at 80% used and red at 95% used. Claude Code bars fill with the share used
+and turn amber at 50% used and red at 80% used.
+Before a reading, the bar is empty and the footer says "no reading yet".
+At the limit, both agents show "limit reached" and the reset time, with an
+empty Codex bar and a full Claude Code bar.
+Without fancy glyphs or with `NO_COLOR` a bar is "[##--------]",
 and the words carry the meaning. Numbers come only from what the CLIs report, never
 estimated:
 

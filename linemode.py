@@ -15,6 +15,7 @@ import history
 import redact
 import review
 import sessions
+import usage
 from sessions import ProtocolError
 from textsafe import clean, one_line, out
 from version import VERSION
@@ -23,6 +24,7 @@ from workspace import SessionStarted, Workspace, relative_time, tilde
 HELP = """  /new               start a new chat
   /AGENT             switch agent: {agents}
   /sessions          list saved chats
+  /usage             show plan usage and credits
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /review AGENT     ask another agent to review the last reply
   /review show      show the review request without sending it
@@ -33,7 +35,7 @@ HELP = """  /new               start a new chat
   /exit              leave"""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/evidence", "/review", "/catchup", "/resume",
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/usage", "/evidence", "/review", "/catchup", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -157,6 +159,28 @@ def check_agents(ws):
               + (f": {status.reason}" if status.reason and status.state != "ready" else ""))
 
 
+async def show_usage(ws):
+    for caps in ws.agents():
+        if not caps.usage:
+            continue
+        await ws.refresh_usage(caps.id)
+        status = ws.status(caps.id)
+        left = usage.shows_left(caps.id)
+        rows = usage.report_rows(status.usage)
+        if not rows:
+            out(f"  {status.name}  {status.usage_note or 'no reading yet'}")
+        for row in rows:
+            if row.get("reset"):
+                words = "reset, no reading since"
+            else:
+                words = "limit reached" if usage.reached(row) else usage.percent_text(row["percent"], left)
+                if when := usage.when_text(row["resets_at"]):
+                    words += f" · resets {when}"
+            out(f"  {status.name}  {usage.window_word(row['window'])} {words}")
+        if credits := usage.plan_credits(ws.db, status):
+            out(f"  {status.name}  credits {credits}")
+
+
 def run(db):
     ws = Workspace(db)
     selected = {}
@@ -213,6 +237,8 @@ def run(db):
                     name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
                     out(f"  {row['native_id'][:8]}  {agents.name(row['agent']):<12} "
                           f"{one_line(name, 50):<50}  {relative_time(row['updated'])}")
+            elif command == "/usage":
+                asyncio.run(show_usage(ws))
             elif command == "/resume":
                 matches = [r for r in ws.all_sessions() if argument and r["native_id"].startswith(argument)]
                 if len(matches) != 1:

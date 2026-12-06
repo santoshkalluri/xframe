@@ -345,28 +345,28 @@ class AgentsLineTest(unittest.TestCase):
 
 class UsageColours(unittest.TestCase):
     def test_the_bar_and_the_number_take_the_level_colour(self):
-        from types import SimpleNamespace
+        from agents.base import Status
         from rich.console import Console
         from ui.items import footer_pieces
         from ui.theme import Glyphs
         console = Console(file=io.StringIO(), color_system="truecolor")
         seen = {}
         for percent in (1, 30, 50, 79, 80, 95):
-            status = SimpleNamespace(name="Codex", id="codex", usage_note="", usage=[
+            status = Status("codex", "Codex", True, "", [], [
                 {"window": "7d", "percent": float(percent), "status": None, "resets_at": None, "reset": False,
                  "observed": 0, "plan": None, "source": "stream"}])
             text = footer_pieces(status, Glyphs(True), 1)
             bar_at = text.plain.index("▰")
-            number_at = text.plain.index(f"{percent}%")
+            number_at = text.plain.index(f"{100 - percent}% left")
             colour = lambda at: colour_of(text.get_style_at_offset(console, at))
             seen[percent] = (colour(bar_at), colour(number_at), text.plain.count("▰"),
                              text.get_style_at_offset(console, 0).bold)
         from ui.theme import meta_style
         green, yellow, red = (colour_of(meta_style(n)) for n in ("green", "yellow", "red"))
         self.assertEqual({p: v[:2] for p, v in seen.items()},
-                         {1: (green, green), 30: (green, green), 50: (yellow, yellow), 79: (yellow, yellow),
-                          80: (red, red), 95: (red, red)})
-        self.assertEqual(seen[1][2], 1)                                       # 1% shows one filled cell
+                         {1: (green, green), 30: (green, green), 50: (green, green), 79: (green, green),
+                          80: (yellow, yellow), 95: (red, red)})
+        self.assertEqual(seen[1][2], 10)                                      # 99% left rounds to ten cells
         self.assertTrue(all(v[3] for v in seen.values()))                    # the name bold
 
 

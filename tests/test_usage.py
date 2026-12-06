@@ -74,7 +74,7 @@ class ShowTest(unittest.TestCase):
     def test_codex_is_read_at_start_without_a_turn(self):
         with Sandbox(FAKE_CODEX_RATE="fivehour") as box:
             async def scenario(pilot, app):
-                await until(pilot, lambda: "18% used" in plain_screen(app), timeout=10)
+                await until(pilot, lambda: "82% left" in plain_screen(app), timeout=10)
                 app.ws.set_agent("codex")
                 app.refresh_status()
                 await pilot.pause(0.1)
@@ -84,8 +84,8 @@ class ShowTest(unittest.TestCase):
                 return plain_screen(app)
             screen = run_app(box, (140, 40), scenario)
             self.assertIn("Codex 0.167.0 · gpt-6.2-astra · high effort", screen)
-            self.assertRegex(screen, r"Codex\s+week\s+\S+\s+18% used")
-            self.assertRegex(screen, r"5 hours\s+\S+\s+42% used")
+            self.assertRegex(screen, r"Codex\s+week\s+\S+\s+82% left")
+            self.assertRegex(screen, r"5 hours\s+\S+\s+58% left")
             self.assertIn("plan pro", screen)
             self.assertIn("from Codex itself", screen)
             self.assertIn("not known yet, Claude reports it after its first turn", screen)   # nothing seen yet
