@@ -17,13 +17,13 @@ from rich.segment import Segment, Segments
 from rich.style import Style
 from rich.text import Text
 from textual._animator import SimpleAnimation
-from textual._resolve import resolve
 from textual.await_complete import AwaitComplete
+from textual.canvas import Canvas, Rectangle
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
-from textual.css.scalar import Scalar
-from textual.geometry import Offset, Region, Size
+from textual.geometry import Offset, Region, Size, Spacing
 from textual.highlight import HighlightTheme
+from textual.layout import Layout, WidgetPlacement
 from textual.scrollbar import ScrollBar, ScrollBarRender
 from textual.selection import SelectEnd, Selection
 from textual.strip import Strip
@@ -31,13 +31,13 @@ from textual.style import Style as VisualStyle
 from textual.visual import RenderOptions
 from textual.widget import Widget
 from textual.widgets import Label, Markdown, Static
-from textual.widgets._markdown import MarkdownFence, MarkdownTable, MarkdownTableContent
+from textual.widgets._markdown import MarkdownFence, MarkdownTable, MarkdownTableContent, MarkdownTableCellContents
 
 from textsafe import clean, one_line
 from terminal_ui import SUBTITLE
 from ui.transcript_window import Row, Rows, WindowColumn
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, LINE, PLAIN, QUIET_STRING, WARN,
-                      WARN_BOLD, WARN_DIM)
+                      WARN_BOLD, WARN_DIM, fill_style)
 from version import VERSION
 from workspace import relative_time, tilde
 
@@ -87,13 +87,8 @@ def usage_bar(g, percent, level, cells, small=False, tone=None):
     plain = not g.fancy or "NO_COLOR" in os.environ     # no colour: the shape alone must say it
     full, empty = (("#", "-") if plain else (g.meter_full, g.meter_empty) if small else (g.bar_full, g.bar_empty))
     filled = 0 if percent is None else bar_cells(percent, cells, level == "limit" and percent >= 100)
-    if tone is not None and not plain:
-        pass                                             # the caller's colour (the disk)
-    elif not plain and percent is not None:
-        from ui.theme import fill_style
-        tone = fill_style(100 if level == "limit" else percent, 100)    # green, yellow from 50%, red from 80%
-    else:
-        tone = {"limit": ERROR, "warn": WARN}.get(level, PLAIN)
+    if tone is None:
+        tone = fill_style(percent, 100) if percent is not None else PLAIN
     out = Text()
     if plain:
         out.append("[", style=DIMMER)
@@ -101,6 +96,19 @@ def usage_bar(g, percent, level, cells, small=False, tone=None):
     out.append(empty * (cells - filled), style=DIMMER)
     if plain:
         out.append("]", style=DIMMER)
+    return out
+
+
+def usage_reading(words, percent):
+    """Give the number (or reached limit) the same colour on every usage screen."""
+    if percent is None:
+        return Text(words, style=DIMMER)
+    if words.startswith("limit reached"):
+        return Text(words, style=fill_style(100, 100))
+    number, _, rest = words.partition(" ")
+    out = Text(number, style=fill_style(percent, 100))
+    if rest:
+        out.append(" " + rest, style=DIM)
     return out
 
 
@@ -162,27 +170,16 @@ def footer_pieces(status, g, level, compact=False, clock=True):
         word = window_word(row["window"])
         out.append(f"{' ' if compact and not number else '  '}{word} ", style=DIM)
         if row.get("reset"):
-            percent, tone, words = None, DIMMER, ("reset, no reading since" if level <= 2 else "reset")
+            percent, words = None, ("reset, no reading since" if level <= 2 else "reset")
         elif row["status"] in _usage.LIMITED or row["percent"] >= 100:
-            percent, tone, words = 100.0, ERROR, "limit reached"
+            percent, words = 100.0, "limit reached"
         else:
             percent = row["percent"]
-            tone = {"limit": ERROR, "warn": WARN}.get(_usage.level(row), PLAIN)
             words = f"{percent:.0f}% used" if level <= 2 and not compact else f"{percent:.0f}%"
-        level_name = "limit" if percent == 100.0 and tone is ERROR else _usage.level(row)
         if level <= 1:
-            out.append_text(usage_bar(g, percent, level_name, 10, small=True))
+            out.append_text(usage_bar(g, percent, _usage.level(row), 10, small=True))
             out.append(" ")
-        if percent is not None and not row.get("reset") and words.endswith(" used") and "NO_COLOR" not in os.environ:
-            from ui.theme import fill_style
-            out.append(words.removesuffix(" used"), style=fill_style(percent, 100))   # the number coloured
-            out.append(" used", style=DIM)
-        elif percent is not None and not row.get("reset") and "NO_COLOR" not in os.environ \
-                and words.endswith("%"):
-            from ui.theme import fill_style
-            out.append(words, style=fill_style(percent, 100))
-        else:
-            out.append(words, style=tone)
+        out.append_text(usage_reading(words, percent))
         if level == 0 and not row.get("reset") and row["resets_at"] and row["resets_at"] > _time.time():
             when = _usage.when_text(row["resets_at"]) if clock else _usage.when_day(row["resets_at"])
             out.append(f" {g.dot} resets {when}", style=DIMMER)
@@ -298,12 +295,12 @@ def usage_text(rows, g, ages=True, limit=2):
     for row in list(rows)[:limit]:
         if out:
             out.append("  ")
-        tone = {"limit": ERROR, "warn": WARN, "ok": DIM}[_usage.level(row)]
         out.append(f"{row['window']}\u00a0", style=DIMMER)     # "7d" and "1%" never split by a wrap
         if row.get("reset"):
             out.append("reset, no reading since", style=DIMMER)  # the old percent says nothing now
             continue
-        out.append(f"{row['percent']:.0f}%", style=tone)
+        percent = row["percent"]
+        out.append_text(usage_reading(f"{percent:.0f}%", 100 if row["status"] in _usage.LIMITED else percent))
     current = [row for row in list(rows)[:limit] if not row.get("reset")]
     if out and ages and current:
         newest = max(row["observed"] for row in current)
@@ -701,14 +698,87 @@ def large_reply(source):
     return len(source) >= 32_768 or source.count("\n") >= 768
 
 
-class QuietTable(MarkdownTable):
-    """Lay out an offscreen table from its cell content without mounting its grid."""
+# The header is included in the width, but only the data identify a numeric column.
+TABLE_NUMBER = re.compile(r"[+−-]?[$€£¥]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+−-]?\d+)?%?")
+TABLE_TEXT_MINIMUM = 8
 
-    cell_rules = {"text_overflow": "ellipsis"}
+
+def numeric_column(column):
+    values = [cell.plain.strip() for cell in column[1:] if cell.plain.strip()]
+    return bool(values) and all(TABLE_NUMBER.fullmatch(value) for value in values)
+
+
+class TableGrid(Layout):
+    """Use the same column widths for the mounted grid and the offscreen measurement."""
+    name = "grid"
+
+    def arrange(self, parent, children, size, greedy=True):
+        table = parent.table
+        widths = table.widths_at(size.width)
+        if widths is None:
+            height = table.flat_rows().get_height({}, size.width)
+            return [WidgetPlacement(Region(0, 0, size.width, height), Offset(), Spacing(), children[-1])]
+        margin = Spacing.all(table.edge)
+        return [WidgetPlacement(region, Offset(), margin, child)
+                for region, child in zip(table.cell_regions(widths), children)]
+
+    def render_keyline(self, container):
+        # Use table-local coordinates. The compositor may have dropped the
+        # regions of cells outside the scrolled viewport.
+        width, height = container.size
+        table = container.table
+        line, colour = container.styles.keyline
+        colour = container.background_colors[0] + colour if colour else colour
+        borders = [Rectangle(region.offset - (1, 1), region.width + 2, region.height + 2, colour, line)
+                   for region in table.cell_regions(table.widths_at(width))]
+        return Canvas(width, height).render(borders, container.rich_style)
+
+
+class TableCell(MarkdownTableCellContents):
+    @property
+    def allow_select(self):
+        return self.parent.table.widths_at(self.parent.size.width) is not None
+
+
+class FlatTableRows(MarkdownTableCellContents):
+    @property
+    def allow_select(self):
+        return self.parent.table.widths_at(self.parent.size.width) is None
+
+
+class QuietTableContent(MarkdownTableContent):
+    DEFAULT_CSS = """
+    QuietTableContent > TableCell { text-wrap: nowrap; }
+    QuietTableContent > TableCell.numeric { text-align: right; }
+    """
+
+    def __init__(self, table):
+        super().__init__(table._headers, table._rows)
+        self.table = table
+        self.styles.set_rule("layout", TableGrid())
+
+    def compose(self):
+        for index, row in enumerate((self.headers, *self.rows)):
+            kind = "header" if index == 0 else f"row{index} cell"
+            for numeric, cell in zip(self.table.numeric, row):
+                classes = kind + (" numeric" if numeric else "")
+                yield TableCell(cell, classes=classes).with_tooltip(cell)
+        yield FlatTableRows(self.table.flat_rows())
+
+    def render(self):
+        if self.table.widths_at(self.size.width) is None:
+            return Content.empty()
+        return super().render()
+
+
+class QuietTable(MarkdownTable):
+    """Keep a wide table's numbers whole, including in deferred Markdown."""
+    deferred = False
 
     @classmethod
     def from_tokens(cls, markdown, opening, tokens):
         table = cls(markdown, opening)
+        table.deferred = True
         rows = []
         for token in tokens:
             if token.type == "table_close":
@@ -722,45 +792,87 @@ class QuietTable(MarkdownTable):
 
     def compose(self):
         self.body = None
-        self.measured = None
         self.pending = False
-        self.cells = [
-            [(cell, cell.get_optimal_width({}, 0), cell.plain.count("\n") + 1)
-             for cell in row]
-            for row in (self._headers, *self._rows)
-        ]
-        columns = list(zip(*self.cells))
-        self.column_widths = [
-            Scalar.from_number(max(width for _, width, _ in column) + 2)
-            for column in columns
-        ]
-        self.minimums = [
-            max(cell.get_minimal_width({}) for cell, _, _ in column) + 2
-            for column in columns
-        ]
-        return ()
+        self.measured = None
+        self._flat_rows = None
+        if not self.deferred:
+            self._headers, self._rows = self._get_headers_and_rows()
+        rows = (self._headers, *self._rows)
+        columns = list(zip(*rows))
+        self.natural = tuple(max(1, *(cell.get_optimal_width({}, 0) for cell in column))
+                             for column in columns)
+        self.numeric = tuple(numeric_column(column) for column in columns)
+        self.minimums = tuple(width if numeric else min(width, TABLE_TEXT_MINIMUM)
+                              for width, numeric in zip(self.natural, self.numeric))
+        self.row_heights = [max(1, *(cell.plain.count("\n") + 1 for cell in row)) for row in rows]
+        if not self.deferred:
+            self.body = QuietTableContent(self)
+            yield self.body
+
+    @property
+    def edge(self):
+        return int(not self._markdown.has_class("ascii"))
+
+    def flat_rows(self):
+        if self._flat_rows is None:
+            separator = Content(" | ")
+            self._flat_rows = Content("\n").join(separator.join(row) for row in (self._headers, *self._rows))
+        return self._flat_rows
+
+    def widths_at(self, width):
+        key = (width, self.edge)
+        if self.measured is None or key != self.measured[0]:
+            # Each column has two cells of padding and one gutter between it and
+            # its neighbour. The existing keyline takes one cell on each edge.
+            room = width - (3 * len(self.natural) - 1) - 2 * self.edge
+            widths = self.fit_columns(room)
+            self.measured = key, widths
+        return self.measured[1]
+
+    def cell_regions(self, widths):
+        y = self.edge
+        for height in self.row_heights:
+            x = self.edge
+            for width in widths:
+                region = Region(x, y, width + 2, height)
+                yield region
+                x = region.right + 1
+            y += height + 1
+
+    def fit_columns(self, room):
+        if not self.natural or sum(self.minimums) > room:
+            return None
+        widths = list(self.natural)
+        excess = sum(widths) - room
+        if excess <= 0:
+            # Keep the grid filling the reply width when the original cells fit.
+            extra, remainder = divmod(-excess, len(widths))
+            return [width + extra + (index < remainder) for index, width in enumerate(widths)]
+        # Lower the widest text columns together until the grid fits. Numeric
+        # and short columns keep their original widths throughout.
+        low, high = 0, max(widths)
+        while high - low > 1:
+            cap = (low + high) // 2
+            if sum(max(m, min(w, cap)) for w, m in zip(widths, self.minimums)) <= room:
+                low = cap
+            else:
+                high = cap
+        fitted = [max(m, min(w, low)) for w, m in zip(widths, self.minimums)]
+        remainder = room - sum(fitted)
+        for index, width in enumerate(widths):
+            if not remainder:
+                break
+            if fitted[index] == low < width:
+                fitted[index] += 1
+                remainder -= 1
+        return fitted
 
     def get_content_height(self, container, viewport, width):
-        if not getattr(self, "column_widths", None) or not width:
+        if not getattr(self, "natural", None) or not width:
             return super().get_content_height(container, viewport, width)
-        keyline = not self._markdown.has_class("ascii")
-        if self.measured is not None and self.measured[:2] == (width, keyline):
-            return self.measured[2]
-        # The grid has padded columns, single-cell gutters and an optional
-        # one-cell keyline around the outside.
-        trim = 2 if keyline else 0
-        size = Size(max(0, width - trim), 0)
-        columns = resolve(self.column_widths, size.width, 1, size, viewport,
-                          expand=True, shrink=True, minimums=self.minimums)
-        height = trim - 1
-        for row in self.cells:
-            height += 1 + max(
-                (lines if natural <= span - 2 and "\t" not in cell.plain
-                 else cell.get_height(self.cell_rules, span - 2)) if span > 2 else 0
-                for (cell, natural, lines), (_, span) in zip(row, columns)
-            )
-        self.measured = (width, keyline, height)
-        return height
+        if self.widths_at(width) is None:
+            return self.flat_rows().get_height({}, width)
+        return sum(self.row_heights) + len(self.row_heights) - 1 + 2 * self.edge
 
     def ensure_grid(self):
         if self.body is not None and self.body._is_mounted:
@@ -773,7 +885,7 @@ class QuietTable(MarkdownTable):
     async def mount_grid(self):
         try:
             if self.is_attached and not self._pruning and self.body is None:
-                self.body = MarkdownTableContent(self._headers, self._rows)
+                self.body = QuietTableContent(self)
                 await self.mount(self.body)
                 self.refresh(layout=True)
         finally:
@@ -788,7 +900,7 @@ class QuietTable(MarkdownTable):
 
 class QuietMarkdown(Markdown):
     """Agent replies: headings and emphasis by weight only, quiet code blocks."""
-    BLOCKS = {**Markdown.BLOCKS, "fence": MonoFence, "code_block": MonoFence}
+    BLOCKS = {**Markdown.BLOCKS, "fence": MonoFence, "code_block": MonoFence, "table_open": QuietTable}
     long_document = False
     # One blank line between top-level blocks, put above each block except the first.
     # ':first-child' stays true while a reply streams in (':last-child' went stale and

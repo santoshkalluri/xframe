@@ -269,8 +269,9 @@ The second footer line always shows every agent's weekly (and, when reported,
 
 When space is short the reset times go first, then the bars, leaving "Claude
 Code week 34% · Codex week 19%". `/usage` shows the same bars with the plan,
-when it was seen and where it came from. Amber from 80%, red from 95% or when the CLI says the
-limit is reached. The bar is honest at the edges: 0% fills nothing, any use
+when it was seen and where it came from. The bars and percentages are green below 50%,
+amber from 50%, and red from 80% or when the CLI says the limit is reached.
+The bar is honest at the edges: 0% fills nothing, any use
 above 0 fills at least one cell, and it is full only at 100% or a reached limit.
 No reading yet: an empty bar and "no reading yet" (`/usage` says why: Claude
 reports it only after its first turn); a limit: a full bar, "limit reached" and

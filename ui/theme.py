@@ -70,6 +70,9 @@ KNOWN = all(isinstance(REPORTED.get(k), str) and len(REPORTED[k]) == 7 for k in 
     "NO_COLOR" not in os.environ
 LIGHT = (luminance(REPORTED["bg"]) > 0.18) if KNOWN else os.environ.get("XFRAME_BACKGROUND") == "light"
 
+META_COLOURS = {"green": "#51cf66", "grey": "#8a8a8a", "red": "#ff6b6b", "violet": "#b197fc",
+                "yellow": "#ffd43b"}
+
 # CSS colour names for Textual and Rich colour names for code.
 if KNOWN:
     _fg, _bg = REPORTED["fg"], REPORTED["bg"]
@@ -82,6 +85,9 @@ if KNOWN:
     def _role(slot, ansi):
         own = REPORTED.get(slot)
         if not own:
+            if slot == "1" and not LIGHT:
+                fixed = readable(META_COLOURS["red"], _fg, _bg)
+                return fixed, fixed
             return ansi, f"ansi_{ansi}"
         if contrast(own, _bg) >= 3.0:
             return ansi, f"ansi_{ansi}"            # the theme's own colour is readable: keep it
@@ -300,10 +306,6 @@ def agent_css(key):
     if colour.triplet is not None:
         return colour.triplet.hex
     return f"ansi_{['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'][colour.number % 8]}"
-
-
-META_COLOURS = {"green": "#51cf66", "grey": "#8a8a8a", "red": "#ff6b6b", "violet": "#b197fc",
-                "yellow": "#ffd43b"}
 
 
 def meta_style(name, bold=False):
