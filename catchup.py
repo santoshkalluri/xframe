@@ -211,7 +211,7 @@ def _files(preview):
         for row in book["files"]:
             key = folder, reply_pack.file_name(row)
             if row["kind"] != "reported" or key not in union or union[key][1]["kind"] == "reported":
-                union[key] = (folder, row, book.get("exact_paths"))
+                union[key] = (folder, row, book)
     if len(scoped) == 1:
         coverage.insert(0, reply_pack.folder_note(scoped[0]))
     elif scoped:
@@ -260,8 +260,6 @@ def _commands(preview):
 def _answer(claim):
     if claim is None:
         return "No missed ordinary turn."
-    if not claim:
-        return "No saved final answer for the newest missed ordinary turn."
     return reply_pack.answer_text(claim)
 
 

@@ -37,7 +37,7 @@ class Actions(ProviderMenu):
     # -- dispatch -------------------------------------------------------------
     async def extra_command(self, name, argument):
         if name == "/review":
-            await self.review_command(argument)
+            self.start_review(argument)
             return True
         if name == "/catchup":
             await self.catchup_command(argument)
@@ -111,7 +111,7 @@ class Actions(ProviderMenu):
     async def extra_picked(self, kind, value, picker):
         if kind == "review-partner":
             turn_id, target = value
-            await self.review_command("", choice=target, expected=turn_id)
+            self.start_review("", choice=target, expected=turn_id)
         elif kind == "provider-permission":
             answer, allowed = value
             if not answer.done():
@@ -164,7 +164,28 @@ class Actions(ProviderMenu):
         if self.thread.id == conversation and self.panes.get(writer.key) is writer:
             await self.add(Line("", Text(text)))
 
-    async def review_command(self, argument, *, choice=None, expected=None):
+    def start_review(self, argument, *, choice=None, expected=None):
+        self.cancel_review()
+        token = self.review_build = object()
+
+        async def build():
+            try:
+                if self.review_build is token:
+                    await self.review_command(argument, choice=choice, expected=expected, token=token)
+            finally:
+                if self.review_build is token:
+                    self.review_build = None
+
+        self.run_worker(build())
+
+    def cancel_review(self):
+        if self.review_build is None:
+            return False
+        self.review_build = None
+        self.run_worker(self.note("/review cancelled; nothing was sent.", tight=True))
+        return True
+
+    async def review_command(self, argument, *, token, choice=None, expected=None):
         if self.terminal_mode or self.ws.task is not None:
             await self.note("/review is for chat replies.")
             return
@@ -184,7 +205,8 @@ class Actions(ProviderMenu):
             return
         if argument.casefold() == "show":
             text = await asyncio.to_thread(review.pack, source)
-            if self.thread.id == conversation and self.panes.get(source_key) is writer:
+            if self.review_build is token and self.thread.id == conversation and self.panes.get(source_key) is writer:
+                self.review_build = None
                 await self.add(Line("", Text(text)))
             return
 
@@ -223,10 +245,15 @@ class Actions(ProviderMenu):
         if busy():
             await self.note(f"{reviewer_name} is busy. No review was sent.")
             return
-        if await self.provider_blocked(pane) or (pane.ws.session and await self.check_needs(target)):
+        if await self.provider_blocked(pane) or self.review_build is not token:
+            return
+        if pane.ws.session and await self.check_needs(target):
+            return
+        if self.review_build is not token:
             return
         pack = await asyncio.to_thread(review.pack, source)
-        if self.thread.id != conversation or self.panes.get(source_key) is not writer:
+        if (self.review_build is not token or self.thread.id != conversation
+                or self.current != source_key or self.panes.get(source_key) is not writer):
             return
         if self.panes.get(target) is not pane:
             await self.note(review.NO_AGENT)
@@ -243,6 +270,7 @@ class Actions(ProviderMenu):
             return
         pane.pending = False
         pane.last_used = time.monotonic()
+        self.review_build = None
         await self.start_turn(review.Request(pack, source, source_name, reviewer_name), target)
 
     # -- tasks ----------------------------------------------------------------

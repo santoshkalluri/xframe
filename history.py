@@ -175,19 +175,20 @@ def _event_payload(kind, payload):
     return data
 
 
+def review_change_line(count):
+    files = f"{count:,} file{'' if count == 1 else 's'}"
+    return f"{files} changed during the review, which was look-only"
+
+
 def _saved_book(db, turn_id, book, *, details=False):
-    # Old books may already contain the unqualified reviewer warning.
-    if book.get("exact_paths"):
-        return book
-    line = book.get("text", "")
-    warning = book.get("reviewing") and line.startswith("the reviewer changed ")
-    if (details or warning) and overlapping_turn(db, turn_id):
-        book.setdefault("notes", []).append(OVERLAP_NOTE)
-        if warning:
-            files = sum(row["kind"] != "reported" for row in book["files"])
-            count = f"{files:,} file{'' if files == 1 else 's'}"
-            suffix = line.partition(" · ")
-            book["text"] = f"xframe saw: {count} changed{suffix[1]}{suffix[2]}"
+    reviewing = book.get("reviewing")
+    if not book.get("exact_paths") and (details or reviewing) and overlapping_turn(db, turn_id):
+        notes = book.setdefault("notes", [])
+        if OVERLAP_NOTE not in notes:
+            notes.append(OVERLAP_NOTE)
+    if reviewing and (count := sum(row["kind"] != "reported" for row in book["files"])):
+        _, separator, suffix = book.get("text", "").partition(" · ")
+        book["text"] = review_change_line(count) + separator + suffix
     return book
 
 

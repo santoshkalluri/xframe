@@ -79,6 +79,48 @@ def literal(box, ws, *commands):
 
 
 class Catchup(unittest.TestCase):
+    def test_omits_private_key_file_and_keeps_diff_for_committed_file(self):
+        with Sandbox() as box:
+            (box.workspace / "key.txt").write_text(
+                "-----BEGIN PRIVATE KEY-----\nPRIVATE_FIXTURE_BODY\n-----END PRIVATE KEY-----\n")
+            repo(box.workspace, "note.txt", "key.txt")
+            codex = plain_source(box, "An earlier reply [fake:bookquiet]")
+            focus = add_entry(box, codex, "claude")
+            literal(box, codex, "printf 'key was replaced\n' > key.txt; "
+                    "printf 'committed edit\n' > note.txt; "
+                    "git -c user.name=Fixture -c user.email=fixture@example.test commit -qm edit -- key.txt note.txt")
+            files = part(show(box, focus), HEADINGS[2])
+            with self.subTest(file="key.txt"):
+                self.assertIn("key.txt\ncontent not shown: the file holds a private key", files)
+                self.assertNotIn("PRIVATE_FIXTURE_BODY", files)
+                self.assertNotIn("key was replaced", files)
+            with self.subTest(file="note.txt"):
+                self.assertIn("note.txt\nThis file was committed during or after the reply;", files)
+                self.assertIn("+committed edit", files)
+
+    def test_latest_missed_turn_without_final_text_keeps_its_files_and_commands(self):
+        with Sandbox() as box:
+            codex = plain_source(box, "An earlier reply [fake:bookquiet]")
+            focus = add_entry(box, codex, "claude")
+            turn = literal(box, codex, "printf 'latest turn file\n' > latest.txt")
+            with box.db:
+                box.db.execute("DELETE FROM turn_events WHERE turn_id=? AND kind='text'", (turn,))
+            pack = show(box, focus)
+            self.assertIn("latest turn file", part(pack, HEADINGS[2]))
+            self.assertIn("> latest.txt", part(pack, HEADINGS[3]))
+            self.assertEqual(part(pack, HEADINGS[-1]), "The agent gave no final answer.")
+
+    def test_long_command_keeps_both_ends_in_catchup(self):
+        with Sandbox() as box:
+            codex = plain_source(box, "An earlier reply [fake:bookquiet]")
+            literal(box, codex, "printf '%s' '" + "g" * 4200 + "'; printf fixture-end-marker")
+            focus = add_entry(box, codex, "claude")
+            commands = part(show(box, focus), HEADINGS[3])
+            self.assertRegex(commands, r"(?m)^cut here: [1-9][0-9]* more characters$")
+            self.assertTrue(commands.startswith("1. printf"))
+            self.assertIn("printf fixture-end-marker · ", commands)
+            self.assertNotIn("…", commands)
+
     def test_masks_commands_and_failure_output_before_cuts(self):
         with Sandbox() as box:
             codex = plain_source(box, "First generated turn [fake:bookquiet]")
@@ -299,7 +341,7 @@ class Catchup(unittest.TestCase):
                              ["Codex default: finished", "review request to Claude Code: finished",
                               "Claude Code's review: needs revision · finished"])
             self.assertEqual(part(pack, HEADINGS[4]), "reviewed by Claude Code: needs revision")
-            self.assertIn("xframe asked the reviewer to look only. 1 file changed during the reply.",
+            self.assertIn("1 file changed during the review, which was look-only",
                           part(pack, HEADINGS[2]))
             self.assertEqual(part(pack, HEADINGS[-1]), REPLY)
 
@@ -416,7 +458,7 @@ class Catchup(unittest.TestCase):
             self.assertIn("last owner line", part(pack, HEADINGS[1]))
             self.assertIn("To Codex default:", part(pack, HEADINGS[1]))
             # The newest missed ordinary turn is used even when an earlier answer exists.
-            self.assertIn("No saved final answer for the newest missed ordinary turn.", part(pack, HEADINGS[-1]))
+            self.assertIn("The agent gave no final answer.", part(pack, HEADINGS[-1]))
             with box.db:
                 box.db.execute("UPDATE turns SET finished=(SELECT max(finished)+1 FROM turns) WHERE id=?",
                                (codex.turn_id,))

@@ -11,6 +11,7 @@ import sys
 import unittest
 from contextlib import chdir, redirect_stdout
 from dataclasses import replace
+from threading import Event
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import history
 import linemode
+import review
 import scrollback
 import sessions
 from agents.base import Tool
@@ -96,6 +98,170 @@ def generated_failure_output():
 class Review(unittest.TestCase):
     def setUp(self):
         self.addCleanup(profiles.unload)
+
+    def test_private_key_files_omit_all_content_from_either_version(self):
+        with Sandbox() as box:
+            root = box.workspace
+            key = ("-----BEGIN OPENSSH PRIVATE KEY-----\n" + "padding\n" * 6
+                   + "OLD_KEY_BODY\n" + "padding\n" * 6 + "-----END OPENSSH PRIVATE KEY-----\n")
+            (root / "old.txt").write_text(key)
+            (root / "kept.txt").write_text(key)
+            (root / "present.txt").write_text("old ordinary line\n")
+            repo(root, "old.txt", "kept.txt", "present.txt")
+            (root / "present.tmp").write_text(key.replace("OLD_KEY_BODY", "PRESENT_KEY_BODY"))
+            (root / "wide.tmp").write_text(key, encoding="utf-16")
+            command = ("sed -i s/OLD_KEY_BODY/NEW_KEY_BODY/ kept.txt; "
+                       "printf 'ordinary replacement\n' > old.txt; "
+                       "cp present.tmp present.txt; mv present.tmp untracked.txt; mv wide.tmp wide.txt")
+            os.environ["FAKE_BOOK_LITERAL"] = json.dumps([(command, str(root))])
+            ws, _ = plain(box, "bookliteral")
+            plain_partner(box, ws)
+            line_mode(box, f"/resume {ws.session}", "/review claude")
+            pack = box.turn_calls()[-1]["argv"][-1]
+            files = pack.split("Files xframe saw\n")[1].split("\n\nCommands xframe saw")[0]
+            for name in ("kept.txt", "old.txt", "present.txt", "untracked.txt", "wide.txt"):
+                with self.subTest(name=name):
+                    self.assertIn(f"{name} · SHA-256", files)
+                    self.assertIn(f"{name}\ncontent not shown: the file holds a private key", files)
+            for hidden in ("KEY_BODY", "padding", "ordinary replacement", "diff --git", "Untracked content:"):
+                self.assertNotIn(hidden, files)
+
+    def test_review_uses_latest_finished_turn_without_final_text(self):
+        with Sandbox() as box:
+            repo(box.workspace, "note.txt")
+            ws = plain_source(box, "Earlier ordinary answer [fake:bookquiet]")
+            os.environ["FAKE_BOOK_LITERAL"] = json.dumps([
+                ("printf 'later file change\n' > note.txt", str(box.workspace)),
+            ])
+            with redirect_stdout(io.StringIO()):
+                asyncio.run(linemode.turn(ws, "Latest owner words [fake:bookliteral]"))
+            with box.db:
+                box.db.execute("DELETE FROM turn_events WHERE turn_id=? AND kind='text'", (ws.turn_id,))
+            plain_partner(box, ws)
+            line_mode(box, f"/resume {ws.session}", "/review claude")
+            pack = box.turn_calls()[-1]["argv"][-1]
+            self.assertTrue(pack.startswith("Owner's message\nLatest owner words"))
+            self.assertIn("+later file change", pack)
+            self.assertIn("1. printf 'later file change↵' > note.txt", pack)
+            self.assertTrue(pack.endswith(CLAIM + "\nThe agent gave no final answer."))
+
+    def test_pending_review_cancels_on_escape_submission_or_entry_switch(self):
+        for action in ("escape", "submission", "switch"):
+            with self.subTest(action=action), Sandbox() as box:
+                entered, release, finished = Event(), Event(), Event()
+                build = review.pack
+
+                def delayed(source):
+                    entered.set()
+                    release.wait(5)
+                    try:
+                        return build(source)
+                    finally:
+                        finished.set()
+
+                async def scenario(pilot, app):
+                    await to(pilot, app, "codex")
+                    await say(pilot, app, "Generated owner work [fake:bookquiet]")
+                    try:
+                        await send(pilot, app, "/review claude")
+                        await until(pilot, entered.is_set)
+                        if action == "escape":
+                            await pilot.press("escape")
+                        elif action == "submission":
+                            await say(pilot, app, "The owner sends something else [fake:bookquiet]")
+                        else:
+                            app.select("claude")
+                            app.select("codex")
+                    finally:
+                        release.set()
+                    await until(pilot, finished.is_set)
+                    await pilot.pause(.25)
+                    self.assertEqual(plain_screen(app).count("/review cancelled; nothing was sent."), 1)
+                    self.assertEqual([call["agent"] for call in box.turn_calls()],
+                                     ["codex", "codex"] if action == "submission" else ["codex"])
+
+                with patch.object(review, "pack", delayed):
+                    run(box, scenario, size=(146, 44))
+
+    def test_closed_reviewer_stays_closed_when_reopening_and_after_restart(self):
+        with Sandbox() as box:
+            async def save(pilot, app):
+                await to(pilot, app, "codex")
+                await say(pilot, app, "Source before close [fake:bookquiet]")
+                await to(pilot, app, "claude")
+                await say(pilot, app, "Reviewer before close [fake:bookquiet]")
+                chat, old = app.thread.id, app.pane.ws.session
+                await send(pilot, app, "/close")
+                await send(pilot, app, "/new")
+                await check_closed(pilot, app, chat)
+                return chat, old
+
+            async def check_closed(pilot, app, chat):
+                await app.resume_conversation(chat)
+                self.assertEqual(list(app.panes), ["codex"])
+                await send(pilot, app, "/review")
+                self.assertIn("No second agent is open for review.", plain_screen(app))
+                self.assertEqual(len(box.turn_calls()), 2)
+
+            chat, old = run(box, save, size=(146, 44))
+
+            async def reopen(pilot, app):
+                await check_closed(pilot, app, chat)
+                await send(pilot, app, "/claude")
+                self.assertEqual(app.current, "claude")
+                await say(pilot, app, "A fresh reviewer [fake:bookquiet]")
+                self.assertNotEqual(app.pane.ws.session, old)
+
+            run(box, reopen, size=(146, 44))
+
+    def test_closed_unused_reviewer_is_not_restored_to_an_existing_chat(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await say(pilot, app, "An existing chat [fake:bookquiet]")
+                chat = app.thread.id
+                await to(pilot, app, "claude")
+                self.assertIsNone(app.pane.ws.session)
+                await send(pilot, app, "/close")
+                await app.resume_conversation(chat)
+                self.assertNotIn("claude", app.panes)
+                await send(pilot, app, "/review")
+                self.assertIn("No second agent is open for review.", plain_screen(app))
+                self.assertEqual(len(box.turn_calls()), 1)
+
+            run(box, scenario, size=(146, 44))
+
+    def test_committed_file_uses_start_commit_and_undone_file_has_a_note(self):
+        with Sandbox() as box:
+            repo(box.workspace, "note.txt")
+            command = ("printf 'committed edit\n' > note.txt; "
+                       "git -c user.name=Fixture -c user.email=fixture@example.test commit -qm edit -- note.txt")
+            os.environ["FAKE_BOOK_LITERAL"] = json.dumps([(command, str(box.workspace))])
+            ws, _ = plain(box, "bookliteral")
+            files = preview(box, ws).split("Files xframe saw\n")[1].split("\n\nCommands xframe saw")[0]
+            self.assertIn("This file was committed during or after the reply; the diff is between "
+                          "the commit at the start of the reply and the present commit.", files)
+            self.assertIn("+committed edit", files)
+            ws = write_during_reply(box, "note.txt", "edit to undo\n")
+            (box.workspace / "note.txt").write_text("committed edit\n")
+            self.assertIn("no uncommitted difference now; the change was committed or undone", preview(box, ws))
+
+    def test_long_command_keeps_both_ends_with_exact_character_cut(self):
+        with Sandbox() as box:
+            command = "printf '%s' '" + "g" * 4200 + "'; printf fixture-end-marker"
+            os.environ["FAKE_BOOK_LITERAL"] = json.dumps([(command, str(box.workspace))])
+            ws, _ = plain(box, "bookliteral")
+            commands = preview(box, ws).split(HEADINGS[3] + "\n")[1].split("\n\n" + CLAIM)[0]
+            self.assertRegex(commands, r"(?m)^cut here: [1-9][0-9]* more characters$")
+            first, mark, last = commands.splitlines()
+            end, status, exit_note = last.rpartition(" · ")
+            self.assertTrue(status)
+            self.assertIn(exit_note, ("exit 0", "no exit code reported"))
+            kept = len(first.removeprefix("1. ")) + len(end)
+            self.assertEqual(mark, f"cut here: {len(command) - kept} more characters")
+            self.assertTrue(first.startswith("1. printf"))
+            self.assertTrue(end.endswith("printf fixture-end-marker"))
+            self.assertNotIn("…", commands)
 
     def test_command_text_and_failure_output_are_masked_before_shortening(self):
         with Sandbox() as box:
@@ -320,10 +486,17 @@ class Review(unittest.TestCase):
             ws = plain_source(box, "Implement the notes. [fake:book]")
             plain_partner(box, ws)
             output = line_mode(box, f"/resume {ws.session}", "/review claude")
-            self.assertIn("the reviewer changed 1 file although asked to look only", output)
+            self.assertIn("1 file changed during the review, which was look-only", output)
             self.assertIn("reviewed by Claude Code: incorrect conclusion" + NO_COMMAND, output)
             self.assertTrue(book(box)["look_only"])
             self.assertEqual([f["path"] for f in book(box)["files"]], ["reviewer.txt"])
+            with box.db:
+                box.db.execute("UPDATE turn_events SET payload=json_set(payload, '$.text', ?) "
+                               "WHERE kind='chat_evidence' AND turn_id=(SELECT max(id) FROM turns)",
+                               ("the reviewer changed 1 file although asked to look only",))
+            evidence = line_mode(box, f"/resume {ws.session}", "/evidence")
+            self.assertIn("1 file changed during the review, which was look-only", evidence)
+            self.assertNotIn("the reviewer changed", evidence)
 
     def test_no_reply_no_second_entry_and_same_entry(self):
         with Sandbox() as box:
@@ -489,7 +662,11 @@ class Review(unittest.TestCase):
                 reviewer = book(box, 2)
                 self.assertIn(OVERLAP, reviewer["notes"])
                 self.assertIn(OVERLAP, book(box, 3)["notes"])
-                self.assertTrue(reviewer["text"].startswith("xframe saw: "))
+                changed = sum(row["kind"] != "reported" for row in reviewer["files"])
+                self.assertGreater(changed, 1)
+                warning = f"{changed} files changed during the review, which was look-only"
+                self.assertTrue(reviewer["text"].startswith(warning))
+                self.assertIn(warning, plain_screen(app))
                 await app.show_reply_evidence(2)
                 await until(pilot, lambda: OVERLAP in plain_screen(app))
                 await send(pilot, app, "/review show")

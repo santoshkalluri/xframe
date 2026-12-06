@@ -99,7 +99,8 @@ def latest(db, conversation, folder, native_id):
           SELECT id FROM turn_events WHERE turn_id=t.id AND kind='user' ORDER BY seq LIMIT 1)
         WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
                (SELECT native_id FROM agent_sessions WHERE conversation=?)))
-          AND t.native_id=? AND t.task_id IS NULL AND t.outcome='completed'
+          AND t.native_id=? AND t.task_id IS NULL AND t.finished IS NOT NULL
+          AND t.outcome IN ('completed', 'interrupted', 'failed', 'crashed')
           AND json_extract(u.payload, '$.review_turn') IS NULL
           AND json_extract(u.payload, '$.plan') IS NOT TRUE
           AND json_extract(u.payload, '$.advice') IS NOT TRUE
@@ -110,7 +111,8 @@ def latest(db, conversation, folder, native_id):
         owner = reply_pack.owner_words(asked)
         if asked.get("relay") and not owner and "\n\n(xframe auto:" in asked.get("text", ""):
             continue
-        if (owner.strip() or asked.get("relay")) and (claim := history.final_answer(db, turn_id)):
+        if owner.strip() or asked.get("relay"):
+            claim = history.final_answer(db, turn_id)
             session = sessions.get_session(db, native_id)
             book = history.reply_evidence(db, turn_id) or {}
             return Source(turn_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
@@ -125,7 +127,7 @@ def _files(source):
     notes = [note for note in (reply_pack.look_only_note(book),
                                history.OVERLAP_NOTE if history.OVERLAP_NOTE in book["notes"] else "") if note]
     rows = book["files"]
-    listed, changes = reply_pack.file_lines((source.folder, row, book.get("exact_paths")) for row in rows)
+    listed, changes = reply_pack.file_lines((source.folder, row, book) for row in rows)
     if note := reply_pack.folder_note(book):
         listed.insert(0, note)
     if not rows:
@@ -142,9 +144,21 @@ def _commands(source):
              for index, cmd in enumerate(source.book["commands"])]
     if not lines:
         return "No commands observed."
-    shown = [line for line in lines if line]
-    if omitted := len(lines) - len(shown):
-        shown.append(f"cut here: {omitted} more lines")
+    shown = []
+    room = COMMANDS_LIMIT
+    total_lines = sum(line.count("\n") + 1 for line in lines)
+    for line in lines:
+        if not line:
+            continue
+        remaining = total_lines - line.count("\n") - 1
+        reserve = len(f"\ncut here: {remaining} more lines") if remaining else 0
+        if len(line) + reserve > room:
+            break
+        shown.append(line)
+        room -= len(line) + 1
+        total_lines = remaining
+    if total_lines:
+        shown.append(f"cut here: {total_lines} more lines")
     return "\n".join(shown)
 
 
@@ -154,7 +168,7 @@ def pack(source):
         "Owner's message\n" + reply_pack.bounded(source.owner, OWNER_LIMIT),
         "Review instructions\n" + INSTRUCTIONS,
         "Files xframe saw\n" + reply_pack.bounded(_files(source), FILES_LIMIT),
-        "Commands xframe saw (run by the first agent)\n" + reply_pack.bounded(_commands(source), COMMANDS_LIMIT),
+        "Commands xframe saw (run by the first agent)\n" + _commands(source),
         "The first agent's account (not evidence)\n" + reply_pack.bounded(claim, CLAIM_LIMIT, tail=True),
     ))
 
