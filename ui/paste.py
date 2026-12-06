@@ -34,6 +34,9 @@ PLACEHOLDER = ""        # a private-use character: stands for an ESC inside a
 
 ESC = "\x1b"
 CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+ORPHAN_SECONDS = 5
+# The rest of a reply after its ESC: OSC (] digits ; ... BEL or ST) or a private report ([ ? or > ... c or u).
+ORPHAN_REPLY = re.compile(r"\A(?:\][0-9]+;[^\x00-\x1f\x7f]*(?:\x07|\x1b\\)|\[[?>][0-9;]*[cu])")
 INTRODUCERS = {"]": "]", "P": "P", "_": "_", "\x9d": "]", "\x90": "P", "\x9f": "_"}
 HOLD_PARTIAL = 1.0          # seconds an unfinished reply is held before it counts as typed
 _input_thread = local()
@@ -222,6 +225,13 @@ class SafePasteParser(_xterm_parser.XTermParser):
             # A key in a later read only joins Esc within the usual escape delay.
             yield from self._feed_expired_escape()
             yield from super().tick()
+        if time.monotonic() - getattr(self, "_escape_given", -ORPHAN_SECONDS) < ORPHAN_SECONDS:
+            # The Esc just given back was the first byte of a terminal's reply: its rest arrives whole in
+            # one read (nobody types "]11;rgb:...BEL" in one read), and is not text for the input.
+            self._escape_given = -ORPHAN_SECONDS
+            data = ORPHAN_REPLY.sub("", data, count=1)
+            if not data:
+                return
         guarded = self._guard(self._carry + data)
         if guarded:                           # "" would tell Textual's parser the input ended
             yield from super().feed(guarded)
@@ -235,6 +245,7 @@ class SafePasteParser(_xterm_parser.XTermParser):
         yield from super().tick()
 
     def _feed_expired_escape(self):
+        self._escape_given = time.monotonic()
         yield from super().feed(ESC)
         if self._timeout_time is not None:
             # The byte already waited out the delay in the reply guard.

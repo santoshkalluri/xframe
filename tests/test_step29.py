@@ -359,7 +359,7 @@ class SmallOnes(unittest.TestCase):
         self.assertRegex(text, r"tab +step to the next entry on the agents line")
         self.assertNotIn("choose the other agent", text)
 
-    def test_the_take_back_hint_shows_only_when_esc_would_take_back(self):
+    def test_the_take_back_hint_shows_whenever_esc_would_take_back(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "claude")
@@ -377,7 +377,7 @@ class SmallOnes(unittest.TestCase):
             empty, typing, other = run(box, scenario)
         self.assertIn("esc take back last waiting", empty)
         self.assertNotIn("esc take back last waiting", typing)
-        self.assertNotIn("esc take back last waiting", other)              # Codex has nothing waiting
+        self.assertIn("esc take back last waiting", other)                 # Esc takes back the newest, for any agent
 
     def test_a_drag_past_the_chat_selects_only_chat_text(self):
         with Sandbox() as box:

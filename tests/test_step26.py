@@ -93,7 +93,7 @@ class Entries(unittest.TestCase):
         self.assertEqual(order, ["codex", "claude", "codex~2"])           # the order first used
         self.assertEqual(seen, ["codex~2", "codex", "claude", "codex~2"])
 
-    def test_an_entry_not_used_disappears_when_left_and_stepping_back_selects_the_old_one(self):
+    def test_stepping_back_drops_an_entry_not_used_and_leaving_it_keeps_the_chosen_model(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "codex")
@@ -109,7 +109,7 @@ class Entries(unittest.TestCase):
             made, back, after, current = run(box, scenario)
         self.assertEqual(made, ["codex", "claude", "codex~2"])
         self.assertEqual(back, ("codex", ["codex", "claude"]))
-        self.assertEqual(after, ["codex", "claude"])
+        self.assertEqual(after, ["codex", "claude", "codex~2"])   # a chosen model waits for him (it survives reopening too)
         self.assertEqual(current, "codex")
 
     def test_two_codex_entries_reply_at_the_same_time(self):

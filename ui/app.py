@@ -1991,7 +1991,11 @@ class XframeApp(Team, Jobs, Actions, App):
         return [*stop, "F2 API providers", *switch, f"tab+{g.up_down} model", "/ commands"]
 
     def update_placeholder(self):
-        if self.chooser.is_open and self.chooser.picker.kind != "palette":
+        try:
+            chooser = self.chooser
+        except NoMatches:                       # the screen is not built yet, or is being taken down
+            return
+        if chooser.is_open and chooser.picker.kind != "palette":
             text = "type to filter"
         elif getattr(self, "voice_chip", "") == "listening":
             text = f"Speak now{self.glyphs.ellipsis} let go of Space when you are done"

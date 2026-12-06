@@ -218,7 +218,7 @@ class NoMessageIsLost(unittest.TestCase):
         self.assertEqual(queued, [("codex", "came too early")])
         self.assertEqual(rows, [("running [fake:slow]", "completed"), ("came too early", "completed")])
 
-    def test_esc_takes_back_only_the_selected_entrys_message_and_never_after_a_tab(self):
+    def test_esc_takes_back_the_newest_waiting_message_and_never_after_a_tab(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "claude")
@@ -244,9 +244,9 @@ class NoMessageIsLost(unittest.TestCase):
         self.assertEqual(queue, [("claude", "claude waits"), ("codex", "codex waits")])   # nothing taken
         self.assertEqual(text, "")
         self.assertTrue(running)                                           # and nothing stopped
-        self.assertEqual(left, [("codex", "codex waits")])                 # the other entry's stays
-        self.assertEqual(back, "claude waits")
-        self.assertEqual(current, "claude")
+        self.assertEqual(left, [("claude", "claude waits")])               # the newest one comes back, whoever it is for
+        self.assertEqual(back, "codex waits")
+        self.assertEqual(current, "codex")                                 # and its agent is selected
 
 
 class FinishedGoesToTheBottom(unittest.TestCase):

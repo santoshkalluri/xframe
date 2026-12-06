@@ -240,7 +240,7 @@ class Trust(unittest.TestCase):
 
 
 class WaitingRows(unittest.TestCase):
-    def test_up_to_six_rows_numbered_as_places_with_one_heading(self):
+    def test_up_to_four_rows_numbered_as_places_with_one_heading(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "claude")
@@ -259,13 +259,14 @@ class WaitingRows(unittest.TestCase):
                 return shapes
             shapes = run(box, scenario)
         six = shapes[6]
-        self.assertEqual(len(six), 6)
+        self.assertEqual(len(six), 4)                               # past four: the three oldest and one summary
         self.assertRegex(six[0], r"^  waiting  Claude Code 1  message 1 +→ Claude Code")
-        self.assertRegex(six[5], r"^ {11}Claude Code 6  message 6 +→ Claude Code")
-        self.assertEqual(sum("waiting" in row for row in six), 1)   # one heading, not a count
+        self.assertRegex(six[2], r"^ {11}Claude Code 3  message 3 +→ Claude Code")
+        self.assertIn("+3 more waiting", six[-1])
+        self.assertEqual(sum(row.startswith("  waiting") for row in six), 1)   # one heading, not a count
         seven = shapes[7]
-        self.assertEqual(len(seven), 6)
-        self.assertIn("+2 more waiting", seven[-1])
+        self.assertEqual(len(seven), 4)
+        self.assertIn("+4 more waiting", seven[-1])
 
 
 class Help(unittest.TestCase):
