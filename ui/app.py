@@ -54,7 +54,7 @@ from ui.transcript_window import Row, Rows
 from ui.transcript_screen import TranscriptScreen
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, LINE, PLAIN, THEME, WARN, Glyphs, agent_style,
                       unicode_ok)
-from workspace import SIMPLE_LINE, SessionStarted, Workspace, relative_time, simple_on, tilde
+from workspace import FinishedContext, SIMPLE_LINE, SessionStarted, Workspace, relative_time, simple_on, tilde
 
 SEND_NOW_OPTION = "Send waiting messages now when you send a second one (on/off)"
 
@@ -125,6 +125,17 @@ def duration(seconds):
     return f"{hours}h{minutes:02d}m"
 
 
+def quiet_minutes(pane, now):
+    last = pane.ws.last_event_at
+    if last is None or pane.busy_since is None or last < pane.busy_since or now - last < 120:
+        return 0
+    return int((now - last) // 60)
+
+
+def working_elapsed(seconds):
+    return duration(seconds) if seconds >= 60 else f"{int(seconds)}s"
+
+
 def tokens(count):
     return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
 
@@ -147,7 +158,7 @@ COMPACTING = "compacting the chat…"
 
 
 def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, context=None, extra="", cost="",
-              compaction_point=None, width=None):
+              compaction_point=None, width=None, silent_minutes=0):
     """The parts of a reply's last line, two spaces apart: (circle Text, the rest as Text).
     state: working (green circle, "working Ns" green), ok (grey circle, the time dim), failed
     (red circle, "failed Ns" red), stopped (grey circle, "interrupted Ns" dim)."""
@@ -165,7 +176,9 @@ def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, contex
     if model:
         text.append("  " + model, style=meta_style("violet"))
     if state == "working":
-        text.append(f"  working {int(seconds)}s", style=meta_style("green"))
+        text.append(f"  working {working_elapsed(seconds)}", style=meta_style("green"))
+        if silent_minutes:
+            text.append(f" · quiet {silent_minutes}m", style=quiet)
     elif state in ("compacting", "stopping"):
         text.append(f"  {STOPPING if state == 'stopping' else COMPACTING}", style=meta_style("green"))
     elif state == "failed":
@@ -186,7 +199,11 @@ def meta_line(g, agent, name, state, model="", seconds=0.0, tool_count=0, contex
             text = footer.short
     elif context:
         text.append("  context ", style=quiet)
-        text.append(f"{tokens_short(context[0])} / {tokens_short(context[1])}", style=fill_style(*context))
+        used, size = context
+        if size:
+            text.append(f"{tokens_short(used)} / {tokens_short(size)}", style=fill_style(used, size))
+        else:
+            text.append(tokens_short(used), style=quiet)
     return circle, text
 
 
@@ -364,7 +381,13 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
                                      g, row["agent"] if not data.get("review_turn") and agents.known(row["agent"]) else None,
                                      relay=data.get("relay"), label=label))
         elif kind == "text":
-            items.append(ReplyText(source=data.get("text", "")).row)
+            source = data.get("text", "")
+            body, separator, tail = source.rpartition("\n")
+            if data.get("truncated") and separator and tail.startswith("cut here: "):
+                items.append(ReplyText(source=body).row)
+                items.append(Line("", tail, style=DIM, single=True, tight=True))
+            else:
+                items.append(ReplyText(source=source).row)
         elif kind in ("tool_start", "tool_end"):
             tool = events.Tool(data.get("id", ""), data.get("name", ""), data.get("summary", ""),
                                  data.get("state", "running"), data.get("output", ""))
@@ -427,6 +450,8 @@ class StatusLine(OutsideSelection, Static):
         state = Text()
         agent = ws.turn_agent if busy and ws.turn_agent else ws.agent   # a running turn keeps its agent
         status = ws.status(agent)
+        saving = Text("reply not saved", style=WARN) if app.failed_saves else None
+        now = time.monotonic()
         waiting = next((p for p in (app.pane, *app.panes.values()) if p.needs), None)
         warning = None
         if waiting is not None:
@@ -436,6 +461,11 @@ class StatusLine(OutsideSelection, Static):
         if len(running) > 1:
             state.append(g.spin(app.frame) + " ", style=ACCENT)
             state.append(f"{len(running)} replying", style=ACCENT)
+            for pane in running:
+                quiet = quiet_minutes(pane, now)
+                if quiet and not pane.stopping:
+                    state.append(f" · {app.entry_name(pane.key)} working {duration(now - pane.busy_since)}"
+                                 f" · quiet {quiet}m", style=DIM)
         elif busy:
             state.append(g.spin(app.frame) + " ", style=ACCENT)
             state.append(app.entry_name(running[0].key), style=agent_style(agent))
@@ -443,13 +473,18 @@ class StatusLine(OutsideSelection, Static):
             # Slow folder work before the agent starts says so (Esc still stops it).
             pane = running[0]
             activity = STOPPING if pane.stopping else COMPACTING if pane.compacting else pane.activity
+            quiet = quiet_minutes(pane, now) if not pane.stopping else 0
+            if quiet:
+                activity = "working"
             state.append(ws.phase if ws.phase and activity == "starting" else activity, style=ACCENT)
-            state.append(" " + duration(time.monotonic() - pane.busy_since), style=DIM)
+            state.append(" " + duration(now - pane.busy_since), style=DIM)
+            if quiet:
+                state.append(f" · quiet {quiet}m", style=DIM)
         elif ws.phase:
             state.append(g.spin(app.frame) + " " + ws.phase, style=ACCENT)
         elif app.current in app.windows:
             state.append(f"{app.entry_name(app.current)} in its own window", style=DIM)
-        elif warning is None:
+        elif warning is None and saving is None:
             if ws.session and sessions.is_locked(ws.session):
                 state.append("in use in another window", style=WARN)
             else:
@@ -463,6 +498,7 @@ class StatusLine(OutsideSelection, Static):
             copied = time.monotonic() - app.copied_at < app.COPIED_SECONDS
             return ([(0, where)] + ([(2, Text("copied", style=DIM))] if copied else [])
                     + ([(0, warning)] if warning is not None else [])
+                    + ([(0, saving)] if saving is not None else [])
                     + ([(1, state)] if len(running) else []))
         title = app.conversation_title()
         chat = (Text(cut(title, 32, g.ellipsis), style=DIM) if title else Text("new chat", style=DIMMER))
@@ -486,6 +522,7 @@ class StatusLine(OutsideSelection, Static):
             (5, chat),                                              # the chat's title, never its id
             (4, Text(f"task #{ws.task}", style=DIM) if ws.task else None),
             (0, warning),
+            (0, saving),
             (1, state),
         ]
         return [(p, t) for p, t in items if t is not None and t.plain]
@@ -611,6 +648,7 @@ class Pane:
         self.compacting = False
         self.stopping = False
         self.turn_reported_model = ""
+        self.live_context = None
         self.turn_over = True
         self.job_turn = False         # its running turn is xframe's (a plan or the supervisor's advice)
         self.mid_sent = []            # (text, message, line, automatic, ordered) sent mid-run, not read yet
@@ -759,8 +797,8 @@ class AgentsLine(OutsideSelection, Static):
 
 class RunningLine(OutsideSelection, Static):
     """The last line of a reply while it runs, on its bar: "● Codex  gpt-6.2-astra  working 12s
-    context 27k / 258k" (the circle and "working" green, seconds live; the session's last known
-    context, left out when there is none yet). It becomes the reply's last line when it ends."""
+    context 27k / 258k" (the circle and "working" green, seconds live, context from this reply).
+    It becomes the reply's last line when it ends."""
     DEFAULT_CSS = "RunningLine { height: 1; width: 1fr; margin-top: 1; }"
 
     def __init__(self, pane):
@@ -775,15 +813,15 @@ class RunningLine(OutsideSelection, Static):
         model, _ = app.next_model(key)
         model = model.partition(" · ")[0]
         ws = self.pane.ws
-        seconds = time.monotonic() - self.pane.busy_since if self.pane.busy_since is not None else 0
+        now = time.monotonic()
+        seconds = now - self.pane.busy_since if self.pane.busy_since is not None else 0
         reported_model = self.pane.turn_reported_model.partition(" · ")[0] or model
         point = history.compaction_point(ws.db, agent, reported_model)
-        context = sessions.context_of(ws.db, ws.session)
-        if point and context and history.context_model(ws.db, ws.session) != reported_model:
-            context = None
-        state = "stopping" if self.pane.stopping else "compacting" if self.pane.compacting else "working"
+        quiet = quiet_minutes(self.pane, now)
+        state = "stopping" if self.pane.stopping else "compacting" if self.pane.compacting and not quiet else "working"
         circle, rest = meta_line(g, agent, agents.name(agent), state,
-                                 model, seconds, context=context, compaction_point=point, width=self.size.width)
+                                 model, seconds, context=self.pane.live_context, compaction_point=point,
+                                 width=self.size.width, silent_minutes=quiet)
         text = Text(" ", no_wrap=True, overflow="ellipsis")
         text.append_text(circle)
         text.append_text(rest)
@@ -796,7 +834,7 @@ class LookLine(RunningLine):
 
     def render(self):
         pane = self.pane
-        if pane.compacting and not pane.stopping:
+        if not pane.stopping and (pane.compacting or quiet_minutes(pane, time.monotonic())):
             return super().render()
         seconds = int(time.monotonic() - pane.busy_since) if pane.busy_since is not None else 0
         steps = len(pane.look_steps)
@@ -882,11 +920,16 @@ class Fold(OutsideSelection, Static):
         agent = app.agent_of(ex.agent)
         if ex.running:
             pane = ex.pane
-            seconds = int(time.monotonic() - pane.busy_since) if pane.busy_since is not None else 0
+            now = time.monotonic()
+            seconds = now - pane.busy_since if pane.busy_since is not None else 0
+            quiet = quiet_minutes(pane, now) if not pane.stopping else 0
             text.append(g.dot_on, style=look("green"))
             text.append("  " + name, style=agent_style(agent, bold=True))
-            activity = STOPPING if pane.stopping else COMPACTING if pane.compacting else f"working {seconds}s"
+            activity = (STOPPING if pane.stopping else COMPACTING if pane.compacting and not quiet
+                        else f"working {working_elapsed(seconds)}")
             text.append(f" {activity}", style=look("green"))
+            if quiet:
+                text.append(f" · quiet {quiet}m", style=DIM)
             quote, tail = (ex.band.text if ex.band is not None else ""), []
         else:
             failed = ex.state == "failed"
@@ -979,6 +1022,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.owner_needs = {}                # task id -> (words, by xframe): "one thing needs you", in full
         self.owner_typed_at = self.owner_sent_at = 0.0       # when he last typed / sent a chat message
         self.idle_state = "ready"
+        self.failed_saves = set()
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
         self.unsent = deque()            # returned messages waiting for an empty input
         self.draft_timer = None
@@ -1611,6 +1655,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.stop_voice()                            # nor the hidden voice session
         self.close_windows_now()                     # nor a window it opened
         for pane in self.panes.values():
+            pane.ws.save_growing_reply()
             turn = pane.ws.turn
             if turn is not None and turn.process is not None and turn.process.returncode is None:
                 events.kill_group(turn.process.pid, signal.SIGTERM)
@@ -1632,12 +1677,12 @@ class XframeApp(Team, Jobs, Actions, App):
         """Leave while a turn may run: SIGTERM its process group, give it up to 1.5 s, then
         SIGKILL what is left, all before the screen's loop closes (a process still running
         when the loop is gone makes asyncio print errors on the way out)."""
-        self.save_draft()
         turns = [pane.ws.turn for pane in self.panes.values()]
         if self.job_run is not None and self.job_run.ws is not None:
             turns.append(self.job_run.ws.turn)    # a task's try stops the same way
         self.leaving = True                       # nothing more is drawn from here on
         self.stop_turn_group()
+        self.save_draft()
         for turn in turns:
             process = getattr(turn, "process", None)
             if process is None:
@@ -1656,6 +1701,8 @@ class XframeApp(Team, Jobs, Actions, App):
         self.exit(return_code=code)
 
     def exit(self, result=None, return_code=0, message=None):
+        for pane in self.panes.values():
+            pane.ws.save_growing_reply()
         self.save_draft()
         super().exit(result, return_code, message)
 
@@ -3545,6 +3592,7 @@ class XframeApp(Team, Jobs, Actions, App):
         pane.activity = "starting"
         pane.compacting = False
         pane.turn_reported_model = ""
+        pane.live_context = None
         pane.turn_over = False               # set when the agent's process has ended
         pane.job_turn = getattr(prompt, "plan", None) is not None
         pane.mid_sent = []
@@ -3568,12 +3616,36 @@ class XframeApp(Team, Jobs, Actions, App):
         stopped = False
         turn_model, turn_context = "", None      # what this reply's own stream said
         add = functools.partial(self.add, in_turn=pane)
+        block = pane.block
         plan = getattr(prompt, "plan", None)     # /tasks: the answer is a list, shown as the plan card
         looking = pane.exchange is not None and pane.exchange.quiet     # a team plan turn: one line
 
+        def save_status(log, error, notice):
+            if error is None:
+                self.failed_saves.discard(log)
+            else:
+                self.failed_saves.add(log)
+            if self.leaving or self._closing or self._closed:
+                return
+            if notice is not None and block is not None:
+                make = warn_line if error is not None else info_line
+                line = pane.running_line if pane.block is block else None
+                block.insert_row(item_row(make(self.glyphs, notice.text)), line)
+                self.transcript.call_after_refresh(self.transcript.follow)
+            self.refresh_status()
+
         try:
             permission_handler = self.prompt_provider_permission if plan is None else None
-            async for event in ws.send(prompt, permission_handler=permission_handler):
+            last_event = pane.busy_since
+            async for event in ws.send(prompt, permission_handler=permission_handler, save_status=save_status):
+                if ws.last_event_at is not None:
+                    if ws.last_event_at - last_event >= 120:
+                        self.refresh_status()
+                        if pane.running_line is not None:
+                            pane.running_line.refresh()
+                        if pane.exchange is not None and pane.exchange.fold is not None:
+                            pane.exchange.fold.refresh()
+                    last_event = ws.last_event_at
                 if plan is not None and isinstance(event, (events.TextDelta, events.Text)):
                     if isinstance(event, events.TextDelta):
                         plan["stream"] += event.text
@@ -3588,6 +3660,8 @@ class XframeApp(Team, Jobs, Actions, App):
                     if ws.session not in self.closing_transcript:
                         self.closing_transcript.append(ws.session)
                 elif isinstance(event, events.Model):
+                    if event.name != pane.turn_reported_model:
+                        pane.live_context = None
                     self.reported_model[ws.session] = one_line(event.name, 80)
                     pane.turn_reported_model = self.reported_model[ws.session]
                     turn_model = one_line(event.name, 60)
@@ -3600,7 +3674,14 @@ class XframeApp(Team, Jobs, Actions, App):
                         ws.adapter.alias_seen[ws.model()] = said
                         sessions.set_setting(ws.db, f"alias-model:{pane.agent}:{ws.model()}", said)
                 elif isinstance(event, events.Context):
-                    turn_context = (event.used, event.size)
+                    if event.size is not None:
+                        turn_context = (event.used, event.size)
+                    if not isinstance(event, FinishedContext):
+                        model = turn_model.partition(" · ")[0] or self.next_model(pane.key)[0].partition(" · ")[0]
+                        size = event.size or history.reported_context_window(ws.db, pane.agent, model)
+                        pane.live_context = (event.used, size)
+                        if pane.running_line is not None:
+                            pane.running_line.refresh()
                 elif isinstance(event, (events.Compacting, events.Done)):
                     active = isinstance(event, events.Compacting) and event.active
                     if isinstance(event, events.Done):
@@ -3655,6 +3736,10 @@ class XframeApp(Team, Jobs, Actions, App):
                         pane.running_tools.pop(event.id, None)
                     pane.activity = next(reversed(pane.running_tools.values())).tool_name if pane.running_tools else "working"
                 elif isinstance(event, events.Notice):
+                    if event.compaction and event.compaction.get("boundary_id"):
+                        pane.live_context = None
+                        if pane.running_line is not None:
+                            pane.running_line.refresh()
                     if event.compaction and not event.compaction.get("warning") and reply is not None and reply.streaming:
                         await reply.finish(block=pane.block)
                     # An agent notice repeated word for word is shown once per conversation

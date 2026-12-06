@@ -12,6 +12,7 @@ Writes never raise: a full disk or a locked database must not break a running
 turn. The caller gets the error message instead.
 """
 
+import asyncio
 import json
 import re
 import sqlite3
@@ -65,47 +66,120 @@ def outcome(code, interrupted, done):
 
 
 class TurnLog:
-    """Writes one turn. Every method swallows database errors and remembers the first one."""
+    """Writes one turn. Interactive writers can hold failed writes and retry them in order."""
+
+    RETRY_SECONDS = 2
+    LOCK_RETRY_SECONDS = .2
+    LOCK_PATIENCE = 5
 
     # The window shares one connection for its turns. A row left open by another
     # connection or by a previous process does not have a live log here.
     _active = WeakValueDictionary()
 
-    def __init__(self, db, native_id, agent, task_id=None, kind="interactive"):
+    def __init__(self, db, native_id, agent, task_id=None, kind="interactive", *, on_save=None):
         self.db = db
         self.turn_id = None
         self.seq = 0
         self.error = None
-        self._try(lambda: self._open(native_id, agent, task_id, kind))
-        if self.turn_id is not None and task_id is None and kind != "native":
-            self._active[db, self.turn_id] = self
+        self.on_save = on_save
+        self.pending = {}
+        self.retry_timer = None
+        self.failed_at = None        # when the writes began to fail
+        self.told = False            # the caller has been told that saving fails
+        self.lock_wait = False       # another writer holds the database: retried quietly for a while
+        started = time.time()
+
+        def opening():
+            self._open(native_id, agent, task_id, kind, started)
+        # The turn's own row waits for another writer like any write did before: its id is needed now.
+        if not self._try(opening) and self.on_save is not None:
+            self.pending[object()] = opening
+            self._retry_later()
 
     @classmethod
     def active_turns(cls, db):
         return {turn_id for connection, turn_id in list(cls._active) if connection is db}
 
-    def _open(self, native_id, agent, task_id, kind):
+    def _open(self, native_id, agent, task_id, kind, started):
         with self.db:
             # The turn belongs to its session's conversation.
-            self.turn_id = self.db.execute(
+            turn_id = self.db.execute(
                 "INSERT INTO turns(native_id, agent, task_id, started, outcome, conversation) VALUES "
                 "(?, ?, ?, ?, ?, COALESCE((SELECT conversation FROM agent_sessions WHERE native_id=?), ?))",
-                (native_id, agent, task_id, time.time(), "native" if kind == "native" else "running",
+                (native_id, agent, task_id, started, "native" if kind == "native" else "running",
                  native_id, native_id),
             ).lastrowid
+        self.turn_id = turn_id
+        if task_id is None and kind != "native":
+            self._active[self.db, turn_id] = self
 
     def _try(self, action):
         try:
             action()
         except sqlite3.Error as exc:
+            now = time.monotonic()
             if self.error is None:
-                self.error = str(exc)
+                self.error, self.failed_at = str(exc), now
+            # Another window or a job writing at the same moment is not a failed save: the write
+            # is tried again quietly, and said only when it has not worked for LOCK_PATIENCE.
+            locked = ((getattr(exc, "sqlite_errorcode", None) or 0) & 0xff) in (5, 6)   # busy, locked
+            self.lock_wait = locked and now - self.failed_at < self.LOCK_PATIENCE
+            if self.on_save is not None and not self.told and not self.lock_wait:
+                self.told = True
+                self.on_save(self, self.error)
+            return False
+        return True
+
+    def _retry_later(self, delay=None):
+        if delay is None:
+            delay = self.LOCK_RETRY_SECONDS if self.lock_wait else self.RETRY_SECONDS
+        self.retry_timer = asyncio.get_running_loop().call_later(delay, self.retry)
+
+    def _submit(self, action, key=None):
+        if self.on_save is None:
+            if not self.error:
+                self._try(action)
+            return
+        self.pending[object() if key is None else key] = action
+        if self.retry_timer is None:
+            self.retry()
+
+    def retry(self, *, drain=False):
+        if self.retry_timer is not None:
+            self.retry_timer.cancel()
+            self.retry_timer = None
+        if not self.pending:
+            return
+        # A competing SQLite writer must not block typing or interrupt for the
+        # connection's usual timeout. The next retry can take the lock instead.
+        timeout = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.db.execute("PRAGMA busy_timeout=0")
+        deadline = time.monotonic() + .01
+        delay = None
+        try:
+            while self.pending:
+                key = next(iter(self.pending))
+                if not self._try(self.pending[key]):
+                    break
+                del self.pending[key]
+                if not drain and time.monotonic() >= deadline:
+                    delay = 0
+                    break
+        finally:
+            self.db.execute(f"PRAGMA busy_timeout={int(timeout)}")
+        if self.pending:
+            self._retry_later(delay)
+        elif self.error is not None:
+            self.error, self.failed_at, self.lock_wait, self.told = None, None, False, False
+            self.on_save(self, None)
+
+    def next_seq(self):
+        self.seq += 1
+        return self.seq
 
     def event(self, kind, *, for_turn=None, **payload):
-        if self.turn_id is None or self.error:
+        if self.on_save is None and (self.turn_id is None or self.error):
             return
-        self.seq += 1
-        seq = self.seq
 
         if kind == "chat_evidence":
             # Keep exact lookup names alongside the labels older readers use.
@@ -121,28 +195,50 @@ class TurnLog:
                     item[key] = redact.text(textsafe.clean(redacted, tab=None))
                 elif (encoded := textsafe.path_key(path)) != path:
                     item[key + "_key"] = encoded
-        payload = textsafe.stored(redact.deep(payload))   # no secrets, no control bytes stored
+        data = json.dumps(textsafe.stored(redact.deep(payload)))   # no secrets, no control bytes stored
+        self._event(kind, data, None, for_turn)
+
+    def text_event(self, data, replace_seq):
+        """Write a reply payload already cleaned and encoded by the recorder."""
+        if self.on_save is None and (self.turn_id is None or self.error):
+            return
+        self._event("text", data, replace_seq, None)
+
+    def _event(self, kind, data, replace_seq, for_turn):
+        seq = self.next_seq() if replace_seq is None else replace_seq
+        stamp = time.time()
 
         def write():
             with self.db:
-                fields = time.time(), kind, json.dumps(payload)
                 if for_turn is None:
+                    if replace_seq is not None and self.db.execute(
+                            "UPDATE turn_events SET payload=? WHERE turn_id=? AND seq=?",
+                            (data, self.turn_id, seq)).rowcount:
+                        return
                     self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
-                                    "VALUES (?, ?, ?, ?, ?)", (self.turn_id, seq, *fields))
+                                    "VALUES (?, ?, ?, ?, ?)", (self.turn_id, seq, stamp, kind, data))
                 else:
                     self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
                                     "SELECT ?, COALESCE(MAX(seq), 0)+1, ?, ?, ? FROM turn_events WHERE turn_id=?",
-                                    (for_turn, *fields, for_turn))
-        self._try(write)
+                                    (for_turn, stamp, kind, data, for_turn))
+        self._submit(write, replace_seq)
 
     def model(self, name):
-        if self.turn_id is not None and not self.error:
-            self._try(lambda: self._update("model=?", name))
+        self._submit(lambda: self._update("model=?", name))
 
     def finish(self, code, result):
         if self.turn_id is not None:
             self._active.pop((self.db, self.turn_id), None)
-            self._try(lambda: self._update("finished=?, exit_code=?, outcome=?", time.time(), code, result))
+        finished = time.time()
+
+        def write():
+            self._active.pop((self.db, self.turn_id), None)
+            self._update("finished=?, exit_code=?, outcome=?", finished, code, result)
+
+        if self.on_save is not None:
+            self._submit(write)
+        elif self.turn_id is not None:
+            self._try(write)
 
     def _update(self, columns, *values):
         with self.db:
@@ -353,7 +449,7 @@ def observe_context_window(db, agent, model, size):
         pass
 
 
-def compaction_window(db, agent, model):
+def reported_context_window(db, agent, model):
     try:
         row = db.execute("SELECT value FROM settings WHERE key=?",
                          (f"context-window:{agent}:{model}",)).fetchone()
@@ -361,7 +457,11 @@ def compaction_window(db, agent, model):
             return int(row[0])
     except (sqlite3.Error, ValueError):
         pass
-    return UNKNOWN_CONTEXT_WINDOW
+    return None
+
+
+def compaction_window(db, agent, model):
+    return reported_context_window(db, agent, model) or UNKNOWN_CONTEXT_WINDOW
 
 
 def compaction_seen(db, native_id, agent, boundary_id):

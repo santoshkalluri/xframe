@@ -150,7 +150,7 @@ class TranscriptWindowTests(unittest.TestCase):
             delivered = asyncio.Event()
             started = asyncio.Event()
 
-            async def send(_prompt, *, permission_handler=None):
+            async def send(_prompt, *, permission_handler=None, save_status=None):
                 yield Tool("late", "Bash", "first starts before the view moves", "running")
                 for n in range(140):
                     yield Tool(str(n), "Bash", f"later tool {n:03d}", "running")

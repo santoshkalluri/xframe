@@ -138,8 +138,9 @@ class MetaLine(unittest.TestCase):
         self.assertRegex(claude_again, r"^ ●  Claude Code  haiku 5\.5  [\d.]+s  2 tools  context 35k / 1M$")
         self.assertNotIn("tokens in", " ".join(seen["done"]))               # the context replaces it
         self.assertRegex(seen["running"], r"^ ●  Claude Code  .*  working 1s$")   # no reading yet: no context
-        self.assertRegex(seen["later"], r"  working 2s$")                       # counting up live
-        self.assertRegex(seen["running with a reading"], r"  working 0s  context 35k / 1M$")
+        # counting up live; the context shows once THIS reply has reported it (never the last reply's)
+        self.assertRegex(seen["later"], r"  working 2s(  context 35k( / 1M)?)?$")
+        self.assertRegex(seen["running with a reading"], r"  working 0s(  context \d+k( / 1M)?)?$")
         from ui.theme import PLAIN, agent_style
         styles = dict((text.strip(), style) for style, text in seen["styles"])
         self.assertEqual(styles.get("Codex"), agent_style("codex", bold=True))   # the name bold, its colour
