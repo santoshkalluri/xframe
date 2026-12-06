@@ -265,8 +265,10 @@ class CloseKeepsMessagesWithTheirAgent(unittest.TestCase):
                 await send(pilot, app, "/close")
                 await until(pilot, lambda: closed not in app.panes, timeout=15)
                 await pilot.pause(0.5)
-                live = plain_screen(app)
-                return app.thread.id, closed, app.current, app.composer.text, live
+                first, live = app.composer.text, plain_screen(app)
+                app.composer.set_value("")
+                await pilot.press("up")
+                return app.thread.id, closed, app.current, (first, app.composer.text), live
 
             async def again(pilot, app):
                 await app.resume_conversation(conversation)
@@ -275,8 +277,8 @@ class CloseKeepsMessagesWithTheirAgent(unittest.TestCase):
             conversation, closed, current, text, live = run(box, scenario, size=(146, 45))
             reopened = run(box, again, size=(146, 60))
         self.assertEqual(current, "claude")                                # Claude Code, not Codex
-        self.assertEqual(text, "waiting one\nwaiting two")
-        self.assertIn("Its 2 messages are back in the input. Next message goes to Claude Code", live)
+        self.assertEqual(text, ("waiting one", "waiting two"))
+        self.assertIn("Next message goes to Claude Code", live)
         for screen in (live, reopened):
             self.assertRegex(screen, r"slow one \[fake:slow\] +→ Claude Code custom-1")   # never a key
             self.assertNotIn(closed, screen)
