@@ -395,7 +395,7 @@ class SmallOnes(unittest.TestCase):
                 return app.selected_text()
             text = run(box, scenario, size=(146, 32))
         self.assertIn("copy me please", text)
-        for frame in ("% used", "tab agent", "ready", "Message Claude Code", "─────", "── ●"):
+        for frame in ("% used", "% left", "tab agent", "ready", "Message Claude Code", "─────", "── ●"):
             self.assertNotIn(frame, text)
 
     def test_window_notes_in_a_reopened_chat_have_no_reply_bar(self):
@@ -488,16 +488,15 @@ if __name__ == "__main__":
 # -- item 8: disk space on the usage line ------------------------------------------------
 def his_statuses(claude=29.0, codex=29.0, claude_days=2.5, codex_days=7.4):
     """Both agents with week readings as long as his real ones: Claude "29% · resets Mon 20:00"
-    (within six days: the weekday), Codex "29% · resets Dec 02 09:03"."""
-    from types import SimpleNamespace
+    (within six days: the weekday), Codex "71% left · resets Dec 02 09:03"."""
+    from agents.base import Status
     now = time.time()
 
     def row(percent, days):
         return {"window": "7d", "percent": percent, "status": "allowed", "resets_at": now + days * 86400,
                 "observed": now, "reset": False}
-    return [SimpleNamespace(name="Claude Code", id="claude", installed=True, usage=[row(claude, claude_days)],
-                            usage_note=""),
-            SimpleNamespace(name="Codex", id="codex", installed=True, usage=[row(codex, codex_days)], usage_note="")]
+    return [Status("claude", "Claude Code", True, "", [], [row(claude, claude_days)]),
+            Status("codex", "Codex", True, "", [], [row(codex, codex_days)])]
 
 
 HIS_DISK = {"used": 96.0, "free": 74e9, "change": 1.2e9}
@@ -510,17 +509,18 @@ def usage_line(width, disk=HIS_DISK, statuses=None):
 
 
 class DiskOnUsageLine(unittest.TestCase):
-    def test_the_full_line_fits_his_146_columns(self):
-        line = usage_line(146).plain
-        self.assertLessEqual(len(line), 146)
+    def test_the_full_line_includes_both_reset_clocks(self):
+        line = usage_line(160).plain
+        self.assertLessEqual(len(line), 160)
         self.assertRegex(line, r"^  Claude Code week ▰{3}▱{7} 29% · resets \w{3} \d\d:\d\d   "
-                               r"Codex week ▰{3}▱{7} 29% · resets \w{3} \d\d \d\d:\d\d   "
+                               r"Codex week ▰{7}▱{3} 71% left · resets \w{3} \d\d \d\d:\d\d   "
                                r"disk ▰{9}▱ 74 GB free · 1\.2 GB gone$")
         self.assertNotIn("used", line)                     # dropped from the week bars, to make room
+        self.assertNotRegex(usage_line(146).plain, r"\d\d:\d\d")  # "left" takes five more columns
 
     def steps(self):
-        """The line at each width from his 146 columns down, one form per shortening step."""
-        forms, width = [], 146
+        """The line from the full reading down, one form per shortening step."""
+        forms, width = [], 160
         while width > 40:
             line = usage_line(width).plain
             self.assertLessEqual(len(line), width)          # never cut, never wider
@@ -534,7 +534,7 @@ class DiskOnUsageLine(unittest.TestCase):
         full, no_clock, no_change, no_bar, no_disk = forms[:5]
         self.assertRegex(full, r"resets \w{3} \d\d:\d\d   Codex .* resets \w{3} \d\d \d\d:\d\d   disk")
         # 1. the reset day stays, its clock time goes
-        self.assertRegex(no_clock, r"Claude Code week ▰{3}▱{7} 29% · resets \w{3}   Codex week ▰{3}▱{7} 29% · "
+        self.assertRegex(no_clock, r"Claude Code week ▰{3}▱{7} 29% · resets \w{3}   Codex week ▰{7}▱{3} 71% left · "
                                    r"resets \w{3} \d\d   disk")
         self.assertNotRegex(no_clock, r"\d\d:\d\d")
         self.assertIn("disk ▰▰▰▰▰▰▰▰▰▱ 74 GB free · 1.2 GB gone", no_clock)
@@ -544,15 +544,15 @@ class DiskOnUsageLine(unittest.TestCase):
         self.assertTrue(no_bar.endswith("   disk 74 GB free"))
         # 4. the disk item goes; the week bars keep their place
         self.assertNotIn("disk", no_disk)
-        self.assertRegex(no_disk, r"Claude Code week ▰{3}▱{7} 29% · resets \w{3}   Codex week ▰{3}▱{7} 29%")
+        self.assertRegex(no_disk, r"Claude Code week ▰{3}▱{7} 29% · resets \w{3}   Codex week ▰{7}▱{3} 71% left")
         for before, after in zip(forms, forms[1:5]):
             self.assertLess(len(after), len(before))
 
-    def test_both_resets_far_out_is_two_columns_too_wide_and_loses_the_clock_times(self):
+    def test_far_out_resets_lose_the_clock_times_at_146_columns(self):
         both = his_statuses(claude_days=6.5)
-        self.assertEqual(len(usage_line(400, statuses=both).plain), 148)
+        self.assertEqual(len(usage_line(400, statuses=both).plain), 153)
         line = usage_line(146, statuses=both).plain
-        self.assertRegex(line, r"29% · resets \w{3} \d\d   Codex .* 29% · resets \w{3} \d\d   disk .* · 1\.2 GB gone$")
+        self.assertRegex(line, r"29% · resets \w{3} \d\d   Codex .* 71% left · resets \w{3} \d\d   disk .* · 1\.2 GB gone$")
 
     def test_gone_freed_or_nothing(self):
         from ui.items import disk_amount, disk_change

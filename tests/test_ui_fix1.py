@@ -84,22 +84,23 @@ class ScreenRepairs(unittest.TestCase):
     def test_usage_percentages_take_the_footer_colour_at_each_threshold(self):
         import usage
         from ui.items import footer_pieces
-        from ui.theme import fill_style
+        from ui.theme import meta_style
 
         async def scenario(pilot, app):
             console = Console()
-            for percent in (1, 49, 50, 79, 80, 94, 95, 96):
+            for percent, colour in ((1, "green"), (49, "green"), (50, "green"), (79, "green"),
+                                    (80, "yellow"), (94, "yellow"), (95, "red"), (96, "red")):
                 with self.subTest(percent=percent):
                     usage.store(app.ws.db, "codex", [
                         {"window": "7d", "percent": percent, "resets_at": None, "status": None, "plan": None}
                     ], "app-server")
-                    reading = f"{percent}%"
+                    reading = f"{100 - percent}% left"
                     listed, _ = app.usage_report()
                     footer = footer_pieces(app.ws.status("codex"), app.glyphs, 1)
                     listed_colour = listed.get_style_at_offset(console, listed.plain.index(reading)).color
                     footer_colour = footer.get_style_at_offset(console, footer.plain.index(reading)).color
                     self.assertEqual(listed_colour, footer_colour)
-                    self.assertEqual(listed_colour, fill_style(percent, 100).color)
+                    self.assertEqual(listed_colour, meta_style(colour).color)
 
         with Sandbox() as box:
             run(box, scenario)

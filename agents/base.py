@@ -355,6 +355,7 @@ class AgentAdapter:
     id = ""              # stored in the database (agent_sessions.agent): never change it
     name = ""            # shown to the user
     executable = ""
+    shows_usage_left = False
     worker_usage = "checked when the try ends"
     # Its own accent (tab, reply bar, footer name): a dark-theme starting point that ui.theme
     # passes through the colour rules, and the ANSI slot used when the terminal reports no

@@ -37,7 +37,8 @@ from textsafe import clean, one_line
 from terminal_ui import SUBTITLE
 from ui.transcript_window import Row, Rows, WindowColumn
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, ERROR_BOLD, LINE, PLAIN, QUIET_STRING, WARN,
-                      WARN_BOLD, WARN_DIM, fill_style)
+                      WARN_BOLD, WARN_DIM, fill_style, meta_style)
+import usage as _usage
 from version import VERSION
 from workspace import relative_time, tilde
 
@@ -49,23 +50,10 @@ STOPPING = "stopping…"
 TASK_LOOK = {"open": ("open", ACCENT), "closed": ("done", DIMMER)}
 
 
-WINDOW_WORDS = {"7d": "week", "5h": "5 hours"}
-
-
-def window_word(window):
-    """ "week", "5 hours"; any other window an agent reports gets a plain label with its raw
-    name, never a guess at what it means (Claude's "seven_day_overage_included": XFRAME cannot
-    tell from the event what it counts)."""
-    if window in WINDOW_WORDS:
-        return WINDOW_WORDS[window]
-    return f"other limit ({str(window).replace(' ', '_')})"
-
-
 def footer_rows(rows):
     """The windows the footer shows: the week and 5 hours, plus any other window that is at
     its limit or nearly (95% or more, or reached): a limit is never left out."""
-    import usage as _usage
-    return [r for r in rows if r["window"] in WINDOW_WORDS or (not r.get("reset") and (
+    return [r for r in rows if r["window"] in _usage.WINDOW_WORDS or (not r.get("reset") and (
         r["status"] in _usage.LIMITED or r["percent"] >= 95))]
 
 
@@ -80,33 +68,43 @@ def bar_cells(percent, cells, limited=False):
     return min(cells - 1, max(1, round(percent / 100 * cells)))
 
 
-def usage_bar(g, percent, level, cells, small=False, tone=None):
+def usage_tone(percent, level, left):
+    if left:
+        return meta_style({"ok": "green", "warn": "yellow", "limit": "red"}[level])
+    return fill_style(percent, 100)
+
+
+def usage_bar(g, percent, level, cells, small=False, tone=None, *, left=False):
     """A bar as Text: filled cells in the level's colour (normal, amber, red), the rest in the
     quiet colour (`tone` sets the filled colour instead). Without fancy glyphs: "[####------]"."""
-    import os
     plain = not g.fancy or "NO_COLOR" in os.environ     # no colour: the shape alone must say it
     full, empty = (("#", "-") if plain else (g.meter_full, g.meter_empty) if small else (g.bar_full, g.bar_empty))
-    filled = 0 if percent is None else bar_cells(percent, cells, level == "limit" and percent >= 100)
+    if percent is None:
+        filled = 0
+    elif left:
+        filled = int(_usage.percent_left(percent) / 100 * cells + 0.5)
+    else:
+        filled = bar_cells(percent, cells)
     if tone is None:
-        tone = fill_style(percent, 100) if percent is not None else PLAIN
+        tone = usage_tone(percent, level, left) if percent is not None else PLAIN
     out = Text()
     if plain:
         out.append("[", style=DIMMER)
     out.append(full * filled, style=tone)
-    out.append(empty * (cells - filled), style=DIMMER)
+    out.append(empty * (cells - filled), style=tone if left and percent is not None and not filled else DIMMER)
     if plain:
         out.append("]", style=DIMMER)
     return out
 
 
-def usage_reading(words, percent):
+def usage_reading(words, percent, level="ok", *, left=False):
     """Give the number (or reached limit) the same colour on every usage screen."""
     if percent is None:
         return Text(words, style=DIMMER)
     if words.startswith("limit reached"):
         return Text(words, style=fill_style(100, 100))
     number, _, rest = words.partition(" ")
-    out = Text(number, style=fill_style(percent, 100))
+    out = Text(number, style=usage_tone(percent, level, left))
     if rest:
         out.append(" " + rest, style=DIM)
     return out
@@ -115,39 +113,34 @@ def usage_reading(words, percent):
 def usage_entries(status, g, now=None):
     """What the usage block says for one agent: [(window word, percent or None, level, words)].
     Never a made-up number: no reading gives no percent and the plain reason."""
-    import time as _time
-    import usage as _usage
-    now = now or _time.time()
+    now = now or time.time()
     rows = list(status.usage or [])
     if not rows:
         return [("", None, "none", status.usage_note or "not known yet")]
     out = []
-    # A window other than the week and 5 hours is listed only from 80% up (or at its limit).
-    rows = [r for r in rows if r["window"] in WINDOW_WORDS or r.get("reset") is False and (
-        r["status"] in _usage.LIMITED or r["percent"] >= 80)]
-    for row in sorted(rows, key=lambda r: (r["window"] != "7d", r["window"])):     # the week first
-        word = window_word(row["window"])
+    left = _usage.shows_left(status.id)
+    for row in _usage.report_rows(rows):
+        word = _usage.window_word(row["window"])
         resets = row["resets_at"] and row["resets_at"] > now
         when = f" {g.dot} resets {_usage.when_text(row['resets_at'])}" if resets else ""
         if row.get("reset"):
             out.append((word, None, "none", "reset, no reading since"))
-        elif row["status"] in _usage.LIMITED or row["percent"] >= 100:
+        elif _usage.reached(row):
             out.append((word, 100.0, "limit", "limit reached" + when))
         else:
             seen = ""
             if now - row["observed"] > 3600:
                 seen = f" {g.dot} seen {relative_time(row['observed'])}"
-            out.append((word, row["percent"], _usage.level(row), f"{row['percent']:.0f}% used{when}{seen}"))
+            words = _usage.percent_text(row["percent"], left)
+            out.append((word, row["percent"], _usage.level(row), f"{words}{when}{seen}"))
     return out
 
 
 def footer_pieces(status, g, level, compact=False, clock=True):
     """One agent's part of the usage line at a level of detail: 0 with bars and reset times,
-    1 without reset times, 2 without bars, 3 short ("week 34%"). Compact (when the disk item
-    shares the line): one space after the name, no "used", and the reset day without its
-    clock time unless `clock`."""
-    import time as _time
-    import usage as _usage
+    1 without reset times, 2 without bars, 3 short ("week 34%" or "week 39% left"). Compact
+    (when the disk item shares the line): one space after the name, no "used", and the reset
+    day without its clock time unless `clock`."""
     from ui.theme import agent_style
     out = Text()
     out.append(status.name, style=agent_style(status.id, bold=True))    # the name bold, in the agent's colour
@@ -166,21 +159,23 @@ def footer_pieces(status, g, level, compact=False, clock=True):
             out.append(" ")
         out.append(words, style=DIMMER)
         return out
+    left = _usage.shows_left(status.id)
     for number, row in enumerate(rows):
-        word = window_word(row["window"])
+        word = _usage.window_word(row["window"])
         out.append(f"{' ' if compact and not number else '  '}{word} ", style=DIM)
         if row.get("reset"):
             percent, words = None, ("reset, no reading since" if level <= 2 else "reset")
-        elif row["status"] in _usage.LIMITED or row["percent"] >= 100:
+        elif _usage.reached(row):
             percent, words = 100.0, "limit reached"
         else:
             percent = row["percent"]
-            words = f"{percent:.0f}% used" if level <= 2 and not compact else f"{percent:.0f}%"
+            words = _usage.percent_text(percent, left, compact=level == 3 or compact)
+        severity = _usage.level(row)
         if level <= 1:
-            out.append_text(usage_bar(g, percent, _usage.level(row), 10, small=True))
+            out.append_text(usage_bar(g, percent, severity, 10, small=True, left=left))
             out.append(" ")
-        out.append_text(usage_reading(words, percent))
-        if level == 0 and not row.get("reset") and row["resets_at"] and row["resets_at"] > _time.time():
+        out.append_text(usage_reading(words, percent, severity, left=left))
+        if level == 0 and not row.get("reset") and row["resets_at"] and row["resets_at"] > time.time():
             when = _usage.when_text(row["resets_at"]) if clock else _usage.when_day(row["resets_at"])
             out.append(f" {g.dot} resets {when}", style=DIMMER)
     return out
@@ -249,7 +244,7 @@ def footer_usage(statuses, g, width, disk=None, simple=None):
     the disk to the right of them when its reading is known; with `simple` (True/False) "simple
     on" (green) or "simple off" (dim) at the right end. Narrow: with the disk, first the reset
     clock times go, then the disk's change, then its bar, then "simple", then the disk item;
-    then (as without the disk) reset times, bars; "Claude Code week 34% · Codex week 19%" stays.
+    then (as without the disk) reset times, bars; "Claude Code week 34% · Codex week 81% left" stays.
     Without the disk, "simple" is the first to go."""
     shown = [s for s in statuses if s.installed]
     if not shown and not disk:
@@ -290,7 +285,6 @@ def footer_usage(statuses, g, width, disk=None, simple=None):
 def usage_text(rows, g, ages=True, limit=2):
     """'7d 18%' per reported window (shortest first), coloured by level; age when old. Empty if unknown."""
     import time as _time
-    import usage as _usage
     out = Text()
     for row in list(rows)[:limit]:
         if out:
@@ -299,8 +293,11 @@ def usage_text(rows, g, ages=True, limit=2):
         if row.get("reset"):
             out.append("reset, no reading since", style=DIMMER)  # the old percent says nothing now
             continue
-        percent = row["percent"]
-        out.append_text(usage_reading(f"{percent:.0f}%", 100 if row["status"] in _usage.LIMITED else percent))
+        left = _usage.shows_left(row.get("agent"))
+        words = ("limit reached" if left and _usage.reached(row)
+                 else _usage.percent_text(row["percent"], left, compact=True))
+        percent = 100 if row["status"] in _usage.LIMITED else row["percent"]
+        out.append_text(usage_reading(words, percent, _usage.level(row), left=left))
     current = [row for row in list(rows)[:limit] if not row.get("reset")]
     if out and ages and current:
         newest = max(row["observed"] for row in current)

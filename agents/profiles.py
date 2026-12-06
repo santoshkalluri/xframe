@@ -162,6 +162,7 @@ def read_silk_balance(secret):
 
 class Provider:
     retired = False
+    shows_usage_left = AgentAdapter.shows_usage_left
 
     def __init__(self, row):
         super().__init__()
@@ -420,6 +421,7 @@ class CodexProfile(Provider, Codex):
 
 class CodexProfileTurn(AppServerTurn):
     permission_handler = None
+    reports_plan_credits = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

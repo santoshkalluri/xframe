@@ -25,6 +25,7 @@ import time
 import uuid
 
 import asyncio
+from decimal import Decimal
 from pathlib import Path
 
 from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Compacted, Compacting, Done, Error, Exit, Model, Notice, Steered,
@@ -75,7 +76,24 @@ def file_paths(changes, workspace):
     return tuple(paths)
 
 
-def usage_from(snapshot):
+def credits_from(credits):
+    """The plan credits line's value, or an empty string when the server reports none."""
+    if not isinstance(credits, dict):
+        return ""
+    if credits.get("unlimited") is True:
+        return "unlimited"
+    raw = credits.get("balance")
+    if credits.get("hasCredits") is not True or not isinstance(raw, str):
+        return ""
+    raw = raw.strip()
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
+        return ""
+    whole, _, fractional = format(Decimal(raw), ",f").partition(".")
+    fractional = fractional.rstrip("0")
+    return f"{whole}.{fractional}" if fractional else whole
+
+
+def usage_from(snapshot, *, complete=False, include_credits=True):
     """Observations from an app-server RateLimitSnapshot (primary and secondary windows)."""
     out = []
     if not isinstance(snapshot, dict):
@@ -93,6 +111,9 @@ def usage_from(snapshot):
                     "resets_at": usage.number(data.get("resetsAt")),
                     "status": "limited" if reached or percent >= 100 else "allowed",
                     "plan": snapshot.get("planType") if isinstance(snapshot.get("planType"), str) else None})
+    if (include_credits and snapshot.get("limitId") in (None, "codex")
+            and ("credits" in snapshot or (complete and out))):
+        return usage.Observations(out, credits_from(snapshot.get("credits")))
     return out
 
 
@@ -309,6 +330,7 @@ class AppServerTurn(Turn):
     Falls back to `codex exec resume --json` (one message at the end) when the app
     server cannot start the turn."""
     via = "app-server"
+    reports_plan_credits = True
 
     _rpc = None            # the running app server's line, once its turn has started
     _turn_id = None
@@ -578,7 +600,7 @@ class AppServerTurn(Turn):
                     if last_in and valid_token_count(window) and window > 0:
                         yield Context(last_in, window)
                 elif method == "account/rateLimits/updated":
-                    observations = usage_from(params.get("rateLimits"))
+                    observations = usage_from(params.get("rateLimits"), include_credits=self.reports_plan_credits)
                     if observations:
                         yield Usage(observations)
                 elif method == "error":
@@ -780,6 +802,7 @@ class Codex(AgentAdapter):
 
     id = "codex"
     name = "Codex"
+    shows_usage_left = True
     colour = "#3bc9db"       # cyan
     colour_slot = 6
     tab_position = 0         # the left tab
@@ -1113,7 +1136,7 @@ class Codex(AgentAdapter):
                 result = server.request("account/rateLimits/read", None)
         except (ProtocolError, OSError, ValueError, subprocess.SubprocessError):
             return []
-        return usage_from(result.get("rateLimits")) if isinstance(result, dict) else []
+        return usage_from(result.get("rateLimits"), complete=True) if isinstance(result, dict) else []
 
     def open_native(self, native_id, fresh, model=None, effort=None):
         argv = [self.executable, "resume"]
