@@ -2,6 +2,8 @@
 
 import asyncio
 from collections import deque
+from contextlib import closing
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -151,6 +153,20 @@ def guarded(handler):
     return wrapper
 
 
+_local_command = ContextVar("local_command", default=False)
+
+
+def local_output(handler):
+    @functools.wraps(handler)
+    async def wrapper(self, *args, **kwargs):
+        token = _local_command.set(True)
+        try:
+            return await handler(self, *args, **kwargs)
+        finally:
+            _local_command.reset(token)
+    return wrapper
+
+
 from ui.theme import META_COLOURS, fill_style, meta_style  # noqa: E402  (the colours of the meta line)
 
 
@@ -277,6 +293,29 @@ def _flat(sections):
             text.append("\n")
     text.rstrip()
     return text
+
+
+def evidence_sections(db, turn_id, show_all):
+    book = history.reply_evidence(db, turn_id)
+    details = (chat_evidence.details(book, row_limit=None if show_all else 60) if book is not None
+               else [("xframe has no saved evidence for this reply.", [])])
+    details.extend((line, []) for line in review.lines(db, turn_id, history.evidence_review_events(db, turn_id)))
+    parts = ([[(title if start == 0 else None, rows[start:start + 24])]
+              for title, rows in details for start in range(0, max(len(rows), 1), 24)]
+             if show_all else [details])
+    prepared = []
+    for part in parts:
+        sections = [(Text(title, style=DIM) if title is not None else None,
+                     [(label, Text(value, style=DIM)) for label, value in rows]) for title, rows in part]
+        height = sum(len(rows) + (title is not None) for title, rows in part)
+        prepared.append((_flat(sections), columns(sections, label_width=7), height))
+    return prepared
+
+
+def evidence_from_database(path, turn_id, show_all):
+    with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        return evidence_sections(db, turn_id, show_all)
 
 
 def window_closed(name, model="", ran=None):
@@ -516,7 +555,9 @@ class StatusLine(OutsideSelection, Static):
         if auto:
             source, target = (app.entry_name(key) for key in auto["keys"])
             auto_label = f"auto: {source} {'⇄' if g.fancy else '<->'} {target} {g.dot} "
-            auto_label += f"{auto['done']} of {auto['max']} {g.dot} esc stops"
+            auto_label += f"{auto['done']} of {auto['max']}"
+            if not app.queue:
+                auto_label += f" {g.dot} esc stops"
         items = [  # in display order; (priority: lower is kept longer, text)
             (0, Text(auto_label, style=ACCENT_BOLD) if auto else None),
             (5, chat),                                              # the chat's title, never its id
@@ -524,6 +565,7 @@ class StatusLine(OutsideSelection, Static):
             (0, warning),
             (0, saving),
             (1, state),
+            (1, Text("building the evidence list…", style=DIM) if app.evidence_building else None),
         ]
         return [(p, t) for p, t in items if t is not None and t.plain]
 
@@ -1033,6 +1075,9 @@ class XframeApp(Team, Jobs, Actions, App):
         self.order = []                  # agents in the order they joined this conversation
         self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
         self.takeback_hinted = False     # "Clear the input to take back..." said once
+        self.evidence_building = False
+        self.evidence_request = None
+        self.evidence_turn = None
         self.unseen_reply = None         # an answer finished below the view: "↓ Codex replied"
         self.exchanges = []              # currently running exchanges
         self.unread_exchanges = {}       # entry key -> finished exchanges waiting to be read
@@ -1907,10 +1952,13 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def hints(self):
         g = self.glyphs
+        esc = ("esc needs empty input to take back waiting" if self.composer.text else
+               "esc take back last waiting") if self.queue else "esc interrupt"
         if self.exit_armed:
             return ["ctrl+c again to exit"]
         if self.terminal_mode and not self.chooser.is_open and self.ask is None and not self.switch_mode:
-            return [f"{g.enter} run", "esc stop a running command", "/terminal back to messages"]
+            return [f"{g.enter} run", esc if self.queue else "esc stop a running command",
+                    "/terminal back to messages"]
         if self.chooser.is_open:
             if self.chooser.picker.kind == "palette":
                 return [f"{g.up_down} move", "tab complete", f"{g.enter} run", "esc close"]
@@ -1924,9 +1972,6 @@ class XframeApp(Team, Jobs, Actions, App):
                     f"{g.up_down} model", "esc done"]
         switch = (["tab agent", f"tab+{g.left_right} open in its own window"] if len(agents.ids()) > 1
                   else [f"tab+{g.left_right} open in its own window"])
-        # Esc takes back only the selected entry's waiting message, and only into an empty input.
-        take_back = self.selected_waiting() is not None and not self.composer.text.strip()
-        esc = "esc take back last waiting" if take_back else "esc interrupt"
         stop = ["esc stop the task"] if self.esc_stops_task() else []
         target = self.stop_target() if self.running else None
         hear = [] if target is None or target.job_turn else [
@@ -1935,13 +1980,13 @@ class XframeApp(Team, Jobs, Actions, App):
         send = ["alt+s send now"] if now is not None and now[1] is not None and not now[0].job_turn else []
         if self.running:
             if self.composer.text.strip():
-                return [f"{g.enter} queues", "esc interrupt", *send, *hear]
+                return [f"{g.enter} queues", esc, *send, *hear]
             return [esc, *send, *hear, *switch, f"tab+{g.up_down} model"]
         if self.queue:
             sendable = any(agent not in self.windows and not getattr(self.panes.get(agent), "needs", None)
                            for agent, _ in self.queue)     # not held by a window or by the owner
             return [*([f"{g.enter} sends the next"] if sendable else []),
-                    *(["esc take back last waiting"] if take_back else []), *stop, *switch]
+                    esc, *stop, *switch]
         if self.composer.text.strip():
             return [f"{g.enter} send", *switch, "ctrl+j newline"]
         return [*stop, "F2 API providers", *switch, f"tab+{g.up_down} model", "/ commands"]
@@ -2036,8 +2081,7 @@ class XframeApp(Team, Jobs, Actions, App):
     # -- transcript -----------------------------------------------------------
     async def add(self, widget, in_turn=None, *, mutable=False):
         """Into the window's transcript. Only a running reply's own output (in_turn: its agent's
-        Pane) goes into its block; anything else said meanwhile (a command's output, a note)
-        goes after the blocks."""
+        Pane) goes into its block. Local chat commands put their output above live exchanges."""
         if self.leaving:
             raise asyncio.CancelledError()        # leaving: the turn's last events are not drawn
         transcript = self.transcript
@@ -2053,12 +2097,18 @@ class XframeApp(Team, Jobs, Actions, App):
             before = line if line is not None and line.parent is pane.block else None
             await pane.block.add_item(widget, before=before, mutable=mutable)
         else:
-            await transcript.mount(widget)
+            local = _local_command.get() and isinstance(widget, Line) and not mutable
+            before = self.first_live_band() if local else None
+            await transcript.mount(widget, before=before)
             if not mutable:
                 transcript.archive(widget, item_row(widget))
         self.last_item = widget
         transcript.call_after_refresh(transcript.follow)
         return widget
+
+    def first_live_band(self):
+        live = {widget for ex in self.exchanges if ex.running for widget in (ex.fold, *ex.parts()) if widget is not None}
+        return next((row.widget for row in self.transcript.rows.entries if row.widget in live), None)
 
     def settle_exchange(self, pane, state="replied"):
         """An exchange (the band and its agent's reply) that finishes moves to the bottom when
@@ -2210,6 +2260,8 @@ class XframeApp(Team, Jobs, Actions, App):
     async def clear_transcript(self, welcome=False):
         """Empty the window (another conversation). welcome=True: a new, empty conversation,
         so the welcome comes back; otherwise it is gone too."""
+        self.evidence_request = self.evidence_turn = None
+        self.evidence_building = False
         await self.drop_welcome()
         transcript = self.transcript
         transcript.rows = Rows()
@@ -2411,7 +2463,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def action_escape(self):
         self.finish_intro()
-        if self.cancel_review():
+        if not self.queue and self.cancel_review():
             return
         if self.attachment is not None:
             self.set_attachment(None)               # before any other meaning of Esc
@@ -2431,7 +2483,7 @@ class XframeApp(Team, Jobs, Actions, App):
             self.flow = None
         elif self.ask is not None:
             self.cancel_ask()
-        elif self.auto is not None:
+        elif self.auto is not None and not self.queue:
             self.stop_auto("you pressed esc")
         elif self.escape_stop_pending():
             return
@@ -2467,27 +2519,26 @@ class XframeApp(Team, Jobs, Actions, App):
     def escape_now(self, pressed_at=None):
         """What one Esc does when no list, question or mode takes it."""
         if self.escape_stop_pending():
-            return
-        if self.terminal_run is not None:
-            run = self.terminal_run
-            run.stop()                              # a running command stops first
-            if run.stopped:
-                run.output.show_end("stopping")
-        elif self.selected_waiting() is not None and self.composer.document.text:
+            return                                  # a stop is already under way: a second Esc takes nothing back
+        if self.queue and self.composer.document.text:
             # Text in the input: nothing is taken back (it would have nowhere to go); said once.
             if not self.takeback_hinted:
                 self.takeback_hinted = True
                 self.run_worker(self.note("Clear the input to take back a waiting message."))
-        elif self.selected_waiting() is not None:
-            # The selected entry's newest waiting message comes back into the empty input;
-            # nothing is interrupted, and no other entry's line is touched.
-            agent, text = self.queue.pop(self.selected_waiting())
+        elif self.queue:
+            agent, text = self.queue.pop()
+            self.select(agent)
             self.composer.set_value(getattr(text, "shown", text))
             if getattr(text, "item", None):
                 self.set_attachment(text.item)       # it comes back attached, as it was
             if not any(a == agent for a, _ in self.queue):
                 self.panes[agent].paused = False
             self.show_queue()
+        elif self.terminal_run is not None:
+            run = self.terminal_run
+            run.stop()
+            if run.stopped:
+                run.output.show_end("stopping")
         else:
             if pressed_at is None:
                 pressed_at = time.monotonic()
@@ -2513,17 +2564,12 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def esc_stops_task(self):
         """One Esc now stops the running task's try (action_escape, then escape_now's last case):
-        no list, question, mode, attachment or Alt+R run, an empty input, no waiting message of
-        the selected entry, no command and no reply running."""
+        no list, question, mode, attachment or Alt+R run, an empty input, no waiting message,
+        no command and no reply running."""
         return (self.job_run is not None and self.terminal_run is None and not self.replying_panes
                 and not self.chooser.is_open and self.ask is None and not self.switch_mode
                 and self.attachment is None and self.auto is None and not self.composer.text
-                and self.selected_waiting() is None)
-
-    def selected_waiting(self):
-        """Where the selected entry's newest waiting message is in the line, or None."""
-        found = [i for i, (agent, _) in enumerate(self.queue) if agent == self.current]
-        return found[-1] if found else None
+                and not self.queue)
 
     def action_ctrl_c(self):
         self.finish_intro()
@@ -2926,7 +2972,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if target == self.current:
                 await self.start_auto(source)
         elif kind == "evidence":
-            await self.show_reply_evidence(value)
+            self.start_evidence(value)
         elif kind == "newconv":
             if value == "yes":
                 await self.new_conversation(carry=self.composer.text)
@@ -2944,21 +2990,72 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         await self.resume_conversation(conversation)
 
-    async def show_reply_evidence(self, turn_id):
-        book = history.reply_evidence(self.ws.db, turn_id)
-        details = chat_evidence.details(book) if book is not None else [("xframe has no saved evidence for this reply.", [])]
-        logged = history.turn_events(self.ws.db, turn_id)
-        details.extend((line, []) for line in review.lines(self.ws.db, turn_id, logged))
-        sections = [(Text(title, style=DIM), [(label, Text(value, style=DIM)) for label, value in rows])
-                    for title, rows in details]
-        await self.add(Line("", _flat(sections), body=columns(sections, label_width=7)))
+    def start_evidence(self, turn_id, *, show_all=False):
+        self.run_worker(self.show_reply_evidence(turn_id, show_all=show_all), group="evidence", exclusive=True)
+
+    @local_output
+    @guarded
+    async def show_reply_evidence(self, turn_id, *, show_all=False):
+        conversation = self.thread.id
+        self.evidence_turn = (conversation, turn_id)
+        request = self.evidence_request = object()
+        self.evidence_building = False
+
+        def still_here():
+            return self.evidence_request is request and self.thread.id == conversation and not self.leaving
+
+        def show_progress():
+            if still_here():
+                self.evidence_building = True
+                self.refresh_status()
+
+        db = self.ws.db
+        path = db.execute("PRAGMA database_list").fetchone()[2]
+        timer = self.set_timer(0.2, show_progress)
+        try:
+            if not path:  # An in-memory database must be copied from its owning thread.
+                path = ":memory:"
+                copy = sqlite3.connect(path, check_same_thread=False)
+                copy.row_factory = sqlite3.Row
+                db.backup(copy)
+
+                def from_copy():
+                    with closing(copy):
+                        return evidence_sections(copy, turn_id, show_all)
+
+                parts = await asyncio.to_thread(from_copy)
+            else:
+                parts = await asyncio.to_thread(evidence_from_database, path, turn_id, show_all)
+            if not still_here():
+                return
+            if len(parts) == 1:
+                text, body, _ = parts[0]
+                await self.add(Line("", text, body=body))
+            else:
+                rows = [Row(make=functools.partial(Line, "", text, body=body, tight=True), top=0, height=height)
+                        for text, body, height in parts]
+                transcript = self.transcript
+                before = self.first_live_band()
+                transcript.rows.register(rows, before=transcript.rows.mounted.get(before))
+                transcript.refresh(layout=True)
+                transcript.call_after_refresh(transcript.follow)
+            self.action_to_bottom()
+        finally:
+            timer.stop()
+            if self.evidence_request is request:
+                self.evidence_building = False
+                self.refresh_status()
 
     async def evidence_command(self, argument):
-        replies = history.evidence_replies(self.ws.db, self.thread.id, limit=-1 if argument else 1)
+        replies = history.evidence_replies(self.ws.db, self.thread.id, limit=-1 if argument == "earlier" else 1)
         if not replies:
             await self.note("No finished replies in this chat.")
         elif not argument:
-            await self.show_reply_evidence(replies[0]["id"])
+            self.start_evidence(replies[0]["id"])
+        elif argument == "all":
+            previous = self.evidence_turn
+            turn_id = previous[1] if previous and previous[0] == self.thread.id else replies[0]["id"]
+            self.start_evidence(turn_id, show_all=True)
         elif argument == "earlier":
             choices = [Choice(row["id"], [(one_line(redact.terminal(row["prompt"] or ""), 100), PLAIN),
                                           (agents.name(row["agent"]), DIM),
@@ -2966,7 +3063,7 @@ class XframeApp(Team, Jobs, Actions, App):
                        for row in replies[1:]]
             self.open_chooser(Picker("evidence", "Choose an earlier reply", choices, empty="No earlier replies."))
         else:
-            await self.note("Use /evidence or /evidence earlier.")
+            await self.note("Use /evidence, /evidence all or /evidence earlier.")
 
     async def resume_conversation(self, conversation):
         """Open a saved conversation in this window: its stream in time order, each agent back
@@ -3094,17 +3191,20 @@ class XframeApp(Team, Jobs, Actions, App):
     BUSY_REFUSED = {"/new", "/sessions", "/native", "/trust"}
     WAITING_REFUSED = {"/new", "/sessions"}      # waiting messages belong to this conversation
 
+    @local_output
     @guarded
     async def command(self, name, argument):
-        self.action_to_bottom()                 # its output is never out of sight
         name = ALIASES.get(name, name)
+        if name != "/evidence":
+            self.action_to_bottom()
         if name in RETIRED:
             await self.note(retired_hint(name))
             return
         switch = agent_commands().get(name)
         if (self.running and name in self.BUSY_REFUSED) or (self.queue and name in self.WAITING_REFUSED):
             if self.running:
-                await self.note(f"A reply is running: {name} waits until it ends. Press esc to stop it first.")
+                stop_key = "alt+x" if self.queue else "esc"
+                await self.note(f"A reply is running: {name} waits until it ends. Press {stop_key} to stop it first.")
             else:
                 await self.note(f"Messages are waiting: {name} waits until they are sent (enter) or "
                                 f"taken back (esc).")
@@ -3235,9 +3335,12 @@ class XframeApp(Team, Jobs, Actions, App):
     async def show_trust(self, folder=None):
         import trust
         g = self.glyphs
+        conversation = self.thread.id
         folder = trust.real(folder or self.ws.run_folder())
 
         found = await self.ws._off_loop(self.ws.trust_facts, folder)
+        if self.thread.id != conversation and conversation is not None:
+            return
         order = {key: index for index, key in enumerate(tab_order())}
         rows = []
         for key, asks, names in sorted(found, key=lambda f: order.get(f[0], 99)):

@@ -215,8 +215,9 @@ says so when full). The waiting messages are listed right above the input, oldes
 first, each with its "→ Agent" tag ("1 waiting  …  → Claude Code"; more than four: the
 first three, then "+N more waiting"), so the queue can hold messages for both agents.
 When the reply ends cleanly the oldest one is sent to ITS agent, and so on, one at a
-time. Esc takes back the newest waiting one (into the input if it is empty, with its
-agent selected again); with none waiting, Esc interrupts. A reply that fails, is
+time. Esc takes back the newest waiting one across all agents (into the empty input,
+with its agent selected again). With a draft in the input, clear it first. With none
+waiting, Esc interrupts. A reply that fails or is
 interrupted leaves the queue paused: "N messages waiting
 · enter sends the next · esc takes them back". Waiting messages are not stored before
 they are sent: a crash loses them.
@@ -248,10 +249,16 @@ they are sent: a crash loses them.
     /native             open the agent's own terminal (also /open)
     /usage              plan usage per agent: the same bars, reset time, when it was seen, plan,
                         and whether it came from the agent's replies or from the agent itself
+    /evidence           what xframe saw in the last finished reply; /evidence earlier picks one,
+                        and /evidence all shows the full list
     /trust              what this folder would load and whether each agent trusts it (changes nothing)
     /close              close the selected entry here and its own window (its chat is kept)
     /help               keys, commands, each agent's state and how its turns run
     /exit               leave
+
+Local command output goes above any running replies. Ctrl+End brings you back to the
+live transcript. A reply's evidence line says when it saw commands and could not check
+the files.
 
 Lists open directly above the input. The input is the filter; arrows or the
 mouse wheel move, Enter or a click picks, Esc closes. With any list open, typing

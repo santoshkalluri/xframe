@@ -605,7 +605,7 @@ class WhereTheReplyWorked(unittest.TestCase):
                 ended = asyncio.run(measure())
                 self.assertLess(time.monotonic() - ended, .35)
             saved = book(box)
-            self.assertEqual(saved["text"], "xframe saw: 1 command, 1 failed")
+            self.assertEqual(saved["text"], "xframe saw: 1 command, 1 failed · files not checked")
             self.assertIn("ran out of time", " ".join(saved["notes"]))
 
     def test_commit_during_reply_in_project_source(self):

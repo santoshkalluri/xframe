@@ -365,6 +365,12 @@ def reply_evidence(db, turn_id):
     return _saved_book(db, turn_id, _event_payload("chat_evidence", row[0]), details=True) if row else None
 
 
+def evidence_review_events(db, turn_id):
+    for kind, payload in db.execute("SELECT kind, payload FROM turn_events WHERE turn_id=? "
+                                    "AND kind IN ('user', 'chat_review') ORDER BY seq", (turn_id,)):
+        yield kind, _event_payload(kind, payload)
+
+
 def final_answer(db, turn_id):
     """The last final answer, leaving out commentary saved as partial text."""
     for (raw,) in db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='text' "
