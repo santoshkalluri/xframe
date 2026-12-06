@@ -242,6 +242,11 @@ def command_events(db, turn_id):
         yield kind, stamp, textsafe.stored(json.loads(payload))
 
 
+def exit_recorded(db, turn_id):
+    return db.execute("SELECT 1 FROM turn_events WHERE turn_id=? AND kind='exit' LIMIT 1",
+                      (turn_id,)).fetchone() is not None
+
+
 def evidence_replies(db, conversation, limit=-1):
     """Reply identities and first owner message for the evidence picker."""
     return db.execute("""

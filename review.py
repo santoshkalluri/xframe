@@ -13,6 +13,7 @@ from textsafe import path_from_key
 
 PACK_LIMIT = 60_000
 OWNER_LIMIT = 8_000
+ATTACHED_LIMIT = 2_000
 CLAIM_LIMIT = 10_000
 COMMANDS_LIMIT = 12_000
 FILES_LIMIT = PACK_LIMIT - OWNER_LIMIT - CLAIM_LIMIT - COMMANDS_LIMIT - 2_000
@@ -21,7 +22,9 @@ VERDICTS = ("accepted", "needs revision", "insufficient evidence", "incorrect co
             "human judgment required")
 INSTRUCTIONS = (
     "Look only. Do not change any file of the project. You may read files and run commands; anything you need "
-    "to write goes in a temporary folder outside the project.\n"
+    "to write goes in a NEW folder that you make with `mktemp -d`; never use or remove a folder with a fixed "
+    "name; keep it small (no copies of data, no run that writes without end: give every command you start a "
+    "time limit); remove your folder when you finish.\n"
     "Your job is to find out whether the owner's problem is really gone. It is not to check that the first "
     "agent's account is consistent.\n"
     "1. From the owner's message alone, list the owner's points: each thing the owner saw go wrong or asked "
@@ -63,6 +66,8 @@ class Source:
     claim: dict
     book: dict
     failed_output: dict
+    attachment_note: str = ""
+    attached: str = ""
 
 
 class Request(str):
@@ -115,8 +120,12 @@ def latest(db, conversation, folder, native_id):
             claim = history.final_answer(db, turn_id)
             session = sessions.get_session(db, native_id)
             book = history.reply_evidence(db, turn_id) or {}
+            note = reply_pack.attachment_note(asked)
+            attached_id = asked.get("relay_turn")
+            attached = (reply_pack.attached_text(asked) if note and type(attached_id) is int
+                        and attached_id != turn_id else "")
             return Source(turn_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
-                          owner, claim, book, reply_pack.failed_output(db, turn_id, book))
+                          owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached)
     return None
 
 
@@ -140,16 +149,15 @@ def _files(source):
 def _commands(source):
     if not source.book:
         return "No saved command evidence for this reply."
-    lines = [reply_pack.command_lines(index, cmd, source.failed_output.get(index, ""))
-             for index, cmd in enumerate(source.book["commands"])]
-    if not lines:
+    if not source.book["commands"]:
         return "No commands observed."
+    lines = [reply_pack.command_lines(index, cmd, *source.failed_output.get(index, ()))
+             for index, cmd in enumerate(source.book["commands"])]
+    lines = [line for line in lines if line]
     shown = []
     room = COMMANDS_LIMIT
     total_lines = sum(line.count("\n") + 1 for line in lines)
     for line in lines:
-        if not line:
-            continue
         remaining = total_lines - line.count("\n") - 1
         reserve = len(f"\ncut here: {remaining} more lines") if remaining else 0
         if len(line) + reserve > room:
@@ -164,13 +172,21 @@ def _commands(source):
 
 def pack(source):
     claim = reply_pack.answer_text(source.claim)
-    return "\n\n".join((
-        "Owner's message\n" + reply_pack.bounded(source.owner, OWNER_LIMIT),
+    note = reply_pack.bounded(source.attachment_note, 400)
+    owner = reply_pack.bounded(source.owner, OWNER_LIMIT - (len(note) + 1 if note else 0))
+    parts = ["Owner's message\n" + "\n".join(filter(None, (owner, note)))]
+    if source.attached:
+        parts.append("Attached to the owner's message (an agent's account, not evidence)\n"
+                     + reply_pack.bounded(source.attached, ATTACHED_LIMIT, tail=True))
+    parts.extend((
         "Review instructions\n" + INSTRUCTIONS,
-        "Files xframe saw\n" + reply_pack.bounded(_files(source), FILES_LIMIT),
         "Commands xframe saw (run by the first agent)\n" + _commands(source),
         "The first agent's account (not evidence)\n" + reply_pack.bounded(claim, CLAIM_LIMIT, tail=True),
     ))
+    heading = "Files xframe saw\n"
+    room = PACK_LIMIT - sum(map(len, parts)) - 2 * len(parts) - len(heading)
+    parts.insert(-2, heading + reply_pack.bounded(_files(source), min(FILES_LIMIT, room)))
+    return "\n\n".join(parts)
 
 
 def verdict_for(answer):

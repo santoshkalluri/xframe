@@ -105,6 +105,40 @@ class ChatEvidence(unittest.TestCase):
             self.assertEqual(book(box)["commands"], [])
             self.assertNotIn("xframe saw:", output)
 
+    def test_command_durations_require_a_measurement(self):
+        with Sandbox() as box:
+            ws, _ = plain(box, "bookquiet")
+            log = history.TurnLog(box.db, ws.session, "codex")
+            command = "ls -la .engram; git diff --check; python3 -m exprlang examples/demo.expr"
+            log.event("tool_end", id="zero", name="Shell", shell=command,
+                      exit_code=0, state="ok", duration=0)
+            log.event("tool_end", id="positive", name="Shell", shell="generated reported duration",
+                      exit_code=0, state="ok", duration=0.25)
+            log.event("tool_start", id="measured", name="Bash", shell="generated measured duration")
+            log.event("tool_end", id="measured", name="Bash", exit_code=0, state="ok")
+            with box.db:
+                box.db.execute("UPDATE turn_events SET stamp=20+seq/2.0 WHERE turn_id=?", (log.turn_id,))
+            saved = dict(book(box, ws.turn_id), commands=chat_evidence.commands(box.db, log.turn_id, {}))
+            rows = dict(chat_evidence.details(saved))["Commands in this reply"]
+            self.assertEqual(rows, [("exit 0", command), ("exit 0", "0.250 s · generated reported duration"),
+                                    ("exit 0", "0.500 s · generated measured duration")])
+
+    def test_command_result_without_an_exit_code(self):
+        with Sandbox() as box:
+            ws, _ = plain(box, agent="claude", mode="bookquiet")
+            log = history.TurnLog(box.db, ws.session, "claude")
+            command = "ls -la && cat README.md && python3 --version"
+            log.event("tool_end", id="ok", name="Bash", shell=command, state="ok", duration=0.686)
+            log.event("tool_end", id="failed", name="Bash", shell="generated failed command", state="error")
+            log.event("tool_start", id="unknown", name="Bash", shell="generated command without a result")
+            saved = dict(book(box, ws.turn_id), commands=chat_evidence.commands(box.db, log.turn_id, {}))
+            rows = dict(chat_evidence.details(saved))["Commands in this reply"]
+            self.assertEqual([status for status, _ in rows], ["ok (no exit code reported)",
+                                                              "failed (no exit code reported)",
+                                                              "no exit code reported"])
+            self.assertEqual(rows[0][1], "0.686 s · " + command)
+            self.assertEqual(chat_evidence.summary(saved, []), "xframe saw: 3 commands, 1 failed")
+
     def test_quiet_reply_with_unreadable_folder_keeps_reason_in_evidence(self):
         with Sandbox() as box, patch.object(
                 chat_evidence, "_look", return_value={"error": "xframe could not look at the folder"}):

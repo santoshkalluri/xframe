@@ -22,7 +22,7 @@ import sessions
 from agents.base import Text
 from helpers import Sandbox
 from test_app import until
-from test_chat_evidence import REPLY, book, fixture, large_folder, places, repo
+from test_chat_evidence import REPLY, book, fixture, large_folder, places, plain, repo
 from test_review import generated_failure_output, line_mode, pack_in, plain_partner, plain_source
 from test_step16 import run, send, settle, to
 from ui.app import Outgoing
@@ -373,6 +373,7 @@ class Catchup(unittest.TestCase):
             owner = part(pack, HEADINGS[1])
             self.assertIn("Owner before the review", owner)
             self.assertIn("Owner after the review", owner)
+            self.assertIn(f"{text}\n(sent with the reply of Claude Code attached)", owner)
             self.assertIn("To Claude Code:\nOwner's note to the reviewer", owner)
             self.assertIn("To Codex default:", owner)
             for absent in (attached, "Generated extra style", "/review"):
@@ -423,9 +424,32 @@ class Catchup(unittest.TestCase):
             self.assertIn("Untracked content:\nlive", files)
             self.assertIn("line\\nname  [brackets] #é.txt ", files)
             self.assertIn("+updated", files)
-            self.assertIn("1 of the missed turns have no record of changes.", files)
+            self.assertIn("1 of the missed turns has no record of changes.", files)
             self.assertIn("earlier uncommitted changes", files)
             self.assertNotIn("unrelated", files)
+
+    def test_recovered_turn_without_a_file_record_blocks_no_changes_claim(self):
+        with Sandbox() as box:
+            writer = plain_source(box, "Before the window closed [fake:bookquiet]")
+            focus = add_entry(box, writer, "claude")
+            abandoned = history.TurnLog(box.db, writer.session, writer.agent)
+            abandoned.event("user", text="Keep writing before close")
+            (box.workspace / "note.txt").write_text("Changed during the unfinished turn.")
+            with box.db:
+                history.interrupt_running_turn(box.db, abandoned.turn_id, 2 * 10**9)
+            files = part(show(box, focus), HEADINGS[2])
+            self.assertEqual(files.splitlines(), ["1 of the missed turns has no record of changes.",
+                                                  "xframe was closed during Codex's turn: "
+                                                  "what it changed was not recorded."])
+
+    def test_claude_command_results_in_the_catchup(self):
+        with Sandbox() as box:
+            fixture(box)
+            writer, _ = plain(box, agent="claude")
+            focus = add_entry(box, writer, "codex")
+            commands = part(show(box, focus), HEADINGS[3])
+            self.assertIn(" · ok (no exit code reported)", commands)
+            self.assertIn(" · failed (no exit code reported)", commands)
 
     def test_plain_folder_and_where_the_reply_worked(self):
         with Sandbox() as box:
@@ -470,7 +494,8 @@ class Catchup(unittest.TestCase):
             fixture(box)
             codex = plain_source(box, "Run generated commands [fake:book]")
             observed = book(box)["commands"]
-            plain = {**observed[0], "check": False, "ended_before_change": False, "id": "regular", "exit_code": None}
+            plain = {**observed[0], "check": False, "ended_before_change": False,
+                     "id": "regular", "exit_code": None, "state": None}
             check = {**plain, "shell": "first check", "check": True, "ended_before_change": True}
             normal = [{**plain, "shell": f"regular {number:03}"} for number in range(120)]
             payload(box, codex.turn_id, "chat_evidence", "commands", [check, observed[1], *normal])

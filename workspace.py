@@ -937,8 +937,10 @@ class Recorder:
                 if self.command_details:
                     timing = {name: value for name in ("exit_code", "started", "ended", "duration")
                               if (value := getattr(event, name)) is not None}
+                output = redact.terminal(event.output)
+                cut = {"output_cut": True} if len(output) > 4000 else {}
                 log.event("tool_end", id=event.id, name=seen["name"], summary=seen["summary"],
-                          state=event.state, output=redact.terminal(event.output)[:4000], **places, **timing)
+                          state=event.state, output=output[:4000], **cut, **places, **timing)
         elif isinstance(event, events.Steered) and event.state == "read":
             self.dropped = "".join(self.buffer).strip() or None
             self.flush()                     # what it had written so far comes before it

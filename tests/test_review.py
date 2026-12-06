@@ -17,6 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import chat_evidence
 import history
 import linemode
 import review
@@ -281,6 +282,43 @@ class Review(unittest.TestCase):
             self.assertIn("[redacted: password]", pack)
             self.assertNotIn("output-password", pack)
 
+    def test_failure_output_marks_the_storage_cut_before_the_next_command(self):
+        with Sandbox() as box:
+            ws, _ = plain(box, "bookquiet")
+            log = history.TurnLog(box.db, ws.session, ws.agent)
+            log.event("user", text="Try the generated tests")
+            recorder = Recorder(log, command_details=True)
+            fragment = ("FAIL: test_stdin_rejects_invalid_utf8_even_in_a_comment "
+                        "(tests.test_cli.CliTests.test")
+            prefix = "earlier line\n" * 80
+            output = prefix + "x" * (3999 - len(prefix) - len(fragment)) + "\n" + fragment
+            recorder.add(Tool("failed", "Shell", state="error", command="generated batch", exit_code=1,
+                              output=output + "_stdin_rejects_invalid_utf8_even_in_a_comment)\n"))
+            recorder.add(Tool("next", "Shell", state="ok", command="python3 -m unittest -q", exit_code=0))
+            commands = chat_evidence.commands(box.db, log.turn_id, {})
+            log.event("chat_evidence", files=[], notes=[], commands=commands)
+            log.finish(0, "completed")
+
+            pack = preview(box, ws)
+            self.assertIn(f"{fragment}\ncut here: the rest was not saved\n"
+                          "2. python3 -m unittest -q · exit 0", pack)
+            self.assertIn("cut here: 81 more lines", pack)
+
+            with box.db:
+                box.db.execute("UPDATE turn_events SET payload=json_remove(payload, '$.output_cut') "
+                               "WHERE turn_id=? AND kind='tool_end'", (log.turn_id,))
+            self.assertNotIn("cut here: the rest was not saved", preview(box, ws))
+
+    def test_reviewer_gets_bounded_scratch_instructions(self):
+        with Sandbox() as box:
+            ws, _ = plain(box, "bookquiet")
+            self.assertIn(
+                "Look only. Do not change any file of the project. You may read files and run commands; anything "
+                "you need to write goes in a NEW folder that you make with `mktemp -d`; never use or remove "
+                "a folder with a fixed name; keep it small (no copies of data, no run that writes without end: "
+                "give every command you start a time limit); remove your folder when you finish.\n"
+                "Your job is to find out whether the owner's problem is really gone.", preview(box, ws))
+
     def test_pack_five_parts_only_book_paths_and_redaction(self):
         with Sandbox(FAKE_BOOK_REVIEW="1") as box:
             fixture(box)
@@ -322,6 +360,8 @@ class Review(unittest.TestCase):
             self.assertIn("added.txt", pack)
             self.assertIn(hashlib.sha256(b"new").hexdigest(), pack)
             self.assertIn("no exit code reported", pack)
+            self.assertIn(" · ok (no exit code reported)", pack)
+            self.assertIn(" · failed (no exit code reported)", pack)
             self.assertIn("added.txt\nUntracked content:\nnew", pack)
             self.assertIn(f"changed note.txt · SHA-256 {hashlib.sha256(b'changed').hexdigest()}\n"
                           "no earlier copy to compare with", pack)
@@ -399,6 +439,10 @@ class Review(unittest.TestCase):
             async def scenario(pilot, app):
                 await to(pilot, app, "claude")
                 await say(pilot, app, "First Claude claim [fake:bookquiet]")
+                reply = "Old attachment line\n" * 150 + "Last attachment line."
+                with box.db:
+                    box.db.execute("UPDATE turn_events SET payload=json_set(payload, '$.text', ?) "
+                                   "WHERE turn_id=? AND kind='text'", (reply, app.ws.turn_id))
                 await to(pilot, app, "codex")
                 await pilot.press("ctrl+r")
                 self.assertIsNotNone(app.attachment)
@@ -407,7 +451,13 @@ class Review(unittest.TestCase):
                 await send(pilot, app, "/review show")
                 shown = [w.text.plain for w in app.query(Line) if w.text.plain.startswith(HEADINGS[0])]
                 self.assertTrue(shown, "No review pack was shown")
-                self.assertEqual(shown[-1].split("\n\n", 1)[0], f"{HEADINGS[0]}\n{OWNER} [fake:book]")
+                self.assertEqual(shown[-1].split("\n\n", 1)[0], f"{HEADINGS[0]}\n{OWNER} [fake:book]\n"
+                                 "(sent with the reply of Claude Code attached)")
+                attached_text = shown[-1].split("Attached to the owner's message (an agent's account, not evidence)\n",
+                                                1)[1].split("\n\nReview instructions", 1)[0]
+                self.assertRegex(attached_text, r"^cut here: [1-9][0-9]* more lines\n")
+                self.assertTrue(attached_text.endswith("Last attachment line."))
+                self.assertLessEqual(len(attached_text), 2000)
                 (box.workspace / "note.txt").write_text("Changed after the preview.\n")
                 await pilot.press("ctrl+r")
                 attached = app.attachment["id"]
@@ -423,9 +473,26 @@ class Review(unittest.TestCase):
                 await send(pilot, app, "")
                 await settle(pilot, app, 4)
                 await send(pilot, app, "/review show")
-                self.assertTrue(any(w.text.plain.startswith("Owner's message\n\n\nReview instructions\n")
+                self.assertTrue(any(w.text.plain.startswith("Owner's message\n"
+                                                          "(sent with the reply of Claude Code attached)\n")
                                     for w in app.query(Line)))
             run(box, scenario)
+
+    def test_review_skips_attachment_text_when_the_identity_matches_or_was_not_saved(self):
+        with Sandbox() as box:
+            ws, _ = plain(box, "bookquiet")
+            for attached_id in (ws.turn_id, None):
+                with self.subTest(attached_id=attached_id), box.db:
+                    message = {"text": "Try this\n\n[Reply from Claude Code:]\nGenerated reply text.",
+                               "shown": "Try this", "relay": "Claude Code"}
+                    if attached_id is not None:
+                        message["relay_turn"] = attached_id
+                    box.db.execute("UPDATE turn_events SET payload=? WHERE turn_id=? AND kind='user'",
+                                   (json.dumps(message), ws.turn_id))
+                    pack = preview(box, ws)
+                    self.assertIn("Try this\n(sent with the reply of Claude Code attached)", pack)
+                    self.assertNotIn("Attached to the owner's message", pack)
+                    self.assertNotIn("Generated reply text.", pack)
 
     def test_every_verdict_only_from_first_nonempty_line_in_line_mode(self):
         cases = [(f"\n  VeRdiCt: {v.upper()}  ", v) for v in VERDICTS]

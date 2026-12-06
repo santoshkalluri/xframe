@@ -544,7 +544,17 @@ def command_marks(command):
 
 
 def _failed(cmd):
-    return cmd["state"] == "error" or cmd["exit_code"] not in (0, None)
+    return cmd.get("state") == "error" or cmd.get("exit_code") not in (0, None)
+
+
+def command_status(cmd):
+    if (code := cmd.get("exit_code")) is not None:
+        return f"exit {code}"
+    if _failed(cmd):
+        return "failed (no exit code reported)"
+    if cmd.get("state") == "ok":
+        return "ok (no exit code reported)"
+    return "no exit code reported"
 
 
 def _count(number, noun):
@@ -644,14 +654,13 @@ def details(book):
     if book["commands"]:
         rows = []
         for cmd in book["commands"]:
-            code = "no exit code reported" if cmd["exit_code"] is None else f"exit {cmd['exit_code']}"
             seconds = cmd.get("duration")
-            if seconds is None and cmd["start"] is not None and cmd["end"] is not None:
+            if seconds is None and cmd.get("start") is not None and cmd.get("end") is not None:
                 seconds = cmd["end"] - cmd["start"]
-            took = f"{seconds:.3f} s" if seconds is not None and seconds >= 0 else "time unknown"
+            took = [f"{seconds:.3f} s"] if seconds is not None and seconds > 0 else []
             marks = command_marks(cmd)
             label = command_label(cmd)
-            rows.append((code, " · ".join([took, *marks, *([label] if label else [])])))
+            rows.append((command_status(cmd), " · ".join([*took, *marks, *([label] if label else [])])))
         sections.append(("Commands in this reply", rows))
     if not book["files"] and not book["commands"] and not book.get("files_note"):
         sections.append(("No file changes or commands observed.", []))
