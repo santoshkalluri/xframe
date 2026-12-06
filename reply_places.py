@@ -237,6 +237,7 @@ def _file(project, path, kind, info, deadline, note=""):
 def _scan(project, root, ignored, start, end, deadline, source, notes, found):
     name = str(project.relative_to(root))
     hide = project == root and root == Path.home().resolve()
+    checked = False
 
     def git(*args):
         return folders.git_result(project, *args, deadline=deadline,
@@ -253,6 +254,7 @@ def _scan(project, root, ignored, start, end, deadline, source, notes, found):
                     or path in found or path.parent != project and _directory(project, path.parent) != path.parent):
                 continue
             info = folders._stat(path, strict=True)
+            checked = True
             if _ctime(info, start, end) and not stat.S_ISDIR(info[4]):
                 found[path] = _file(name, path, kind, info, deadline)
         if source.get("commit") and (commits := _commits(git, start, end)):
@@ -265,10 +267,11 @@ def _scan(project, root, ignored, start, end, deadline, source, notes, found):
                          else f"xframe could not look in {label(name)}.")
     except (OSError, ValueError, RuntimeError):
         notes.append(f"xframe could not look in {label(name)}.")
+    return checked
 
 
 def look(root, ignored, tools, start, end, deadline, reason, tool_limit=False):
-    book = {"method": METHOD, "files": [], "projects": [], "source": {}, "notes": [],
+    book = {"method": METHOD, "files": [], "files_checked": False, "projects": [], "source": {}, "notes": [],
             "cutoff": reason}
     notes = book["notes"]
     projects, paths = _tool_places(root, tools, deadline, notes)
@@ -305,8 +308,9 @@ def look(root, ignored, tools, start, end, deadline, reason, tool_limit=False):
         name = str(project.relative_to(root))
         source = {}
         book["projects"].append({"path": name, "source": source})
-        _scan(project, root, ignored, start, end, min(deadline, time.monotonic() + PROJECT_SECONDS),
-              source, notes, found)
+        if _scan(project, root, ignored, start, end, min(deadline, time.monotonic() + PROJECT_SECONDS),
+                 source, notes, found):
+            book["files_checked"] = True
     for path, row in sorted(found.items(), key=lambda item: str(item[0])):
         if row["project"] is not None:
             row["path"] = str(path.relative_to(root / row["project"]))

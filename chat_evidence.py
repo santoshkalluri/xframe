@@ -471,7 +471,7 @@ class FolderObservation:
             book = self.after.result()
         else:
             self.after.cancel()
-            book = {"method": reply_places.METHOD, "files": [], "source": {}, "projects": [],
+            book = {"method": reply_places.METHOD, "files": [], "files_checked": False, "source": {}, "projects": [],
                     "cutoff": _cutoff(self.before_look) or "time",
                     "notes": ["xframe ran out of time to look in the named folders."]}
         book["commands"] = commands(log.db, log.turn_id, self.tools)
@@ -601,8 +601,10 @@ def command_label(command):
 
 def summary(book, changed):
     parts = []
+    unchecked = not book["files"] and (book.get("files_note") or book.get("files_checked") is False)
     if book.get("files_note"):
-        parts.append(book["files_note"])
+        if not book["commands"]:
+            parts.append(book["files_note"])
     elif book["files"]:
         if changed:
             text = _count(len(changed), "file") + " changed"
@@ -616,6 +618,8 @@ def summary(book, changed):
     if book["commands"]:
         failed = sum(_failed(cmd) for cmd in book["commands"])
         parts.append(_count(len(book["commands"]), "command") + (f", {failed:,} failed" if failed else ""))
+        if unchecked:
+            parts.append("files not checked")
     if changed:
         if book["look_only"]:
             if not book.get("reviewing"):
@@ -627,12 +631,23 @@ def summary(book, changed):
     return "xframe saw: " + " · ".join(parts) if parts else ""
 
 
-def details(book):
+def details(book, *, row_limit=None):
     """Headings and rows shared by the transcript list and plain view."""
     sections = []
+    omitted = 0
+
+    def take(rows):
+        nonlocal row_limit, omitted
+        if row_limit is None:
+            return rows
+        kept = rows[:row_limit]
+        row_limit -= len(kept)
+        omitted += len(rows) - len(kept)
+        return kept
+
     def file_rows(files):
         rows = []
-        for file in files:
+        for file in take(files):
             path = path_label(file["path"])
             note = f" · {file['note']}" if file.get("note") else ""
             rows.append((file["kind"], path + note))
@@ -643,17 +658,18 @@ def details(book):
         sections.append((history.review_change_line(changed), []))
     if scoped:
         for project in _project_names(book, book["files"]):
-            rows = file_rows(f for f in book["files"] if f["project"] == project)
+            rows = file_rows([f for f in book["files"] if f["project"] == project])
             source = next((p["source"] for p in book["projects"] if p["path"] == project), {})
-            rows.extend(("commit", commit) for commit in source.get("commits", ()))
+            rows.extend(("commit", commit) for commit in take(source.get("commits", ())))
             sections.append((f"{path_label(reply_places.label(project))} · Source version · {_version(source)}", rows))
-        if rows := file_rows(f for f in book["files"] if f["project"] is None):
+        if rows := file_rows([f for f in book["files"] if f["project"] is None]):
             sections.append(("Tool paths outside the chat folder", rows))
     elif book["files"]:
-        sections.append(("Files changed during this reply", file_rows(book["files"])))
+        if rows := file_rows(book["files"]):
+            sections.append(("Files changed during this reply", rows))
     if book["commands"]:
         rows = []
-        for cmd in book["commands"]:
+        for cmd in take(book["commands"]):
             seconds = cmd.get("duration")
             if seconds is None and cmd.get("start") is not None and cmd.get("end") is not None:
                 seconds = cmd["end"] - cmd["start"]
@@ -661,13 +677,17 @@ def details(book):
             marks = command_marks(cmd)
             label = command_label(cmd)
             rows.append((command_status(cmd), " · ".join([*took, *marks, *([label] if label else [])])))
-        sections.append(("Commands in this reply", rows))
+        if rows:
+            sections.append(("Commands in this reply", rows))
     if not book["files"] and not book["commands"] and not book.get("files_note"):
         sections.append(("No file changes or commands observed.", []))
     if not scoped:
         sections.append((f"Source version · {_version(book['source'])}", []))
+    sections.extend((note, []) for note in book["notes"])
+    if omitted:
+        sections.append((f"{omitted:,} more rows: /evidence all", []))
     return [(redact.terminal(title), [(label, redact.terminal(value)) for label, value in rows])
-            for title, rows in sections + [(note, []) for note in book["notes"]]]
+            for title, rows in sections]
 
 
 def _version(source):
