@@ -58,6 +58,13 @@ class TranscriptScreen(Screen):
         super().clear_selection()
         self.finish_selection_copy()
 
+    def _screen_resized(self, size):
+        # The terminal can retain cells that moved during the resize. Paint the
+        # entire new screen, including blank rows and the space beyond old edges.
+        if self.stack_updates and self.is_attached:
+            self._compositor._dirty_regions.add(size.region)
+        super()._screen_resized(size)
+
     def _forward_event(self, event):
         if (isinstance(event, events.MouseDown) and event.button == 1
                 and not event.is_forwarded and self.app.mouse_captured is None):

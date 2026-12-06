@@ -46,7 +46,7 @@ from ui.composer import Composer
 from ui.actions import Actions
 from ui.jobs import JobPanel, Jobs
 from ui.team import Team
-from ui.items import (STOPPING, OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_text, AsciiScrollBar, CompactionFooter, Gutter, Line, QuietScrollBar, Rule, ToolRow, Transcript,
+from ui.items import (STOPPING, OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_reading, AsciiScrollBar, CompactionFooter, Gutter, Line, QuietScrollBar, Rule, ToolRow, Transcript,
                       ReplyBlock, ReplyText, ToolState, UserMessage, Welcome, block_row, item_row, agent_error, config_line, cut, error_line, footer_line,
                       info_line, warn_line)
 from ui.transcript_window import Row, Rows
@@ -426,6 +426,12 @@ class StatusLine(OutsideSelection, Static):
         state = Text()
         agent = ws.turn_agent if busy and ws.turn_agent else ws.agent   # a running turn keeps its agent
         status = ws.status(agent)
+        waiting = next((p for p in (app.pane, *app.panes.values()) if p.needs), None)
+        warning = None
+        if waiting is not None:
+            reason = {"trust": "needs your OK", "login": "needs you to log in",
+                      "start": "needs help starting"}[waiting.needs]
+            warning = Text(f"{app.entry_name(waiting.key)} {reason}", style=WARN)
         if len(running) > 1:
             state.append(g.spin(app.frame) + " ", style=ACCENT)
             state.append(f"{len(running)} replying", style=ACCENT)
@@ -440,20 +446,22 @@ class StatusLine(OutsideSelection, Static):
             state.append(" " + duration(time.monotonic() - pane.busy_since), style=DIM)
         elif ws.phase:
             state.append(g.spin(app.frame) + " " + ws.phase, style=ACCENT)
-        elif agent in app.windows:
-            pass                                         # said next to its name
-        elif ws.session and sessions.is_locked(ws.session):
-            state.append("in use in another window", style=WARN)      # not ready: it is running there
-        else:
-            tone = {"ready": DIMMER, "checking": DIMMER, "limit reached": ERROR}.get(status.state, WARN)
-            state.append(status.state + ("" if status.state != "checking" else g.ellipsis), style=tone)
-            if status.state == "limit reached" and status.reason:
-                state.append(f" {g.dot} " + status.reason.split(", ", 1)[-1], style=DIMMER)
+        elif app.current in app.windows:
+            state.append(f"{app.entry_name(app.current)} in its own window", style=DIM)
+        elif warning is None:
+            if ws.session and sessions.is_locked(ws.session):
+                state.append("in use in another window", style=WARN)
+            else:
+                tone = {"ready": DIMMER, "checking": DIMMER, "limit reached": ERROR}.get(status.state, WARN)
+                state.append(status.state + ("" if status.state != "checking" else g.ellipsis), style=tone)
+                if status.state == "limit reached" and status.reason:
+                    state.append(f" {g.dot} " + status.reason.split(", ", 1)[-1], style=DIMMER)
         if app.terminal_mode:
             where = Text("terminal", style=meta_style("green", bold=True))
             where.append(f" {g.dot} " + tilde(app.terminal_folder), style=DIM)
             copied = time.monotonic() - app.copied_at < app.COPIED_SECONDS
             return ([(0, where)] + ([(2, Text("copied", style=DIM))] if copied else [])
+                    + ([(0, warning)] if warning is not None else [])
                     + ([(1, state)] if len(running) else []))
         title = app.conversation_title()
         chat = (Text(cut(title, 32, g.ellipsis), style=DIM) if title else Text("new chat", style=DIMMER))
@@ -476,6 +484,7 @@ class StatusLine(OutsideSelection, Static):
             (0, Text(auto_label, style=ACCENT_BOLD) if auto else None),
             (5, chat),                                              # the chat's title, never its id
             (4, Text(f"task #{ws.task}", style=DIM) if ws.task else None),
+            (0, warning),
             (1, state),
         ]
         return [(p, t) for p, t in items if t is not None and t.plain]
@@ -537,6 +546,12 @@ class StatusLine(OutsideSelection, Static):
 class QueuedLine(OutsideSelection, Static):
     """The pane's waiting messages, oldest first, right above the input."""
     DEFAULT_CSS = "QueuedLine { height: auto; width: 1fr; display: none; }"
+
+    def get_content_height(self, container, viewport, width):
+        return min(4, len(self.app.queue))
+
+    def render(self):
+        return self.app.queue_text(self.size.width or self.app.size.width)
 
 
 QUEUE_CAP = 20
@@ -631,7 +646,7 @@ class AgentsLine(OutsideSelection, Static):
     DEFAULT_CSS = "AgentsLine { height: auto; width: 1fr; }"
     shown = None                                  # what it showed last (see refresh_agents_line)
 
-    def chips(self, level=0, names=None):
+    def chips(self, level=0, names=None, window_words=False):
         """One chip per entry, in line order. level 1: no effort; 2: model names shortened
         (still told apart); 3: the agents' short names ("Claude"); 4: "working" without the word."""
         app = self.app
@@ -659,6 +674,8 @@ class AgentsLine(OutsideSelection, Static):
                 chip.append(" default", style=DIM)              # until the agent says which model
             if effort and level < 1:
                 chip.append(" " + effort, style=DIM)            # the first thing to go when short
+            if window_words and key in app.windows:
+                chip.append(" in its own window", style=DIM)
             if pane.pending:
                 chip.append(" new", style=DIM)                  # not used yet: a message makes it real
             if pane.needs:
@@ -707,6 +724,15 @@ class AgentsLine(OutsideSelection, Static):
             chips = self.chips(level)
             if self.needed([c for _, c in chips] + extras) <= width:
                 break
+        if self.app.windows:
+            # Keep the icon on every open entry. Add each label while it fits.
+            labelled = dict(self.chips(level, window_words=True))
+            spare = width - self.needed([c for _, c in chips] + extras)
+            for i, (key, chip) in enumerate(chips):
+                extra = labelled[key].cell_len - chip.cell_len
+                if 0 < extra <= spare:
+                    chips[i] = key, labelled[key]
+                    spare -= extra
         hidden = 0
         while chips and self.needed([c for _, c in chips] + extras + ([Text(f"+{hidden}")] if hidden else [])) > width:
             drop = next((i for i in range(len(chips) - 1, -1, -1) if chips[i][0] != self.app.current), None)
@@ -1874,55 +1900,66 @@ class XframeApp(Team, Jobs, Actions, App):
             pass
 
     def show_queue(self):
-        """The window's waiting messages in typing order, one row each: its place in ITS agent's
-        line ("Codex 1", "Codex 2", "Claude Code 1"), the message and the agent it goes to;
-        "waiting" once, as a dim heading on the first row. Up to 6 rows; more: the first 5,
-        then how many more."""
         line = self.query_one("#queued", QueuedLine)
-        queue = self.queue
-        if not queue:
-            line.display = False
-        else:
-            shown = queue if len(queue) <= 6 else queue[:5]
-            text = Text()
-            arrow = "→" if self.glyphs.fancy else "->"
-            told = set()
-            places = {}
-            labels = []
-            for agent, _ in shown:
-                places[agent] = places.get(agent, 0) + 1
-                labels.append(f"{self.entry_name(agent)} {places[agent]}")
-            wide = max(len(label) for label in labels)
-            for number, (agent, message) in enumerate(shown, 1):
-                said = getattr(message, "shown", message)
-                first = said.strip().splitlines()[0] if said.strip() else ""
-                if getattr(message, "relay", None):
-                    first = (first + "  " if first else "") + f"{'↪' if self.glyphs.fancy else '->'} with {message.relay}'s reply"
-                tag = f"  {arrow} {self.entry_name(agent)}"
-                why = ""
-                needs = getattr(self.panes.get(agent), "needs", None)
-                if agent in self.windows and agent not in told:     # why it waits: once per agent
-                    told.add(agent)
-                    why = f"   goes out when {self.entry_name(agent)}'s own window is closed"
-                elif needs and agent not in told:
-                    told.add(agent)
-                    who = agents.name(self.agent_of(agent))
-                    why = {"trust": f"   waits until {who} is allowed in this folder",
-                           "login": f"   waits until you log in to {who}"}.get(needs, f"   waits until {who} can start")
-                text.append("  waiting  " if number == 1 else " " * 11, style=DIMMER)
-                text.append(labels[number - 1].ljust(wide) + "  ", style=DIM)
-                text.append(cut(first, max(4, self.size.width - 15 - wide - len(tag) - len(why)),
-                                self.glyphs.ellipsis), style=DIMMER)
-                text.append(tag, style=agent_style(self.agent_of(agent)))
-                text.append(why, style=DIMMER)
-                text.append("\n")
-            if len(queue) > len(shown):
-                text.append(" " * 11 + f"+{len(queue) - len(shown)} more waiting\n", style=DIM)
-            text.rstrip()
-            line.update(text)
-            line.display = True
+        line.display = bool(self.queue)
+        line.refresh(layout=True)
         self.update_placeholder()
         self.refresh_status()
+
+    def queue_text(self, width):
+        """The oldest waiting messages, with each entry's place and reason for waiting."""
+        queue = self.queue
+        shown = queue if len(queue) <= 4 else queue[:3]
+        text = Text(no_wrap=True, overflow="crop")
+        if not shown:
+            return text
+        arrow = "→" if self.glyphs.fancy else "->"
+        told = set()
+        places = {}
+        labels = []
+        for agent, _ in shown:
+            places[agent] = places.get(agent, 0) + 1
+            labels.append(f"{self.entry_name(agent)} {places[agent]}")
+        wide = max(cell_len(label) for label in labels)
+        for number, ((agent, message), label) in enumerate(zip(shown, labels)):
+            said = getattr(message, "shown", message)
+            first = said.strip().splitlines()[0] if said.strip() else ""
+            if getattr(message, "relay", None):
+                first = (first + "  " if first else "") + f"{'↪' if self.glyphs.fancy else '->'} with {message.relay}'s reply"
+            tag = f"  {arrow} {self.entry_name(agent)}"
+            why = short = ""
+            needs = getattr(self.panes.get(agent), "needs", None)
+            if agent in self.windows and agent not in told:
+                told.add(agent)
+                why = f"goes out when {self.entry_name(agent)}'s own window is closed"
+                short = "waits for its window to close"
+            elif needs and agent not in told:
+                told.add(agent)
+                who = agents.name(self.agent_of(agent))
+                why, short = {
+                    "trust": (f"waits until {who} is allowed in this folder", "waits for folder approval"),
+                    "login": (f"waits until you log in to {who}", "waits for login"),
+                    "start": (f"waits until {who} can start", "waits for it to start"),
+                }[needs]
+            room = width - 13 - wide - cell_len(tag)
+            suffix = ""
+            if why:
+                if cell_len(why) + 3 > room - 16:
+                    why = short
+                if cell_len(why) + 3 <= room - 4:
+                    suffix = "   " + why
+            text.append("  waiting  " if number == 0 else " " * 11, style=DIMMER)
+            text.append(label + " " * (wide - cell_len(label) + 2), style=DIM)
+            room -= cell_len(suffix)
+            if room >= cell_len(self.glyphs.ellipsis):
+                text.append(cut(first, room, self.glyphs.ellipsis), style=DIMMER)
+            text.append(tag, style=agent_style(self.agent_of(agent)))
+            text.append(suffix, style=DIMMER)
+            text.append("\n")
+        if len(queue) > len(shown):
+            text.append(" " * 11 + f"+{len(queue) - len(shown)} more waiting", style=DIM)
+        text.rstrip()
+        return text
 
     # -- transcript -----------------------------------------------------------
     async def add(self, widget, in_turn=None, *, mutable=False):
@@ -3155,8 +3192,8 @@ class XframeApp(Team, Jobs, Actions, App):
                 row = shown[index] if index < len(shown) else None
                 value = Text(f"{word:<{width}}", style=DIM)
                 value.append_text(usage_bar(g, percent, level, 20, small=True))   # rows never touch
-                tone = {"limit": ERROR, "warn": WARN}.get(level, PLAIN if percent is not None else DIMMER)
-                value.append(f"  {words}", style=tone)
+                value.append("  ")
+                value.append_text(usage_reading(words, percent))
                 if row is not None:
                     if row.get("reset"):
                         value.append(f" (reset {usage_mod.when_text(row['resets_at'])}; it was "

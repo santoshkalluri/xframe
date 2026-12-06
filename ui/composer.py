@@ -11,7 +11,10 @@ of it (what is sent), and Backspace or Delete next to the piece removes all of i
 """
 
 import re
+import time
 
+from textual import events
+from textual.document._wrapped_document import WrappedDocument
 from textual.widgets import TextArea
 
 LARGE_CHARS = 2000
@@ -55,6 +58,36 @@ class Composer(TextArea):
         self.position = None      # index into entries while browsing history
         self.draft = ""
         self.pastes = {}          # token shown in the input -> the text it stands for
+
+    def get_content_height(self, container, viewport, width):
+        if self.soft_wrap and width != self.content_size.width:
+            # Layout asks for the height at the proposed width, before the
+            # editor has been resized and its scrollable document rewrapped.
+            wrap_width = max(0, width - self.gutter_width - 1)
+            return WrappedDocument(self.document, wrap_width, self.indent_width).height
+        return super().get_content_height(container, viewport, width)
+
+    def _size_updated(self, size, virtual_size, container_size, layout=True):
+        changed = size != self._size
+        resized = super()._size_updated(size, virtual_size, container_size, layout)
+        if changed:
+            # The compositor paints the new layout before it dispatches Resize
+            # to the widgets. Rewrap and restore the scroll position here.
+            self._rewrap_and_refresh_virtual_size()
+            self.scroll_cursor_visible()
+        if self.has_focus:
+            self.app.cursor_position = self.cursor_screen_offset
+        return resized
+
+    def edit(self, edit):
+        old_height = self.virtual_size.height
+        result = super().edit(edit)
+        if self.has_focus and self.virtual_size.height != old_height:
+            # TextArea first moves the cursor and then updates the scroll
+            # limits. A burst of typing can move across several rows at once.
+            self.scroll_cursor_visible()
+            self.app.cursor_position = self.cursor_screen_offset
+        return result
 
     # -- a recognised slash command shows in its own colour while typed ------------------------
     def _set_theme(self, theme):
@@ -197,7 +230,25 @@ class Composer(TextArea):
         if not event.is_printable and await self.app._check_bindings(key):
             event.stop()
             event.prevent_default()
+        elif event.is_printable:
+            self.collect_typing(event)
         # Printable keys are handled next by TextArea._on_key.
+
+    def collect_typing(self, event):
+        """Give TextArea one edit for already queued plain text in a draft."""
+        app = self.app
+        if (app.chooser.is_open or app.ask or app.dictation is not None
+                or time.monotonic() - getattr(app, "swallow_spaces_at", -1e9) < .3
+                or self.document.get_line(0).startswith("/") or event.character == "/"):
+            return
+        text = [event.character]
+        while ((key := self._peek_message()) is not None and isinstance(key, events.Key)
+               and key.is_printable and key.character != "/" and key.is_forwarded):
+            # _peek_message moved this key from the queue to the pending slot.
+            self._pending_message = None
+            text.append(key.character)
+        if len(text) > 1:
+            event.character = "".join(text)
 
     def history_step(self, step):
         if self.position is None:
