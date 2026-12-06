@@ -35,6 +35,14 @@ class SessionStarted:
     native_id: str
 
 
+@dataclass(frozen=True)
+class TurnSettings:
+    """Adapter overrides and the model and effort the screen can name."""
+    model: str | None
+    effort: str | None
+    shown: tuple[str, str]
+
+
 class FinishedContext(events.Context):
     """A context reading looked up in the agent's record after the turn ends."""
 
@@ -163,6 +171,28 @@ class Workspace:
         if self.entry_effort is not None and (key is None or key == self.agent):
             return self.entry_effort or None
         return sessions.setting(self.db, f"effort:{key or self.agent}") or None
+
+    def model_defaults(self):
+        return self.adapter.model_settings(self.db, self.view(), use_choices=False)
+
+    def turn_settings(self):
+        """Resolve the entry's overrides and the defaults the adapter is expected to use."""
+        model, effort = self.model(), self.effort()
+        caps = self.agent_info()
+        chosen = model if caps.model else None
+        chosen_effort = effort if caps.effort else None
+        if chosen and chosen_effort:
+            return TurnSettings(model, effort, (chosen, chosen_effort))
+        default_model, default_effort, _ = self.model_defaults()
+        shown_model = chosen or default_model
+        if default_effort and caps.effort and default_effort not in self.adapter.effort_levels_for(shown_model or None, caps):
+            default_effort = ""
+        shown_effort = chosen_effort or default_effort
+        # A resumed Codex thread can carry different defaults. Apply the settings we show.
+        if self.session and self.adapter.conversation_keeps_model:
+            model = model or shown_model
+            effort = effort or shown_effort
+        return TurnSettings(model, effort, (shown_model, shown_effort))
 
     def set_model(self, value, key=None):
         """Also the model a new chat's first entry of this agent starts with (the last chosen)."""
@@ -498,7 +528,7 @@ class Workspace:
         self._stopped_before_start()     # Esc while the session was being created: keep nothing
         if self.thread.id is None:
             self.thread.id = str(uuid.uuid4())
-        model = self.entry_model if self.entry_choice else self.model()
+        model = self.entry_model if self.entry_model is not None else self.model()
         await sessions.save_session(self.db, self.agent, workspace, title, self.task, native_id,
                                     conversation=self.thread.id,
                                     model=model, effort=self.effort(), entry_choice=self.entry_choice)
@@ -511,7 +541,7 @@ class Workspace:
         self.session, self.fresh = native_id, True
         return SessionStarted(native_id)
 
-    async def send(self, prompt, *, permission_handler=None, token_usage=None, save_status=None):
+    async def send(self, prompt, *, permission_handler=None, token_usage=None, save_status=None, settings=None):
         """Run one interactive turn, log it, and yield its events. Raises ProtocolError before it
         starts (the message never reached the agent; the caller gives it back to the user)."""
         if self.sending:
@@ -522,7 +552,7 @@ class Workspace:
         if isinstance(prompt, review.Request) and self.session is None:
             self.path = str(prompt.folder)
         try:
-            async for event in self._send(prompt, permission_handler, token_usage, save_status):
+            async for event in self._send(prompt, permission_handler, token_usage, save_status, settings):
                 yield event
         finally:
             self.path = path
@@ -533,7 +563,7 @@ class Workspace:
             raise StoppedBeforeStart("Stopped before it started: nothing was sent. Your message is back in "
                                      "the input.")
 
-    async def _send(self, prompt, permission_handler, token_usage, save_status):
+    async def _send(self, prompt, permission_handler, token_usage, save_status, settings):
         self._check_provider()
         await asyncio.to_thread(self.adapter.check_once, self.run_folder())
         adapter = self.adapter
@@ -543,6 +573,7 @@ class Workspace:
             await asyncio.to_thread(adapter.check_once, self.run_folder(), True)
         caps = self.check("sessions", "interactive")
         status = self.status()
+        settings = settings or self.turn_settings()
         if status.state == "not logged in":
             raise ProtocolError(status.reason)
         await self._require_trust()
@@ -631,8 +662,8 @@ class Workspace:
             answered = False
             self.last_event_at = time.monotonic()
             self.turn = adapter.send_message(native_id, self.fresh, sent, folder, (),
-                                             self.model() if caps.model else None,
-                                             self.effort() if caps.effort else None)
+                                             settings.model if caps.model else None,
+                                             settings.effort if caps.effort else None)
             if token_usage is not None:
                 self.turn.token_usage = token_usage
             if hasattr(self.turn, "permission_handler"):
@@ -758,7 +789,7 @@ class Workspace:
         verdict_line = ""
         if reviewing and result == "completed" and log.turn_id is not None and not log.error:
             try:
-                model = (reported_model or self.model() or "").partition(" · ")[0]
+                model = (reported_model or settings.shown[0]).partition(" · ")[0]
                 verdict_line = review.record(log, prompt, self.agent, model, book)
             except sqlite3.Error as exc:
                 yield events.Notice(f"History is not being saved: {exc}")
@@ -857,9 +888,10 @@ class Workspace:
         try:
             self.fresh = self.adapter.fresh(self.session, self.fresh)
             lock.before = self.adapter.session_progress(self.session)
+            settings = self.turn_settings()
             argv = self.adapter.open_native(self.session, self.fresh,
-                                            self.model() if caps.model else None,
-                                            self.effort() if caps.effort else None)
+                                            settings.model if caps.model else None,
+                                            settings.effort if caps.effort else None)
         except BaseException:
             lock.log.finish(None, "native")
             lock.release()

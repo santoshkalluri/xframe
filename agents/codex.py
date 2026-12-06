@@ -905,8 +905,8 @@ class Codex(AgentAdapter):
         return {"logged_in": True, "method": kind, "plan": str(account.get("planType") or ""),
                 "billed": True if kind.lower() == "apikey" else (False if kind == "chatgpt" else None)}
 
-    def current_model(self, db):
-        model, effort, source = super().current_model(db)
+    def current_model(self, db, *, use_choices=True):
+        model, effort, source = super().current_model(db, use_choices=use_choices)
         info = self.__dict__.get("_server_info") or {}
         if not model and info.get("configured_model"):
             return info["configured_model"], effort or info.get("configured_effort", ""), \

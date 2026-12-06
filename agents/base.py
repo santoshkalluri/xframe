@@ -522,13 +522,24 @@ class AgentAdapter:
     # its next turn uses, unless you choose another); False when the agent's defaults apply.
     conversation_keeps_model = False
 
-    def current_model(self, db):
+    def current_model(self, db, *, use_choices=True):
         """(model, effort, source) a turn would use, when really known; ("", "", "") otherwise."""
+        if not use_choices:
+            return "", "", ""
         chosen = sessions.setting(db, f"model:{self.id}") or ""
         chosen_effort = sessions.setting(db, f"effort:{self.id}") or ""
         if chosen or chosen_effort:
             return chosen, chosen_effort, "your choice"
         return "", "", ""
+
+    def model_settings(self, db, view=None, *, use_choices=True):
+        model, effort, source = self.current_model(db, use_choices=use_choices)
+        view = view or {}
+        if view.get("model") and source not in ("your choice", "environment"):
+            model, source = view["model"]
+        if view.get("effort") and (not use_choices or not sessions.setting(db, f"effort:{self.id}")):
+            effort = view["effort"][0]
+        return one_line(model, 80), one_line(effort, 40), source
 
     def get_status(self, db, workspace, probe=True, view=None):
         """Installed, version, state with a plain reason, login, model/effort, sessions of
@@ -548,18 +559,14 @@ class AgentAdapter:
         rows = usage.latest(db, self.id)
         if (self.__dict__.get("_account") or {}).get("billed") is True:
             rows = []          # paying per token: the plan's usage windows say nothing about this key
-        model, effort, source = self.current_model(db)
+        model, effort, source = self.model_settings(db, view)
         view = view or {}
         if view.get("login"):
             rows = []          # another login: your plan's usage windows say nothing about it
-        if view.get("model") and source not in ("your choice", "environment"):    # Claude's own precedence
-            model, source = view["model"]
-        if view.get("effort") and not sessions.setting(db, f"effort:{self.id}"):
-            effort = view["effort"][0]
         status = Status(self.id, self.name, bool(caps and caps.installed),
                         one_line(caps.version, 60) if caps else "", running, rows,
-                        account=self.__dict__.get("_account"), model=one_line(model, 80),
-                        effort=one_line(effort, 40), model_source=source, turns_via=self.turns_via,
+                        account=self.__dict__.get("_account"), model=model,
+                        effort=effort, model_source=source, turns_via=self.turns_via,
                         folder_login=one_line(view.get("login") or "", 160),
                         unknown_model=self.unknown_model)
         if not rows:
