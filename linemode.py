@@ -76,16 +76,19 @@ async def turn(ws, prompt):
         show(event)
 
 
-async def review_command(ws, argument, preview):
+async def review_command(ws, argument):
     if ws.task is not None:
         out("  /review is for chat replies.")
         return
-    source = review.latest(ws.db, ws.thread.id, ws.run_folder())
+    if ws.busy:
+        out(f"  {ws.name} is still replying.")
+        return
+    source = review.latest(ws.db, ws.thread.id, ws.run_folder(), ws.session)
     if source is None:
         out("  " + review.NO_REPLY)
         return
     if argument.casefold() == "show":
-        print(preview.get(source, show=True))  # the pack is already safe to print, including its tabs
+        print(await asyncio.to_thread(review.pack, source))  # already safe to print, including its tabs
         return
     if not argument:
         out("  Use /review AGENT or /review show.")
@@ -98,20 +101,20 @@ async def review_command(ws, argument, preview):
     if agent == source.agent:
         out("  " + review.SAME_SESSION)
         return
-    if not ws.status(agent).installed:
-        out("  " + review.NO_AGENT)
-        return
-    reviewer = Workspace(ws.db, source.folder)
-    reviewer.agent = agent
     rows = ws.db.execute("SELECT native_id FROM agent_sessions WHERE conversation=? AND agent=? "
                          "ORDER BY updated DESC", (ws.thread.id, agent))
-    for (session,) in rows:
-        if not sessions.setting(ws.db, f"closed:{session}"):
-            reviewer.resume(session)
-            break
+    session = next((sid for (sid,) in rows if not sessions.setting(ws.db, f"closed:{sid}")), None)
+    if session is None or not ws.status(agent).installed:
+        out(f"  No open agent named {one_line(argument, 60)}.")
+        return
+    pack = await asyncio.to_thread(review.pack, source)
+    if sessions.setting(ws.db, f"closed:{session}"):
+        out(f"  No open agent named {one_line(argument, 60)}.")
+        return
+    reviewer = Workspace(ws.db, source.folder)
+    reviewer.resume(session)
     reviewer.thread = ws.thread
-    request = review.Request(preview.get(source), source, agents.name(source.agent), reviewer.name)
-    preview.saved = None
+    request = review.Request(pack, source, agents.name(source.agent), reviewer.name)
     try:
         await turn(reviewer, request)
     except asyncio.CancelledError:
@@ -150,7 +153,6 @@ def check_agents(ws):
 
 def run(db):
     ws = Workspace(db)
-    preview = review.Preview()
     out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)")
     check_agents(ws)
     while True:
@@ -218,7 +220,7 @@ def run(db):
                             out(f"  {number}  {one_line(reply['prompt'] or '', 80)}")
             elif command == "/review":
                 try:
-                    asyncio.run(review_command(ws, argument, preview))
+                    asyncio.run(review_command(ws, argument))
                 except KeyboardInterrupt:
                     out("\n  interrupted")
             elif command == "/trust":

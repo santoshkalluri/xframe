@@ -1,9 +1,11 @@
 """Manual chat review with generated folders, saved turns, and stand-in agents."""
+import asyncio
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import unittest
@@ -27,6 +29,7 @@ from test_part3 import say
 from test_start_entries import generated_profiles
 from test_step16 import run, send, settle, to
 from ui.items import Line
+from workspace import Workspace
 
 START = "3a3645348a3e20a70c80f05c174a1101f9e87e4a"
 OWNER = "Update the generated notes."
@@ -35,6 +38,7 @@ VERDICTS = ("accepted", "needs revision", "insufficient evidence", "incorrect co
             "human judgment required")
 SENT = "/review → Claude Code: Codex's reply · 3 files · 2 commands"
 NO_COMMAND = " · the reviewer ran no command"
+OVERLAP = "Another agent was also working during this reply; some of these changes may be its."
 
 
 def line_mode(box, *inputs):
@@ -54,6 +58,24 @@ def pack_in(output):
 
 def preview(box, ws):
     return pack_in(line_mode(box, f"/resume {ws.session}", "/review show"))
+
+
+def plain_source(box, message):
+    ws = Workspace(box.db, box.workspace)
+    ws.set_agent("codex")
+    with redirect_stdout(io.StringIO()):
+        asyncio.run(linemode.turn(ws, message))
+    return ws
+
+
+def plain_partner(box, ws):
+    return sessions.create_session(box.db, "claude", box.workspace, "Reviewer", conversation=ws.thread.id)
+
+
+def write_during_reply(box, name, content):
+    command = f"printf %s {shlex.quote(content)} > {shlex.quote(name)}"
+    os.environ["FAKE_BOOK_LITERAL"] = json.dumps([(command, str(box.workspace))])
+    return plain(box, "bookliteral")[0]
 
 
 class Review(unittest.TestCase):
@@ -158,7 +180,7 @@ class Review(unittest.TestCase):
             self.assertTrue(claim.endswith(" last claim words"))
             self.assertNotIn("first claim words", claim)
 
-    def test_preview_and_send_match_and_relay_is_not_in_owners_words(self):
+    def test_send_rebuilds_preview_and_relay_is_not_in_owners_words(self):
         with Sandbox() as box:
             fixture(box)
             repo(box.workspace, "note.txt", "removed.txt")
@@ -185,7 +207,9 @@ class Review(unittest.TestCase):
                 await settle(pilot, app, 3)
                 self.assertEqual(len(box.turn_calls()), count + 1)
                 self.assertEqual(box.turn_calls()[-1]["agent"], "claude")
-                self.assertIn(shown[-1], box.turn_calls()[-1]["argv"])
+                delivered = box.turn_calls()[-1]["argv"][-1]
+                self.assertIn("+Changed after the preview.", delivered)
+                self.assertNotEqual(shown[-1], delivered)
                 self.assertEqual(app.attachment["id"], attached)
                 await send(pilot, app, "")
                 await settle(pilot, app, 4)
@@ -202,8 +226,9 @@ class Review(unittest.TestCase):
         for first, result in cases:
             with self.subTest(first=first), Sandbox(FAKE_REVIEW_FIRST=first) as box:
                 fixture(box)
-                out = line_mode(box, "/codex", OWNER + " [fake:book]", "/review show", "/review claude",
-                                "/evidence 2")
+                ws = plain_source(box, OWNER + " [fake:book]")
+                plain_partner(box, ws)
+                out = line_mode(box, f"/resume {ws.session}", "/review show", "/review claude", "/evidence 2")
                 self.assertIn(SENT, out)
                 self.assertIn(HEADINGS[0], out)
                 self.assertIn("reviewed by Claude Code: " + result + NO_COMMAND, out)
@@ -249,7 +274,9 @@ class Review(unittest.TestCase):
     def test_reviewer_change_has_look_only_book_and_own_line(self):
         with Sandbox(FAKE_REVIEW_WRITE="1", FAKE_REVIEW_FIRST="verdict: incorrect conclusion") as box:
             fixture(box)
-            output = line_mode(box, "/codex", "Implement the notes. [fake:book]", "/review claude")
+            ws = plain_source(box, "Implement the notes. [fake:book]")
+            plain_partner(box, ws)
+            output = line_mode(box, f"/resume {ws.session}", "/review claude")
             self.assertIn("the reviewer changed 1 file although asked to look only", output)
             self.assertIn("reviewed by Claude Code: incorrect conclusion" + NO_COMMAND, output)
             self.assertTrue(book(box)["look_only"])
@@ -350,10 +377,135 @@ class Review(unittest.TestCase):
                 await settle(pilot, app, 7)
             run(box, scenario, size=(146, 44))
 
+    def test_review_uses_the_focused_entry_and_refuses_while_it_replies(self):
+        with Sandbox() as box:
+            gate = box.dir / "gate"
+            os.environ["FAKE_GATE"] = str(gate)
+
+            async def scenario(pilot, app):
+                await to(pilot, app, "claude")
+                await say(pilot, app, "Claude's owner words [fake:bookquiet]")
+                claude = app.pane.ws.session
+                await to(pilot, app, "codex")
+                await say(pilot, app, "Newer Codex owner words [fake:bookquiet]")
+                await to(pilot, app, "claude")
+                await send(pilot, app, "Waiting for Claude [fake:gate]")
+                await until(pilot, lambda: app.pane.ws.turn is not None)
+                await send(pilot, app, "/review codex")
+                await until(pilot, lambda: "Claude Code is still replying." in plain_screen(app)
+                            or "Choose a different agent session" in plain_screen(app))
+                self.assertIn("Claude Code is still replying.", plain_screen(app))
+                self.assertEqual(len(box.turn_calls()), 3)
+                gate.touch()
+                await settle(pilot, app, 3)
+                await send(pilot, app, "/review codex")
+                await settle(pilot, app, 4)
+                self.assertIn("Owner's message\nWaiting for Claude [fake:gate]", box.turn_calls()[-1]["argv"][-1])
+                self.assertIn("/review → Codex: Claude Code's reply", plain_screen(app))
+                await to(pilot, app, "codex")
+                await say(pilot, app, "Even newer Codex words [fake:bookquiet]")
+                return claude
+
+            selected = run(box, scenario, size=(146, 44))
+            self.assertTrue(pack_in(line_mode(box, f"/resume {selected}", "/review show"))
+                            .startswith("Owner's message\nWaiting for Claude [fake:gate]"))
+
+    def test_exact_paths_keep_control_characters_and_spaces(self):
+        with Sandbox() as box:
+            name = "neighb\x01or  [1].txt "
+            other = "neighbor  [1].txt "
+            (box.workspace / name).write_text("original exact\n")
+            (box.workspace / other).write_text("original other\n")
+            repo(box.workspace, name, other)
+            (box.workspace / other).write_text("unrelated dirty file\n")
+            ws = write_during_reply(box, name, "exact change\n")
+            pack = preview(box, ws)
+            self.assertIn("changed neighb\\x01or  [1].txt  · SHA-256", pack)
+            self.assertIn("+exact change", pack)
+            self.assertNotIn("unrelated dirty file", pack)
+            with box.db:
+                box.db.execute("UPDATE turn_events SET payload=json_remove(payload, '$.exact_paths', '$.files[0].path_key') "
+                               "WHERE turn_id=? AND kind='chat_evidence'", (ws.turn_id,))
+            old_pack = preview(box, ws)
+            self.assertIn("File details unavailable.", old_pack)
+            self.assertNotIn("unrelated dirty file", old_pack)
+
+    def test_overlap_marks_both_books_and_keeps_ordinary_reviewer_evidence(self):
+        with Sandbox(FAKE_REVIEW_COMMAND="while [ ! -e finish-review ]; do sleep .02; done") as box:
+            fixture(box)
+
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await say(pilot, app, "Original Codex reply [fake:bookquiet]")
+                await send(pilot, app, "/review claude")
+                await until(pilot, lambda: len(box.turn_calls()) == 2)
+                await send(pilot, app, "Codex writes files [fake:book]")
+                await until(pilot, lambda: app.turns_finished == 2)
+                (box.workspace / "finish-review").touch()
+                await settle(pilot, app, 3)
+                reviewer = book(box, 2)
+                self.assertIn(OVERLAP, reviewer["notes"])
+                self.assertIn(OVERLAP, book(box, 3)["notes"])
+                self.assertTrue(reviewer["text"].startswith("xframe saw: "))
+                await app.show_reply_evidence(2)
+                await until(pilot, lambda: OVERLAP in plain_screen(app))
+                await send(pilot, app, "/review show")
+                await until(pilot, lambda: any(w.text.plain.startswith(HEADINGS[0]) and OVERLAP in w.text.plain
+                                               for w in app.query(Line)))
+                self.assertNotIn("the reviewer changed", plain_screen(app))
+
+            run(box, scenario, size=(146, 44))
+
+    def test_large_tracked_text_gets_a_text_excerpt_and_cut(self):
+        with Sandbox() as box:
+            repo(box.workspace, "note.txt")
+            os.environ["FAKE_BOOK_LITERAL"] = json.dumps([
+                ("yes 'generated text with a long line for the diff' | head -n 30000 > note.txt", str(box.workspace)),
+            ])
+            ws, _ = plain(box, "bookliteral")
+            pack = preview(box, ws)
+            self.assertIn("+generated text with a long line for the diff", pack)
+            self.assertIn("cut here:", pack)
+            self.assertNotIn("Binary files", pack)
+
+    def test_file_part_reports_present_state_and_contents(self):
+        with Sandbox() as box:
+            fixture(box)
+            repo(box.workspace, "note.txt")
+            ws, _ = plain(box)
+            (box.workspace / "added.txt").unlink()
+            (box.workspace / "removed.txt").write_text("recreated file contents\n")
+            (box.workspace / "note.txt").write_text("present tracked contents\n")
+            pack = preview(box, ws)
+            self.assertIn("added.txt\nno longer there", pack)
+            self.assertIn("removed.txt\nthere again now\nUntracked content:\nrecreated file contents", pack)
+            self.assertIn("note.txt\nchanged again since the reply\ndiff --git", pack)
+            self.assertIn("+present tracked contents", pack)
+
+    def test_plain_review_refuses_a_closed_reviewer(self):
+        with Sandbox() as box:
+            ws = plain_source(box, "Codex owner words [fake:bookquiet]")
+            partner = plain_partner(box, ws)
+            sessions.set_setting(box.db, f"closed:{partner}", "1")
+            output = line_mode(box, f"/resume {ws.session}", "/review claude")
+            self.assertIn("No open agent named claude.", output)
+            self.assertEqual(len(box.turn_calls()), 1)
+
+    def test_file_part_starts_with_what_xframe_read_as_look_only(self):
+        with Sandbox() as box:
+            fixture(box)
+            repo(box.workspace, "note.txt", "removed.txt")
+            ws = plain_source(box, "Look at the notes. Do not change any files. [fake:book]")
+            self.assertTrue(book(box)["look_only"])
+            self.assertIn("Files xframe saw\nxframe read the owner's message as a request to look only. "
+                          "3 files changed during the reply.\n", preview(box, ws))
+
     def test_old_readers_open_same_generated_chat(self):
         with Sandbox() as box:
             fixture(box)
-            output = line_mode(box, "/codex", OWNER + " [fake:book]", "/review claude")
+            ws = plain_source(box, OWNER + " [fake:book]")
+            plain_partner(box, ws)
+            output = line_mode(box, f"/resume {ws.session}", "/review claude")
             self.assertIn(SENT, output)
             review = box.db.execute("SELECT turn_id, payload FROM turn_events WHERE kind='chat_review'").fetchone()
             self.assertIsNotNone(review)
