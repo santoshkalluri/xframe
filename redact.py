@@ -14,7 +14,7 @@ are replaced, so ordinary text is left alone:
   - Cookie: and Set-Cookie: header values
   - curl's -u / --user user:password (the password)
   - assignments of password/passwd/secret/api_key/apikey/token/access_key/auth_token
-    to a value of at least 6 characters (e.g. API_KEY=..., "password": "...")
+    to a bare value of at least 6 characters, or to a quoted value of any length
 
 Not redacted: secrets with no recognisable shape (a bare random string, a password in a
 sentence), cookies passed other ways than a Cookie header (curl -b), credentials in a URL
@@ -26,6 +26,17 @@ import re
 from textsafe import clean
 
 MARK = "[redacted: {}]"
+
+_QUOTED_ASSIGNMENT = re.compile(
+    r"""(?i)(?P<key>(?:password|passwd|secret|api[ _-]?key|auth[_-]?token|access[_-]?key|token)"""
+    r"""["'\x60]?[^\S\r\n]*[:=][^\S\r\n]*)(?P<quote>["'\x60])"""
+    r"""(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*(?:(?P<closing>(?P=quote))|\\?(?=[\r\n]|\Z))"""
+)
+
+
+def _mask_quoted_assignment(match):
+    return match["key"] + match["quote"] + MARK.format("secret") + (match["closing"] or "")
+
 
 PATTERNS = [
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S),
@@ -62,7 +73,7 @@ PATTERNS = [
     (re.compile(r"(?<![^\s\"'])(-u\s*|--user[=\s]\s*)([\"']?)([^\s:\"']{1,200}):([^\s\"']{1,200})"),
      lambda m: m.group(1) + m.group(2) + m.group(3) + ":" + MARK.format("password")),
     (re.compile(r"(?i)((?:password|passwd|secret|api[_-]?key|auth[_-]?token|access[_-]?key|token)"
-                r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;]{6,})"),
+                r"[\"']?\s*[:=]\s*)((?!\x60)[^\s\"',;]{6,})"),
      lambda m: m.group(1) + (m.group(2) if m.group(2).startswith("[redacted") else MARK.format("secret"))),
 ]
 
@@ -70,6 +81,7 @@ PATTERNS = [
 def text(value):
     if not isinstance(value, str) or not value:
         return value
+    value = _QUOTED_ASSIGNMENT.sub(_mask_quoted_assignment, value)
     for pattern, replace in PATTERNS:
         value = pattern.sub(replace, value)
     return value

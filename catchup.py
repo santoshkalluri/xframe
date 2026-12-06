@@ -142,14 +142,15 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
 
         book = history.reply_evidence(db, turn_id)
         if not preview.overlap:
-            preview.overlap = (history.OVERLAP_NOTE in (book or {}).get("notes", ())
-                               or history.overlapping_turn(db, turn_id))
+            preview.overlap = history.overlapping_turn(db, turn_id, pending=pending)
         if book is None:
             preview.missing_books += 1
-            continue
-        entry = entries.get(session)
-        folder = Path(path_from_key(entry["workspace"])) if entry else None
-        preview.books.append((folder, book))
+            commands, _ = chat_evidence.commands(db, turn_id, {})
+            book = {"commands": commands}
+        else:
+            entry = entries.get(session)
+            folder = Path(path_from_key(entry["workspace"])) if entry else None
+            preview.books.append((folder, book))
         outputs = reply_pack.failed_output(db, turn_id, book)
         for index, command in enumerate(book["commands"]):
             stamp = command.get("start")

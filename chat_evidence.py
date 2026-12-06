@@ -468,7 +468,7 @@ class FolderObservation:
         if book["method"] == reply_places.METHOD:
             book["notes"].insert(0, scope_note(book["cutoff"], book["projects"],
                                                commands_only=not book["files"] and bool(book["commands"])))
-        if history.overlapping_turn(log.db, log.turn_id):
+        if history.overlapping_turn(log.db, log.turn_id, pending=history.TurnLog.active_turns(log.db)):
             book["notes"].append(history.OVERLAP_NOTE)
         changed = [row for row in book["files"] if row["kind"] != "reported"]
         newest = _mark_commands(book["commands"], changed)
