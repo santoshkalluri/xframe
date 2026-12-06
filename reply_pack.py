@@ -12,10 +12,12 @@ import folder_snapshot
 import history
 import redact
 import reply_places
+from textsafe import one_line
 
 CHANGE_LIMIT = 8_000
 OUTPUT_LIMIT = 1_200
 OUTPUT_LINES = 12
+OUTPUT_CUT = "cut here: the rest was not saved"
 FILE_READ_LIMIT = 1 << 20
 GIT_SECONDS = 2
 NO_EARLIER_COPY = "no earlier copy to compare with"
@@ -44,6 +46,32 @@ def owner_words(asked):
     return owner
 
 
+def attachment_note(asked):
+    if not owner_words(asked).strip() and "\n\n(xframe auto:" in asked.get("text", ""):
+        return ""
+    if who := one_line(safe(asked.get("relay") or "")):
+        return f"(sent with the reply of {who} attached)"
+    return ""
+
+
+def attached_text(asked):
+    """Read the text that was sent, even if the original turn has since changed."""
+    owner = owner_words(asked)
+    prompt = asked.get("text", "")
+    if owner.strip():
+        # An escaped slash is visible in the composer's words and removed before sending.
+        sent = owner.lstrip()[1:] if owner.lstrip().startswith("//") else owner
+        for words in (owner, sent):
+            if prompt.startswith(words + "\n\n[Reply from "):
+                prompt = prompt[len(words) + 2:]
+                break
+        else:
+            return ""
+    if header := re.match(r"\[Reply from [^\n]+:\]\n", prompt):
+        return prompt[header.end():]
+    return ""
+
+
 def failed_output(db, turn_id, book):
     commands = book.get("commands", ())
     if not any(chat_evidence._failed(row) for row in commands):
@@ -54,7 +82,8 @@ def failed_output(db, turn_id, book):
     failed = {row.get("id") if old_rows is None else old_rows[index]["id"]: index
               for index, row in enumerate(commands)
               if chat_evidence._failed(row) and (old_rows is None or index < len(old_rows))}
-    return {failed[data["id"]]: data.get("output", "") for kind, data in history.turn_events(db, turn_id)
+    return {failed[data["id"]]: (data.get("output", ""), data.get("output_cut") is True)
+            for kind, data in history.turn_events(db, turn_id)
             if kind == "tool_end" and data.get("id") in failed}
 
 
@@ -388,13 +417,16 @@ def file_lines(entries):
     return listed, changes
 
 
-def command_lines(index, cmd, output=""):
+def command_lines(index, cmd, output="", output_cut=False):
     label = chat_evidence.command_label(cmd)
     if not label:
         return ""
-    code = "no exit code reported" if cmd["exit_code"] is None else f"exit {cmd['exit_code']}"
-    marks = chat_evidence.command_marks(cmd)
-    line = " · ".join([f"{index + 1}. {label}", code, *marks])
-    if output := safe(output).rstrip("\n"):
-        line += "\nSaved failure output:\n" + _bounded(output, OUTPUT_LIMIT, tail=True, max_lines=OUTPUT_LINES)
+    line = " · ".join([f"{index + 1}. {label}", chat_evidence.command_status(cmd),
+                       *chat_evidence.command_marks(cmd)])
+    output = safe(output).rstrip("\n")
+    if output or output_cut:
+        limit = OUTPUT_LIMIT - (len(OUTPUT_CUT) + 1 if output_cut else 0)
+        excerpt = _bounded(output, limit, tail=True, max_lines=OUTPUT_LINES)
+        parts = [line, "Saved failure output:", excerpt, OUTPUT_CUT if output_cut else ""]
+        line = "\n".join(filter(None, parts))
     return line

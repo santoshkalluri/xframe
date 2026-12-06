@@ -43,6 +43,7 @@ class Preview:
     commands: list = field(default_factory=list)
     reviews: dict = field(default_factory=dict)
     missing_books: int = 0
+    closed_entries: list = field(default_factory=list)
     overlap: bool = False
     answer: dict | None = None
 
@@ -137,14 +138,19 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
             if asked.get("review_turn"):
                 continue
             words = reply_pack.owner_words(asked)
-            if words.strip():
-                preview.messages.append((stamp, who, words))
+            attachment = reply_pack.attachment_note(asked)
+            message = "\n".join(filter(None, (words if words.strip() else "", attachment)))
+            if message:
+                preview.messages.append((stamp, who, message))
 
         book = history.reply_evidence(db, turn_id)
         if not preview.overlap:
             preview.overlap = history.overlapping_turn(db, turn_id, pending=pending)
         if book is None:
             preview.missing_books += 1
+            if (row["outcome"] == "interrupted" and row["exit_code"] is None
+                    and not history.exit_recorded(db, turn_id)):
+                preview.closed_entries.append(who)
             commands = chat_evidence.commands(db, turn_id, {})
             book = {"commands": commands}
         else:
@@ -154,7 +160,7 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
         outputs = reply_pack.failed_output(db, turn_id, book)
         for index, command in enumerate(book["commands"]):
             stamp = command.get("start")
-            preview.commands.append((row["started"] if stamp is None else stamp, command, outputs.get(index, "")))
+            preview.commands.append((row["started"] if stamp is None else stamp, command, outputs.get(index, ())))
 
     if newest_ordinary is not None:
         preview.answer = history.final_answer(db, newest_ordinary)
@@ -201,7 +207,10 @@ def _files(preview):
     if preview.overlap:
         notes.append(history.OVERLAP_NOTE)
     if count := preview.missing_books:
-        notes.append(f"{count} of the missed turns have no record of changes.")
+        verb = "has" if count == 1 else "have"
+        notes.append(f"{count} of the missed turns {verb} no record of changes.")
+        notes.extend(f"xframe was closed during {who}'s turn: what it changed was not recorded."
+                     for who in preview.closed_entries)
     for folder, book in preview.books:
         if note := reply_pack.look_only_note(book, review_request=book.get("reviewing")):
             notes.append(note)
@@ -224,7 +233,10 @@ def _files(preview):
     listed = [*dict.fromkeys(coverage), *listed]
     if not union and preview.books:
         missing = any(book.get("files_note") for _, book in preview.books)
-        listed.append("No file list available." if missing else "No file changes observed.")
+        if missing:
+            listed.append("No file list available.")
+        elif not preview.missing_books:
+            listed.append("No file changes observed.")
     if changes:
         listed = [reply_pack.DIFF_NOTE, "", *listed, "", *changes]
     return "\n".join([*dict.fromkeys(notes), *listed])
@@ -234,27 +246,33 @@ def _commands(preview):
     if not preview.commands:
         return "No commands observed." if preview.books else "No saved command evidence for these turns."
     ordered = sorted(preview.commands, key=lambda row: row[0])
-    total = len(ordered)
     newest = reversed(list(enumerate(ordered)))
     priority, regular = [], []
+    remaining = 0
     for index, (_, command, output) in newest:
+        text = reply_pack.safe(reply_pack.command_lines(index, command, *output))
+        if not text:
+            continue
+        lines = text.count("\n") + 1
+        remaining += lines
         group = priority if chat_evidence._failed(command) or command.get("check") else regular
-        group.append((index, command, output))
+        group.append((index, text, lines))
 
     # Use the full share if everything fits. Otherwise reserve room for the count of omitted commands.
     kept = {}
     room = COMMANDS_LIMIT
-    for index, command, output in priority + regular:
+    for index, text, lines in priority + regular:
         if len(kept) == COMMAND_COUNT:
             break
-        text = reply_pack.safe(reply_pack.command_lines(index, command, output))
-        reserve = len(f"cut here: {total - len(kept) - 1} more lines") + 1 if len(kept) + 1 < total else 0
-        if text and len(text) + reserve <= room:
+        after = remaining - lines
+        reserve = len(f"\ncut here: {after} more lines") if after else 0
+        if len(text) + reserve <= room:
             kept[index] = text
             room -= len(text) + 1
+            remaining = after
     lines = [kept[index] for index in sorted(kept)]
-    if omitted := total - len(kept):
-        lines.append(f"cut here: {omitted} more lines")
+    if remaining:
+        lines.append(f"cut here: {remaining} more lines")
     return "\n".join(lines)
 
 
