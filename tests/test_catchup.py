@@ -9,21 +9,25 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 import sys
+from threading import Event
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import history
+import catchup
 import linemode
 import sessions
+from agents.base import Text
 from helpers import Sandbox
 from test_app import until
 from test_chat_evidence import REPLY, book, fixture, large_folder, places, repo
-from test_review import line_mode, plain_partner, plain_source
+from test_review import generated_failure_output, line_mode, pack_in, plain_partner, plain_source
 from test_step16 import run, send, settle, to
 from ui.app import Outgoing
 from ui.items import Line
-from workspace import Workspace
+from workspace import Recorder, Workspace
 
 INTRO = ("xframe catch-up: what happened in this chat since you last replied. Built by xframe from its own "
          "records; the other agent's own words are marked as its account.")
@@ -75,6 +79,132 @@ def literal(box, ws, *commands):
 
 
 class Catchup(unittest.TestCase):
+    def test_masks_commands_and_failure_output_before_cuts(self):
+        with Sandbox() as box:
+            codex = plain_source(box, "First generated turn [fake:bookquiet]")
+            key = "sk-proj-FIXTUREMARKER234567890123456789"
+            command = "printf '%s' " + "A" * 372 + " " + key
+            with generated_failure_output():
+                literal(box, codex, command, "exit 7")
+            focus = add_entry(box, codex, "claude")
+            commands = part(show(box, focus), HEADINGS[3])
+            evidence = line_mode(box, f"/resume {codex.session}", "/evidence")
+            for text in (commands, evidence):
+                self.assertNotIn("sk-proj-FIXTUR", text)
+                self.assertIn("[redacted: api key]", text)
+                self.assertNotIn("output-password", text)
+            self.assertIn("[redacted: password]", commands)
+
+    def test_masks_saved_answer_and_evidence_picker_prompt_before_cuts(self):
+        with Sandbox() as box:
+            codex = plain_source(box, "First generated turn [fake:bookquiet]")
+            url = "https://generated:fixture-password@example.test/"
+            log = history.TurnLog(box.db, codex.session, "codex")
+            recorder = Recorder(log)
+            recorder.TEXT_LIMIT = 50
+            recorder.add(Text("The generated answer " + url))
+            log.finish(0, "completed")
+            focus = add_entry(box, codex, "claude")
+            answer = part(show(box, focus), HEADINGS[-1])
+            self.assertNotIn("fixture-", answer)
+            stored = history.final_answer(box.db, log.turn_id)
+            self.assertNotIn("fixture-", stored["text"])
+            self.assertIn("The saved answer ended at xframe's history limit.", answer)
+            payload(box, codex.turn_id, "user", "text", "A" * 54 + " " + url)
+            earlier = line_mode(box, f"/resume {codex.session}", "/evidence earlier")
+            self.assertNotIn("https://generated:fixtu", earlier)
+            self.assertIn("https://generated:[reda", earlier)
+
+    def test_commands_keep_spaces_and_line_breaks_in_catchup_and_evidence(self):
+        with Sandbox() as box:
+            codex = plain_source(box, "First generated turn [fake:bookquiet]")
+            command = "printf x > 'two  spaces.txt'\nprintf y"
+            literal(box, codex, command)
+            focus = add_entry(box, codex, "claude")
+            expected = "printf x > 'two  spaces.txt'↵printf y"
+            self.assertIn(expected, part(show(box, focus), HEADINGS[3]))
+            self.assertIn(expected, line_mode(box, f"/resume {codex.session}", "/evidence"))
+
+    def test_plain_switch_uses_the_selected_entry_in_the_resumed_chat(self):
+        with Sandbox() as box:
+            codex = plain_source(box, "First generated Codex turn [fake:bookquiet]")
+            claude = add_entry(box, codex, "claude")
+            talk(claude, "Generated Claude source for review [fake:bookquiet]")
+            talk(codex, "Later generated Codex turn [fake:bookquiet]")
+            output = line_mode(box, f"/resume {codex.session}", "/claude", "/catchup show", "/review show")
+            self.assertIn("Later generated Codex turn", output)
+            self.assertIn("Generated Claude source for review", pack_in(output))
+            fresh = line_mode(box, "/catchup show", "/review show")
+            self.assertEqual(fresh.splitlines()[-2:], ["No chat is open for Claude Code."] * 2)
+            sent = line_mode(box, f"/resume {codex.session}", "/claude", "/review codex")
+            self.assertIn("/review → Codex: Claude Code's reply", sent)
+
+    def test_duplicate_entry_names_follow_first_appearance(self):
+        with Sandbox() as box:
+            focus = plain_source(box, "First generated turn [fake:bookquiet]")
+            first = add_entry(box, focus, "claude", model="claude-sonnet-5-5")
+            second = add_entry(box, focus, "claude", model="claude-sonnet-5-5")
+            talk(second, "First Claude words [fake:bookquiet]")
+            talk(first, "Second Claude words [fake:bookquiet]")
+            talk(second, "More first Claude words [fake:bookquiet]")
+            pack = show(box, focus)
+            label = "Claude Code sonnet 5.5"
+            self.assertEqual(part(pack, HEADINGS[0]).splitlines(),
+                             [f"{label} ({n}): finished" for n in (1, 2, 1)])
+            owner = part(pack, HEADINGS[1])
+            self.assertIn(f"To {label} (1):\nFirst Claude words", owner)
+            self.assertIn(f"To {label} (2):\nSecond Claude words", owner)
+
+    def test_folder_scope_note_combines_places_from_missed_turns(self):
+        with Sandbox() as box:
+            codex = plain_source(box, "First named folders [fake:bookquiet]")
+            first = codex.turn_id
+            second = talk(codex, "Second named folders [fake:bookquiet]")
+            for turn, folders in ((first, ("a", ".")), (second, ("b", "a"))):
+                payload(box, turn, "chat_evidence", "method", "where-the-reply-worked")
+                payload(box, turn, "chat_evidence", "cutoff", "size")
+                payload(box, turn, "chat_evidence", "projects", [{"path": name} for name in folders])
+                payload(box, turn, "chat_evidence", "notes", [
+                    "The folder is too large to compare whole. xframe looked only where this reply's tools "
+                    "and commands worked and at the chat folder's top level when time allowed ("
+                    + ", ".join("top level" if name == "." else name + "/" for name in folders)
+                    + "). A change elsewhere, and most removed files, are not seen. "
+                    "Files that Git ignores are listed only when a file tool named them."])
+            focus = add_entry(box, codex, "claude")
+            files = part(show(box, focus), HEADINGS[2])
+            self.assertEqual(files.count("The folder is too large to compare whole."), 1)
+            self.assertIn("(a/, top level, b/).", files)
+
+    def test_full_screen_accepts_keys_while_preview_is_building(self):
+        with Sandbox() as box:
+            started, release = Event(), Event()
+            load = catchup.load
+
+            def slow(*args, **kwargs):
+                started.set()
+                release.wait(2)
+                return load(*args, **kwargs)
+
+            async def scenario(pilot, app):
+                await to(pilot, app, "codex")
+                await send(pilot, app, "Generated source [fake:bookquiet]")
+                await settle(pilot, app, 1)
+                await to(pilot, app, "claude")
+                app.composer.set_value("/catchup show")
+                await pilot.press("enter")
+                try:
+                    await until(pilot, started.is_set)
+                    await pilot.press("x")
+                    self.assertEqual(app.composer.text, "x")
+                    self.assertFalse(any(w.text.plain.startswith(INTRO) for w in app.query(Line)))
+                finally:
+                    release.set()
+                await until(pilot, lambda: any(w.text.plain.startswith(INTRO) for w in app.query(Line)))
+                self.assertEqual(app.composer.text, "x")
+
+            with patch.object(catchup, "load", side_effect=slow):
+                run(box, scenario)
+
     def test_none_usage_and_line_mode_send_nothing(self):
         with Sandbox() as box:
             codex = plain_source(box, "My first message [fake:bookquiet]")
@@ -124,7 +254,7 @@ class Catchup(unittest.TestCase):
             running = history.TurnLog(box.db, writer.session, writer.agent)
             running.event("user", text="The running turn's words")
             pack = show(box, focus)
-            self.assertIn("Codex generated-writer is still replying; that turn is not included.", pack)
+            self.assertIn("Codex generated-writer has an unfinished turn; it is not included.", pack)
             self.assertEqual(part(pack, HEADINGS[0]).splitlines(),
                              ["Codex generated-writer: failed", "Codex generated-writer: stopped"])
             self.assertIn("The failing turn", part(pack, HEADINGS[1]))
@@ -202,7 +332,7 @@ class Catchup(unittest.TestCase):
             self.assertIn("Untracked content:\nlive", files)
             self.assertIn("line\\nname  [brackets] #é.txt ", files)
             self.assertIn("+updated", files)
-            self.assertIn("1 of the missed turns were made before xframe kept records of changes.", files)
+            self.assertIn("1 of the missed turns have no record of changes.", files)
             self.assertIn("earlier uncommitted changes", files)
             self.assertNotIn("unrelated", files)
 
@@ -213,7 +343,9 @@ class Catchup(unittest.TestCase):
             claude = add_entry(box, codex, "claude")
             pack = show(box, claude)
             self.assertIn(hashlib.sha256(b"new").hexdigest(), part(pack, HEADINGS[2]))
-            self.assertNotIn("Untracked content:", pack)
+            self.assertIn("added.txt\nUntracked content:\nnew", pack)
+            self.assertIn(f"changed note.txt · SHA-256 {hashlib.sha256(b'changed').hexdigest()}\n"
+                          "no earlier copy to compare with", pack)
             self.assertNotIn("diff --git", pack)
             large_folder(box.workspace)
             places(box.workspace)
@@ -228,8 +360,8 @@ class Catchup(unittest.TestCase):
             codex = plain_source(box, "Run generated commands [fake:book]")
             observed = book(box)["commands"]
             plain = {**observed[0], "check": False, "stale": False, "id": "regular", "exit_code": None}
-            check = {**plain, "command": "first check", "check": True, "stale": True}
-            normal = [{**plain, "command": f"regular {number:03}"} for number in range(120)]
+            check = {**plain, "shell": "first check", "check": True, "stale": True}
+            normal = [{**plain, "shell": f"regular {number:03}"} for number in range(120)]
             payload(box, codex.turn_id, "chat_evidence", "commands", [check, observed[1], *normal])
             claude = add_entry(box, codex, "claude")
             commands = part(show(box, claude), HEADINGS[3])
@@ -262,7 +394,7 @@ class Catchup(unittest.TestCase):
             row = {"path": "extra" + ("z" * 260), "kind": "reported"}
             payload(box, codex.turn_id, "chat_evidence", "files",
                     [{**row, "path": row["path"] + str(i)} for i in range(180)])
-            cmd = {"command": "check " + "q" * 250, "exit_code": 0, "state": "completed", "check": True}
+            cmd = {"shell": "check " + "q" * 250, "exit_code": 0, "state": "completed", "check": True}
             payload(box, codex.turn_id, "chat_evidence", "commands", [cmd] * 140)
             writer = add_entry(box, codex, "codex", model="generated-" + "z" * 75)
             # Saved legacy turns and verdicts where running the same stand-in adds no coverage.
@@ -348,8 +480,7 @@ class Catchup(unittest.TestCase):
                 await until(pilot, lambda: gate.with_suffix(".ready").exists())
                 await to(pilot, app, "claude")
                 await send(pilot, app, "/catchup show")
-                pending = ("Nothing to catch up: Claude Code has seen every turn of this chat.\n"
-                           "Codex is still replying; that turn is not included.")
+                pending = "Codex is still replying; that turn is not included."
                 self.assertTrue(any(w.text.plain == pending for w in app.query(Line)),
                                 "No running-turn catch-up message was printed")
                 self.assertEqual(len(box.turn_calls()), 1)

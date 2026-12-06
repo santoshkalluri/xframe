@@ -13,6 +13,7 @@ from pathlib import Path
 
 import folder_snapshot as folders
 import history
+import redact
 import reply_places
 
 LOOK_SECONDS = .12
@@ -465,7 +466,8 @@ class FolderObservation:
         if self.reviewing:
             book["reviewing"] = True
         if book["method"] == reply_places.METHOD:
-            _scope_note(book)
+            book["notes"].insert(0, scope_note(book["cutoff"], book["projects"],
+                                               commands_only=not book["files"] and bool(book["commands"])))
         if history.overlapping_turn(log.db, log.turn_id):
             book["notes"].append(history.OVERLAP_NOTE)
         changed = [row for row in book["files"] if row["kind"] != "reported"]
@@ -483,6 +485,8 @@ def commands(db, turn_id, tools):
                                             "exit_code": None, "state": "running"})
         if text := data.get("summary"):
             row["command"] = text
+        if shell := data.get("shell"):
+            row["shell"] = shell
         if data.get("cwd"):
             row["cwd"] = data["cwd"]
         if kind == "tool_start":
@@ -497,9 +501,9 @@ def commands(db, turn_id, tools):
                        state=data.get("state"), duration=data.get("duration"))
     rows, last_check = [], None
     for tool_id, row in by_id.items():
-        if not row["command"] or row["state"] == "denied" and row["exit_code"] is None:
+        if (not row["command"] and not row.get("shell")) or row["state"] == "denied" and row["exit_code"] is None:
             continue
-        # Use the observed shell text for reading and the saved one-line summary for display.
+        # Use the original command, before masking, to read what checks it ran.
         command = tools[tool_id][2] if tool_id in tools else None
         code = row["exit_code"]
         reading, supplies_status = _read_checks(command, code) if command else (None, False)
@@ -547,19 +551,25 @@ def _project_names(book, rows):
 
 def path_label(name):
     return "".join(ascii(char)[1:-1] if char == "\\" or unicodedata.category(char) in
-                   ("Cc", "Cf", "Cs", "Zl", "Zp") else char for char in name)
+                   ("Cc", "Cf", "Cs", "Zl", "Zp") else char for char in redact.text(name))
 
 
-def _scope_note(book):
-    cutoff = reply_places.cutoff_note(book["cutoff"])
-    named = [path_label(reply_places.label(p["path"])) for p in book["projects"]]
-    if not book["files"] and book["commands"] and not any(p != "top level" for p in named):
-        cutoff = ("The folder was too large to see what the commands changed." if book["cutoff"] == "size"
+def scope_note(reason, projects, *, commands_only=False):
+    cutoff = reply_places.cutoff_note(reason)
+    named = list(dict.fromkeys(path_label(reply_places.label(p["path"])) for p in projects))
+    if commands_only and not any(p != "top level" for p in named):
+        cutoff = ("The folder was too large to see what the commands changed." if reason == "size"
                   else "The whole-folder look ran out of time before xframe saw what the commands changed.")
     scope = (" xframe looked only where this reply's tools and commands worked and at the chat folder's "
              "top level when time allowed (" + ", ".join(named) + ")." if named else "")
-    book["notes"].insert(0, cutoff + scope + " A change elsewhere, and most removed files, are not seen."
-                            " Files that Git ignores are listed only when a file tool named them.")
+    return (cutoff + scope + " A change elsewhere, and most removed files, are not seen."
+            " Files that Git ignores are listed only when a file tool named them.")
+
+
+def command_label(command):
+    # Old books saved a shortened, whitespace-folded summary with no exact shell text.
+    text = redact.terminal(command.get("shell", "")).replace("\n", "↵").replace("\t", "⇥")
+    return text if len(text) <= _COMMAND_LIMIT else text[:_COMMAND_LIMIT - 1] + "…"
 
 
 def summary(book, changed, newest, last_check):
@@ -624,7 +634,8 @@ def details(book):
                 seconds = cmd["end"] - cmd["start"]
             took = f"{seconds:.3f} s" if seconds is not None and seconds >= 0 else "time unknown"
             marks = [mark for mark in ("check", "stale") if cmd.get(mark)]
-            rows.append((code, " · ".join([took, *marks, cmd["command"]])))
+            label = command_label(cmd)
+            rows.append((code, " · ".join([took, *marks, *([label] if label else [])])))
         sections.append(("Commands in this reply", rows))
         if any(cmd.get("stale") for cmd in book["commands"]):
             sections.append((STALE_NOTE, []))
@@ -632,7 +643,8 @@ def details(book):
         sections.append(("No file changes or commands observed.", []))
     if not scoped:
         sections.append((f"Source version · {_version(book['source'])}", []))
-    return sections + [(note, []) for note in book["notes"]]
+    return [(redact.terminal(title), [(label, redact.terminal(value)) for label, value in rows])
+            for title, rows in sections + [(note, []) for note in book["notes"]]]
 
 
 def _version(source):

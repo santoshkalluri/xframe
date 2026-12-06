@@ -2833,7 +2833,7 @@ class XframeApp(Team, Jobs, Actions, App):
         elif not argument:
             await self.show_reply_evidence(replies[0]["id"])
         elif argument == "earlier":
-            choices = [Choice(row["id"], [(one_line(row["prompt"] or "", 100), PLAIN),
+            choices = [Choice(row["id"], [(one_line(redact.terminal(row["prompt"] or ""), 100), PLAIN),
                                           (agents.name(row["agent"]), DIM),
                                           (relative_time(row["started"]), DIM)])
                        for row in replies[1:]]
@@ -3284,7 +3284,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if self.is_command(word):
                 self.composer.set_value("")
                 self.close_chooser()
-                if word == "/review":
+                if word in ("/review", "/catchup"):
                     self.run_worker(self.command(word, argument.strip()))
                 else:
                     await self.command(word, argument.strip())

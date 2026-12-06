@@ -16,6 +16,7 @@ import catchup
 import tasks
 import agents
 import review
+import redact
 import textsafe
 from textsafe import clean, one_line
 from ui.chooser import Choice, Picker
@@ -152,9 +153,14 @@ class Actions(ProviderMenu):
         names = {pane.ws.session: self.entry_name(key) for key, pane in self.panes.items() if pane.ws.session}
         # The exit is logged before the book finishes saving. Leave that turn out until both are ready.
         pending = {pane.ws.turn_id for pane in self.panes.values() if pane.ws.turn is not None}
-        preview = catchup.load(writer.ws.db, conversation, writer.ws.session, self.entry_name(writer.key),
-                               names=names, pending=pending)
-        text = await asyncio.to_thread(catchup.pack, preview)
+        db = writer.ws.db
+        path = db.execute("PRAGMA database_list").fetchone()[2]
+        args = conversation, writer.ws.session, self.entry_name(writer.key)
+        if path:
+            text = await asyncio.to_thread(catchup.from_database, path, *args, names=names, pending=pending)
+        else:
+            preview = catchup.load(db, *args, names=names, pending=pending)
+            text = await asyncio.to_thread(catchup.pack, preview)
         if self.thread.id == conversation and self.panes.get(writer.key) is writer:
             await self.add(Line("", Text(text)))
 
@@ -190,7 +196,8 @@ class Actions(ProviderMenu):
             matches = [key for key in available if review.named(argument, self.agent_of(key), key, self.entry_name(key))]
             if not matches:
                 same = review.named(argument, source.agent, source_key, source_name)
-                await self.note(review.SAME_SESSION if same else f"No open agent named {one_line(argument, 60)}.")
+                await self.note(review.SAME_SESSION if same else
+                                f"No open agent named {one_line(redact.terminal(argument), 60)}.")
                 return
         elif choice is not None:
             matches = [choice] if choice in available else []
