@@ -4,6 +4,7 @@ the store's (controller/store.py), which refuses what is not allowed. Mixed into
 
 import asyncio
 import json
+import signal
 import time
 
 from rich.cells import cell_len
@@ -13,11 +14,14 @@ from textual.widgets import Static
 import agents
 import sessions
 from agents import base as events
+from agents.keeper import GRACE
+from controller.check_process import kill_check
 from controller import machines, memory
 from controller import plan as planning
 from controller import schedule
 from controller.run import TryRun
-from controller.store import Refused, evidence_integrity, open_store
+from controller.store import (FolderOccupied, Refused, evidence_integrity, hold_job_activity, is_test_file,
+                              open_store, recover)
 from textsafe import one_line, path_from_key
 from ui.chooser import Choice, Picker, cell_pad
 from ui.items import STOPPING, Line, OutsideSelection, Reply, ReplyBlock, ReplyText, ToolState, item_row, agent_error, error_line, info_line, warn_line
@@ -120,12 +124,15 @@ class Jobs:
     plan_wait = None            # the plan card waiting for Enter / e / Esc: {text, tasks, answer, agent}
     job_card = None             # (kind, task id) of the card waiting for the owner
     plan_asked_at = 0.0         # when the last plan was asked for
+    closing_jobs = frozenset() # XframeApp provides a per-window set
 
     # -- start ---------------------------------------------------------------------------
     def start_jobs(self):
         """At start: the store (a try left running by an xframe that is gone is cut off now),
         then this folder's open job: its panel and the card that waits, if any."""
         self.jobs = open_store(self.ws.db)
+        self.home_job_id = None                 # Alt+T stays with the job this window opened
+        self.open_job_here()
         self.token_stops_shown = set()
         self.worker_limit_notes_shown = set()
         self.refresh_job_facts()               # recovery can change what the welcome should say
@@ -141,6 +148,9 @@ class Jobs:
     async def jobs_at_start(self):
         job = self.open_job_here()
         if job is None:
+            return
+        if self.jobs.close_requested(job["id"]):
+            await self.close_job_now(job["id"])
             return
         self.panel_job = job["id"]
         self.refresh_panel()
@@ -169,7 +179,13 @@ class Jobs:
         self.transcript.call_after_refresh(self.transcript.follow)
 
     def open_job_here(self):
-        return self.jobs.active_job_in(self.ws.path)
+        if self.home_job_id is None:
+            job = self.jobs.active_job_in(self.ws.path)
+            if job is not None:
+                self.home_job_id = job["id"]
+            return job
+        job = self.jobs.job(self.home_job_id)
+        return job if job is not None and job["state"] == "active" else None
 
     def last_stop(self, task_id):
         """The payload of the task's last failed / cut-off event ({why, needs, ...})."""
@@ -519,6 +535,8 @@ class Jobs:
     async def job_next(self, job_id):
         """After an approval or an accept: the scheduler starts the next task, if one may start.
         The approved list is the authorisation; nothing else starts by itself."""
+        if job_id in self.closing_jobs or self.jobs.close_requested(job_id):
+            return
         job = self.jobs.job(job_id)
         self.refresh_panel()
         if self.job_team(job) and self.all_accepted(job):
@@ -548,7 +566,8 @@ class Jobs:
     async def run_job_task(self, task_id):
         store, g = self.jobs, self.glyphs
         task = store.task(task_id)
-        if self.job_team(store.job(task["job_id"])):
+        job_id = task["job_id"]
+        if self.job_team(store.job(job_id)):
             await self.run_quiet_task(task_id)     # a team job: one line per try, the chat stays quiet
             return
         agent, name = task["agent"], agents.name(task["agent"])
@@ -621,7 +640,7 @@ class Jobs:
             await stream.aclose()          # a cancelled worker (leaving) still ends the try
             self.job_run = None
             self.job_stopping = None
-        if self.leaving:
+        if self.leaving or store.close_requested(job_id) or store.job(job_id)["state"] == "cancelled":
             return
         if block.is_attached:
             if block.rows.entries:
@@ -664,24 +683,20 @@ class Jobs:
             self.job_run = None
             self.job_stopping = None
             self.try_steps = {}
-        if self.leaving:
+        if self.leaving or store.close_requested(job_id) or store.job(job_id)["state"] == "cancelled":
             return
         self.refresh_panel()
         self.job_lines_update()                   # "stopped" (or what comes next), no step, no clock
         self.refresh_status()                     # its "esc stop the task" hint goes
-        if job_id in self.closing_jobs:           # "stop the whole job": closed now, no card
-            self.closing_jobs = self.closing_jobs - {job_id}
-            await self.close_job_now(job_id)
-            return
         if runner.outcome is not None:
             await self.show_card(task_id, by_itself=True)
 
     def job_stop_now(self, show_stopping=False):
         """Leaving or Esc: stop the running try the way a turn is stopped. Returns its turn."""
         run = self.job_run
-        if run is None or run.ws is None:
+        if run is None:
             return None
-        turn = run.ws.turn
+        turn = run.ws.turn if run.ws is not None else None
         run.stop()
         if show_stopping:
             self.job_stopping = run
@@ -844,7 +859,10 @@ class Jobs:
             report, mismatch, tampered, _ = self.team_facts(task, attempt)
             if mismatch:
                 red.append("the worker said it passed" if report["all_passed"] == "yes" else "the worker said it failed")
-            red += [f"changed a test: {item['file']}" for item in tampered or []]
+            if tampered:
+                state = "tampered"
+            red += [f"{'changed a test' if is_test_file(item['file']) else 'locked check file changed'}: "
+                    f"{one_line(item['file'])}" for item in tampered or []]
         left = [m for m in self.machines_of(attempt) if not m.get("state")]
         if left:
             kinds = sorted({m["kind"] for m in left})
@@ -855,16 +873,16 @@ class Jobs:
     def ended_line(self, task, attempt, marks=True, hint=True, current=...):
         """✅ task 1 ended · xframe's check passed · Alt+T: accept or reject (and its red facts)."""
         state, red = self.try_verdict(task, attempt, current)
-        bad = state == "failed" or bool(red)
+        bad = state in ("failed", "tampered") or bool(red)
         mark = ("⚠ " if bad else "✅ " if state == "passed" else "◆ ") if marks else ("⚠ " if bad else "")
         line = Text(f"{mark}task {self.position(task)} ended · ")
         words = {"passed": "xframe's check passed", "failed": "xframe's check FAILED",
-                 "unverified": "check record integrity unverified",
+                 "unverified": "check record integrity unverified", "tampered": "xframe's check was tampered with",
                  "stale": "the files changed after the check",
                  "unknown workspace": "xframe could not tell whether the files changed after the check",
                  "none": "not checked (no check command)",
                  "not approved": "not checked (the check command was not approved)"}[state]
-        line.append(words, style=ERROR if state == "failed" else PLAIN)
+        line.append(words, style=ERROR if bad else PLAIN)
         for item in red:
             line.append(" · ")
             line.append(item, style=ERROR)
@@ -1107,11 +1125,74 @@ class Jobs:
         self.job_card = ("stopped", task["id"])
         self.open_chooser(Picker("job-stopped", f"task {self.position(task)}: your call", rows, keys=keys))
 
+    def poll_job_stops(self):
+        """A close requested in a second window also reaches the window doing the work."""
+        active = set(self.supervisor_turns)
+        if self.job_run is not None:
+            active.add(self.jobs.task(self.job_run.task_id)["job_id"])
+        for attempt_id in self.jobs.check_processes:
+            active.add(self.jobs.task(self.jobs.attempt(attempt_id)["task_id"])["job_id"])
+        for job_id in active - self.closing_jobs:
+            if self.jobs.close_requested(job_id) and self.jobs.job(job_id)["state"] == "active":
+                self.run_worker(self.close_job_now(job_id), group=f"close-job-{job_id}", exclusive=True)
+
     async def close_job_now(self, job_id):
-        """He closes the job for good: what is not completed is cancelled, nothing is deleted, it
-        will not ask again. A team job's supervisor closes as at a job's end."""
-        job = self.jobs.close_job(job_id, by=BY)
+        """Stop this job's work before saving and showing it as closed."""
+        if job_id in self.closing_jobs:
+            return
+        if not self.jobs.request_close(job_id):
+            return
+        self.closing_jobs.add(job_id)
+        run = self.job_run
+        if run is not None and self.jobs.task(run.task_id)["job_id"] != job_id:
+            run = None
+        deadline = time.monotonic() + GRACE
+        workspaces = list(self.supervisor_turns.get(job_id, ()))
+        local = run is not None or bool(workspaces)
+        try:
+            if run is not None:
+                self.job_stop_now(show_stopping=True)
+            for ws in workspaces:
+                ws.interrupt()
+            for attempt_id, process in self.jobs.check_processes.items():
+                attempt = self.jobs.attempt(attempt_id)
+                if self.jobs.task(attempt["task_id"])["job_id"] == job_id:
+                    local = True
+                    kill_check(process.pid)
+            while self.jobs.job(job_id)["state"] in ("draft", "active"):
+                try:
+                    activity = hold_job_activity(self.jobs.db, job_id, exclusive=True)
+                except BlockingIOError:
+                    activity = None
+                if activity is not None:
+                    with activity:
+                        if any(t["state"] == "running" for t in self.jobs.tasks(job_id)):
+                            recover(self.jobs)    # the other window may have died while stopping
+                        if self.jobs.job(job_id)["state"] != "cancelled":
+                            self.jobs.close_job(job_id, by=BY)
+                    break
+                if local and time.monotonic() >= deadline:
+                    workspaces = list(self.supervisor_turns.get(job_id, ()))
+                    if run is not None and run.ws is not None and self.job_run is run:
+                        workspaces.append(run.ws)
+                    for ws in workspaces:
+                        process = getattr(ws.turn, "process", None)
+                        if process is not None and process.returncode is None:
+                            events.kill_group(process.pid, signal.SIGKILL)
+                    self.jobs.close_job(job_id, by=BY, stopped_attempt=run.attempt_id if run is not None else None)
+                    break
+                if time.monotonic() >= deadline + GRACE:
+                    await self.note(f"Job #{job_id} is still stopping in another window.")
+                    return
+                await asyncio.sleep(0.025)
+            job = self.jobs.job(job_id)
+        finally:
+            self.closing_jobs.discard(job_id)
+        if job["state"] != "cancelled":
+            return
         self.job_card = None
+        if self.plan_wait and self.plan_wait.get("extend_job") == job_id:
+            self.plan_wait = None
         if self.panel_job == job_id:
             self.panel_job = None
             self.refresh_panel()
@@ -1134,11 +1215,15 @@ class Jobs:
         words = self.worker_limit_words(task, attempt)
         if words:
             out.append("\n   " + words, style=WARN)
-        out.append("\n\nfiles changed", style=BOLD)
-        out.append(" (xframe saw them change while it ran; it cannot say who changed them)", style=DIM)
-        for path in files or ["none"]:
-            out.append(f"\n   {path}")
         notes = [e["summary"] for e in self.jobs.evidence(attempt["id"]) if e["kind"] == "note"]
+        missing = self.jobs.changed_files_status(attempt, notes)
+        if missing:
+            out.append("\n\n" + missing, style=DIM)
+        else:
+            out.append("\n\nfiles changed", style=BOLD)
+            out.append(" (xframe saw them change while it ran; it cannot say who changed them)", style=DIM)
+        for path in files or ([] if missing else ["none"]):
+            out.append(f"\n   {path}")
         if any("git listed what changed" in n for n in notes):
             out.append("\n   Changes deep inside folders git does not track can be missed (the folder has too many "
                        "files to look at each, so git listed the changes).", style=DIM)
@@ -1182,7 +1267,10 @@ class Jobs:
             for line in lines[1:][-12:]:
                 out.append(f"\n   {one_line(line, 200)}", style=DIM)
         else:
-            out.append("   " + ("not run: not approved" if not_run else "none"), style=DIM)
+            tampered = json.loads(attempt["tampered"] or "[]")
+            check_words = ("not run: a locked check file changed" if any(item["own"] for item in tampered)
+                           else "not run: not approved" if not_run else "none")
+            out.append("   " + check_words, style=DIM)
         out.append(f"\n\nwhat {name} did", style=BOLD)
         out.append(" (xframe saw this in its event stream)", style=DIM)
         did = []
@@ -1309,8 +1397,15 @@ class Jobs:
                 self.jobs.approve_additions(job_id, wait["tasks"], wait["previous_count"], BY)
                 self.job_lines.pop(job_id, None)
             else:
-                job_id = self.jobs.create_job(wait["text"], self.ws.path, wait["tasks"], by=BY, team=wait.get("team"))
-                self.jobs.approve_job(job_id, by=BY)
+                try:
+                    with self.jobs._tx():
+                        job_id = self.jobs.create_job(wait["text"], self.ws.path, wait["tasks"],
+                                                      by=BY, team=wait.get("team"))
+                        self.jobs.approve_job(job_id, by=BY)
+                except FolderOccupied as exc:
+                    await self.add(Line("", Text(str(exc), style=PLAIN)))
+                    return
+                self.home_job_id = job_id
             checks = sum(1 for t in wait["tasks"] if t["check"])
             await self.add(Line("", Text(f"✓ You approved the list and its {checks} check command"
                                          f"{'s' if checks != 1 else ''}.", style=ACCENT)))
@@ -1498,7 +1593,7 @@ class Jobs:
                 rows.append(Choice(("change", task["id"]), [(f"change {label}", PLAIN), ("text, agent or check", DIM)]))
                 rows.append(Choice(("cancel", task["id"]), [(f"cancel {label}", PLAIN)]))
             rows.append(Choice(("add", job["id"]), [("add a task", PLAIN), ("one line", DIM)]))
-            if job["state"] == "active" and not any(t["state"] == "running" for t in self.jobs.tasks(job["id"])):
+            if job["state"] == "active":
                 rows.append(Choice(("close", job["id"]), [("close this job: it will not ask again", PLAIN),
                                                           ("nothing is deleted", DIM)]))
         if self.job_team(job):

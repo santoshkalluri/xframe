@@ -945,6 +945,8 @@ class XframeApp(Team, Jobs, Actions, App):
         self.job_lines = {}                  # team mode: job id -> its one line in the chat
         self.supervisor_waits = set()        # job ids whose supervisor turn waits for his chat with it
         self.end_writing = set()             # job ids whose supervisor writes the job's summary
+        self.closing_jobs = set()
+        self.supervisor_turns = {}           # job id -> supervisor workspaces doing that job's turns
         self.job_closed = {}                 # job id -> the keeper's "closed N leftover programs" words
         self.owner_needs = {}                # task id -> (words, by xframe): "one thing needs you", in full
         self.owner_typed_at = self.owner_sent_at = 0.0       # when he last typed / sent a chat message
@@ -1688,6 +1690,8 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def _tick(self):
         self.frame += 1
+        if self.job_run is not None or self.supervisor_turns or self.jobs.check_processes:
+            self.poll_job_stops()
         if self.job_run is not None and self.frame % 12 == 0:
             self.refresh_panel()                       # its "working 2m 10s"
             self.job_lines_update()                    # a team job's one line too
