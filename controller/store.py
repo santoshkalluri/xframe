@@ -10,7 +10,10 @@ import fcntl
 import hashlib
 import json
 import os
+import re
+import shlex
 import sqlite3
+import stat
 import struct
 import time
 from contextlib import contextmanager
@@ -21,7 +24,7 @@ from agents.base import token_total, valid_token_count
 import history
 import sessions
 from controller.policy import needs_user
-from textsafe import path_from_key, path_key, stored
+from textsafe import one_line, path_from_key, path_key, stored
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -109,6 +112,10 @@ class AlreadyRunning(Refused):
     """A try already holds the task or folder."""
 
 
+class FolderOccupied(Refused):
+    """An approved job already owns this folder."""
+
+
 class VerificationRefused(Refused):
     def __init__(self, task_id, status, reason):
         super().__init__(f"Task {task_id} needs review: {reason}.")
@@ -185,49 +192,116 @@ def is_test_file(path):
                             or any(part in TEST_FOLDERS for part in parts[:-1]))
 
 
-def file_hash(path):
-    """sha256 of a file; None when it is over 50 MB; "missing" when it is not there."""
-    import hashlib
+def file_hash(path, root):
+    """Hash a regular file inside the job folder. Keep missing and unreadable apart."""
     try:
-        if Path(path).stat().st_size > 50 << 20:
-            return None
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-    except OSError:
+        path.resolve().relative_to(root)
+        if not stat.S_ISREG(path.stat().st_mode):
+            return "missing"
+        with path.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+    except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError):
         return "missing"
+    except OSError:
+        return None
+
+
+CHECK_INTERPRETERS = {"sh", "bash", "dash", "python", "python3", "node", "ruby", "perl"}
+CHECK_TOKEN = re.compile(r"""(?P<space>[ \t]+|\\\n)
+    |(?P<comment>\#[^\n]*)
+    |(?P<redirect>[0-9]*(?:<<-?|<>|<&|>&|>>|>\||[<>]))
+    |(?P<separator>[;&|()\n])
+    |(?P<word>(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^ \t\n;&|()<>'"\\`])+)""", re.VERBOSE | re.DOTALL)
+
+
+def executed_check_paths(folder, command):
+    """Find literal program and interpreter script paths without running the shell."""
+    root = Path(folder).resolve()
+    paths = set()
+    program = None
+    script = redirect = False
+    offset = 0
+    while offset < len(command):
+        token = CHECK_TOKEN.match(command, offset)
+        if token is None:
+            break
+        offset = token.end()
+        kind, raw = token.lastgroup, token[0]
+        if kind == "separator":
+            program = None
+            script = redirect = False
+        elif kind == "redirect":
+            if "<<" in raw:      # a here-document's body is not a list of commands
+                break
+            redirect = True
+        elif kind == "word":
+            if redirect:
+                redirect = False
+                continue
+            word = shlex.split(raw)[0]
+            if program is None:
+                if (raw in {"!", "{", "if", "then", "elif", "else", "while", "until", "do"}
+                        or re.match(r"[A-Za-z_][A-Za-z_0-9]*=", raw)):
+                    continue
+                program = word
+                script = Path(word).name in CHECK_INTERPRETERS
+                if "/" not in word:
+                    continue       # bare commands are looked up on PATH
+            elif script:
+                if word == "--":
+                    continue
+                script = False
+                if not word or word.startswith("-"):
+                    continue       # for example, python -m or sh -c
+            else:
+                continue
+            path = root / word
+            if path.is_relative_to(root):
+                paths.add(str(path.relative_to(root)))
+    return paths
 
 
 def files_named(folder, command, cap=200):
-    """{path relative to the folder: sha256} of the files a check command names: words that look
-    like a path and exist in the folder (a named folder: its files, up to `cap`). xframe knows only
-    these; anything else a check reads is not known to it."""
-    import shlex
+    """Freeze existing programs, interpreter scripts, and named test files."""
+    command = command or ""
     root = Path(folder).resolve()
-    try:
-        words = shlex.split(command or "")
-    except ValueError:
-        words = (command or "").split()
     out = {}
 
     def add(path):
-        digest = file_hash(path)
+        digest = file_hash(path, root)
         if digest != "missing":
             out[str(path.relative_to(root))] = digest
+
+    for path in sorted(executed_check_paths(root, command)):
+        add(root / path)
+
+    # Keep the existing scan for named test files and directories.
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+
     for word in words:
-        if word.startswith("-") or not ("/" in word or "." in word or word in TEST_FOLDERS) or len(out) >= cap:
+        if not word or word.startswith("-") or word in {"&&", "||", ";", "&", "|", "<", ">", ">>", "(", ")"}:
             continue
         try:
-            path = (root / word).resolve()
-            path.relative_to(root)                        # never outside the job's folder
-        except (OSError, ValueError):
+            path = root / word
+            relative = str(path.relative_to(root))
+            path.resolve().relative_to(root)
+        except (OSError, RuntimeError, ValueError):
             continue
-        if path.is_file():
-            add(path)
-        elif path.is_dir():
+        if path.is_dir():
+            # The existing named-directory limit does not apply to explicit files.
+            count = 0
             for inner in sorted(path.rglob("*")):
-                if len(out) >= cap:
+                if count >= cap:
                     break
                 if inner.is_file() and ".git" not in inner.parts:
-                    add(inner)
+                    count += 1
+                    if is_test_file(str(inner.relative_to(root))):
+                        add(inner)
+        elif is_test_file(relative):
+            add(path)
     return out
 
 
@@ -241,6 +315,7 @@ class Store:
         self._depth = 0
         self._refreshing = False
         self._heard = []          # events of the open transaction, told to listeners after its commit
+        self.check_processes = {}  # attempt id -> the local check group leader
 
     # -- transactions and the notifier ----------------------------------------------------
     @contextmanager
@@ -301,8 +376,10 @@ class Store:
         return self._row("SELECT * FROM jobs WHERE id=?", (job_id,))
 
     def active_job_in(self, workspace):
-        return self._row("SELECT * FROM jobs WHERE state='active' AND workspace=? ORDER BY id DESC LIMIT 1",
-                         (path_key(workspace),))
+        root = Path(workspace).resolve()
+        # Resolve stored paths too, for jobs saved before same-folder approvals were refused.
+        return next((job for job in self._rows("SELECT * FROM jobs WHERE state='active' ORDER BY id DESC")
+                     if Path(path_from_key(job["workspace"])).resolve() == root), None)
 
     def jobs(self, *, archived=None):
         where = "" if archived is None else (" WHERE archived IS NOT NULL" if archived else " WHERE archived IS NULL")
@@ -497,17 +574,21 @@ class Store:
             job = self.job(job_id)
             if job is None or job["state"] != "draft":
                 raise Refused(f"Job {job_id} is not waiting for approval.")
+            folder = Path(path_from_key(job["workspace"])).resolve()
+            other = self.active_job_in(folder)
+            if other is not None:
+                raise FolderOccupied(f"Job #{other['id']} ({one_line(other['description'])}) is already open in this folder.")
             self.db.execute("UPDATE job_tasks SET check_approved=check_command WHERE job_id=? "
                             "AND check_command IS NOT NULL", (job_id,))
             self._freeze_checks(job)
-            self.db.execute("UPDATE jobs SET state='active', changed=? WHERE id=?", (time.time(), job_id))
+            self.db.execute("UPDATE jobs SET state='active', workspace=?, changed=? WHERE id=?",
+                            (path_key(folder), time.time(), job_id))
             self._event("approval.given", "user", job_id, what="approve list", by=by)
             self._event("job.active", "user", job_id, by=by)
             self._refresh(job_id)
 
     def _freeze_checks(self, job, task_id=None):
-        """At approval: the hashes of the files each check command names. A try that changes one
-        of them that is a test file (is_test_file) gets a "changed a test" line."""
+        """Save the approved files for each check."""
         folder = path_from_key(job["workspace"])
         for task in self.tasks(job["id"]):
             if task["check_command"] and (task_id is None or task["id"] == task_id):
@@ -603,12 +684,16 @@ class Store:
             self._event("approval.given", "user", task["job_id"], task_id, what="run check",
                         command=task["check_command"], by=by)
 
-    def close_job(self, job_id, by="user"):
+    def close_job(self, job_id, by="user", stopped_attempt=None):
         """The owner closes a job for good: every task not completed is cancelled, the job is
         cancelled; one transaction. Nothing is deleted (tries, evidence, files stay). Not while a
         try runs (stop it first)."""
         with self._tx():
             job = self._open_job(job_id)
+            if stopped_attempt is not None:
+                attempt = self.attempt(stopped_attempt)
+                if attempt["outcome"] == "running" and self.task(attempt["task_id"])["job_id"] == job_id:
+                    self.end_try(stopped_attempt, "interrupted", why="job closed")
             tasks = self.tasks(job_id)
             if any(t["state"] == "running" for t in tasks):
                 raise Refused("A task is running: stop it first.")
@@ -622,6 +707,20 @@ class Store:
             self.db.execute("UPDATE jobs SET state='cancelled', changed=? WHERE id=?", (time.time(), job_id))
             self._event("job.cancelled", "user", job_id, by=by)
             return job
+
+    def close_requested(self, job_id):
+        return self.db.execute("SELECT 1 FROM job_events WHERE job_id=? AND kind='job.close_requested' LIMIT 1",
+                               (job_id,)).fetchone() is not None
+
+    def request_close(self, job_id):
+        with self._tx():
+            job = self.job(job_id)
+            if job is not None and job["state"] == "cancelled":
+                return False
+            self._open_job(job_id)
+            if not self.close_requested(job_id):
+                self._event("job.close_requested", "user", job_id)
+            return True
 
     def cancel_task(self, task_id, by="user"):
         """The owner cancels a task that is not finished and not running (stop it first)."""
@@ -679,6 +778,8 @@ class Store:
         with self._tx():
             task = self._get_task(task_id)
             job = self.job(task["job_id"])
+            if self.close_requested(job["id"]):
+                raise Refused(f"Job #{job['id']} is closing.")
             if task["state"] != "ready" or job["state"] != "active":
                 raise Refused(f"Task {task_id} is {task['state']}, not ready to start.")
             from agents.profiles import is_profile_id, launch_reason
@@ -889,6 +990,58 @@ class Store:
         return self._row("SELECT * FROM evidence WHERE attempt_id=? AND kind='check' AND source='xframe_saw' "
                          "ORDER BY id DESC LIMIT 1", (attempt_id,))
 
+    def record_files_seen(self, attempt_id):
+        task = self.task(self.attempt(attempt_id)["task_id"])
+        with self._tx():
+            self._event("try.files_recorded", "xframe", task["job_id"], task["id"], attempt_id)
+
+    def changed_files_status(self, attempt, notes):
+        if self.db.execute("SELECT 1 FROM job_events WHERE attempt_id=? AND kind='try.files_recorded'",
+                           (attempt["id"],)).fetchone():
+            return None
+        if any("changed files are not listed" in note or "changed files were not compared" in note for note in notes):
+            return "changed files: not recorded (xframe could not compare the folder)"
+        if attempt["disk"]:
+            return None                 # Older builds saved disk facts at the end of the try.
+        if attempt["outcome"] == "interrupted":
+            stopped = self.db.execute(
+                "SELECT 1 FROM job_events WHERE attempt_id=? AND kind='task.interrupted' "
+                "AND json_extract(payload, '$.why')='xframe stopped while it ran' "
+                "UNION ALL SELECT 1 FROM job_events WHERE attempt_id=? AND kind='try.recovered'",
+                (attempt["id"], attempt["id"])).fetchone()
+            if stopped:
+                return "changed files: not recorded (xframe was closed during this try)"
+        return "changed files: not recorded"
+
+    async def run_recorded_check(self, attempt_id, command, folder, seconds, on_start=None):
+        from controller.check_process import run_check
+
+        attempt = self.attempt(attempt_id)
+        task = self.task(attempt["task_id"])
+        job_id = task["job_id"]
+        started = False
+
+        def record(process, token):
+            nonlocal started
+            with self._tx():
+                self._open_job(job_id)
+                if self.close_requested(job_id):
+                    raise Refused(f"Job #{job_id} is closing.")
+                self._event("check.started", "xframe", job_id, task["id"], attempt_id, group=process.pid, token=token)
+            started = True
+            self.check_processes[attempt_id] = process
+            if on_start is not None:
+                on_start(process)
+
+        try:
+            with hold_job_activity(self.db, job_id):
+                return await run_check(command, folder, seconds, record)
+        finally:
+            if started:
+                self.check_processes.pop(attempt_id, None)
+                with self._tx():
+                    self._event("check.stopped", "xframe", job_id, task["id"], attempt_id)
+
     def _recorded_verification(self, task, attempt):
         """What the latest check establishes from the records alone."""
         if attempt is None or attempt["task_id"] != task["id"] or attempt["outcome"] != "ended":
@@ -898,8 +1051,16 @@ class Store:
                                   else "there is no check command")
         if not attempt["tampered"]:
             return "unverified", "the try has no test integrity record"
-        if json.loads(attempt["tampered"]):
-            return "tampered", "a test file the check uses was changed"
+        tampered = json.loads(attempt["tampered"])
+        if tampered:
+            changed_tests = [one_line(item["file"]) for item in tampered if is_test_file(item["file"])]
+            changed_checks = [one_line(item["file"]) for item in tampered if not is_test_file(item["file"])]
+            reasons = []
+            if changed_tests:
+                reasons.append("a test file the check uses was changed: " + ", ".join(changed_tests))
+            if changed_checks:
+                reasons.append("locked check file changed: " + ", ".join(changed_checks))
+            return "tampered", " · ".join(reasons)
         if self.db.execute(
                 "SELECT 1 FROM job_events WHERE task_id=? AND kind='task.changed' AND id > "
                 "(SELECT id FROM job_events WHERE attempt_id=? AND kind='task.started') AND "
@@ -961,6 +1122,8 @@ class Store:
 
     def _review_target(self, task_id, attempt_id):
         task = self._get_task(task_id)
+        if self.close_requested(task["job_id"]):
+            raise Refused(f"Job #{task['job_id']} is closing.")
         if task["state"] != "awaiting_review":
             raise Refused(f"Task {task_id} is {task['state']}, not waiting for a review.")
         newest = self.newest_attempt(task_id)
@@ -1011,7 +1174,8 @@ class Store:
             freshness, _ = self.check_freshness(attempt, check, current)
             rechecked = None
             if freshness != "passed":
-                rechecked = await recheck(self, task, folder, ignored, current)
+                with hold_try_lock(self.db, attempt_id):
+                    rechecked = await recheck(self, task, attempt_id, folder, ignored, current)
             with self._tx():
                 latest_task, attempt = self._review_target(task_id, attempt_id)
                 if latest_task != task or self.newest_check(attempt_id) != check:
@@ -1078,6 +1242,8 @@ class Store:
         """A team job whose tasks are all accepted is done when the owner accepts the job."""
         with self._tx():
             job = self._open_job(job_id)
+            if self.close_requested(job_id):
+                raise Refused(f"Job #{job_id} is closing.")
             if any(t["state"] != "completed" for t in self.tasks(job_id)):
                 raise Refused("Not every task of this job is accepted yet.")
             self.db.execute("UPDATE jobs SET state='done', changed=? WHERE id=?", (time.time(), job_id))
@@ -1135,11 +1301,22 @@ def try_lock_path(db, attempt_id):
 
 
 def hold_try_lock(db, attempt_id):
-    path = try_lock_path(db, attempt_id)
+    return hold_record_lock(try_lock_path(db, attempt_id))
+
+
+def hold_summary_lock(db, job_id):
+    return hold_record_lock(sessions.database_lock_dir(db) / f"summary-{job_id}")
+
+
+def hold_job_activity(db, job_id, *, exclusive=False):
+    return hold_record_lock(sessions.database_lock_dir(db) / f"job-activity-{job_id}", exclusive=exclusive)
+
+
+def hold_record_lock(path, *, exclusive=True):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     handle = os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o600), "r+b")
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
     except OSError:
         handle.close()
         raise
@@ -1183,6 +1360,18 @@ def try_lock_held(db, attempt_id):
 
 def recover(store):
     """Interrupt dead tries and turns when a database is opened. Nothing restarts here."""
+    from controller.check_process import recover_check
+
+    with store._tx():
+        for check in store._rows(
+                "SELECT c.* FROM job_events c WHERE c.kind='check.started' AND NOT EXISTS "
+                "(SELECT 1 FROM job_events s WHERE s.attempt_id=c.attempt_id AND s.id>c.id "
+                "AND s.kind IN ('check.started', 'check.stopped'))"):
+            if try_lock_held(store.db, check["attempt_id"]):
+                continue
+            group = json.loads(check["payload"])
+            recover_check(group["group"], group["token"])
+            store._event("check.stopped", "xframe", check["job_id"], check["task_id"], check["attempt_id"])
     found = []
     for row in store._rows("SELECT id FROM attempts WHERE outcome='running'"):
         with store._tx():
@@ -1219,6 +1408,8 @@ def recover(store):
             if not valid_token_count(tokens) and token_stop:
                 tokens = token_stop["tokens"]
             why = "worker token limit" if token_stop else "xframe stopped while it ran"
+            if token_stop:
+                store._event("try.recovered", "xframe", task["job_id"], task["id"], attempt["id"])
             store.end_try(attempt["id"], "interrupted", turn_id=turn_id, why=why, tokens=tokens)
             if session_held is False:
                 history.interrupt_running_turn(store.db, turn_id, store.attempt(attempt["id"])["finished"])

@@ -10,14 +10,12 @@ import os
 import re
 import shutil
 import signal
-import subprocess
-import tempfile
 import time
 from pathlib import Path
 
 import agents
 from agents import base as events
-from agents.base import die_with_parent, kill_group
+from agents.base import kill_group
 import folder_snapshot
 from folder_snapshot import (FOLDER_FILES, FOLDER_MARK, HASH_BYTES, HOME_HIDDEN, LISTED_FILES,
                              SNAPSHOT_SECONDS, WALK_SECONDS, python_cache)
@@ -25,14 +23,15 @@ import history
 import redact
 import sessions
 from controller import machines
+from controller.check_process import run_check
 from controller.policy import needs_user
-from controller.store import checkpoint_worker_usage, file_hash, hold_folder_lock, hold_try_lock, is_test_file, limit
+from controller.store import (checkpoint_worker_usage, executed_check_paths, file_hash, hold_folder_lock,
+                              hold_job_activity, hold_try_lock, is_test_file, limit, Refused)
 from sessions import ProtocolError
 from textsafe import path_from_key
 from workspace import NeedsTrust, SessionStarted, StoppedBeforeStart, Workspace
 
 CLAIM_CHARS = 20000
-CHECK_OUTPUT = 20000           # the tail of a check's output that is kept
 JOB_THREAD = sessions.JOB_THREAD
 TOKEN_STOP_GRACE = .05          # give a completion already arriving after the last usage reading priority
 
@@ -55,7 +54,7 @@ class TryRun:
         self._stopping = True
         if self.ws is not None:
             self.ws.interrupt()
-        if self._check_process is not None and self._check_process.returncode is None:
+        if self._check_process is not None:
             kill_group(self._check_process.pid, signal.SIGKILL)
 
     def _check_started(self, process):
@@ -74,6 +73,7 @@ class TryRun:
         job = store.job(task["job_id"])
         folder = Path(path_from_key(job["workspace"])).resolve()
         folder_lock = hold_folder_lock(folder)
+        activity = None
         lock = None
         ended, broke = False, ("interrupted", "the run was abandoned")
         token_stop = False
@@ -112,6 +112,7 @@ class TryRun:
                 stop_timer = asyncio.get_running_loop().call_later(TOKEN_STOP_GRACE, stop_at_limit)
 
         try:
+            activity = hold_job_activity(store.db, job["id"])
             with store._tx():
                 attempt_id = store.start_try(self.task_id)
                 lock = hold_try_lock(store.db, attempt_id)
@@ -121,8 +122,14 @@ class TryRun:
             before, machines_before, free_before = await asyncio.gather(   # at the same time: no extra wait
                 asyncio.to_thread(snapshot, folder), asyncio.to_thread(machines.running),
                 asyncio.to_thread(free_space, folder))
+            if self._stopping or store.close_requested(job["id"]):
+                self.outcome = "interrupted"
+                return
             tests = frozen_tests(store, job, self.task_id)     # read here: the database stays on this thread
             tests_before = await asyncio.to_thread(hash_all, folder, tests)
+            if self._stopping or store.close_requested(job["id"]):
+                self.outcome = "interrupted"
+                return
             ws = self.ws = Workspace(store.db, folder)
             ws.agent = task["agent"]
             # The worker's model (team mode), else the agent's own default; its default effort.
@@ -189,27 +196,32 @@ class TryRun:
                 tests_after = await asyncio.to_thread(hash_all, folder, tests)
                 # A retry must compare its own verifier with the approved version, even
                 # when a previous attempt made the change. A missing hash cannot prove a change.
-                unknown_hash = any(owner == self.task_id and digest is None for _, owner, digest in tests.values())
+                unknown_hash = any(owner == self.task_id and (digest is None or tests_after[path] is None)
+                                   for path, (_, owner, digest) in tests.items())
                 tampered = changed_tests(task["id"], tests, tests_before, tests_after)
                 if unknown_hash and not tampered:
                     tampered = None
-                    store.add_evidence(attempt_id, "note", "xframe_saw", "A test file has no approved hash.")
-            if outcome == "ended" and not self._stopping and not unknown_hash and not any(
-                    item["own"] for item in tampered or []):
+                    store.add_evidence(attempt_id, "note", "xframe_saw", "A locked check file could not be compared.")
+            if (outcome == "ended" and not self._stopping and not store.close_requested(job["id"])
+                    and not unknown_hash and not any(item["own"] for item in tampered or [])):
                 ran = await self._run_check(folder)
                 if ran and job["team"] and tests:
-                    tests_checked = await asyncio.to_thread(hash_all, folder, tests)
-                    for item in changed_tests(task["id"], tests, tests_after, tests_checked):
+                    # Keep the check's existing post-run test protection. Other named files
+                    # are compared with the approval before each execution.
+                    test_files = {path: info for path, info in tests.items() if is_test_file(path)}
+                    tests_checked = await asyncio.to_thread(hash_all, folder, test_files)
+                    for item in changed_tests(task["id"], test_files, tests_after, tests_checked):
                         if item not in tampered:
                             tampered.append(item)
-            if self._stopping:
+            if self._stopping or store.close_requested(job["id"]):
                 outcome = "interrupted"
             tokens = events.token_total(done.tokens_in, done.tokens_out) if done else None
             if tokens is None or (token_stop and live_tokens is not None and live_tokens > tokens):
                 tokens = live_tokens
-            store.end_try(attempt_id, outcome, turn_id=ws.turn_id, model=model, tokens=tokens,
-                          cost=done.cost if done else None, why=why, needs=needs, report=report, tampered=tampered,
-                          machines=started, disk=disk)
+            if store.attempt(attempt_id)["outcome"] == "running":
+                store.end_try(attempt_id, outcome, turn_id=ws.turn_id, model=model, tokens=tokens,
+                              cost=done.cost if done else None, why=why, needs=needs, report=report,
+                              tampered=tampered, machines=started, disk=disk)
             ended, self.outcome = True, outcome
         except Exception as exc:
             broke = ("failed", f"xframe could not finish the try: {exc}")
@@ -226,6 +238,8 @@ class TryRun:
                     pass                  # recovery at the next start deals with it
             if lock is not None:
                 lock.close()
+            if activity is not None:
+                activity.close()
             folder_lock.close()
 
     async def _file_evidence(self, folder, before, last, outcome):
@@ -259,6 +273,7 @@ class TryRun:
             store.add_evidence(attempt_id, "note", "xframe_saw",
                                f"{len(changed) - LISTED_FILES} more changed files are not listed "
                                f"(at most {LISTED_FILES} are).")
+        store.record_files_seen(attempt_id)
         return [path.rstrip("/") for path in changed]
 
     async def _run_check(self, folder):
@@ -271,7 +286,12 @@ class TryRun:
             return
         seconds = limit(self.store.db, "check_seconds")
         try:
-            code, output, timed_out = await run_check(task["check_command"], folder, seconds, self._check_started)
+            code, output, timed_out = await self.store.run_recorded_check(
+                self.attempt_id, task["check_command"], folder, seconds, self._check_started)
+        except Refused:
+            if self.store.close_requested(task["job_id"]):
+                return
+            raise
         finally:
             self._check_process = None
         checked = await asyncio.to_thread(workspace_fingerprint, *check_folder(self.store, folder))
@@ -325,29 +345,36 @@ def biggest_new(folder, before, after):
 
 
 def frozen_tests(store, job, current=None):
-    """{path: (task position, task id, approved hash)}: the test files among the files the job's
-    checks named when they were frozen at approval (a named folder: its files then)."""
+    """The current team check's locked files, plus test files used by other team checks."""
     out = {}
+    if not job["team"]:
+        return out
     for position, task in enumerate(store.tasks(job["id"]), 1):
         try:
             frozen = json.loads(task["check_files"] or "{}") if "check_files" in task.keys() else {}
         except ValueError:
             frozen = {}
+        executed = (executed_check_paths(path_from_key(job["workspace"]), task["check_approved"] or "")
+                    if task["id"] == current and any(not is_test_file(path) for path in frozen) else set())
         for path, digest in frozen.items():
-            if is_test_file(path):
+            # Older approvals may include ordinary arguments or paths that were absent.
+            if digest != "missing" and (path in executed or is_test_file(path)):
                 if path not in out or task["id"] == current:
                     out[path] = (position, task["id"], digest)
     return out
 
 
 def hash_all(folder, paths):
-    return {path: file_hash(Path(folder) / path) for path in paths}
+    root = Path(folder).resolve()
+    return {path: file_hash(root / path, root) for path in paths}
 
 
 def changed_tests(task_id, tests, before, after):
     return [{"file": path, "task": position, "own": owner == task_id}
             for path, (position, owner, digest) in tests.items()
-            if before[path] != after[path] or (owner == task_id and digest is not None and after[path] != digest)]
+            if after[path] is not None and (
+                (is_test_file(path) and before[path] is not None and before[path] != after[path])
+                or (owner == task_id and digest is not None and after[path] != digest))]
 
 
 def task_text(store, job, task, number):
@@ -407,25 +434,28 @@ def workspace_fingerprint(folder, ignored):
     return folder_snapshot.fingerprint(look)
 
 
-async def recheck(store, task, folder, ignored, checked):
+async def recheck(store, task, attempt_id, folder, ignored, checked):
     """Run the approved check on a finished try, with the same runner and test protection."""
     job = store.job(task["job_id"])
     tests = frozen_tests(store, job, task["id"])
     before = await asyncio.to_thread(hash_all, folder, tests)
     tampered = changed_tests(task["id"], tests, before, before)
-    unknown = any(owner == task["id"] and digest is None for _, owner, digest in tests.values())
+    unknown = any(owner == task["id"] and (digest is None or before[path] is None)
+                  for path, (_, owner, digest) in tests.items())
     if tampered or unknown:
-        summary = "not run: a test file the check uses was changed" if tampered else (
-            "not run: a test file has no approved hash")
+        summary = "not run: a locked check file changed" if tampered else (
+            "not run: a locked check file could not be compared")
     else:
         seconds = limit(store.db, "check_seconds")
         try:
-            code, output, timed_out = await run_check(task["check_command"], folder, seconds)
+            code, output, timed_out = await store.run_recorded_check(
+                attempt_id, task["check_command"], folder, seconds)
         except OSError as exc:
             return "could not run the re-check\n" + redact.text(str(exc)), []
         summary = check_summary(code, output, timed_out, seconds)
-        after = await asyncio.to_thread(hash_all, folder, tests)
-        tampered = changed_tests(task["id"], tests, before, after)
+        test_files = {path: info for path, info in tests.items() if is_test_file(path)}
+        after = await asyncio.to_thread(hash_all, folder, test_files)
+        tampered = changed_tests(task["id"], test_files, before, after)
         if code == 0 and checked:
             fresh = await asyncio.to_thread(workspace_fingerprint, folder, ignored)
             if fresh != checked:
@@ -436,30 +466,3 @@ async def recheck(store, task, folder, ignored, checked):
 def check_summary(code, output, timed_out, seconds, interrupted=False):
     head = "interrupted" if interrupted else f"timed out after {seconds} s" if timed_out else f"exit {code}"
     return head + ("\n" + redact.text(output) if output else "")
-
-
-# -- the check command -------------------------------------------------------------------
-async def run_check(command, folder, seconds, on_start=None):
-    """Run exactly this line in the folder, in its own process group that dies with xframe; when
-    it ends (or its time is up) its whole group is killed. Its output goes to a temporary file,
-    not a pipe, so something it left running cannot keep xframe waiting.
-    Returns (exit code or None, output tail, timed out)."""
-    with tempfile.TemporaryFile() as out:
-        process = await asyncio.create_subprocess_exec(
-            "/bin/sh", "-c", command, cwd=folder, stdin=subprocess.DEVNULL, stdout=out,
-            stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=die_with_parent)
-        timed_out = False
-        try:
-            if on_start is not None:
-                on_start(process)
-            await asyncio.wait_for(process.wait(), seconds)
-        except asyncio.TimeoutError:
-            timed_out = True
-        finally:
-            kill_group(process.pid, signal.SIGKILL)  # nothing it started is left running
-            if process.returncode is None:
-                await process.wait()
-        size = out.seek(0, os.SEEK_END)
-        out.seek(max(0, size - CHECK_OUTPUT))
-        output = out.read().decode("utf-8", "replace")
-    return (None if timed_out else process.returncode), output, timed_out
