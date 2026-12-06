@@ -3283,7 +3283,10 @@ class XframeApp(Team, Jobs, Actions, App):
             if self.is_command(word):
                 self.composer.set_value("")
                 self.close_chooser()
-                await self.command(word, argument.strip())
+                if word == "/review":
+                    self.run_worker(self.command(word, argument.strip()))
+                else:
+                    await self.command(word, argument.strip())
                 return
             near = None if self.looks_like_path(word) else closest_command(word)
             if near:

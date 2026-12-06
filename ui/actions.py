@@ -140,36 +140,40 @@ class Actions(ProviderMenu):
         if self.terminal_mode or self.ws.task is not None:
             await self.note("/review is for chat replies.")
             return
-        source = review.latest(self.ws.db, self.thread.id, self.ws.run_folder())
-        source_key = next((key for key, p in self.panes.items() if source and p.ws.session == source.session), None)
-        writer = self.panes.get(source_key) if source else self.pane
-        if writer and (writer.replying or writer.ws.busy):
-            await self.note(f"{self.entry_name(writer.key)} is still replying.")
+        writer = self.pane
+        source_key = writer.key
+        source_name = self.entry_name(source_key)
+        if writer.replying or writer.ws.busy:
+            await self.note(f"{source_name} is still replying.")
             return
+        conversation = self.thread.id
+        source = review.latest(writer.ws.db, conversation, writer.ws.run_folder(), writer.ws.session)
         if source is None:
             await self.note(review.NO_REPLY)
             return
         if expected is not None and source.id != expected:
             await self.note("The last reply changed. Run /review again.")
             return
-        preview = self.__dict__.setdefault("review_preview", review.Preview())
         if argument.casefold() == "show":
-            text = await asyncio.to_thread(preview.get, source, show=True)
-            await self.add(Line("", Text(text)))
+            text = await asyncio.to_thread(review.pack, source)
+            if self.thread.id == conversation and self.panes.get(source_key) is writer:
+                await self.add(Line("", Text(text)))
             return
 
-        source_name = self.entry_name(source_key) if source_key else agents.name(source.agent)
         available = [key for key, p in self.panes.items() if key != source_key and p.ws.status().installed]
         if argument:
+            if argument.casefold().lstrip("/") == source_name.casefold():
+                await self.note(review.SAME_SESSION)
+                return
             matches = [key for key in available if review.named(argument, self.agent_of(key), key, self.entry_name(key))]
             if not matches:
-                same = source_key and review.named(argument, source.agent, source_key, source_name)
+                same = review.named(argument, source.agent, source_key, source_name)
                 await self.note(review.SAME_SESSION if same else f"No open agent named {one_line(argument, 60)}.")
                 return
         elif choice is not None:
             matches = [choice] if choice in available else []
         else:
-            partners = self.relay_partners(self.relay_replies(), current=source_key or "")
+            partners = self.relay_partners(self.relay_replies(), current=source_key)
             matches = [key for key in partners if key in available] or available
         if not matches:
             await self.note(review.NO_AGENT)
@@ -192,20 +196,25 @@ class Actions(ProviderMenu):
             return
         if await self.provider_blocked(pane) or (pane.ws.session and await self.check_needs(target)):
             return
-        pack = await asyncio.to_thread(preview.get, source)
+        pack = await asyncio.to_thread(review.pack, source)
+        if self.thread.id != conversation or self.panes.get(source_key) is not writer:
+            return
         if self.panes.get(target) is not pane:
             await self.note(review.NO_AGENT)
             return
         if busy():
             await self.note(f"{reviewer_name} is busy. No review was sent.")
             return
-        if writer and (writer.replying or writer.ws.busy):
+        if writer.replying or writer.ws.busy:
             await self.note(f"{source_name} is still replying.")
+            return
+        current = review.latest(writer.ws.db, conversation, writer.ws.run_folder(), writer.ws.session)
+        if current is None or current.id != source.id:
+            await self.note("The last reply changed. Run /review again.")
             return
         pane.pending = False
         pane.last_used = time.monotonic()
         await self.start_turn(review.Request(pack, source, source_name, reviewer_name), target)
-        preview.saved = None
 
     # -- tasks ----------------------------------------------------------------
     async def create_task(self, objective):

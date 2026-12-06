@@ -8,12 +8,12 @@ import os
 import re
 import shlex
 import time
+import unicodedata
 from pathlib import Path
 
 import folder_snapshot as folders
 import history
 import reply_places
-from textsafe import one_line
 
 LOOK_SECONDS = .12
 END_SECONDS = .285
@@ -466,6 +466,8 @@ class FolderObservation:
             book["reviewing"] = True
         if book["method"] == reply_places.METHOD:
             _scope_note(book)
+        if history.overlapping_turn(log.db, log.turn_id):
+            book["notes"].append(history.OVERLAP_NOTE)
         changed = [row for row in book["files"] if row["kind"] != "reported"]
         newest = _mark_commands(book["commands"], changed)
         active = book["files"] or book["commands"] or any(paths for paths, *_ in self.tools.values())
@@ -543,9 +545,14 @@ def _project_names(book, rows):
                          + [row["project"] for row in rows if row.get("project") is not None])
 
 
+def path_label(name):
+    return "".join(ascii(char)[1:-1] if char == "\\" or unicodedata.category(char) in
+                   ("Cc", "Cf", "Cs", "Zl", "Zp") else char for char in name)
+
+
 def _scope_note(book):
     cutoff = reply_places.cutoff_note(book["cutoff"])
-    named = [reply_places.label(p["path"]) for p in book["projects"]]
+    named = [path_label(reply_places.label(p["path"])) for p in book["projects"]]
     if not book["files"] and book["commands"] and not any(p != "top level" for p in named):
         cutoff = ("The folder was too large to see what the commands changed." if book["cutoff"] == "size"
                   else "The whole-folder look ran out of time before xframe saw what the commands changed.")
@@ -564,7 +571,7 @@ def summary(book, changed, newest, last_check):
             text = _count(len(changed), "file") + " changed"
             if book.get("method") == reply_places.METHOD:
                 places = {row["project"] for row in changed}
-                text += " in " + ", ".join("here" if p == "." else one_line(reply_places.label(p))
+                text += " in " + ", ".join("here" if p == "." else path_label(reply_places.label(p))
                                            for p in _project_names(book, changed) if p in places)
             parts.append(text)
         else:
@@ -575,10 +582,11 @@ def summary(book, changed, newest, last_check):
     if changed:
         parts.extend(_test_parts(last_check, changed, newest, book["method"] == reply_places.METHOD))
         if book["look_only"]:
-            if book.get("reviewing"):
+            if not book.get("reviewing"):
+                return " · ".join(["you asked for a check", *parts])
+            if history.OVERLAP_NOTE not in book["notes"]:
                 warning = f"the reviewer changed {_count(len(changed), 'file')} although asked to look only"
                 return " · ".join([warning, *parts[1:]])
-            return " · ".join(["you asked for a check", *parts])
     if not parts and book.get("method") != reply_places.METHOD and any(
             note.startswith("xframe could not") for note in book["notes"]):
         parts.append("see /evidence for what could not be read")
@@ -591,7 +599,7 @@ def details(book):
     def file_rows(files):
         rows = []
         for file in files:
-            path = one_line(file["path"])
+            path = path_label(file["path"])
             note = f" · {file['note']}" if file.get("note") else ""
             rows.append((file["kind"], path + note))
         return rows
@@ -602,7 +610,7 @@ def details(book):
             rows = file_rows(f for f in book["files"] if f["project"] == project)
             source = next((p["source"] for p in book["projects"] if p["path"] == project), {})
             rows.extend(("commit", commit) for commit in source.get("commits", ()))
-            sections.append((f"{reply_places.label(project)} · Source version · {_version(source)}", rows))
+            sections.append((f"{path_label(reply_places.label(project))} · Source version · {_version(source)}", rows))
         if rows := file_rows(f for f in book["files"] if f["project"] is None):
             sections.append(("Tool paths outside the chat folder", rows))
     elif book["files"]:

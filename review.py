@@ -14,7 +14,7 @@ import history
 import redact
 import reply_places
 import sessions
-from textsafe import clean, one_line, path_from_key
+from textsafe import clean, path_from_key
 
 PACK_LIMIT = 60_000
 OWNER_LIMIT = 8_000
@@ -45,7 +45,6 @@ SAME_SESSION = "Choose a different agent session to review this reply."
 @dataclass
 class Source:
     id: int
-    session: str
     agent: str
     folder: Path
     owner: str
@@ -74,26 +73,13 @@ class Recorded:
     text: str
 
 
-class Preview:
-    """If the owner previews a pack, the next send of that reply uses those exact words."""
-    saved = None
-
-    def get(self, source, *, show=False):
-        if not show and self.saved is not None and self.saved[0] == source.id:
-            return self.saved[1]
-        text = pack(source)
-        if show:
-            self.saved = source.id, text
-        return text
-
-
 def named(argument, agent, *labels):
     names = (agent, agents.name(agent), getattr(agents.get(agent), "command_name", agent), *labels)
     return argument.casefold().lstrip("/") in {label.casefold() for label in names}
 
 
-def latest(db, conversation, folder):
-    if not conversation:
+def latest(db, conversation, folder, native_id):
+    if not conversation or not native_id:
         return None
     rows = db.execute("""
         SELECT t.id, t.native_id, t.agent, u.payload
@@ -101,12 +87,12 @@ def latest(db, conversation, folder):
           SELECT id FROM turn_events WHERE turn_id=t.id AND kind='user' ORDER BY seq LIMIT 1)
         WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
                (SELECT native_id FROM agent_sessions WHERE conversation=?)))
-          AND t.task_id IS NULL AND t.outcome='completed'
+          AND t.native_id=? AND t.task_id IS NULL AND t.outcome='completed'
           AND json_extract(u.payload, '$.review_turn') IS NULL
           AND json_extract(u.payload, '$.plan') IS NOT TRUE
           AND json_extract(u.payload, '$.advice') IS NOT TRUE
         ORDER BY t.finished DESC, t.id DESC
-        """, (conversation, conversation))
+        """, (conversation, conversation, native_id))
     for turn_id, native_id, agent, raw in rows:
         asked = json.loads(raw)
         owner = asked.get("text", "")
@@ -119,7 +105,7 @@ def latest(db, conversation, folder):
         if (owner.strip() or asked.get("relay")) and (claim := history.final_answer(db, turn_id)):
             session = sessions.get_session(db, native_id)
             book = history.reply_evidence(db, turn_id) or {}
-            return Source(turn_id, native_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
+            return Source(turn_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
                           owner, claim, book, _failed_output(db, turn_id, book))
     return None
 
@@ -167,8 +153,18 @@ def _bounded(text, limit, *, tail=False, max_lines=None, omitted=0):
 
 
 def _git(folder, deadline, *args):
-    return folder_snapshot.git_result(folder, "-c", "core.bigFileThreshold=1m", *args,
+    return folder_snapshot.git_result(folder, *args,
                                       deadline=deadline, read_only=True, snapshot_seconds=GIT_SECONDS)
+
+
+def _diff_excerpt(data):
+    if len(data) <= FILE_READ_LIMIT:
+        return _bounded(data.decode("utf-8", "replace").rstrip("\n"), CHANGE_LIMIT)
+    end = data.rfind(b"\n", 0, FILE_READ_LIMIT)
+    if end < 0:
+        return f"diff too large to include ({len(data)} bytes)"
+    omitted = data.count(b"\n", end + 1) + (not data.endswith(b"\n"))
+    return _bounded(data[:end].decode("utf-8", "replace"), CHANGE_LIMIT, omitted=omitted)
 
 
 def _untracked(path, deadline):
@@ -203,42 +199,59 @@ def _untracked(path, deadline):
     return heading + _bounded(text, CHANGE_LIMIT - len(heading), omitted=omitted)
 
 
-def _change(root, row, repos, deadline):
-    project = Path(row.get("project") or ".")
-    relative = project / row["path"]
-    if relative.is_absolute() or ".." in relative.parts or "[redacted:" in str(relative):
-        return ""
-    path = root / relative
+def _file_name(row):
+    project = row.get("project")
+    return f"{project}/{row['path']}" if project and project != "." else row["path"]
+
+
+def _change(root, name, row, repos, deadline):
+    if (any(part in ("", ".", "..") for part in name.split("/")) or "[redacted:" in name):
+        return "File details unavailable."
+    path = root / name
+    lines = []
     try:
-        parent = path.parent.resolve()
-        if parent != path.parent:
+        parent = path.parent
+        if parent.resolve() != parent:
             return "File details unavailable."
-        if "project" in row and not reply_places._git_marker(root / project):
-            return ""
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            info = None
+        if info is None and row["kind"] != "removed":
+            lines.append("no longer there")
+        elif info is not None and row["kind"] == "removed":
+            lines.append("there again now")
+        elif info is not None and row.get("hash"):
+            expected = folder_snapshot._stat(path, strict=True) if time.monotonic() < deadline else None
+            digest = folder_snapshot.describe(path, expected=expected, deadline=deadline)[1] if expected else None
+            if digest is None:
+                lines.append("File details unavailable.")
+            elif digest != row["hash"]:
+                lines.append("changed again since the reply")
+        if "project" in row and not reply_places._git_marker(root / (row.get("project") or ".")):
+            return "\n".join(lines)
         folder = next((p for p in (parent, *parent.parents) if p.is_dir()), root)
         if folder not in repos:
             probe = _git(folder, deadline, "rev-parse", "--show-toplevel")
-            repos[folder] = (Path(os.fsdecode(probe.stdout.rstrip(b"\n"))) if probe.returncode == 0 else None)
+            repos[folder] = (Path(os.fsdecode(probe.stdout.removesuffix(b"\n"))) if probe.returncode == 0 else None)
         repo = repos[folder]
         if repo is None:
-            return ""
-        name = (parent / path.name).relative_to(repo).as_posix()
-        paths = ("--", f":(literal){name}", f":(exclude,literal){name}/")
+            return "\n".join(lines)
+        git_name = path.relative_to(repo).as_posix()
+        paths = ("--", f":(literal){git_name}", f":(exclude,literal){git_name}/")
         diff = _git(repo, deadline, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
                     "--ignore-submodules=all", "HEAD", *paths)
-        if diff.returncode == 0:
-            change = _bounded(diff.stdout.decode("utf-8", "replace").rstrip("\n"), CHANGE_LIMIT)
-        else:
-            change = "Diff against the last commit unavailable."
-        if row["kind"] != "removed" and (path.is_symlink() or path.exists()):
+        lines.append(_diff_excerpt(diff.stdout) if diff.returncode == 0 else "Diff against the last commit unavailable.")
+        if info is not None:
             tracked = _git(repo, deadline, "ls-files", "-z", "--cached", *paths)
-            if tracked.returncode == 0 and os.fsencode(name) not in tracked.stdout.split(b"\0"):
-                content = ("Untracked file content unavailable for this file type." if path.is_symlink()
-                           else _untracked(path, deadline))
-                change = "\n".join(filter(None, (change, content)))
-        return change
+            if tracked.returncode != 0:
+                lines.append("File details unavailable.")
+            elif os.fsencode(git_name) not in tracked.stdout.split(b"\0"):
+                lines.append("Untracked file content unavailable for this file type." if not stat.S_ISREG(info.st_mode)
+                             else _untracked(path, deadline))
     except (OSError, ValueError, RuntimeError, folder_snapshot.FolderLook):
-        return "File details unavailable."
+        lines.append("File details unavailable.")
+    return "\n".join(filter(None, dict.fromkeys(lines)))
 
 
 def _files(source):
@@ -247,6 +260,12 @@ def _files(source):
         return "No saved file evidence for this reply."
     rows = book["files"]
     listed, changes = [], []
+    notes = []
+    if book.get("look_only") and (changed := sum(row["kind"] != "reported" for row in rows)):
+        count = chat_evidence._count(changed, "file")
+        notes.append(f"xframe read the owner's message as a request to look only. {count} changed during the reply.")
+    if history.OVERLAP_NOTE in book["notes"]:
+        notes.append(history.OVERLAP_NOTE)
     root = source.folder
     repos = {}
     deadline = time.monotonic() + GIT_SECONDS
@@ -257,18 +276,22 @@ def _files(source):
     if not rows:
         listed.append("No file changes observed." if not book.get("files_note") else "No file list available.")
     for row in rows:
-        project = row.get("project")
-        name = one_line(str(Path(project or ".") / row["path"]))
+        name = _file_name(row)
+        label = chat_evidence.path_label(name)
         digest = f" · SHA-256 {row['hash']}" if row.get("hash") else ""
         note = f" · {row['note']}" if row.get("note") else ""
-        listed.append(f"{row['kind']} {name}{digest}{note}")
-        if row["kind"] != "reported" and (change := _change(root, row, repos, deadline)):
-            changes.append(f"{name}\n{change}")
+        listed.append(f"{row['kind']} {label}{digest}{note}")
+        if row["kind"] != "reported":
+            # Older books may have had control characters stripped from these labels.
+            change = (_change(root, name, row, repos, deadline) if book.get("exact_paths")
+                      else "File details unavailable.")
+            if change:
+                changes.append(f"{label}\n{change}")
     if changes:
         listed = ["A diff against the last commit can include earlier uncommitted changes. "
                   "Diffs and untracked content are read from the folder when this pack is built.",
                   "", *listed, "", *changes]
-    return "\n".join(listed)
+    return "\n".join([*notes, *listed])
 
 
 def _commands(source):

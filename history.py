@@ -20,6 +20,8 @@ import time
 import redact
 import textsafe
 
+OVERLAP_NOTE = "Another agent was also working during this reply; some of these changes may be its."
+
 
 def initialize(db):
     import time as _time
@@ -91,6 +93,20 @@ class TurnLog:
         self.seq += 1
         seq = self.seq
 
+        if kind == "chat_evidence":
+            # Keep exact lookup names alongside the labels older readers use.
+            payload["exact_paths"] = True
+            for group in ("files", "projects"):
+                if group in payload:
+                    payload[group] = [dict(row) for row in payload[group]]
+            for item, key in _evidence_paths(payload):
+                path = item[key]
+                label = textsafe.clean(path, tab=None)
+                redacted = redact.text(path)
+                if redacted != path or redact.text(label) != label:
+                    item[key] = redact.text(textsafe.clean(redacted, tab=None))
+                elif (encoded := textsafe.path_key(path)) != path:
+                    item[key + "_key"] = encoded
         payload = textsafe.stored(redact.deep(payload))   # no secrets, no control bytes stored
 
         def write():
@@ -125,12 +141,54 @@ def interrupt_running_turn(db, turn_id, finished):
                    (finished, turn_id))
 
 
+def overlapping_turn(db, turn_id):
+    """Did a different entry have a turn open during this saved turn?"""
+    if not isinstance(turn_id, int):
+        return False
+    return db.execute("""
+        SELECT 1 FROM turns t JOIN turns other
+          ON other.conversation = t.conversation AND other.native_id != t.native_id
+        WHERE t.id = ? AND other.task_id IS NULL AND other.started < t.finished
+          AND (other.finished IS NULL OR other.finished > t.started)
+        LIMIT 1
+        """, (turn_id,)).fetchone() is not None
+
+
+def _evidence_paths(book):
+    for row in book.get("files", ()):
+        yield row, "path"
+        if row.get("project") is not None:
+            yield row, "project"
+    for project in book.get("projects", ()):
+        yield project, "path"
+
+
 def _event_payload(kind, payload):
     # A database from before storage cleaning may hold escapes.
     data = textsafe.stored(json.loads(payload))
-    if kind == "chat_evidence" and isinstance(data.get("text"), str):
-        data["text"] = data["text"].removesuffix(" · no test run seen")
+    if kind == "chat_evidence":
+        if isinstance(data.get("text"), str):
+            data["text"] = data["text"].removesuffix(" · no test run seen")
+        for item, key in _evidence_paths(data):
+            if encoded := item.pop(key + "_key", None):
+                item[key] = textsafe.path_from_key(encoded)
     return data
+
+
+def _saved_book(db, turn_id, book, *, details=False):
+    # Old books may already contain the unqualified reviewer warning.
+    if book.get("exact_paths"):
+        return book
+    line = book.get("text", "")
+    warning = book.get("reviewing") and line.startswith("the reviewer changed ")
+    if (details or warning) and overlapping_turn(db, turn_id):
+        book.setdefault("notes", []).append(OVERLAP_NOTE)
+        if warning:
+            files = sum(row["kind"] != "reported" for row in book["files"])
+            count = f"{files:,} file{'' if files == 1 else 's'}"
+            suffix = line.partition(" · ")
+            book["text"] = f"xframe saw: {count} changed{suffix[1]}{suffix[2]}"
+    return book
 
 
 def load(db, native_id, max_turns=40):
@@ -145,8 +203,11 @@ def load(db, native_id, max_turns=40):
 
 
 def turn_events(db, turn_id):
-    return [(kind, _event_payload(kind, payload)) for kind, payload in db.execute(
-        "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (turn_id,))]
+    logged = []
+    for kind, payload in db.execute("SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (turn_id,)):
+        data = _event_payload(kind, payload)
+        logged.append((kind, _saved_book(db, turn_id, data) if kind == "chat_evidence" else data))
+    return logged
 
 
 def command_events(db, turn_id):
@@ -177,7 +238,7 @@ def evidence_replies(db, conversation, limit=-1):
 def reply_evidence(db, turn_id):
     row = db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='chat_evidence'",
                      (turn_id,)).fetchone()
-    return _event_payload("chat_evidence", row[0]) if row else None
+    return _saved_book(db, turn_id, _event_payload("chat_evidence", row[0]), details=True) if row else None
 
 
 def final_answer(db, turn_id):
