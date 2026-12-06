@@ -13,7 +13,7 @@ from agents import base as ev
 import sessions
 from controller import plan, policy, schedule
 from controller.run import TryRun
-from controller.store import AlreadyRunning, Refused, Store, hold_try_lock, open_store, recover
+from controller.store import AlreadyRunning, FolderOccupied, Refused, Store, hold_try_lock, open_store, recover
 
 
 def two_tasks(box, check=None, folder=None):
@@ -202,8 +202,13 @@ class OneAtATime(unittest.TestCase):
             store, job, first, _ = two_tasks(box)
             other = store.create_job("another", box.workspace, [{"description": "x", "agent": "codex"}])
             store.approve_job(job, by="owner")
-            store.approve_job(other, by="owner")
+            with self.assertRaises(FolderOccupied) as refused:          # one open job per folder
+                store.approve_job(other, by="owner")
+            self.assertIn("already open in this folder", str(refused.exception))
             other_task = store.tasks(other)[0]["id"]
+            box.db.execute("UPDATE jobs SET state='active' WHERE id=?", (other,))      # as if that rule were bypassed
+            box.db.execute("UPDATE job_tasks SET state='ready' WHERE id=?", (other_task,))
+            box.db.commit()
             store.start_try(first)
             self.assertIsNone(schedule.next_task(box.db))               # that folder is busy
             with self.assertRaises(AlreadyRunning) as caught:
