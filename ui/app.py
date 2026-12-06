@@ -968,6 +968,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.voice_restarted = False     # a session that died is started again once
         self.voice_since = 0.0
         self.attachment = None           # Ctrl+R: another agent's finished reply for the next message
+        self.review_build = None
         self.voice_failed_said = False
         self._welcome = None
         self.welcome_models = None       # the models the welcome last named (refresh_status)
@@ -1188,25 +1189,31 @@ class XframeApp(Team, Jobs, Actions, App):
         if self.current not in self.panes:
             self.current = next(iter(self.panes))
 
-    def restore_entries(self, entries):
+    def restore_entries(self, conversation, entries):
         """A saved chat's entries on their own sessions, with the usual fresh native entries
         for agents absent from the chat. Put first entries in tab order, then the rest as used.
         Returns {session: entry key}."""
-        saved_agents = {entry["agent"] for entry in entries
-                        if not sessions.setting(self.entry_db, f"closed:{entry['session']}")}
-        base = self.default_entries()
+        open_entries = [entry for entry in entries
+                        if not sessions.setting(self.entry_db, f"closed:{entry['session']}")]
+        saved_agents = {entry["agent"] for entry in open_entries}
+        closed_agents = ({entry["agent"] for entry in entries}
+                         | {agent for agent in tab_order() if sessions.setting(
+                             self.entry_db, f"closed-unused:{conversation}:{agent}")}) - saved_agents
+        base = [entry for entry in self.default_entries() if entry[1] not in closed_agents]
         base += [(agent, agent, self.first_ws.starting_model(agent) or "",
                   sessions.setting(self.entry_db, f"effort:{agent}") or "") for agent in tab_order()
                  if agent in saved_agents and isinstance(agents.get(agent), Provider)]
+        if not base:
+            base = [entry for entry in self.start_entries() if entry[1] not in closed_agents]
+        if not base:
+            raise ProtocolError("This chat has no open agent entries.")
         self.reset_entries(base)
         firsts = {key: pane for key, pane in self.panes.items()}
         for pane in firsts.values():
             pane.ws.session, pane.ws.fresh, pane.ws.task = None, False, None
         placed, order = {}, []
-        for entry in entries:
+        for entry in open_entries:
             agent = entry["agent"]
-            if sessions.setting(self.first_ws.db, f"closed:{entry['session']}"):
-                continue                              # closed with /close: not an entry again
             if agent not in firsts or len(order) >= self.MAX_ENTRIES:
                 continue
             if agent not in order:
@@ -2290,6 +2297,8 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def action_escape(self):
         self.finish_intro()
+        if self.cancel_review():
+            return
         if self.attachment is not None:
             self.set_attachment(None)               # before any other meaning of Esc
             return
@@ -2621,6 +2630,7 @@ class XframeApp(Team, Jobs, Actions, App):
         """Select the next recipient and show that entry's draft, even while a reply runs."""
         if key == self.current or key not in self.panes:
             return
+        self.cancel_review()
         swap_draft = self.ask is None and not self.chooser.is_open and not self.terminal_mode
         if swap_draft:
             # An undelivered message can already be parked here while a question was open.
@@ -2865,7 +2875,7 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.add(error_line(self.glyphs, "Unknown XFRAME conversation."))
             return
         try:
-            placed = self.restore_entries(found["entries"])
+            placed = self.restore_entries(conversation, found["entries"])
         except ProtocolError as exc:
             await self.add(error_line(self.glyphs, str(exc)))
             return
@@ -3271,6 +3281,8 @@ class XframeApp(Team, Jobs, Actions, App):
         """Decide what Enter took before the composer can handle another key."""
         text = self.composer.text
         stripped = text.strip()
+        if stripped or self.attachment is not None or (self.queue and self.paused):
+            self.cancel_review()
         if self.ask is not None:
             ask, self.ask = self.ask, None
             self.composer.set_value("")
@@ -3291,7 +3303,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if self.is_command(word):
                 self.composer.set_value("")
                 self.close_chooser()
-                if word in ("/review", "/catchup"):
+                if word == "/catchup":
                     self.run_worker(self.command(word, argument.strip()))
                 else:
                     self.call_later(self.command, word, argument.strip())
@@ -3968,6 +3980,8 @@ class XframeApp(Team, Jobs, Actions, App):
         self.unfold_entry(key)
         if pane.ws.session:
             sessions.set_setting(pane.ws.db, f"closed:{pane.ws.session}", "1")   # not an entry again
+        elif self.thread.id:
+            sessions.set_setting(pane.ws.db, f"closed-unused:{self.thread.id}:{pane.agent}", "1")
         # Its bands keep the name it had ("→ Claude Code custom-1"), never its key.
         self.closed_names[key] = name
         if pane.band_label is not None:

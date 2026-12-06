@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import re
 import stat
 import time
 
@@ -17,6 +18,13 @@ OUTPUT_LINES = 12
 FILE_READ_LIMIT = 1 << 20
 GIT_SECONDS = 2
 NO_EARLIER_COPY = "no earlier copy to compare with"
+PRIVATE_KEY = "content not shown: the file holds a private key"
+NO_DIFF = "no uncommitted difference now; the change was committed or undone"
+COMMITTED_DIFF = ("This file was committed during or after the reply; the diff is between the commit at "
+                  "the start of the reply and the present commit.")
+_KEY_HEADER = re.compile(rb"^(?:\xef\xbb\xbf)?[ \t]*-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----[ \t]*\r?$",
+                         re.MULTILINE)
+_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 DIFF_NOTE = ("A diff against the last commit can include earlier uncommitted changes. "
              "Diffs and untracked content are read from the folder when this pack is built.")
@@ -53,6 +61,8 @@ def safe(text):
 
 
 def answer_text(claim):
+    if not claim:
+        return "The agent gave no final answer."
     text = safe(claim["text"])
     if not claim.get("truncated"):
         return text
@@ -98,25 +108,47 @@ def _diff_excerpt(data):
     return _bounded(safe(data.decode("utf-8", "replace")).rstrip("\n"), CHANGE_LIMIT)
 
 
-def _untracked(path, deadline):
+def _holds_private_key(data):
+    if _KEY_HEADER.search(data):
+        return True
+    if b"\0" in data:
+        for encoding in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+            if "-----BEGIN ".encode(encoding) in data:
+                if _KEY_HEADER.search(data.decode(encoding, "replace").encode("utf-8")):
+                    return True
+    return False
+
+
+def _file_data(path, deadline, info):
+    if stat.S_ISLNK(info.st_mode):
+        return os.fsencode(os.readlink(path)), "unavailable for this file type."
+    if not stat.S_ISREG(info.st_mode):
+        return b"", "unavailable for this file type."
+
     def open_file(name, flags):
         return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
     with open(path, "rb", opener=open_file) as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
-            return "Untracked file content unavailable for this file type."
+            return b"", "unavailable for this file type."
         if info.st_size > folder_snapshot.HASH_BYTES:
-            return "Untracked file content unavailable above 50 MiB."
+            return b"", "unavailable above 50 MiB."
         data = bytearray()
         while chunk := handle.read(FILE_READ_LIMIT):
             if time.monotonic() >= deadline:
-                return "Untracked file content could not be read in time."
-            if b"\0" in chunk:
-                return "Untracked file content is binary."
+                return b"", "could not be read in time."
             data.extend(chunk)
             if len(data) > folder_snapshot.HASH_BYTES:
-                return "Untracked file content unavailable above 50 MiB."
+                return b"", "unavailable above 50 MiB."
+    return data, ""
+
+
+def _untracked(data, issue, deadline):
+    if issue:
+        return "Untracked file content " + issue
+    if b"\0" in data:
+        return "Untracked file content is binary."
     heading = "Untracked content:\n"
     text = safe(data.decode("utf-8", "replace")).removesuffix("\n")
     if time.monotonic() >= deadline:
@@ -124,12 +156,35 @@ def _untracked(path, deadline):
     return heading + _bounded(text, CHANGE_LIMIT - len(heading))
 
 
+def _committed_key(repo, commit, name, deadline):
+    entry = _git(repo, deadline, "--literal-pathspecs", "ls-tree", "-lz", commit, "--", name)
+    if entry.returncode:
+        raise folder_snapshot.FolderLook("committed file lookup failed")
+    metadata, _, label = entry.stdout.partition(b"\t")
+    if label != os.fsencode(name) + b"\0":
+        return False
+    _, kind, oid, size = metadata.split()
+    if kind != b"blob":
+        return False
+    if int(size) > folder_snapshot.HASH_BYTES:
+        raise folder_snapshot.FolderLook("committed file is too large to read")
+    blob = _git(repo, deadline, "cat-file", "blob", oid.decode("ascii"))
+    if blob.returncode:
+        raise folder_snapshot.FolderLook("committed file read failed")
+    return _holds_private_key(blob.stdout)
+
+
+def _diff(repo, deadline, *args):
+    return _git(repo, deadline, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+                "--ignore-submodules=all", *args)
+
+
 def file_name(row):
     project = row.get("project")
     return f"{project}/{row['path']}" if project and project != "." else row["path"]
 
 
-def _change(root, name, row, repos, deadline):
+def _change(root, name, row, start_commit, repos, deadline):
     if (any(part in ("", ".", "..") for part in name.split("/")) or "[redacted:" in name
             or redact.text(name) != name):
         return "File details unavailable.", False
@@ -143,12 +198,17 @@ def _change(root, name, row, repos, deadline):
             info = path.lstat()
         except (FileNotFoundError, NotADirectoryError):
             info = None
+        expected = folder_snapshot._stat(path, strict=True) if info is not None else None
+        if info is not None and expected is None:
+            return "File details unavailable.", False
+        data, issue = _file_data(path, deadline, info) if info is not None else (b"", "")
+        if _holds_private_key(data):
+            return PRIVATE_KEY, False
         if info is None and row["kind"] != "removed":
             lines.append("no longer there")
         elif info is not None and row["kind"] == "removed":
             lines.append("there again now")
         elif info is not None and row.get("hash"):
-            expected = folder_snapshot._stat(path, strict=True) if time.monotonic() < deadline else None
             digest = folder_snapshot.describe(path, expected=expected, deadline=deadline)[1] if expected else None
             if digest is None:
                 lines.append("File details unavailable.")
@@ -165,15 +225,26 @@ def _change(root, name, row, repos, deadline):
                 raise folder_snapshot.FolderLook("repository lookup failed")
         repo = repos[folder]
         if repo is None:
+            if folder_snapshot._stat(path, strict=True) != expected or parent.resolve() != parent:
+                return "File details unavailable.", False
             if info is not None:
-                lines.append("Untracked file content unavailable for this file type." if not stat.S_ISREG(info.st_mode)
-                             else _untracked(path, deadline))
+                lines.append(_untracked(data, issue, deadline))
             return "\n".join(lines), row["kind"] == "changed"
         git_name = path.relative_to(repo).as_posix()
         paths = ("--", f":(literal){git_name}", f":(exclude,literal){git_name}/")
-        diff = _git(repo, deadline, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
-                    "--ignore-submodules=all", "HEAD", *paths)
-        lines.append(_diff_excerpt(diff.stdout) if diff.returncode == 0 else "Diff against the last commit unavailable.")
+        head = _git(repo, deadline, "rev-parse", "--verify", "-q", "HEAD")
+        present = head.stdout.decode("ascii").strip() if head.returncode == 0 else None
+        if present and _committed_key(repo, present, git_name, deadline):
+            return PRIVATE_KEY, False
+        if issue and not stat.S_ISLNK(info.st_mode):
+            if row["kind"] == "new":
+                lines.append(_untracked(data, issue, deadline))
+            else:
+                lines.append("File details unavailable.")
+            return "\n".join(lines), False
+
+        diff = _diff(repo, deadline, present or "HEAD", *paths)
+        untracked = None
         if info is not None:
             tracked = _git(repo, deadline, "ls-files", "-z", "--cached", *paths)
             if tracked.returncode != 0:
@@ -183,8 +254,24 @@ def _change(root, name, row, repos, deadline):
                 if (row["kind"] == "changed" and project is not None and diff.returncode == 0
                         and not diff.stdout and not reply_places._git_marker(root / project)):
                     return "\n".join(filter(None, lines)), True
-                lines.append("Untracked file content unavailable for this file type." if not stat.S_ISREG(info.st_mode)
-                             else _untracked(path, deadline))
+                untracked = _untracked(data, issue, deadline)
+        if folder_snapshot._stat(path, strict=True) != expected or parent.resolve() != parent:
+            return "File details unavailable.", False
+        if diff.returncode:
+            lines.append("Diff against the last commit unavailable.")
+        elif diff.stdout:
+            lines.append(_diff_excerpt(diff.stdout))
+        elif untracked is None:
+            if present and start_commit and start_commit != present and repo in (root, *root.parents):
+                committed = _diff(repo, deadline, start_commit, present, *paths)
+                if committed.returncode == 0 and committed.stdout:
+                    if _committed_key(repo, start_commit, git_name, deadline):
+                        return PRIVATE_KEY, False
+                    lines.extend((COMMITTED_DIFF, _diff_excerpt(committed.stdout)))
+                    return "\n".join(filter(None, dict.fromkeys(lines))), False
+            lines.append(NO_DIFF)
+        if untracked is not None:
+            lines.append(untracked)
     except (OSError, ValueError, RuntimeError, folder_snapshot.FolderLook):
         lines.append("File details unavailable.")
     return "\n".join(filter(None, dict.fromkeys(lines))), False
@@ -192,10 +279,10 @@ def _change(root, name, row, repos, deadline):
 
 def look_only_note(book, *, review_request=False):
     if book.get("look_only") and (changed := sum(row["kind"] != "reported" for row in book["files"])):
+        if review_request:
+            return history.review_change_line(changed)
         count = chat_evidence._count(changed, "file")
-        request = ("xframe asked the reviewer to look only." if review_request
-                   else "xframe read the owner's message as a request to look only.")
-        return f"{request} {count} changed during the reply."
+        return f"xframe read the owner's message as a request to look only. {count} changed during the reply."
     return ""
 
 
@@ -208,10 +295,10 @@ def folder_note(book):
 
 
 def file_lines(entries):
-    """Summary lines and current details for each (folder, row, exact_paths)."""
+    """Summary lines and current details for each (folder, row, book)."""
     listed, changes, repos = [], [], {}
     deadline = time.monotonic() + GIT_SECONDS
-    for root, row, exact_paths in entries:
+    for root, row, book in entries:
         name = file_name(row)
         label = chat_evidence.path_label(name)
         digest = f" · SHA-256 {row['hash']}" if row.get("hash") else ""
@@ -219,8 +306,11 @@ def file_lines(entries):
         listed.append(f"{row['kind']} {label}{digest}{note}")
         if row["kind"] != "reported":
             # Older books may have had control characters stripped from these labels.
-            change, no_earlier_copy = (_change(root, name, row, repos, deadline)
-                                       if root is not None and exact_paths else ("File details unavailable.", False))
+            start = book.get("start_commit") or ""
+            change, no_earlier_copy = (_change(root, name, row, start if _COMMIT.fullmatch(start) else None,
+                                               repos, deadline)
+                                       if root is not None and book.get("exact_paths")
+                                       else ("File details unavailable.", False))
             if no_earlier_copy:
                 listed.append(NO_EARLIER_COPY)
             if change:

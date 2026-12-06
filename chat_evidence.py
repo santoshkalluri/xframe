@@ -304,16 +304,35 @@ def _look(folder, ignored, deadline):
         return {"error": "xframe could not look at the folder"}
 
 
+def _has_git(folder):
+    return (any(os.getenv(key) for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"))
+            or any((path / ".git").exists() or (path / "HEAD").exists()
+                   for path in (folder, *folder.parents)))
+
+
+def _starting_look(folder, ignored, deadline):
+    commit = None
+    if _has_git(folder):
+        try:
+            head = folders.git_result(folder, "rev-parse", "--verify", "-q", "HEAD",
+                                      deadline=deadline, read_only=True, snapshot_seconds=LOOK_SECONDS)
+            if head.returncode == 0:
+                commit = head.stdout.decode("ascii").strip()
+        except folders.FolderLook:
+            pass
+    look = _look(folder, ignored, deadline)
+    if commit:
+        look["start_commit"] = commit
+    return look
+
+
 def _source(folder, look, deadline):
     def git(*args):
         return folders.git_result(folder, *args, deadline=deadline, read_only=True,
                                   snapshot_seconds=LOOK_SECONDS)
 
     # With no worktree or bare-repository marker, Git would only report no repository.
-    if (look.get("kind") == "walk"
-            and not any(os.getenv(key) for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"))
-            and not any((path / ".git").exists() or (path / "HEAD").exists()
-                        for path in (folder, *folder.parents))):
+    if look.get("kind") == "walk" and not _has_git(folder):
         return {"snapshot": folders.fingerprint(look)}
     head = git("rev-parse", "--show-toplevel", "--verify", "-q", "HEAD")
     if head.returncode not in (0, 1):
@@ -413,7 +432,7 @@ class FolderObservation:
         self.folder, self.ignored = folder, ignored
         self.loop = asyncio.get_running_loop()
         self.before = self.loop.run_in_executor(
-            _LOOK_WORKERS, _look, folder, ignored, time.monotonic() + LOOK_SECONDS)
+            _LOOK_WORKERS, _starting_look, folder, ignored, time.monotonic() + LOOK_SECONDS)
         self.before_look = None
         self.started = False
         self.after = None
@@ -462,6 +481,8 @@ class FolderObservation:
                     "cutoff": _cutoff(self.before_look) or "time",
                     "notes": ["xframe ran out of time to look in the named folders."]}
         book["commands"], last_check = commands(log.db, log.turn_id, self.tools)
+        if start_commit := (self.before_look or {}).get("start_commit"):
+            book["start_commit"] = start_commit
         book["look_only"] = self.reviewing or look_only(self.owner_message)
         if self.reviewing:
             book["reviewing"] = True
@@ -569,7 +590,17 @@ def scope_note(reason, projects, *, commands_only=False):
 def command_label(command):
     # Old books saved a shortened, whitespace-folded summary with no exact shell text.
     text = redact.terminal(command.get("shell", "")).replace("\n", "↵").replace("\t", "⇥")
-    return text if len(text) <= _COMMAND_LIMIT else text[:_COMMAND_LIMIT - 1] + "…"
+    if len(text) <= _COMMAND_LIMIT:
+        return text
+    omitted = len(text) - _COMMAND_LIMIT
+    while True:
+        mark = f"\ncut here: {omitted} more characters\n"
+        kept = _COMMAND_LIMIT - len(mark)
+        if omitted == len(text) - kept:
+            break
+        omitted = len(text) - kept
+    head = kept // 2
+    return text[:head] + mark + text[-(kept - head):]
 
 
 def summary(book, changed, newest, last_check):
@@ -594,9 +625,7 @@ def summary(book, changed, newest, last_check):
         if book["look_only"]:
             if not book.get("reviewing"):
                 return " · ".join(["you asked for a check", *parts])
-            if history.OVERLAP_NOTE not in book["notes"]:
-                warning = f"the reviewer changed {_count(len(changed), 'file')} although asked to look only"
-                return " · ".join([warning, *parts[1:]])
+            return " · ".join([history.review_change_line(len(changed)), *parts[1:]])
     if not parts and book.get("method") != reply_places.METHOD and any(
             note.startswith("xframe could not") for note in book["notes"]):
         parts.append("see /evidence for what could not be read")
@@ -615,6 +644,8 @@ def details(book):
         return rows
 
     scoped = book.get("method") == reply_places.METHOD
+    if book.get("reviewing") and (changed := sum(row["kind"] != "reported" for row in book["files"])):
+        sections.append((history.review_change_line(changed), []))
     if scoped:
         for project in _project_names(book, book["files"]):
             rows = file_rows(f for f in book["files"] if f["project"] == project)
