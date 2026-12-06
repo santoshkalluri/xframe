@@ -4,7 +4,9 @@ Shared by the full-screen app and the plain line mode. No printing here.
 """
 
 import asyncio
+import json
 import os
+import sys
 import uuid
 import sqlite3
 import dataclasses
@@ -31,6 +33,10 @@ from sessions import ProtocolError
 class SessionStarted:
     """A new native session was reserved for this conversation."""
     native_id: str
+
+
+class FinishedContext(events.Context):
+    """A context reading looked up in the agent's record after the turn ends."""
 
 
 class Thread:
@@ -61,6 +67,8 @@ class Workspace:
         self.turn = None
         self.turn_id = None          # the `turns` row of the last turn sent (the controller links its try)
         self.turn_agent = None       # the agent of the running turn (never relabelled mid-turn)
+        self.last_event_at = None
+        self._recorder = None
         self.sending = False         # from Enter until the turn ends (busy)
         self._once = None            # (folder, identity): a one-turn yes for unbindable config
         self.stop_requested = False  # Esc before the agent's process existed
@@ -477,17 +485,18 @@ class Workspace:
         self.session, self.fresh = native_id, True
         return SessionStarted(native_id)
 
-    async def send(self, prompt, *, permission_handler=None, token_usage=None):
+    async def send(self, prompt, *, permission_handler=None, token_usage=None, save_status=None):
         """Run one interactive turn, log it, and yield its events. Raises ProtocolError before it
         starts (the message never reached the agent; the caller gives it back to the user)."""
         if self.sending:
             raise ProtocolError(BUSY)
         self.sending, self.stop_requested = True, False
+        self.last_event_at = None
         path = self.path
         if isinstance(prompt, review.Request) and self.session is None:
             self.path = str(prompt.folder)
         try:
-            async for event in self._send(prompt, permission_handler, token_usage):
+            async for event in self._send(prompt, permission_handler, token_usage, save_status):
                 yield event
         finally:
             self.path = path
@@ -498,7 +507,7 @@ class Workspace:
             raise StoppedBeforeStart("Stopped before it started: nothing was sent. Your message is back in "
                                      "the input.")
 
-    async def _send(self, prompt, permission_handler=None, token_usage=None):
+    async def _send(self, prompt, permission_handler, token_usage, save_status):
         self._check_provider()
         await asyncio.to_thread(self.adapter.check_once, self.run_folder())
         adapter = self.adapter
@@ -527,7 +536,29 @@ class Workspace:
             lock.release()
             raise
         self._once = None                # a one-turn yes is used up
-        log = history.TurnLog(self.db, native_id, self.agent, self.task)
+        notices = []
+        warned = False
+
+        def saved(log, error):
+            nonlocal warned
+            if self._recorder is not None and self._recorder.log is log:
+                self.turn_id = log.turn_id
+            notice = None
+            if error is None:
+                if warned:           # a short wait for another writer was never said, so nor is its end
+                    warned = False
+                    notice = events.Notice("saving works again", "xframe")
+            elif not warned:
+                warned = True
+                reason = textsafe.one_line(redact.terminal(error), 80).rstrip(".")
+                notice = events.Notice(f"xframe could not save this reply: {reason}. "
+                                       "What you see is not in the saved chat.")
+            if save_status is not None:
+                save_status(log, error, notice)
+            elif notice is not None:
+                notices.append(notice)
+
+        log = history.TurnLog(self.db, native_id, self.agent, self.task, on_save=saved)
         self.turn_id = log.turn_id
         relay = getattr(prompt, "relay", None)        # a message with another agent's reply attached
         reviewing = isinstance(prompt, review.Request)
@@ -546,11 +577,11 @@ class Workspace:
                   **({"style": style} if style else {}))
         sent = f"{prompt}\n\n{style}" if style else prompt
         observe = self.observe_replies and not plan and self.task is None and log.turn_id is not None
-        recorder = Recorder(log, command_details=observe)
+        recorder = self._recorder = Recorder(log, command_details=observe)
         observation = None
         book = None
         code, interrupted, done = None, False, None
-        warned = False
+        finished = False
         errors = 0
         error_texts = []
         limited_now = False
@@ -572,6 +603,7 @@ class Workspace:
             before = (await asyncio.to_thread(adapter.record_size, native_id)
                       if adapter.session_record_supported else None)
             answered = False
+            self.last_event_at = time.monotonic()
             self.turn = adapter.send_message(native_id, self.fresh, sent, folder, (),
                                              self.model() if caps.model else None,
                                              self.effort() if caps.effort else None)
@@ -580,6 +612,7 @@ class Workspace:
             if hasattr(self.turn, "permission_handler"):
                 self.turn.permission_handler = permission_handler
             async for event in adapter.stream_events(self.turn):
+                self.last_event_at = time.monotonic()
                 point = None
                 if observation is not None:
                     if isinstance(event, events.Tool):
@@ -611,7 +644,6 @@ class Workspace:
                     reported_model = event.name
                 if isinstance(event, events.ContextWindow):
                     history.observe_context_window(self.db, self.agent, event.model, event.size)
-                    continue
                 if isinstance(event, events.Compacted):
                     if history.compaction_seen(self.db, native_id, self.agent, event.boundary_id):
                         continue
@@ -629,6 +661,7 @@ class Workspace:
                     if event.size is None:
                         if point is not None:
                             recorder.add(event)
+                        yield event
                         continue
                     context_seen = True
                     sessions.store_context(self.db, native_id, self.agent, event.used, event.size)
@@ -637,7 +670,7 @@ class Workspace:
                     reading = await asyncio.to_thread(adapter.read_context, native_id)
                     if reading:
                         sessions.store_context(self.db, native_id, self.agent, *reading)
-                        yield events.Context(*reading)
+                        yield FinishedContext(*reading)
                 if isinstance(event, events.Usage):
                     usage.store(self.db, self.agent, event.observations, "stream")
                     limited_now = limited_now or any(o["status"] in usage.LIMITED for o in event.observations)
@@ -661,9 +694,10 @@ class Workspace:
                     done = event
                 if isinstance(event, events.Exit):
                     code, interrupted = event.code, event.interrupted
-                if log.error and not warned:
-                    warned = True
-                    yield events.Notice(f"History is not being saved: {log.error}")
+                    log.finish(code, history.outcome(code, interrupted, done))
+                    finished = True
+                while notices:
+                    yield notices.pop(0)
                 yield event
         except (GeneratorExit, asyncio.CancelledError):
             interrupted = True      # XFRAME itself stopped the turn (closing, cancelled)
@@ -671,7 +705,8 @@ class Workspace:
         finally:
             recorder.flush()
             result = history.outcome(code, interrupted, done)
-            log.finish(code, result)
+            if not finished:
+                log.finish(code, result)
             if observation is not None and not log.error:
                 try:
                     observation.sent_at_ns = getattr(self.turn, "sent_at_ns", None)
@@ -686,11 +721,14 @@ class Workspace:
             self.fresh = self.fresh and not_sent     # a session that never got a message stays new
             self.turn = None
             self.turn_agent = None
+            self._recorder = None
             lock.release()
             try:
                 sessions.finish_session(self.db, native_id, code)
             except sqlite3.Error:
                 pass
+        while notices:
+            yield notices.pop(0)
         verdict_line = ""
         if reviewing and result == "completed" and log.turn_id is not None and not log.error:
             try:
@@ -745,6 +783,11 @@ class Workspace:
             self.stop_requested = True
             return True
         return False
+
+    def save_growing_reply(self):
+        if self._recorder is not None:
+            self._recorder.checkpoint()
+            self._recorder.log.retry(drain=True)
 
     @property
     def busy(self):
@@ -880,37 +923,139 @@ def compaction_notice(name, model, event, window):
                                           "boundary_id": event.boundary_id, "model": model, "learn": learn})
 
 
+def _text_checkpoint_worker(limit, parent):
+    events.die_with_parent()
+    if os.getppid() != parent:
+        return
+    text = sys.stdin.buffer.read().decode("utf-8", "surrogatepass")
+    sys.stdout.write(Recorder.text_payload(text, limit, True))
+
+
+async def _prepare_saved_text(text, limit):
+    # Python's regular expressions hold the interpreter during large redactions.
+    # A separate process keeps keystrokes moving while the checkpoint is prepared.
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-B", "-c",
+            "import sys; from workspace import _text_checkpoint_worker; "
+            "_text_checkpoint_worker(int(sys.argv[1]), int(sys.argv[2]))",
+            str(limit), str(os.getpid()), cwd=Path(__file__).resolve().parent,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return await asyncio.to_thread(Recorder.text_payload, text, limit, True)
+    transfer = asyncio.create_task(process.communicate(text.encode("utf-8", "surrogatepass")))
+    try:
+        output, _ = await asyncio.shield(transfer)
+    except asyncio.CancelledError:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        await transfer
+        raise
+    if process.returncode:
+        return await asyncio.to_thread(Recorder.text_payload, text, limit, True)
+    return output.decode("ascii")
+
+
 class Recorder:
     """Turns the event stream into log rows: final text per segment, tool starts and ends."""
     TEXT_LIMIT = 1_000_000
+    CHECKPOINT_SECONDS = 1
+    BACKGROUND_TEXT = 64_000
 
     def __init__(self, log, command_details=False):
         self.log = log
         self.command_details = command_details
         self.buffer = []
+        self.text_seq = None
+        self.checkpoint_timer = None
+        self.checkpoint_task = None
+        self.saved_chunks = 0
         self.tools = {}
         self.dropped = None      # the answer it was writing when a mid-run message was read (kept once)
 
-    def flush(self):
+    @staticmethod
+    def text_payload(text, limit, partial=False):
+        text = redact.terminal(text)
+        truncated = len(text) > limit
+        if truncated:
+            newline = text.rfind("\n", max(0, limit - 200), limit)
+            end = newline + 1 if newline >= 0 else limit
+            kept = text[:end]
+            separator = "" if kept.endswith("\n") else "\n"
+            text = f"{kept}{separator}cut here: {len(text) - end} more characters were not saved"
+        payload = dict(text=text, truncated=truncated)
+        if partial:
+            payload["partial"] = True
+        return json.dumps(payload)
+
+    def _cancel_checkpoint(self):
+        if self.checkpoint_timer is not None:
+            self.checkpoint_timer.cancel()
+            self.checkpoint_timer = None
+        if self.checkpoint_task is not None:
+            self.checkpoint_task.cancel()
+            self.checkpoint_task = None
+
+    def _start_checkpoint(self):
+        self.checkpoint_timer = None
         text = "".join(self.buffer)
-        if text.strip():
-            text = redact.terminal(text)
-            self.log.event("text", text=text[:self.TEXT_LIMIT], partial=True,
-                           truncated=len(text) > self.TEXT_LIMIT)
+        chunks = len(self.buffer)
+        if len(text) < self.BACKGROUND_TEXT:
+            self._write_checkpoint(self.text_payload(text, self.TEXT_LIMIT, True) if text.strip() else None, chunks)
+        else:
+            self.checkpoint_task = asyncio.create_task(self._prepare_checkpoint(text, chunks))
+
+    async def _prepare_checkpoint(self, text, chunks):
+        started = time.monotonic()
+        data = await _prepare_saved_text(text, self.TEXT_LIMIT) if text.strip() else None
+        self.checkpoint_task = None
+        self._write_checkpoint(data, chunks)
+        if len(self.buffer) > chunks:
+            self._schedule_checkpoint(max(0, self.CHECKPOINT_SECONDS - (time.monotonic() - started)))
+
+    def _write_checkpoint(self, data, chunks):
+        if data is not None:
+            self.log.text_event(data, self.text_seq)
+        self.saved_chunks = chunks
+
+    def _schedule_checkpoint(self, delay):
+        if self.checkpoint_timer is None and self.checkpoint_task is None:
+            self.checkpoint_timer = asyncio.get_running_loop().call_later(delay, self._start_checkpoint)
+
+    def checkpoint(self):
+        self._cancel_checkpoint()
+        if len(self.buffer) > self.saved_chunks:
+            text = "".join(self.buffer)
+            self._write_checkpoint(self.text_payload(text, self.TEXT_LIMIT, True) if text.strip() else None,
+                                   len(self.buffer))
+
+    def flush(self):
+        self.checkpoint()
+        self._clear_segment()
+
+    def _clear_segment(self):
         self.buffer = []
+        self.text_seq = None
+        self.saved_chunks = 0
 
     def add(self, event, point=None):
         log = self.log
         if isinstance(event, events.TextDelta):
+            if self.text_seq is None:
+                self.text_seq = log.next_seq()
             self.buffer.append(event.text)
+            self._schedule_checkpoint(self.CHECKPOINT_SECONDS)
         elif isinstance(event, events.Text):
-            self.buffer = []
             dropped, self.dropped = self.dropped, None
             if dropped and event.text.strip() and (dropped.startswith(event.text.strip())
                                                    or event.text.strip().startswith(dropped)):
+                self.flush()
                 return            # Codex closing the answer it dropped: already kept (partial), once
-            text = redact.terminal(event.text)
-            log.event("text", text=text[:self.TEXT_LIMIT], truncated=len(text) > self.TEXT_LIMIT)
+            self._cancel_checkpoint()
+            log.text_event(self.text_payload(event.text, self.TEXT_LIMIT), self.text_seq)
+            self._clear_segment()
         elif isinstance(event, events.Tool):
             self.flush()
             seen = self.tools.setdefault(event.id, {"name": "", "summary": ""})
