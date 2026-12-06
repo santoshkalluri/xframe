@@ -210,6 +210,13 @@ def turn_events(db, turn_id):
     return logged
 
 
+def user_messages(db, turn_id):
+    """Owner and xframe prompts in a turn, including messages read mid-reply."""
+    for stamp, payload in db.execute("SELECT stamp, payload FROM turn_events WHERE turn_id=? "
+                                     "AND kind='user' ORDER BY seq", (turn_id,)):
+        yield stamp, _event_payload("user", payload)
+
+
 def command_events(db, turn_id):
     """Saved observations, including when xframe received each tool event."""
     for kind, stamp, payload in db.execute(

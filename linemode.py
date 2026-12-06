@@ -9,6 +9,7 @@ import time
 
 import agents
 from agents import base as events
+import catchup
 import chat_evidence
 import history
 import review
@@ -24,14 +25,15 @@ HELP = """  /new               start a new chat
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /review AGENT     ask another agent to review the last reply
   /review show      show the review request without sending it
+  /catchup show     show the turns this agent missed without sending anything
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
   /trust             what this folder would load and whether each agent trusts it
   /exit              leave"""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/evidence", "/review", "/resume", "/native", "/trust", "/exit", "/quit", "/agent",
-                 "/agents"}
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/evidence", "/review", "/catchup", "/resume",
+                 "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
 def show(event):
@@ -223,6 +225,14 @@ def run(db):
                     asyncio.run(review_command(ws, argument))
                 except KeyboardInterrupt:
                     out("\n  interrupted")
+            elif command == "/catchup":
+                if argument != "show":
+                    out(catchup.USAGE)
+                elif ws.task is not None:
+                    out(catchup.CHAT_ONLY)
+                else:
+                    preview = catchup.load(db, ws.thread.id, ws.session, ws.name)
+                    print(catchup.pack(preview))  # pack already uses history's cleaning and redaction
             elif command == "/trust":
                 trust(ws)
             elif command == "/native":
