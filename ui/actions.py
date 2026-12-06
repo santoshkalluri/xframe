@@ -12,6 +12,7 @@ import time
 from rich.text import Text
 
 import bench
+import catchup
 import tasks
 import agents
 import review
@@ -36,6 +37,9 @@ class Actions(ProviderMenu):
     async def extra_command(self, name, argument):
         if name == "/review":
             await self.review_command(argument)
+            return True
+        if name == "/catchup":
+            await self.catchup_command(argument)
             return True
         if name == "/providers":
             self.action_providers()
@@ -135,6 +139,24 @@ class Actions(ProviderMenu):
                 await self.set_model(value)
         elif kind == "effort":
             await self.set_effort(value)
+
+    async def catchup_command(self, argument):
+        if argument != "show":
+            await self.note(catchup.USAGE)
+            return
+        if self.terminal_mode or self.ws.task is not None:
+            await self.note(catchup.CHAT_ONLY)
+            return
+        writer = self.pane
+        conversation = self.thread.id
+        names = {pane.ws.session: self.entry_name(key) for key, pane in self.panes.items() if pane.ws.session}
+        # The exit is logged before the book finishes saving. Leave that turn out until both are ready.
+        pending = {pane.ws.turn_id for pane in self.panes.values() if pane.ws.turn is not None}
+        preview = catchup.load(writer.ws.db, conversation, writer.ws.session, self.entry_name(writer.key),
+                               names=names, pending=pending)
+        text = await asyncio.to_thread(catchup.pack, preview)
+        if self.thread.id == conversation and self.panes.get(writer.key) is writer:
+            await self.add(Line("", Text(text)))
 
     async def review_command(self, argument, *, choice=None, expected=None):
         if self.terminal_mode or self.ws.task is not None:

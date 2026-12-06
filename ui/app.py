@@ -61,6 +61,7 @@ COMMANDS = [
     ("/sessions", "Open a saved chat", "resume history conversation"),
     ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply.", "files commands observed"),
     ("/review", "Ask another agent to review the last reply. /review show previews the request.", "verdict second opinion"),
+    ("/catchup", "Use /catchup show to see turns this agent missed.", "missed turns preview"),
     ("/providers", "API providers (F2)", "endpoint key model silk"),
     ("/model", "Which model the agent uses", "models alias"),
     ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
