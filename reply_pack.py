@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import stat
+import tempfile
 import time
 
 import chat_evidence
@@ -19,7 +20,8 @@ GIT_SECONDS = 2
 NO_EARLIER_COPY = "no earlier copy to compare with"
 
 DIFF_NOTE = ("A diff against the last commit can include earlier uncommitted changes. "
-             "Diffs and untracked content are read from the folder when this pack is built.")
+             "Diffs compare raw file content. Diffs and untracked content are read from the folder "
+             "when this pack is built.")
 
 
 def owner_words(asked):
@@ -40,7 +42,7 @@ def failed_output(db, turn_id, book):
         return {}
     old_rows = None
     if any("id" not in row for row in commands):
-        old_rows, _ = chat_evidence.commands(db, turn_id, {})
+        old_rows = chat_evidence.commands(db, turn_id, {})
     failed = {row.get("id") if old_rows is None else old_rows[index]["id"]: index
               for index, row in enumerate(commands)
               if chat_evidence._failed(row) and (old_rows is None or index < len(old_rows))}
@@ -89,7 +91,7 @@ def _bounded(text, limit, *, tail=False, max_lines=None, omitted=0):
 
 def _git(folder, deadline, *args):
     return folder_snapshot.git_result(folder, *args,
-                                      deadline=deadline, read_only=True, snapshot_seconds=GIT_SECONDS)
+                                      deadline=deadline, snapshot_seconds=GIT_SECONDS)
 
 
 def _diff_excerpt(data):
@@ -98,11 +100,72 @@ def _diff_excerpt(data):
     return _bounded(safe(data.decode("utf-8", "replace")).rstrip("\n"), CHANGE_LIMIT)
 
 
-def _untracked(path, deadline):
-    def open_file(name, flags):
-        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+def _raw_diff(repo, name, info, deadline):
+    missing = "Diff against the last commit unavailable."
+    entry = _git(repo, deadline, "ls-tree", "-z", "-l", "HEAD", "--", f":(literal){name}")
+    if entry.returncode:
+        return missing
+    mode, old = "", None
+    for row in entry.stdout.split(b"\0"):
+        fields, _, path = row.partition(b"\t")
+        if path != os.fsencode(name):
+            continue
+        mode, kind, oid, size = fields.decode("ascii").split()
+        if kind != "blob" or not size.isdigit() or int(size) > folder_snapshot.HASH_BYTES:
+            return missing
+        blob = _git(repo, deadline, "cat-file", "blob", oid)
+        if blob.returncode:
+            return missing
+        old = blob.stdout
+        break
+    if old is None and info is None:
+        return ""
+    paired = old is not None and info is not None
+    prefixes = ("--no-prefix",) if paired else ("--src-prefix=a/", "--dst-prefix=b/")
+    with tempfile.TemporaryDirectory(prefix="xframe-diff-", dir=folder_snapshot.scratch_parent(repo)) as tmp:
+        folder = Path(tmp)
+        previous, current = os.devnull, os.devnull
+        if old is not None:
+            previous = "a/" + name if paired else name
+            copy = folder / previous
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            if mode == "120000":
+                copy.symlink_to(os.fsdecode(old))
+            else:
+                copy.write_bytes(old)
+                copy.chmod(int(mode, 8) & 0o777)
+        if info is not None:
+            current = "b/" + name if paired else name
+            copy = folder / current
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            path = repo / name
+            if stat.S_ISLNK(info.st_mode):
+                copy.symlink_to(os.readlink(path))
+            elif stat.S_ISREG(info.st_mode) and info.st_size <= folder_snapshot.HASH_BYTES:
+                with open(path, "rb", opener=_open_file) as handle:
+                    actual = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(actual.st_mode) or (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
+                        return missing
+                    data = handle.read(folder_snapshot.HASH_BYTES + 1)
+                if len(data) > folder_snapshot.HASH_BYTES:
+                    return missing
+                copy.write_bytes(data)
+                copy.chmod(stat.S_IMODE(info.st_mode) & 0o777)
+            else:
+                return missing
+        diff = folder_snapshot.git_result(
+            folder, "diff", "--no-index", *prefixes, "--no-ext-diff", "--no-textconv",
+            "--no-renames", "--no-color", "--", previous, current,
+            deadline=deadline, isolated=True, snapshot_seconds=GIT_SECONDS)
+    return _diff_excerpt(diff.stdout) if diff.returncode in (0, 1) else missing
 
-    with open(path, "rb", opener=open_file) as handle:
+
+def _open_file(name, flags):
+    return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+def _untracked(path, deadline):
+    with open(path, "rb", opener=_open_file) as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             return "Untracked file content unavailable for this file type."
@@ -171,20 +234,24 @@ def _change(root, name, row, repos, deadline):
             return "\n".join(lines), row["kind"] == "changed"
         git_name = path.relative_to(repo).as_posix()
         paths = ("--", f":(literal){git_name}", f":(exclude,literal){git_name}/")
-        diff = _git(repo, deadline, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
-                    "--ignore-submodules=all", "HEAD", *paths)
-        lines.append(_diff_excerpt(diff.stdout) if diff.returncode == 0 else "Diff against the last commit unavailable.")
+        tracked_entry = False
+        can_read_untracked = False
         if info is not None:
             tracked = _git(repo, deadline, "ls-files", "-z", "--cached", *paths)
             if tracked.returncode != 0:
                 lines.append("File details unavailable.")
-            elif os.fsencode(git_name) not in tracked.stdout.split(b"\0"):
-                project = row.get("project")
-                if (row["kind"] == "changed" and project is not None and diff.returncode == 0
-                        and not diff.stdout and not reply_places._git_marker(root / project)):
-                    return "\n".join(filter(None, lines)), True
-                lines.append("Untracked file content unavailable for this file type." if not stat.S_ISREG(info.st_mode)
-                             else _untracked(path, deadline))
+            else:
+                tracked_entry = os.fsencode(git_name) in tracked.stdout.split(b"\0")
+                can_read_untracked = not tracked_entry
+        diff = _raw_diff(repo, git_name, info if tracked_entry else None, deadline)
+        lines.append(diff)
+        if can_read_untracked:
+            project = row.get("project")
+            if (row["kind"] == "changed" and project is not None and not diff
+                    and not reply_places._git_marker(root / project)):
+                return "\n".join(filter(None, lines)), True
+            lines.append("Untracked file content unavailable for this file type." if not stat.S_ISREG(info.st_mode)
+                         else _untracked(path, deadline))
     except (OSError, ValueError, RuntimeError, folder_snapshot.FolderLook):
         lines.append("File details unavailable.")
     return "\n".join(filter(None, dict.fromkeys(lines))), False
@@ -233,7 +300,7 @@ def command_lines(index, cmd, output=""):
     if not label:
         return ""
     code = "no exit code reported" if cmd["exit_code"] is None else f"exit {cmd['exit_code']}"
-    marks = [mark for mark in ("check", "stale") if cmd.get(mark)]
+    marks = chat_evidence.command_marks(cmd)
     line = " · ".join([f"{index + 1}. {label}", code, *marks])
     if output := safe(output).rstrip("\n"):
         line += "\nSaved failure output:\n" + _bounded(output, OUTPUT_LIMIT, tail=True, max_lines=OUTPUT_LINES)

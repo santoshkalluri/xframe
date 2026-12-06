@@ -164,26 +164,26 @@ def _git_candidates(git, project, root, source, notes):
     head = git("rev-parse", "--verify", "-q", "HEAD")
     if head.returncode in (0, 1):
         source.update(commit=head.stdout.decode("ascii").strip() or None, dirty=None)
-    untracked = "normal" if project == root else "all"
-    status = git("status", "--porcelain=v1", "-z", "--no-renames",
-                 f"--untracked-files={untracked}", "--", ".")
-    if status.returncode:
-        notes.append(f"xframe could not read Git status in {label(str(project.relative_to(root)))}.")
+    place = label(str(project.relative_to(root)))
+    listed = folders.git_paths(git, directories=project == root)
+    if listed.returncode:
+        notes.append(f"xframe could not list Git paths in {place}.")
         return
+    entries = listed.stdout.split(b"\0", folders.FOLDER_FILES + 1)
     if "commit" in source:
-        source["dirty"] = bool(status.stdout)
-    entries = status.stdout.split(b"\0", folders.FOLDER_FILES + 1)
+        source["dirty"] = folders.git_dirty(git, source["commit"], untracked=listed.stdout.startswith(b"? "))
+        if source["dirty"] is None:
+            notes.append(f"xframe did not check unstaged tracked content for Git dirtiness in {place}.")
     if len(entries) > folders.FOLDER_FILES + 1:
         notes.append(f"xframe reached the {folders.FOLDER_FILES:,}-entry limit in "
-                     f"{label(str(project.relative_to(root)))}.")
+                     f"{place}.")
     for row in entries[:folders.FOLDER_FILES]:
-        if len(row) < 4:
+        if len(row) < 3:
             continue
-        name = os.fsdecode(row[3:])
+        name = os.fsdecode(row[2:])
         if name.endswith("/") or project == root and "/" in name:
             continue
-        flags = row[:2]
-        yield name, "untracked" if flags == b"??" else "removed" if b"D" in flags else "changed"
+        yield name, "untracked" if row.startswith(b"? ") else "changed"
 
 
 def _commits(git, start, end):
@@ -193,7 +193,8 @@ def _commits(git, start, end):
     if first > last:
         return []
     try:
-        recent = git("reflog", "-n", "32", "--date=unix", "--format=%gD%x00%gs%x00%H", "HEAD")
+        recent = git("reflog", "show", "-s", "--no-notes", "--no-show-signature",
+                     "-n", "32", "--date=unix", "--format=%gD%x00%gs%x00%H", "HEAD")
     except folders.FolderLook:
         return []
     commits = []
@@ -238,7 +239,7 @@ def _scan(project, root, ignored, start, end, deadline, source, notes, found):
     hide = project == root and root == Path.home().resolve()
 
     def git(*args):
-        return folders.git_result(project, *args, deadline=deadline, read_only=True,
+        return folders.git_result(project, *args, deadline=deadline,
                                   snapshot_seconds=PROJECT_SECONDS)
 
     try:
@@ -253,12 +254,15 @@ def _scan(project, root, ignored, start, end, deadline, source, notes, found):
                 continue
             info = folders._stat(path, strict=True)
             if _ctime(info, start, end) and not stat.S_ISDIR(info[4]):
-                found[path] = _file(name, path, "changed" if kind == "removed" else kind, info, deadline)
+                found[path] = _file(name, path, kind, info, deadline)
         if source.get("commit") and (commits := _commits(git, start, end)):
             source["commits"] = commits
     except folders.FolderLook as exc:
-        notes.append(f"xframe ran out of time to look in {label(name)}." if "time" in str(exc)
-                     else f"xframe could not look in {label(name)}.")
+        if "split Git index" in str(exc):
+            notes.append(f"{exc} in {label(name)}.")
+        else:
+            notes.append(f"xframe ran out of time to look in {label(name)}." if "time" in str(exc)
+                         else f"xframe could not look in {label(name)}.")
     except (OSError, ValueError, RuntimeError):
         notes.append(f"xframe could not look in {label(name)}.")
 

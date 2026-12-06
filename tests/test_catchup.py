@@ -359,13 +359,14 @@ class Catchup(unittest.TestCase):
             fixture(box)
             codex = plain_source(box, "Run generated commands [fake:book]")
             observed = book(box)["commands"]
-            plain = {**observed[0], "check": False, "stale": False, "id": "regular", "exit_code": None}
-            check = {**plain, "shell": "first check", "check": True, "stale": True}
+            plain = {**observed[0], "check": False, "ended_before_change": False, "id": "regular", "exit_code": None}
+            check = {**plain, "shell": "first check", "check": True, "ended_before_change": True}
             normal = [{**plain, "shell": f"regular {number:03}"} for number in range(120)]
             payload(box, codex.turn_id, "chat_evidence", "commands", [check, observed[1], *normal])
             claude = add_entry(box, codex, "claude")
             commands = part(show(box, claude), HEADINGS[3])
-            self.assertIn("first check · no exit code reported · check · stale", commands)
+            self.assertIn("first check · no exit code reported · names a test runner · "
+                          "ended before the last change xframe saw", commands)
             self.assertIn("exit 7", commands)
             self.assertIn("Saved failure output:", commands)
             self.assertIn("last failure line", commands)

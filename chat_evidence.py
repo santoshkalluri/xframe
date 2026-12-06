@@ -19,10 +19,11 @@ import reply_places
 LOOK_SECONDS = .12
 END_SECONDS = .285
 HOME_NOTE = "Hidden files and folders at the top of your home folder are left out."
-STALE_NOTE = "Stale means the command ended before the last change xframe saw."
+RUNNER_MARK = "names a test runner"
+ORDER_MARK = "ended before the last change xframe saw"
 _COMMAND_LIMIT = 4096
 
-# Deliberately small: these are the commands that can establish a test run.
+# Deliberately small: these spellings name a known runner in a shell command.
 _CHECKS = {
     ("pytest",), ("python", "-m", "pytest"), ("python", "-m", "unittest"), ("unittest",),
     ("npm", "test"), ("yarn", "test"), ("pnpm", "test"), ("cargo", "test"), ("go", "test"),
@@ -32,8 +33,6 @@ _CHECKS = {
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
 _TIMEOUT = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)[smhd]?")
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
-_SOURCE_EXTENSIONS = frozenset(".c .cc .cpp .h .hpp .cs .go .java .kt .rs .swift .m .mm .py .rb .php "
-                               ".js .jsx .ts .tsx .sh .bash .zsh .lua .ex .exs .vue .svelte .css .html".split())
 _RUNNER_MENTION = re.compile(r"\b(?:" + "|".join(
     sorted(r"\s+".join(check) for check in _CHECKS if check[0] != "python")) + r")\b", re.I)
 _TEST_NAME = re.compile(r"(?:^|[^a-z0-9])(?:tests?|specs?|checks?)(?:$|[^a-z0-9])", re.I)
@@ -51,23 +50,20 @@ _SHELL_PART = re.compile(
     r"(?P<op>&&|\|\||\|&|;;&|;;|;&|<<<|<<-?|>>|<>|[<>]&|&>>?|[\n;|&()<>])|"
     r"[^\s\\'\"`$#;|&(){}<>]+|.", re.S)
 
-# Read only the owner's words. These are cues, with a small allowance for typing slips.
-_LOOK = ("check", "review", "look at", "audit", "inspect", "verify", "what do you think", "is it ok",
-         "is it okay", "don't change", "dont change", "do not change", "don't touch", "dont touch",
-         "just look", "read only", "without changing", "no changes")
-_CHANGE = ("fix", "change", "update", "implement", "add", "write", "remove", "delete", "refactor",
-           "make it", "build", "create", "install", "commit")
-_WORK = ("do it", "doit", "go ahead", "proceed", "continue", "start", "finish", "run", "test", "try",
-         "work on", "supervise", "send", "push", "merge", "set up", "setup", "configure", "clean", "move",
-         "rename", "replace", "apply", "improve", "speed up", "hunt", "get", "deploy", "launch", "restart",
-         "enable", "disable", "save", "record", "report to", "tell it", "ask it", "stop", "turn off", "turn on",
-         "kill", "close", "open it", "undo", "revert", "reset", "check out", "checkout", "check off", "check in",
-         "mark", "tick", "complete it", "as complete", "sign off", "approve", "open a", "file a", "submit",
-         "check the box", "check all boxes")
-_CHECK_NOUN = {"the", "a", "this", "that", "each"}
-_NEGATE = ("don't", "dont", "do not", "without", "no")
+# A clause needs a known opening. Allow the typing slips in the existing look phrases.
+_LOOK = ("check", "review", "look", "audit", "inspect", "verify")
+_TELL = ("read", "see", "examine", "compare", "tell", "say", "report", "explain", "list",
+         "show", "summarize", "describe", "let me know", "give me")
+_POLITE = ("please", "can you", "could you", "just", "also", "kindly")
+_NEGATE = ("don't", "dont", "do not", "never", "without")
+_CHANGE = ("change", "edit", "modify", "touch", "fix", "write",
+           "changing", "editing", "modifying", "touching", "fixing", "writing")
+_NO_CHANGES = ("no edits", "no changes", "read only", "look only")
+_EXPLICIT_LOOK = ("what do you think", "is it ok", "is it okay", "take a look", "would you look")
+_OTHER_MEANINGS = ("check out", "check off", "check in", "report to", "tell it")
 _COMMON_SHORT_WORDS = {"ads", "aid", "and", "fax", "fib", "fig", "fin", "fir", "fit", "fox", "mix", "odd", "six"}
-_OWNER_WORD = re.compile(r"[a-z]+(?:'[a-z]+)?|[.!?,;:\n]")
+_CLAUSES = re.compile(r"\b(?:and|then|but|also)\b|[,;.!?\r\n]+")
+_OWNER_WORD = re.compile(r"[a-z]+(?:'[a-z]+)?|[^\s]", re.I)
 _RELAY_MARK = re.compile(r"\[reply from\b", re.I)
 _RELAY_HEADER = re.compile(r"\[Reply from [^\]\n]+:\][ \t]*(?:\r?\n|$)", re.I)
 # Plain mode runs each reply in its own event loop. Its loop shutdown must not
@@ -147,12 +143,11 @@ def _launch_words(raw):
     return words[index:], raw[index:]
 
 
-def _command_positions(text, exit_code):
+def _command_positions(tokens, exit_code):
     words, allowed = [], [True]
     branches, cases = [], []
     previous = None
-    tokens = list(_shell_tokens(text.rstrip()))
-    for index, (token, operator) in enumerate(chain(tokens, [("", True)])):
+    for token, operator in chain(tokens, [("", True)]):
         if (not operator and token not in ("{", "}")) or token in _REDIRECT:
             if cases and cases[-1] == "header" and token == "in" and words != ["case"]:
                 cases[-1] = "pattern"
@@ -180,8 +175,7 @@ def _command_positions(text, exit_code):
         active = (allowed[-1] and not cases and not any(branches)
                   and previous not in _NO_COMMAND_AFTER and (previous != "&&" or exit_code == 0))
         if words:
-            final = index == len(tokens) or token == "&" and index == len(tokens) - 1
-            yield words, active, final
+            yield words, active
         if token in ("<<", "<<-"):
             return  # The following lines may be here-document data.
         if cases:
@@ -198,13 +192,15 @@ def _command_positions(text, exit_code):
 
 
 def _read_checks(command, exit_code):
-    """Read whether a runner was reached and whether it supplied the shell status."""
+    """Recognize runner spellings and shell background operators without running anything."""
     uncertain = bool(_RUNNER_MENTION.search(command))
-    seen, supplies_status = False, False
-    scripts = [(command, True, len(command) < _COMMAND_LIMIT)]
+    seen, background = False, False
+    scripts = [(command, True)]
     while scripts:
-        text, allowed, can_supply_status = scripts.pop()
-        for raw, active, final in _command_positions(text, exit_code):
+        text, allowed = scripts.pop()
+        tokens = list(_shell_tokens(text.rstrip()))
+        background |= any(token == "&" and operator for token, operator in tokens)
+        for raw, active in _command_positions(tokens, exit_code):
             words, raw = _launch_words(raw)
             if not words:
                 continue
@@ -214,17 +210,16 @@ def _read_checks(command, exit_code):
             if any(prefix[:size] in _CHECKS for size in (1, 2, 3)):
                 if allowed and active:
                     seen = True
-                    supplies_status |= final and can_supply_status
                 uncertain = True
             if name in _SHELLS and words[1:2] in (["-c"], ["-lc"]) and len(words) > 2 and raw[2][0] in "'\"":
-                scripts.append((words[2], allowed and active, final and can_supply_status))
+                scripts.append((words[2], allowed and active))
             elif name == "make" or name in _PACKAGE_MANAGERS and words[1:2] == ["run"]:
                 uncertain |= "verify" in words[1:] or any(_TEST_NAME.search(arg) for arg in words[1:])
             elif python or name in _SCRIPT_INTERPRETERS:
                 uncertain |= any(_TEST_NAME.search(arg) for arg in words[1:] if not arg.startswith("-"))
             elif words[0] != "test":  # Plain shell `test` checks a condition.
                 uncertain |= bool(_TEST_NAME.search(words[0]))
-    return (True if seen else None if uncertain else False), supplies_status
+    return (True if seen else None if uncertain else False), background
 
 
 def _check_reading(command, exit_code=None):
@@ -236,7 +231,7 @@ def is_check(command, exit_code=None):
     return _check_reading(command, exit_code) is True
 
 
-def _word_matches(word, expected, *, short_substitutions=True):
+def _word_matches(word, expected, *, substitutions=True):
     if word == expected:
         return True
     if len(expected) <= 2 or (not word.isalpha() and "'" not in word):
@@ -251,7 +246,7 @@ def _word_matches(word, expected, *, short_substitutions=True):
     mismatches = [i for i, (a, b) in enumerate(zip(word, expected)) if a != b]
     if len(mismatches) == 1:
         # Don't read ordinary words like "and", "dont" or "mode" as work cues.
-        return (short_substitutions or len(expected) > 4) and word not in _COMMON_SHORT_WORDS
+        return substitutions and word not in _COMMON_SHORT_WORDS
     if len(mismatches) == 2:
         first, second = mismatches
         return second == first + 1 and word[first] == expected[second] and word[second] == expected[first]
@@ -265,36 +260,36 @@ def look_only(message):
         if not start or message[start - 1] != "\n" or not _RELAY_HEADER.match(message, start):
             return False
         message = message[:start]
-    words = _OWNER_WORD.findall(message.lower().replace("’", "'"))
-
-    def matches(start, phrase, *, short_substitutions=True):
+    def starts(words, phrase, *, typos=False, substitutions=True):
         cue = phrase.split()
-        return (0 <= start <= len(words) - len(cue)
-                and all(_word_matches(words[start + offset], word, short_substitutions=short_substitutions)
-                        for offset, word in enumerate(cue)))
+        if typos:
+            return len(words) >= len(cue) and all(
+                _word_matches(word, expected, substitutions=substitutions) for word, expected in zip(words, cue))
+        return words[:len(cue)] == cue
 
-    def negated(start):
-        return any(matches(start - len(phrase.split()), phrase) for phrase in _NEGATE)
-
-    look, negated_change = False, False
-    for index, word in enumerate(words):
-        if not word[0].isalpha() or word in ("and", "but", "then"):
-            negated_change = False
+    saw_request = saw_no_changes = needs_no_changes = False
+    for clause in _CLAUSES.split(message.lower().replace("’", "'")):
+        words = _OWNER_WORD.findall(clause)
+        while polite := next((phrase for phrase in _POLITE if starts(words, phrase, typos=True)), None):
+            words = words[len(polite.split()):]
+        if not words:
             continue
-        if word == "check" and index and words[index - 1] in _CHECK_NOUN:
+        if any(starts(words, phrase) for phrase in _OTHER_MEANINGS) or (
+                words[0] == "check" and any(word in ("box", "boxes", "checkbox", "checkboxes")
+                                            for word in words[1:3])):
+            return False
+        saw_request = True
+        if any(starts(words, phrase, typos=True) for phrase in _NO_CHANGES) or any(
+                starts(words, f"{negation} {verb}", typos=True) for negation in _NEGATE for verb in _CHANGE):
+            saw_no_changes = True
+        elif any(starts(words, phrase) for phrase in _TELL) or any(
+                starts(words, phrase, typos=True, substitutions=False) for phrase in _LOOK):
             continue
-        for phrase in _CHANGE + _WORK:
-            if matches(index, phrase, short_substitutions=phrase not in _WORK):
-                if phrase == "get" and words[index - 2:index] == ["when", "you"] and words[index + 1:index + 3] in (
-                        ["a", "sec"], ["a", "second"], ["a", "minute"], ["a", "moment"]):
-                    continue
-                joined = negated_change and index > 0 and words[index - 1] == "or"
-                if not joined and not negated(index):
-                    return False
-                negated_change = True
-        if not look:
-            look = any(matches(index, phrase) for phrase in _LOOK) and not negated(index)
-    return look
+        elif any(starts(words, phrase, typos=True) for phrase in _EXPLICIT_LOOK):
+            needs_no_changes = True
+        else:
+            return False
+    return saw_request and (saw_no_changes or not needs_no_changes)
 
 
 def _look(folder, ignored, deadline):
@@ -304,9 +299,9 @@ def _look(folder, ignored, deadline):
         return {"error": "xframe could not look at the folder"}
 
 
-def _source(folder, look, deadline):
+def _source(folder, look, deadline, notes):
     def git(*args):
-        return folders.git_result(folder, *args, deadline=deadline, read_only=True,
+        return folders.git_result(folder, *args, deadline=deadline,
                                   snapshot_seconds=LOOK_SECONDS)
 
     # With no worktree or bare-repository marker, Git would only report no repository.
@@ -323,11 +318,10 @@ def _source(folder, look, deadline):
     commit = head.stdout.rstrip(b"\n").rsplit(b"\n", 1)[-1].decode("ascii") if head.returncode == 0 else None
     source = {"commit": commit, "dirty": None}
     try:
-        status = git("status", "--porcelain=v1", "-z", "--untracked-files=normal")
-        if status.returncode == 0:
-            source["dirty"] = bool(status.stdout)
-    except folders.FolderLook:
-        pass
+        source["dirty"] = folders.git_dirty(git, commit)
+    except folders.FolderLook as exc:
+        if "split Git index" in str(exc):
+            notes.append(str(exc) + ".")
     return source
 
 
@@ -347,7 +341,7 @@ def _finish(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limi
         return reply_places.look(folder, ignored, tools, sent_at_ns, end, deadline, reason, tool_limit)
     book = {"method": "exact", "files": [], "notes": [], "source": {}}
     try:
-        book["source"] = _source(folder, after, deadline_exact)
+        book["source"] = _source(folder, after, deadline_exact, book["notes"])
     except folders.FolderLook:
         pass
     if folder == Path.home().resolve():
@@ -368,7 +362,7 @@ def _finish(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limi
     source = book["source"]
     if not source or "dirty" in source and source["dirty"] is None:
         book["notes"].append("xframe could not read the source version." if not source else
-                             "xframe could not tell whether the git tree was dirty.")
+                             "xframe did not check unstaged tracked content for Git dirtiness.")
     return book
 
 
@@ -461,7 +455,7 @@ class FolderObservation:
             book = {"method": reply_places.METHOD, "files": [], "source": {}, "projects": [],
                     "cutoff": _cutoff(self.before_look) or "time",
                     "notes": ["xframe ran out of time to look in the named folders."]}
-        book["commands"], last_check = commands(log.db, log.turn_id, self.tools)
+        book["commands"] = commands(log.db, log.turn_id, self.tools)
         book["look_only"] = self.reviewing or look_only(self.owner_message)
         if self.reviewing:
             book["reviewing"] = True
@@ -471,9 +465,9 @@ class FolderObservation:
         if history.overlapping_turn(log.db, log.turn_id):
             book["notes"].append(history.OVERLAP_NOTE)
         changed = [row for row in book["files"] if row["kind"] != "reported"]
-        newest = _mark_commands(book["commands"], changed)
+        _mark_commands(book["commands"], changed)
         active = book["files"] or book["commands"] or any(paths for paths, *_ in self.tools.values())
-        book["text"] = summary(book, changed, newest, last_check) if active else ""
+        book["text"] = summary(book, changed) if active else ""
         log.event("chat_evidence", **book)
         return book
 
@@ -499,45 +493,37 @@ def commands(db, turn_id, tools):
                 row["start"] = data["started"]
             row.update(end=data.get("ended", stamp), exit_code=data.get("exit_code"),
                        state=data.get("state"), duration=data.get("duration"))
-    rows, last_check = [], None
+    rows = []
     for tool_id, row in by_id.items():
         if (not row["command"] and not row.get("shell")) or row["state"] == "denied" and row["exit_code"] is None:
             continue
-        # Use the original command, before masking, to read what checks it ran.
+        # Use the original command, before masking or shortening the displayed label.
         command = tools[tool_id][2] if tool_id in tools else None
-        code = row["exit_code"]
-        reading, supplies_status = _read_checks(command, code) if command else (None, False)
+        reading, background = _read_checks(command, row["exit_code"]) if command else (None, False)
         row["check"] = reading is True
-        if row["check"] and row["end"] is not None and (last_check is None or row["end"] >= last_check[0]["end"]):
-            last_check = row, supplies_status and code not in (None, 0)
+        row["foreground"] = bool(command) and len(command) < _COMMAND_LIMIT and not background
         rows.append(row)
-    return rows, last_check
+    return rows
 
 
 def _mark_commands(commands, changed):
-    newest = max((max(row["mtime_ns"], row["ctime_ns"]) // 10**9
+    newest = max((row["ctime_ns"] // 10**9
                   for row in changed if row["kind"] != "removed" and "ctime_ns" in row), default=None)
     for cmd in commands:
-        cmd["stale"] = newest is not None and cmd["end"] is not None and int(cmd["end"]) < newest
-    return newest
+        foreground = cmd.pop("foreground")
+        cmd["ended_before_change"] = (cmd["check"] and foreground and newest is not None
+                                      and cmd["end"] is not None and int(cmd["end"]) < newest)
+
+
+def command_marks(command):
+    # Older books used mtime and recorded order even for non-runners and background shells.
+    if command.get("check"):
+        return [RUNNER_MARK, ORDER_MARK] if command.get("ended_before_change") else [RUNNER_MARK]
+    return []
 
 
 def _failed(cmd):
     return cmd["state"] == "error" or cmd["exit_code"] not in (0, None)
-
-
-def _test_parts(last_check, changed, newest, scoped):
-    if last_check is None or not any(Path(row["path"]).suffix.lower() in _SOURCE_EXTENSIONS for row in changed):
-        return []
-    last, failed = last_check
-    parts = ["last test run failed"] if failed else []
-    suffix = " xframe saw" if scoped else ""
-    if last["stale"]:
-        parts.append("tests last ran before the last change" + suffix)
-    elif (newest is not None and last["start"] is not None and int(last["start"]) > newest
-          and all(row["kind"] != "removed" and "ctime_ns" in row for row in changed)):
-        parts.append("tests ran after the last change" + suffix)
-    return parts
 
 
 def _count(number, noun):
@@ -572,7 +558,7 @@ def command_label(command):
     return text if len(text) <= _COMMAND_LIMIT else text[:_COMMAND_LIMIT - 1] + "…"
 
 
-def summary(book, changed, newest, last_check):
+def summary(book, changed):
     parts = []
     if book.get("files_note"):
         parts.append(book["files_note"])
@@ -590,7 +576,6 @@ def summary(book, changed, newest, last_check):
         failed = sum(_failed(cmd) for cmd in book["commands"])
         parts.append(_count(len(book["commands"]), "command") + (f", {failed:,} failed" if failed else ""))
     if changed:
-        parts.extend(_test_parts(last_check, changed, newest, book["method"] == reply_places.METHOD))
         if book["look_only"]:
             if not book.get("reviewing"):
                 return " · ".join(["you asked for a check", *parts])
@@ -633,12 +618,10 @@ def details(book):
             if seconds is None and cmd["start"] is not None and cmd["end"] is not None:
                 seconds = cmd["end"] - cmd["start"]
             took = f"{seconds:.3f} s" if seconds is not None and seconds >= 0 else "time unknown"
-            marks = [mark for mark in ("check", "stale") if cmd.get(mark)]
+            marks = command_marks(cmd)
             label = command_label(cmd)
             rows.append((code, " · ".join([took, *marks, *([label] if label else [])])))
         sections.append(("Commands in this reply", rows))
-        if any(cmd.get("stale") for cmd in book["commands"]):
-            sections.append((STALE_NOTE, []))
     if not book["files"] and not book["commands"] and not book.get("files_note"):
         sections.append(("No file changes or commands observed.", []))
     if not scoped:
