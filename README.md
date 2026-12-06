@@ -247,6 +247,10 @@ they are sent: a crash loses them.
                         text" still creates one directly but is not listed
     /benchmark          start or reopen a benchmark trial
     /native             open the agent's own terminal (also /open)
+    /compact-at         show each agent’s compact limit. Off lets the agent decide.
+                        /compact-at 150k or /compact-at off sets both. Use /compact-at claude 150k to set one.
+                        Use 100000 to 1000000 tokens, or the k form. Claude Code needs --autocompact support.
+                        Earlier compaction can save tokens. It costs detail because the agent keeps a summary.
     /usage              plan usage per agent, with reset times, where and when it was seen,
                         and Codex credits when reported
     /evidence           what xframe saw in the last finished reply; /evidence earlier picks one,

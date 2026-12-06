@@ -256,6 +256,8 @@ class Capabilities:
     effort_levels: tuple = ()
     problem: str = ""         # the CLI is installed but cannot be started (first useful error line)
 
+    compact_limit_supported: bool | None = None  # unknown until the runtime has been checked
+
     WORDS = {"sessions": "saved sessions", "interactive": "interactive turns",
              "native": "a native terminal", "model": "model choice", "effort": "effort choice",
              "usage": "usage reporting", "interrupt": "interrupting a turn", "installed": "this machine"}
@@ -365,6 +367,9 @@ class AgentAdapter:
     tab_position = 50
 
     # -- detect / capabilities / status ------------------------------------
+    def compact_options(self, limit):
+        return ()
+
     profile_key_names = frozenset()
 
     def process_env(self):
@@ -807,6 +812,7 @@ class Turn:
     """One interactive turn: start the agent, parse its stream, stop it on request."""
 
     token_usage = None       # optional callback for a worker's running token total
+    launch_options = ()       # this turn's top-level CLI options, including any retry
     token_stop_requested = False
     _token_stop_timer = None
     protocol_finished = False
@@ -888,7 +894,8 @@ class Turn:
         return [Steered(text, "lost") for text in lost]
 
     def argv(self):
-        return self.adapter.turn_argv(self.session_id, self.fresh, self.prompt, self.model, self.effort)
+        argv = self.adapter.turn_argv(self.session_id, self.fresh, self.prompt, self.model, self.effort)
+        return [argv[0], *self.launch_options, *argv[1:]]
 
     async def receive_control(self, event):
         return False
