@@ -33,12 +33,12 @@ from sessions import ProtocolError
 COMPACT_KINDS = ("claude", "codex")
 
 
-def compact_tokens(value):
+def token_limit(value, minimum, maximum):
     # Bound the significant digits before converting even a very long input.
     match = re.fullmatch(r"0*([0-9]{1,7})(k?)", value or "")
     if match:
         tokens = int(match[1]) * (1000 if match[2] else 1)
-        if 100_000 <= tokens <= 1_000_000:
+        if minimum <= tokens <= maximum:
             return tokens
     return None
 
@@ -209,13 +209,14 @@ class Workspace:
         return TurnSettings(model, effort, (shown_model, shown_effort))
 
     def compact_limit(self, kind):
-        return compact_tokens(sessions.setting(self.db, f"compact_at:{kind}"))
+        return token_limit(sessions.setting(self.db, f"compact_at:{kind}"), 100_000, 1_000_000)
 
-    def compact_options(self, adapter, caps):
-        if not caps.compact_limit_supported:
-            return ()
+    def launch_options(self, adapter, caps):
         kind = getattr(adapter, "runtime", adapter.id)
-        return adapter.compact_options(self.compact_limit(kind))
+        options = adapter.compact_options(self.compact_limit(kind)) if caps.compact_limit_supported else ()
+        if kind == "codex" and (cap := self.tool_limit()):
+            return (*options, *adapter.tool_cap_options(cap))
+        return options
 
     def compact_values(self, *, include_off=False):
         labels = []
@@ -233,7 +234,7 @@ class Workspace:
             kinds = COMPACT_KINDS
             if len(words) == 2 and words[0] in kinds:
                 kinds = (words.pop(0),)
-            limit = compact_tokens(words[0]) if len(words) == 1 else None
+            limit = token_limit(words[0], 100_000, 1_000_000) if len(words) == 1 else None
             if limit is None and words != ["off"]:
                 return "Use off or a compact limit from 100,000 to 1,000,000 tokens."
             value = str(limit) if limit else ""
@@ -245,6 +246,25 @@ class Workspace:
         if self.agent_info("claude").compact_limit_supported is False:
             text += "\nThis Claude Code version has no --autocompact switch."
         return text
+
+    def tool_limit(self):
+        return token_limit(sessions.setting(self.db, "tool_cap:codex"), 500, 10_000)
+
+    def tool_cap_label(self):
+        cap = self.tool_limit()
+        return f"{cap:,} tokens" if cap else ""
+
+    def tool_cap(self, argument):
+        words = argument.lower().split()
+        if words:
+            if len(words) == 2 and words[0] == "claude":
+                return "Claude Code has no such switch."
+            cap = token_limit(words[0], 500, 10_000) if len(words) == 1 else None
+            if cap is None and words != ["off"]:
+                return "Use off or a tool cap from 500 to 10,000 tokens."
+            if not sessions.set_setting(self.db, "tool_cap:codex", str(cap) if cap else ""):
+                return "Could not save the tool cap."
+        return f"Codex tool cap is {self.tool_cap_label() or 'off'}."
 
     def set_model(self, value, key=None):
         """Also the model a new chat's first entry of this agent starts with (the last chosen)."""
@@ -716,7 +736,7 @@ class Workspace:
             self.turn = adapter.send_message(native_id, self.fresh, sent, folder, (),
                                              settings.model if caps.model else None,
                                              settings.effort if caps.effort else None)
-            self.turn.launch_options = self.compact_options(adapter, caps)
+            self.turn.launch_options = self.launch_options(adapter, caps)
             if token_usage is not None:
                 self.turn.token_usage = token_usage
             if hasattr(self.turn, "permission_handler"):
@@ -945,7 +965,7 @@ class Workspace:
             argv = self.adapter.open_native(self.session, self.fresh,
                                             settings.model if caps.model else None,
                                             settings.effort if caps.effort else None)
-            argv[1:1] = self.compact_options(self.adapter, caps)
+            argv[1:1] = self.launch_options(self.adapter, caps)
         except BaseException:
             lock.log.finish(None, "native")
             lock.release()

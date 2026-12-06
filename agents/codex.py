@@ -801,6 +801,9 @@ class Codex(AgentAdapter):
     def compact_options(self, limit):
         return ("-c", f"model_auto_compact_token_limit={limit}") if limit else ()
 
+    def tool_cap_options(self, limit):
+        return ("-c", f"tool_output_token_limit={limit}")
+
     def server_command(self):
         return [self.executable, "app-server"]
 

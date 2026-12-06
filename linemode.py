@@ -25,6 +25,7 @@ HELP = """  /new               start a new chat
   /AGENT             switch agent: {agents}
   /sessions          list saved chats
   /compact-at        show limits, or set one (150k, claude 150k, codex off)
+  /tool-cap          show or set the Codex tool-result cap (500 to 10,000 tokens, or off)
   /usage             show plan usage and credits
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /review AGENT     ask another agent to review the last reply
@@ -36,7 +37,7 @@ HELP = """  /new               start a new chat
   /exit              leave"""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/compact-at", "/usage", "/evidence", "/review", "/catchup", "/resume",
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -182,6 +183,8 @@ async def show_usage(ws):
             out(f"  {status.name}  credits {credits}")
     if limits := ws.compact_values():
         out(f"  compact at  {limits}")
+    if cap := ws.tool_cap_label():
+        out(f"  tool cap    Codex {cap}")
 
 
 def run(db):
@@ -242,6 +245,8 @@ def run(db):
                           f"{one_line(name, 50):<50}  {relative_time(row['updated'])}")
             elif command == "/compact-at":
                 out(asyncio.run(ws.compact_at(argument)))
+            elif command == "/tool-cap":
+                out(ws.tool_cap(argument))
             elif command == "/usage":
                 asyncio.run(show_usage(ws))
             elif command == "/resume":

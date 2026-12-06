@@ -251,6 +251,9 @@ they are sent: a crash loses them.
                         /compact-at 150k or /compact-at off sets both. Use /compact-at claude 150k to set one.
                         Use 100000 to 1000000 tokens, or the k form. Claude Code needs --autocompact support.
                         Earlier compaction can save tokens. It costs detail because the agent keeps a summary.
+    /tool-cap           show the Codex tool-result cap. Use /tool-cap 2000 or /tool-cap 2k (500 to 10,000 tokens).
+                        When output exceeds the cap, Codex sees only its start and end. It may need a narrower command to see the middle.
+                        This can save tokens on long jobs. It does nothing for short jobs. The default, /tool-cap off, lets Codex decide.
     /usage              plan usage per agent, with reset times, where and when it was seen,
                         and Codex credits when reported
     /evidence           what xframe saw in the last finished reply; /evidence earlier picks one,

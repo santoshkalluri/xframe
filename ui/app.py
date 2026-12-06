@@ -77,6 +77,7 @@ COMMANDS = [
     ("/terminal", "Run shell commands in this folder; the agents do not see them", "shell command bash cd"),
     ("/voice", "Hold Space to talk (uses Claude Code's voice); /voice turns it on or off", "speech dictate microphone talk"),
     ("/compact-at", "Set when agents summarize the chat (150k, claude 150k, codex off)", "tokens compact limit"),
+    ("/tool-cap", "Limit Codex tool results (500 to 10,000 tokens, or off)", "tokens output limit"),
     ("/usage", "Plan usage and provider balances", "limits quota weekly credits"),
     ("/trust", "What this folder would load and whether each agent trusts it; it changes nothing",
      "hooks mcp project trusted"),
@@ -3248,6 +3249,8 @@ class XframeApp(Team, Jobs, Actions, App):
                                    (argument.strip().lower() == "on" or not self.terminal_mode))
         elif name == "/compact-at":
             await self.note(await self.ws.compact_at(argument))
+        elif name == "/tool-cap":
+            await self.note(self.ws.tool_cap(argument))
         elif name == "/usage":
             text, body = self.usage_report()
             await self.add(Line("", text, body=body))
@@ -3413,6 +3416,8 @@ class XframeApp(Team, Jobs, Actions, App):
                 rows.append(("" if entries else caps.name, Text(f"credits {credits}", style=DIM)))
         if limits := self.ws.compact_values():
             rows.append(("compact at", Text(limits, style=DIM)))
+        if cap := self.ws.tool_cap_label():
+            rows.append(("tool cap", Text(f"Codex {cap}", style=DIM)))
         heading = Text("usage", style=BOLD)
         heading.append("  as each agent reports it", style=DIMMER)
         sections = [(heading, rows)]
