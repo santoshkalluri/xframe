@@ -17,6 +17,7 @@ import time
 
 import agents
 from agents import base as events
+import catchup
 import chat_evidence
 import folder_snapshot
 import history
@@ -629,6 +630,12 @@ class Workspace:
         if status.state == "not logged in":
             raise ProtocolError(status.reason)
         await self._require_trust()
+        if isinstance(prompt, catchup.Send):
+            prompt = await prompt.prepare(self.db, self.thread.id, self.session)
+            self._stopped_before_start()
+            if isinstance(prompt, catchup.NothingToSend):
+                yield prompt
+                return
         started = await self._ensure_session(prompt)
         if started:
             yield started
@@ -671,15 +678,18 @@ class Workspace:
         self.turn_id = log.turn_id
         relay = getattr(prompt, "relay", None)        # a message with another agent's reply attached
         reviewing = isinstance(prompt, review.Request)
+        catching_up = isinstance(prompt, catchup.Request)
         plan = getattr(prompt, "plan", None) is not None    # /tasks: the plan prompt (it must answer JSON only)
         # The plan prompt asks for JSON only: no style line. The supervisor's advice is talk to the
         # owner (a short report): his style line goes with it.
         advice = plan and prompt.plan.get("advice") is not None
-        style = "" if reviewing or (plan and not advice) else simple_line(self.db)
+        style = "" if reviewing or catching_up or (plan and not advice) else simple_line(self.db)
         # What is stored as your message is your own words; the added style line is kept apart.
         item = getattr(prompt, "item", None)          # the attached reply: which turn it was (never sent twice)
-        log.event("user", text=prompt.shown if plan or reviewing else str(prompt),
+        log.event("user", text=prompt.shown if plan or reviewing or catching_up else str(prompt),
                   **({"review_turn": prompt.source_id} if reviewing else {}),
+                  **({"catchup_turns": prompt.included, "catchup_prompt": str(prompt),
+                      "catchup_words": prompt.words} if catching_up else {}),
                   **({"shown": prompt.shown, "relay": relay} if relay else {}),
                   **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
                   **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
@@ -704,7 +714,7 @@ class Workspace:
             if observe:
                 observation = chat_evidence.FolderObservation(
                     Path(folder).resolve(), folder_snapshot.ignored_paths(self.db, sessions.state_dir()),
-                    getattr(prompt, "shown", str(prompt)), reviewing=reviewing)
+                    prompt.words if catching_up else getattr(prompt, "shown", str(prompt)), reviewing=reviewing)
             # The lock handles are not passed down: the agent dies with XFRAME (parent-death
             # signal), and anything it leaves running in the background must not hold the lock.
             # How far the agent's own record had got: after an Esc, it tells whether the
@@ -721,6 +731,8 @@ class Workspace:
                 self.turn.token_usage = token_usage
             if hasattr(self.turn, "permission_handler"):
                 self.turn.permission_handler = permission_handler
+            if catching_up:
+                yield prompt
             async for event in adapter.stream_events(self.turn):
                 self.last_event_at = time.monotonic()
                 point = None

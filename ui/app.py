@@ -31,6 +31,7 @@ from textual.worker import get_current_worker
 import agents
 from agents import base as events
 from agents.profiles import Provider
+import catchup
 import chat_evidence
 import history
 import redact
@@ -65,7 +66,7 @@ COMMANDS = [
     ("/sessions", "Open a saved chat", "resume history conversation"),
     ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply.", "files commands observed"),
     ("/review", "Ask another agent to review the last reply. /review show previews the request.", "verdict second opinion"),
-    ("/catchup", "Use /catchup show to see turns this agent missed.", "missed turns preview"),
+    ("/catchup", "See missed turns with /catchup show. Send them with /catchup send [message].", "missed turns preview"),
     ("/providers", "API providers (F2)", "endpoint key model silk"),
     ("/model", "Which model the agent uses", "models alias"),
     ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
@@ -419,9 +420,10 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             continue
         if kind == "user":
             plan = "advice" if data.get("advice") else bool(data.get("plan"))
+            compact = data.get("review_turn") or data.get("catchup_turns")
             items.append(UserMessage(data.get("shown", data.get("text", "")) if data.get("relay") else data.get("text", ""),
-                                     g, row["agent"] if not data.get("review_turn") and agents.known(row["agent"]) else None,
-                                     relay=data.get("relay"), label=label))
+                                     g, row["agent"] if not compact and agents.known(row["agent"]) else None,
+                                     relay=data.get("relay"), label=label, single=bool(data.get("catchup_turns"))))
         elif kind == "text":
             source = data.get("text", "")
             body, separator, tail = source.rpartition("\n")
@@ -2544,7 +2546,7 @@ class XframeApp(Team, Jobs, Actions, App):
         elif self.queue:
             agent, text = self.queue.pop()
             self.select(agent)
-            self.composer.set_value(getattr(text, "shown", text))
+            self.composer.set_value(getattr(text, "typed", getattr(text, "shown", text)))
             if getattr(text, "item", None):
                 self.set_attachment(text.item)       # it comes back attached, as it was
             if not any(a == agent for a, _ in self.queue):
@@ -3559,6 +3561,11 @@ class XframeApp(Team, Jobs, Actions, App):
         if stripped.startswith("/") and not stripped.startswith("//"):
             word, _, argument = stripped.partition(" ")
             if self.is_command(word):
+                if word == "/catchup" and not self.terminal_mode and self.ws.task is None:
+                    words = catchup.send_words(argument)
+                    if words is not None:
+                        self.send_composed(text, catchup_words=words)
+                        return
                 self.composer.set_value("")
                 self.close_chooser()
                 if word == "/catchup":
@@ -3594,7 +3601,7 @@ class XframeApp(Team, Jobs, Actions, App):
         if self.auto_send_now:
             self.call_later(self.resume_auto_send)
 
-    def send_composed(self, typed, *, escape_slash=False):
+    def send_composed(self, typed, *, escape_slash=False, catchup_words=None):
         """Take the editor and stamp its recipient in the same key handler."""
         agent = self.current
         self.composer.set_value("")
@@ -3607,7 +3614,10 @@ class XframeApp(Team, Jobs, Actions, App):
             self.call_later(self.run_command, text)      # a shell command: no agent sees it
             return
         self.pane.pending = False                # keep the entry if the next key switches away
-        text = self.take_attachment(text, typed if escape_slash else text)
+        if catchup_words is not None:
+            text = catchup.Send(catchup_words, self.entry_name(agent), self.ws, self.catchup_context)
+        else:
+            text = self.take_attachment(text, typed if escape_slash else text)
         self.save_draft()
         self.call_later(self.route, text, agent)
 
@@ -3681,9 +3691,10 @@ class XframeApp(Team, Jobs, Actions, App):
         # A new exchange goes at the very bottom, under the ones still running.
         if pane.band_label is None:
             pane.band_label = EntryLabel(self, agent)
+        catching_up = isinstance(text, catchup.Send)
         pane.turn_user = UserMessage(getattr(text, "shown", text), self.glyphs,
-                                     None if isinstance(text, review.Request) else pane.agent,
-                                     relay=getattr(text, "relay", None), label=pane.band_label)
+                                     None if catching_up or isinstance(text, review.Request) else pane.agent,
+                                     relay=getattr(text, "relay", None), label=pane.band_label, single=catching_up)
         # Textual registers the widgets immediately. Keep the pane reserved
         # before yielding, including when a message just left the queue.
         self.transcript.mount(pane.turn_user)
@@ -3735,6 +3746,7 @@ class XframeApp(Team, Jobs, Actions, App):
         done = None
         ended_turn = None
         clean_end = False
+        empty_catchup = False
         stopped = False
         turn_model, turn_context = "", None      # what this reply's own stream said
         add = functools.partial(self.add, in_turn=pane)
@@ -3761,6 +3773,19 @@ class XframeApp(Team, Jobs, Actions, App):
             last_event = pane.busy_since
             async for event in ws.send(prompt, permission_handler=permission_handler, save_status=save_status,
                                        settings=settings):
+                if isinstance(event, catchup.Request):
+                    pane.turn_user.text = event.shown
+                    pane.turn_user.refresh(layout=True)
+                    continue
+                if isinstance(event, catchup.NothingToSend):
+                    self.drop_user_band(pane)
+                    message = event.text
+                    if prompt.words:
+                        where = self.return_catchup_words(prompt.words)
+                        message = f"{catchup.EMPTY_WITH_WORDS} and your message is {where}."
+                    await self.note(message)
+                    clean_end = empty_catchup = True
+                    continue
                 if ws.last_event_at is not None:
                     if ws.last_event_at - last_event >= 120:
                         self.refresh_status()
@@ -3991,7 +4016,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if pane.turn_over:
                 # It ran and failed: the login or the agent may have changed under it. Ask again.
                 self.check_agents([turn_agent], again=True)
-        elif ws.entry_model is not None:
+        elif not empty_catchup and ws.entry_model is not None:
             # It worked: a new chat starts this agent with this model and effort.
             sessions.set_setting(ws.db, f"model:{pane.agent}", ws.entry_model or "")
             sessions.set_setting(ws.db, f"effort:{pane.agent}", ws.entry_effort or "")
@@ -4081,6 +4106,15 @@ class XframeApp(Team, Jobs, Actions, App):
         if item is not None:
             self.set_attachment(item)
 
+    def return_catchup_words(self, words):
+        if self.input_free_for_return():
+            self.restore_unsent(words, None)
+            self.save_draft()
+            return "back in the input"
+        self.composer.remember(words)
+        self.ws.remember(words)
+        return "in the input history (press Up)"
+
     def give_back(self, prompt, agent=None):
         """Put an unsent message in the shared input or park it until Up."""
         if isinstance(prompt, review.Request):
@@ -4090,8 +4124,12 @@ class XframeApp(Team, Jobs, Actions, App):
         if pane is not None and pane.closing is not None:
             pane.closing.append(prompt)              # /close puts it back with the others
             return
+        if isinstance(prompt, catchup.Send) and prompt.words:
+            where = self.return_catchup_words(prompt.words)
+            self.run_worker(self.note(f"Nothing was sent and your message is {where}."))
+            return
         item = getattr(prompt, "item", None)
-        prompt = getattr(prompt, "shown", prompt)
+        prompt = getattr(prompt, "typed", getattr(prompt, "shown", prompt))
         if not prompt and item is None:
             return
         if self.input_free_for_return():
@@ -4533,9 +4571,9 @@ class XframeApp(Team, Jobs, Actions, App):
                 if index is None:
                     break
                 text = self.queue[index][1]
-                # A plan or the Alt+R pass must go in its normal turn. Keep its place in line.
-                if getattr(text, "plan", None) is not None or (self.auto is not None
-                                                              and text is self.auto.get("ball")):
+                # A catch-up, plan or Alt+R pass must start its own turn. Keep its place in line.
+                if isinstance(text, catchup.Send) or getattr(text, "plan", None) is not None or (
+                        self.auto is not None and text is self.auto.get("ball")):
                     break
                 self.queue.pop(index)
                 if not any(key == pane.key for key, _ in self.queue):
@@ -4556,7 +4594,8 @@ class XframeApp(Team, Jobs, Actions, App):
         index = next((i for i, (a, t) in enumerate(self.queue) if a == pane.key
                       and getattr(t, "plan", None) is None), None)
         if index is not None:
-            return pane, self.queue[index][1], index
+            text = self.queue[index][1]
+            return (pane, None, None) if isinstance(text, catchup.Send) else (pane, text, index)
         text = self.composer.text
         return pane, (text if text.strip() else None), None
 

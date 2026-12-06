@@ -5,6 +5,7 @@ are no menus: /claude or /codex (one command per agent), /resume 3f2a9c1e.
 """
 
 import asyncio
+import sys
 import time
 
 import agents
@@ -30,6 +31,7 @@ HELP = """  /new               start a new chat
   /review AGENT     ask another agent to review the last reply
   /review show      show the review request without sending it
   /catchup show     show the turns this agent missed without sending anything
+  /catchup send     send the missed turns to this agent, with your message if given
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
   /trust             what this folder would load and whether each agent trusts it
@@ -66,9 +68,16 @@ def show(event):
 async def turn(ws, prompt):
     streamed = False
     request = prompt if isinstance(prompt, review.Request) else None
+    empty = None
     ws.observe_replies = True
     async for event in ws.send(prompt):
         if isinstance(event, SessionStarted):
+            continue
+        if isinstance(event, catchup.Request):
+            out(event.shown)
+            continue
+        if isinstance(event, catchup.NothingToSend):
+            empty = event
             continue
         if request is not None:
             out(request.shown)
@@ -80,6 +89,35 @@ async def turn(ws, prompt):
                 out(event.text, end="")
             streamed = False
         show(event)
+    return empty
+
+
+def send(ws, prompt):
+    try:
+        return asyncio.run(turn(ws, prompt))
+    except KeyboardInterrupt:
+        ws.interrupt()
+        out("\n  interrupted")
+
+
+def input_line(draft):
+    if not draft:
+        return input("> ")
+    import readline
+    readline.set_startup_hook(lambda: readline.insert_text(clean(draft)))
+    try:
+        return input("> ")
+    finally:
+        readline.set_startup_hook()
+
+
+def return_catchup_words(ws, words, reason):
+    ws.remember(words)
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        out(f"{reason} and your message is back in the input.")
+        return words
+    out(f"{reason} and your message is in the input history.")
+    return ""
 
 
 async def review_command(ws, argument):
@@ -187,11 +225,13 @@ async def show_usage(ws):
 def run(db):
     ws = Workspace(db)
     selected = {}
+    draft = ""
     out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)")
     check_agents(ws)
     while True:
         try:
-            entry = input("> ").strip()
+            entry = input_line(draft).strip()
+            draft = ""
         except (EOFError, KeyboardInterrupt):
             out()
             return
@@ -284,10 +324,19 @@ def run(db):
                 except KeyboardInterrupt:
                     out("\n  interrupted")
             elif command == "/catchup":
-                if argument != "show":
+                words = catchup.send_words(argument)
+                if argument != "show" and words is None:
                     out(catchup.USAGE)
                 elif ws.task is not None:
                     out(catchup.CHAT_ONLY)
+                elif words is not None:
+                    result = (send(ws, catchup.Send(words, ws.name, ws)) if ws.thread.id else
+                              catchup.NothingToSend(f"No chat is open for {redact.terminal(ws.name)}."))
+                    if isinstance(result, catchup.NothingToSend):
+                        if words:
+                            draft = return_catchup_words(ws, words, catchup.EMPTY_WITH_WORDS)
+                        else:
+                            out(result.text)
                 elif not ws.thread.id:
                     out(f"No chat is open for {redact.terminal(ws.name)}.")
                 else:
@@ -312,11 +361,7 @@ def run(db):
             elif entry:
                 if entry.startswith("//"):
                     entry = entry[1:]
-                try:
-                    asyncio.run(turn(ws, entry))
-                except KeyboardInterrupt:
-                    ws.interrupt()
-                    out("\n  interrupted")
+                send(ws, entry)
         except ProtocolError as exc:
             from workspace import NeedsTrust
             if isinstance(exc, NeedsTrust) and exc.state == "ask":
@@ -324,3 +369,5 @@ def run(db):
                     f"your message again (it was not sent).")
             else:
                 out(f"  {str(exc).replace('ctrl+t', '/native').replace(' Answer below.', '')}")
+            if command == "/catchup" and words:
+                draft = return_catchup_words(ws, words, "Nothing was sent")

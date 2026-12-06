@@ -106,9 +106,18 @@ def bounded(text, limit, *, tail=False, max_lines=None, omitted=0):
 
 
 def _bounded(text, limit, *, tail=False, max_lines=None, omitted=0):
+    return _bound_text(text, limit, tail=tail, max_lines=max_lines, omitted=omitted)[0]
+
+
+def bounded_prefix(lines, limit):
+    """Bound clean lines and return the number of complete lines retained."""
+    return _bound_text("\n".join(lines), limit)
+
+
+def _bound_text(text, limit, *, tail=False, max_lines=None, omitted=0):
     lines = text.split("\n") if text else []
     if not omitted and len(text) <= limit and (max_lines is None or len(lines) <= max_lines):
-        return text
+        return text, len(lines)
     kept = []
     size = 0
     ordered = reversed(lines) if tail else iter(lines)
@@ -118,14 +127,14 @@ def _bounded(text, limit, *, tail=False, max_lines=None, omitted=0):
                 or max_lines is not None and len(kept) >= max_lines):
             if not kept and (room := limit - len(mark) - 1) > 0:
                 fragment = line[-room:] if tail else line[:room]
-                return f"{mark}\n{fragment}" if tail else f"{fragment}\n{mark}"
+                return (f"{mark}\n{fragment}" if tail else f"{fragment}\n{mark}"), 0
             break
         kept.append(line)
         size += len(line) + 1
     mark = f"cut here: {omitted + len(lines) - len(kept)} more lines"
     if tail:
-        return "\n".join([mark, *reversed(kept)])
-    return "\n".join([*kept, mark])
+        return "\n".join([mark, *reversed(kept)]), len(kept)
+    return "\n".join([*kept, mark]), len(kept)
 
 
 def _git(folder, deadline, *args):
@@ -395,6 +404,12 @@ def folder_note(book):
 
 def file_lines(entries):
     """Summary lines and current details for each (folder, row, book)."""
+    summaries, changes = file_summaries(entries)
+    return [line for summary in summaries for line in summary], changes
+
+
+def file_summaries(entries):
+    """Keep each file's heading and its optional note together."""
     listed, changes, repos = [], [], {}
     deadline = time.monotonic() + GIT_SECONDS
     for root, row, book in entries:
@@ -402,7 +417,8 @@ def file_lines(entries):
         label = chat_evidence.path_label(name)
         digest = f" · SHA-256 {row['hash']}" if row.get("hash") else ""
         note = f" · {row['note']}" if row.get("note") else ""
-        listed.append(f"{row['kind']} {label}{digest}{note}")
+        summary = [f"{row['kind']} {label}{digest}{note}"]
+        listed.append(summary)
         if row["kind"] != "reported":
             # Older books may have had control characters stripped from these labels.
             start = book.get("start_commit") or ""
@@ -411,7 +427,7 @@ def file_lines(entries):
                                        if root is not None and book.get("exact_paths")
                                        else ("File details unavailable.", False))
             if no_earlier_copy:
-                listed.append(NO_EARLIER_COPY)
+                summary.append(NO_EARLIER_COPY)
             if change:
                 changes.append(f"{label}\n{change}")
     return listed, changes

@@ -255,6 +255,9 @@ they are sent: a crash loses them.
                         and Codex credits when reported
     /evidence           what xframe saw in the last finished reply; /evidence earlier picks one,
                         and /evidence all shows the full list
+    /catchup show       see the turns the selected agent missed
+    /catchup send       send those turns to the selected agent in a new turn. Add a message
+                        after /catchup send to tell the agent what to do now.
     /trust              what this folder would load and whether each agent trusts it (changes nothing)
     /close              close the selected entry here and its own window (its chat is kept)
     /help               keys, commands, each agent's state and how its turns run
