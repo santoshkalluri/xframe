@@ -24,6 +24,7 @@ from workspace import SessionStarted, Workspace, relative_time, tilde
 HELP = """  /new               start a new chat
   /AGENT             switch agent: {agents}
   /sessions          list saved chats
+  /compact-at        show limits, or set one (150k, claude 150k, codex off)
   /usage             show plan usage and credits
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /review AGENT     ask another agent to review the last reply
@@ -35,7 +36,7 @@ HELP = """  /new               start a new chat
   /exit              leave"""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/usage", "/evidence", "/review", "/catchup", "/resume",
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/compact-at", "/usage", "/evidence", "/review", "/catchup", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -179,6 +180,8 @@ async def show_usage(ws):
             out(f"  {status.name}  {usage.window_word(row['window'])} {words}")
         if credits := usage.plan_credits(ws.db, status):
             out(f"  {status.name}  credits {credits}")
+    if limits := ws.compact_values():
+        out(f"  compact at  {limits}")
 
 
 def run(db):
@@ -237,6 +240,8 @@ def run(db):
                     name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
                     out(f"  {row['native_id'][:8]}  {agents.name(row['agent']):<12} "
                           f"{one_line(name, 50):<50}  {relative_time(row['updated'])}")
+            elif command == "/compact-at":
+                out(asyncio.run(ws.compact_at(argument)))
             elif command == "/usage":
                 asyncio.run(show_usage(ws))
             elif command == "/resume":

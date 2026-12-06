@@ -281,10 +281,16 @@ def setting(db, key, default=None):
 
 def set_setting(db, key, value):
     """Returns False when the database refused the write (locked, read-only, full)."""
+    return set_settings(db, [(key, value)])
+
+
+def set_settings(db, pairs):
+    """Save related choices together so another window sees the whole change."""
     try:
         with db:
-            db.execute("INSERT INTO settings(key, value) VALUES (?, ?) "
-                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", stored((key, value)))
+            db.executemany("INSERT INTO settings(key, value) VALUES (?, ?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           (stored(pair) for pair in pairs))
         return True
     except sqlite3.Error:
         return False

@@ -44,7 +44,7 @@ def log(agent, argv):
     target = os.environ.get("FAKE_LOG")
     if target:
         with open(target, "a") as handle:
-            handle.write(json.dumps({"agent": agent, "argv": argv, "cwd": os.getcwd(),
+            handle.write(json.dumps({"agent": agent, "argv": argv, "raw_argv": sys.argv[1:], "cwd": os.getcwd(),
                                      "pid": os.getpid(), "pgid": os.getpgid(0)}) + "\n")
 
 
@@ -741,6 +741,10 @@ class StreamIn:
 
 
 def claude(argv):
+    if argv[:1] == ["--autocompact"]:
+        if os.environ.get("FAKE_CLAUDE_OLD_HELP") or not argv[1:2] or not argv[1].isdecimal():
+            fail(f"bad --autocompact option: {argv!r}")
+        argv = argv[2:]
     if argv[:1] == ["-p"]:
         argv = StreamIn.start(argv)
     log("claude", argv)
@@ -750,6 +754,10 @@ def claude(argv):
         return
     if argv == ["--help"]:
         print(CLAUDE_HELP)
+        if os.environ.get("FAKE_CLAUDE_OLD_HELP"):
+            print("  --verbose  Verbose output (this build lacks --autocompact support)")
+        else:
+            print("  --autocompact <auto|tokens>  Auto-compact window size")
         return
     if argv == ["auth", "status"]:
         time.sleep(float(os.environ.get("FAKE_LOGIN_DELAY", "0")))

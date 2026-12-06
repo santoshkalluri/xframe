@@ -409,7 +409,8 @@ class AppServerTurn(Turn):
     async def _app_server(self, started, tools):
         name = self.adapter.name
         try:
-            argv, report = kept(self.adapter.server_command())
+            binary, *args = self.adapter.server_command()
+            argv, report = kept([binary, *self.launch_options, *args])
             self.reports.append(report)
             self.process = await asyncio.create_subprocess_exec(
                 *argv, cwd=self.workspace, env=self.adapter.process_env(),
@@ -797,6 +798,9 @@ class _Rpc:
 
 
 class Codex(AgentAdapter):
+    def compact_options(self, limit):
+        return ("-c", f"model_auto_compact_token_limit={limit}") if limit else ()
+
     def server_command(self):
         return [self.executable, "app-server"]
 
@@ -851,6 +855,7 @@ class Codex(AgentAdapter):
             effort=(yes() if efforts else no("its app server reported no reasoning efforts (model/list)")),
             usage=yes(),        # read from its app server, without a turn
             interrupt=yes(),
+            compact_limit_supported=True,
             model_aliases=tuple(m["id"] for m in models),
             effort_levels=tuple(efforts))
 

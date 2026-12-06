@@ -6,6 +6,7 @@ Shared by the full-screen app and the plain line mode. No printing here.
 import asyncio
 import json
 import os
+import re
 import sys
 import uuid
 import sqlite3
@@ -27,6 +28,19 @@ import tasks
 import textsafe
 import usage
 from sessions import ProtocolError
+
+
+COMPACT_KINDS = ("claude", "codex")
+
+
+def compact_tokens(value):
+    # Bound the significant digits before converting even a very long input.
+    match = re.fullmatch(r"0*([0-9]{1,7})(k?)", value or "")
+    if match:
+        tokens = int(match[1]) * (1000 if match[2] else 1)
+        if 100_000 <= tokens <= 1_000_000:
+            return tokens
+    return None
 
 
 @dataclass
@@ -193,6 +207,44 @@ class Workspace:
             model = model or shown_model
             effort = effort or shown_effort
         return TurnSettings(model, effort, (shown_model, shown_effort))
+
+    def compact_limit(self, kind):
+        return compact_tokens(sessions.setting(self.db, f"compact_at:{kind}"))
+
+    def compact_options(self, adapter, caps):
+        if not caps.compact_limit_supported:
+            return ()
+        kind = getattr(adapter, "runtime", adapter.id)
+        return adapter.compact_options(self.compact_limit(kind))
+
+    def compact_values(self, *, include_off=False):
+        labels = []
+        for kind in COMPACT_KINDS:
+            limit = self.compact_limit(kind)
+            if limit is None and not include_off:
+                continue
+            label = f"{limit // 1000}k" if limit and limit % 1000 == 0 else str(limit or "off")
+            labels.append(f"{agents.name(kind)} {label}")
+        return " · ".join(labels)
+
+    async def compact_at(self, argument):
+        words = argument.lower().split()
+        if words:
+            kinds = COMPACT_KINDS
+            if len(words) == 2 and words[0] in kinds:
+                kinds = (words.pop(0),)
+            limit = compact_tokens(words[0]) if len(words) == 1 else None
+            if limit is None and words != ["off"]:
+                return "Use off or a compact limit from 100,000 to 1,000,000 tokens."
+            value = str(limit) if limit else ""
+            if not sessions.set_settings(self.db, [(f"compact_at:{kind}", value) for kind in kinds]):
+                return "Could not save the compact limit."
+        claude = agents.get("claude")
+        await asyncio.to_thread(claude.check_once, self.run_folder())
+        text = self.compact_values(include_off=True)
+        if self.agent_info("claude").compact_limit_supported is False:
+            text += "\nThis Claude Code version has no --autocompact switch."
+        return text
 
     def set_model(self, value, key=None):
         """Also the model a new chat's first entry of this agent starts with (the last chosen)."""
@@ -664,6 +716,7 @@ class Workspace:
             self.turn = adapter.send_message(native_id, self.fresh, sent, folder, (),
                                              settings.model if caps.model else None,
                                              settings.effort if caps.effort else None)
+            self.turn.launch_options = self.compact_options(adapter, caps)
             if token_usage is not None:
                 self.turn.token_usage = token_usage
             if hasattr(self.turn, "permission_handler"):
@@ -892,6 +945,7 @@ class Workspace:
             argv = self.adapter.open_native(self.session, self.fresh,
                                             settings.model if caps.model else None,
                                             settings.effort if caps.effort else None)
+            argv[1:1] = self.compact_options(self.adapter, caps)
         except BaseException:
             lock.log.finish(None, "native")
             lock.release()

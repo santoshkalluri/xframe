@@ -18,6 +18,7 @@ CLI's own schema); known only after a turn.
 
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -331,7 +332,6 @@ class Claude(AgentAdapter):
     @staticmethod
     def parse_model(name):
         """("opus", 4, 8, "[1m]") for "claude-opus-4-8[1m]" (a trailing date is dropped), else None."""
-        import re
         match = re.fullmatch(r"claude-([a-z]+)-(\d+)-(\d+)(?:-\d{8})?(\[[^\]]*\])?", name or "")
         if not match:
             return None
@@ -416,7 +416,6 @@ class Claude(AgentAdapter):
         (projects/**/*.jsonl) changed in the last SCAN_DAYS days, newest first, each read whole
         a piece at a time, by a plain byte search; after SCAN_SECONDS it stops with what it has.
         A record that vanishes or cannot be read is passed over."""
-        import re
         import time
         root = Path(config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
         cutoff = time.time() - cls.SCAN_DAYS * 86400
@@ -460,6 +459,7 @@ class Claude(AgentAdapter):
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
         return {"version": version.removesuffix(" (Claude Code)").strip(),
+                "autocompact": bool(re.search(r"(?m)^[ \t]*(?:-\w, )?--autocompact(?=[\s=]|$)", help_text)),
                 "sessions": "--session-id" in help_text and "--resume" in help_text,
                 "stream": all(flag in help_text for flag in ("stream-json", "--include-partial-messages",
                                                              "--print", "--input-format",
@@ -486,8 +486,12 @@ class Claude(AgentAdapter):
                     else no("its --help lists no --effort levels")),
             usage=yes(),        # reported in the stream of each turn
             interrupt=yes(),
+            compact_limit_supported=facts.get("autocompact"),
             model_aliases=self.aliases(facts),
             effort_levels=tuple(facts.get("effort_levels") or ()) if facts.get("effort_flag") else ())
+
+    def compact_options(self, limit):
+        return ("--autocompact", str(limit)) if limit else ()
 
     def start_session(self, workspace, title):
         """Claude takes the id we give it on the first turn (--session-id)."""
