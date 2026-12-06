@@ -145,7 +145,7 @@ def load(db, conversation, native_id, name, *, names=None, pending=()):
             preview.overlap = history.overlapping_turn(db, turn_id, pending=pending)
         if book is None:
             preview.missing_books += 1
-            commands, _ = chat_evidence.commands(db, turn_id, {})
+            commands = chat_evidence.commands(db, turn_id, {})
             book = {"commands": commands}
         else:
             entry = entries.get(session)

@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chat_evidence
 import history
 import linemode
+import redact
 import reply_places
 import scrollback
 from agents.base import Tool
@@ -29,9 +30,6 @@ from test_step16 import run, send
 from ui.app import Outgoing
 from workspace import Workspace
 
-BEFORE = "tests last ran before the last change"
-AFTER = "tests ran after the last change"
-FAILED = "last test run failed"
 WRAPPED = "cd ~/proj/sub; CARGO_TARGET_DIR=../target timeout 1500 cargo test -j6 -p some-crate --test name"
 
 WRAPPED_RUNS = (
@@ -86,10 +84,10 @@ WORK_ORDERS = (
 )
 
 PLAIN_QUESTIONS = (
-    'what do you think of this?', 'check why it is not opening', 'can you chek why it went blank?',
+    'what do you think of this? No edits.', 'check why it is not opening', 'can you chek why it went blank?',
     'could you reveiw the current diff?', 'can you look at the reply picker?',
-    'is it oky to use this here?', 'can you inspect the warning?', 'could you verify that it ended?',
-    'what do you think of the spacing?', 'would you look at why Esc does nothing?',
+    'is it oky to use this here? Read only.', 'can you inspect the warning?', 'could you verify that it ended?',
+    'what do you think of the spacing? Do not change it.', 'would you look at why Esc does nothing? No changes.',
 )
 
 OWNER_MESSAGES = [
@@ -99,8 +97,8 @@ OWNER_MESSAGES = [
     ("Aduit the adapter for me", True),
     ("Inspcet the tool rows for me", True),
     ("Verfy that both hooks are called", True),
-    ("What do you thnik of this?", True),
-    ("Is it oky to use the plain mode here?", True),
+    ("What do you thnik of this?", False),
+    ("Is it oky to use the plain mode here?", False),
     ("Dont chnage anything here", True),
     ("Do nto chage any of the files", True),
     ("Don't touhc the config pls", True),
@@ -140,11 +138,12 @@ def owner_reply(box, prompt, mode, *, attached=None):
     return ws, output.getvalue()
 
 
-def observed_command(folder, command, code, *, start=20, end=22, edit=19, state="ok", removed=False):
-    files = [{"path": "sample.py", "kind": "changed", "mtime_ns": edit * 10**9, "ctime_ns": edit * 10**9}]
+def observed_command(folder, command, code, *, start=20, end=22, edit=19, mtime=None, state="ok", removed=False):
+    files = [{"path": "sample.py", "kind": "changed", "mtime_ns": (edit if mtime is None else mtime) * 10**9,
+              "ctime_ns": edit * 10**9}]
     if removed:
         files.append({"path": "gone.py", "kind": "removed"})
-    saved = {"method": "exact", "files": files}
+    saved = {"method": "exact", "files": files, "source": {}, "notes": []}
     events = [
         ("tool_start", start, {"id": "shell", "summary": command}),
         ("tool_end", end, {"id": "shell", "exit_code": code, "state": state}),
@@ -162,27 +161,73 @@ def observed_command(folder, command, code, *, start=20, end=22, edit=19, state=
 
 
 class StaleEvidence(unittest.TestCase):
-    def test_check_then_file_and_non_check_are_stale(self):
+    def test_line_reports_command_failure_without_claiming_test_failure_or_timing(self):
+        with Sandbox() as box:
+            saved = observed_command(box.workspace, "pytest > missing/output", 1, state="error")
+        self.assertEqual(saved["text"], "xframe saw: 1 file changed · 1 command, 1 failed")
+
+    def test_timing_mark_requires_a_foreground_runner_and_ctime(self):
+        with Sandbox() as box:
+            for command, expected in (
+                ("pwd", (False, False)),
+                ("pytest &", (True, False)),
+                ("bash -c 'pytest &'", (True, False)),
+                ("pytest 2>&1", (True, True)),
+            ):
+                with self.subTest(command=command):
+                    saved = observed_command(box.workspace, command, 0, edit=23)
+                    marks = dict(chat_evidence.details(saved))["Commands in this reply"][0][1]
+                    self.assertEqual((" · names a test runner" in marks,
+                                      " · ended before the last change xframe saw" in marks), expected)
+            future_mtime = observed_command(box.workspace, "pytest", 0, edit=19, mtime=50)
+            marks = dict(chat_evidence.details(future_mtime))["Commands in this reply"][0][1]
+            self.assertIn(" · names a test runner", marks)
+            self.assertNotIn(" · ended before the last change xframe saw", marks)
+
+    def test_key_like_argument_values_are_masked_before_display_shortens(self):
+        cli = ("cli --api-key mango --refreshTOKEN='r two' --db-secret '-x' --password 5 "
+               "--passwd=a --auth-header \"Bearer short\" --keyboard us --author Alice "
+               "--tokenizer-path model.json")
+        command = "APP_KEY=x PRIVATE_TOKEN='two words' DB_PASSWORD=z " + cli
+        masked = redact.terminal(command)
+        for name, value in (("APP_KEY=", "x"), ("PRIVATE_TOKEN=", "'two words'"), ("DB_PASSWORD=", "z"),
+                            ("--api-key ", "mango"), ("--refreshTOKEN=", "'r two'"), ("--db-secret ", "'-x'"),
+                            ("--password ", "5"), ("--passwd=", "a"), ("--auth-header ", '"Bearer short"')):
+            with self.subTest(name=name):
+                self.assertNotIn(name + value, masked)
+                # A quoted value after `name=` keeps its quotes around the mark (the quoted-assignment rule).
+                mark = "'[redacted: secret]'" if name.endswith("=") and value.startswith("'") else "[redacted: secret]"
+                self.assertIn(name + mark, masked)
+        self.assertIn("--keyboard us --author Alice --tokenizer-path model.json", masked)
+        self.assertEqual(redact.terminal(masked), masked)
+        self.assertEqual(
+            redact.terminal("""cli "--api-key=my fake key" '--secret' 'a b' --auth=$(echo "$(echo seed)")"""),
+            """cli "--api-key=[redacted: secret]" '--secret' [redacted: secret] --auth=[redacted: secret]""")
+        long = "echo " + "a" * 4050 + "; cli --api-key " + "b" * 300
+        label = chat_evidence.command_label({"shell": long})
+        self.assertIn("--api-key [redacted: secret]", label)
+
+    def test_only_runner_command_ended_before_change_is_marked(self):
         with Sandbox() as box:
             _, output = plain(box, "bookstale")
-            self.assertIn(BEFORE, output)
+            self.assertIn("xframe saw: 1 file changed · 2 commands\n", output)
             saved = book(box)
-            self.assertEqual([(c["check"], c["stale"]) for c in saved["commands"]],
-                             [(False, True), (True, True)])
+            self.assertEqual([(c["check"], c["ended_before_change"]) for c in saved["commands"]],
+                             [(False, False), (True, True)])
             info = (box.workspace / "sample.py").stat()
             self.assertEqual((saved["files"][0]["mtime_ns"], saved["files"][0]["ctime_ns"]),
                              (info.st_mtime_ns, info.st_ctime_ns))
 
-    def test_file_then_check_is_fresh(self):
+    def test_file_then_runner_has_no_order_mark(self):
         with Sandbox() as box:
             _, output = plain(box, "bookfresh")
-            self.assertIn(AFTER, output)
-            self.assertFalse(book(box)["commands"][0]["stale"])
+            self.assertIn("xframe saw: 1 file changed · 1 command\n", output)
+            self.assertFalse(book(box)["commands"][0]["ended_before_change"])
 
-    def test_failed_last_check_comes_before_timing(self):
+    def test_failed_last_runner_command_only_counts_as_a_failed_command(self):
         with Sandbox() as box:
             _, output = plain(box, "bookcheckfail")
-            self.assertIn(f"2 commands, 1 failed · {FAILED} · {AFTER}", output)
+            self.assertIn("xframe saw: 1 file changed · 2 commands, 1 failed\n", output)
             self.assertEqual([c["exit_code"] for c in book(box)["commands"]], [0, 7])
 
     def test_changed_files_without_check(self):
@@ -202,9 +247,10 @@ class StaleEvidence(unittest.TestCase):
             same_second_start = observed_command(box.workspace, "pytest", 0, edit=20)
         for item in (saved, same_second_start):
             self.assertEqual(item["text"], "xframe saw: 1 file changed · 1 command")
-            self.assertEqual((item["commands"][0]["check"], item["commands"][0]["stale"]), (True, False))
+            self.assertEqual((item["commands"][0]["check"], item["commands"][0]["ended_before_change"]),
+                             (True, False))
 
-    def test_unreached_shell_runner_has_no_check_mark(self):
+    def test_shell_runner_recognition_is_unchanged(self):
         cases = (
             ("true || pytest", 0, False),
             ("false && pytest", 1, False),
@@ -224,20 +270,20 @@ class StaleEvidence(unittest.TestCase):
             ("for name in one; do pytest; done", None, True),
         )
         with Sandbox() as box:
-            for command, code, reached in cases:
+            for command, code, recognized in cases:
                 with self.subTest(command=command):
                     saved = observed_command(box.workspace, command, code)
-                    self.assertIs(saved["commands"][0]["check"], reached)
-                    self.assertEqual(AFTER in saved["text"], reached)
-                    self.assertNotIn(FAILED, saved["text"])
+                    self.assertIs(saved["commands"][0]["check"], recognized)
+                    expected = ", 1 failed" if code not in (0, None) else ""
+                    self.assertEqual(saved["text"], "xframe saw: 1 file changed · 1 command" + expected)
 
-    def test_runner_has_to_supply_the_reported_failure(self):
+    def test_shell_status_never_establishes_a_test_result(self):
         cases = (
-            ("pytest; false", 1, "error", False),
-            ("pytest | false", 1, "error", False),
-            ("pytest & false", 1, "error", False),
-            ("bash -c 'pytest; false'", 1, "error", False),
-            ("pytest", None, "error", False),
+            ("pytest; false", 1, "error", True),
+            ("pytest | false", 1, "error", True),
+            ("pytest & false", 1, "error", True),
+            ("bash -c 'pytest; false'", 1, "error", True),
+            ("pytest", None, "error", True),
             ("pytest", 0, "ok", False),
             ("pwd; pytest > log 2>&1", 1, "error", True),
             ("bash -c 'pwd; pytest' > log", 1, "error", True),
@@ -247,7 +293,8 @@ class StaleEvidence(unittest.TestCase):
                 with self.subTest(command=command, code=code):
                     saved = observed_command(box.workspace, command, code, state=state)
                     self.assertTrue(saved["commands"][0]["check"])
-                    self.assertEqual(FAILED in saved["text"], failed)
+                    expected = ", 1 failed" if failed else ""
+                    self.assertEqual(saved["text"], "xframe saw: 1 file changed · 1 command" + expected)
 
     def test_check_without_file_changes_has_no_test_words_on_line(self):
         with Sandbox() as box:
@@ -256,7 +303,7 @@ class StaleEvidence(unittest.TestCase):
             saved = book(box)
             self.assertEqual(saved["files"], [])
             self.assertTrue(saved["commands"][0].get("check"))
-            self.assertFalse(saved["commands"][0]["stale"])
+            self.assertFalse(saved["commands"][0]["ended_before_change"])
 
     def test_same_second_has_no_timing_claim(self):
         with Sandbox() as box:
@@ -268,7 +315,7 @@ class StaleEvidence(unittest.TestCase):
             cmd, = saved["commands"]
             self.assertEqual(max(row["mtime_ns"], row["ctime_ns"]) // 10**9, int(cmd["end"]))
             self.assertTrue(cmd["check"])
-            self.assertFalse(cmd["stale"])
+            self.assertFalse(cmd["ended_before_change"])
 
     def test_removed_file_has_no_times_or_stale_mark(self):
         with Sandbox() as box:
@@ -280,29 +327,29 @@ class StaleEvidence(unittest.TestCase):
             self.assertEqual(row["kind"], "removed")
             self.assertNotIn("mtime_ns", row)
             self.assertNotIn("ctime_ns", row)
-            self.assertFalse(any(command["stale"] for command in saved["commands"]))
+            self.assertFalse(any(command["ended_before_change"] for command in saved["commands"]))
 
     def test_removed_file_keeps_timing_only_for_a_newer_existing_file(self):
         with Sandbox() as box:
             older = observed_command(box.workspace, "pytest", 0, removed=True)
             stale = observed_command(box.workspace, "pytest", 0, edit=23, removed=True)
-        self.assertNotIn(AFTER, older["text"])
-        self.assertFalse(older["commands"][0]["stale"])
-        self.assertIn(BEFORE, stale["text"])
-        self.assertTrue(stale["commands"][0]["stale"])
+        self.assertEqual(older["text"], "xframe saw: 2 files changed · 1 command")
+        self.assertFalse(older["commands"][0]["ended_before_change"])
+        self.assertEqual(stale["text"], older["text"])
+        self.assertTrue(stale["commands"][0]["ended_before_change"])
 
     def test_scoped_wording_says_what_xframe_saw(self):
         with Sandbox() as box:
             large_folder(box.workspace)
             _, output = plain(box, "bookstale")
             self.assertEqual(book(box)["method"], reply_places.METHOD)
-            self.assertIn(BEFORE + " xframe saw", output)
-            self.assertTrue(book(box)["commands"][-1]["stale"])
+            self.assertIn("xframe saw: 1 file changed in here · 2 commands\n", output)
+            self.assertTrue(book(box)["commands"][-1]["ended_before_change"])
 
     def test_evidence_marks_and_reopen(self):
         with Sandbox() as box:
             _, output = owner_reply(box, "Chek the folder, dont chnage it", "bookstale")
-            line = f"you asked for a check · 1 file changed · 2 commands · {BEFORE}"
+            line = "you asked for a check · 1 file changed · 2 commands"
             self.assertIn(line, output)
             turn = box.db.execute("SELECT id, native_id, conversation FROM turns").fetchone()
             with closing(sqlite3.connect(box.db_path)) as reopened:
@@ -314,9 +361,9 @@ class StaleEvidence(unittest.TestCase):
                 await until(pilot, lambda: line in plain_screen(app))
                 await send(pilot, app, "/evidence")
                 screen = plain_screen(app)
-                self.assertIn("check · stale", screen)
-                self.assertRegex(screen, r"stale +· pwd")
-                self.assertIn("Stale means the command ended before the last change xframe saw.", screen)
+                self.assertIn("names a test runner · ended before the last change xframe saw", screen)
+                self.assertRegex(screen, r"\d+\.\d{3} s · pwd")
+                self.assertNotIn("Stale means", screen)
 
             run(box, scenario, size=(146, 36))
 
@@ -348,7 +395,7 @@ db.close()
             self.assertEqual(child.returncode, 0, child.stderr)
             self.assertIn(REPLY, child.stdout)
             self.assertNotIn("xframe saw:", child.stdout)
-            self.assertTrue(book(box)["commands"][-1].get("stale"))
+            self.assertTrue(book(box)["commands"][-1].get("ended_before_change"))
 
     def test_check_command_first_words_and_wrappers(self):
         runners = ("pytest", "python -m pytest", "python -m unittest", "unittest", "npm test",
@@ -381,18 +428,18 @@ db.close()
     def test_round_two_wrapped_test_after_code_change(self):
         with Sandbox() as box:
             _, output = plain(box, "bookwrapped")
-            self.assertIn(f"xframe saw: 1 file changed · 1 command · {AFTER}\n", output)
+            self.assertIn("xframe saw: 1 file changed · 1 command\n", output)
             saved = book(box)
             self.assertEqual(saved["files"][0]["path"], "sample.py")
             cmd, = saved["commands"]
-            self.assertEqual((cmd["command"], cmd["check"], cmd["stale"]), (WRAPPED, True, False))
+            self.assertEqual((cmd["command"], cmd["check"], cmd["ended_before_change"]), (WRAPPED, True, False))
             rows = dict(chat_evidence.details(saved))["Commands in this reply"]
-            self.assertIn(" · check · ", rows[0][1])
+            self.assertIn(" · names a test runner · ", rows[0][1])
 
     def test_round_two_reads_past_display_summary(self):
         with Sandbox() as box:
             _, output = plain(box, "bookmultiline")
-            self.assertIn(f"xframe saw: 1 file changed · 1 command · {AFTER}\n", output)
+            self.assertIn("xframe saw: 1 file changed · 1 command\n", output)
             cmd, = book(box)["commands"]
             self.assertTrue(cmd["check"])
             self.assertTrue(cmd["command"].endswith("…"))
@@ -403,10 +450,10 @@ db.close()
             _, output = plain(box, "bookuncertain")
             saved = book(box)
             cmd, = saved["commands"]
-            self.assertEqual((cmd["check"], cmd["stale"]), (False, True))
+            self.assertEqual((cmd["check"], cmd["ended_before_change"]), (False, False))
             details = dict(chat_evidence.details(saved))
-            self.assertNotIn(" · check · ", details["Commands in this reply"][0][1])
-            self.assertIn(chat_evidence.STALE_NOTE, details)
+            self.assertNotIn(" · names a test runner · ", details["Commands in this reply"][0][1])
+            self.assertNotIn(" · ended before the last change xframe saw · ", details["Commands in this reply"][0][1])
             self.assertIn("xframe saw: 1 file changed · 1 command\n", output)
 
     def test_round_two_notes_only_has_no_test_words(self):
@@ -420,6 +467,30 @@ db.close()
 
 
 class OwnerCheck(unittest.TestCase):
+    def test_every_clause_must_be_a_look_tell_or_explicit_no_change_request(self):
+        for message in (
+            "Please review the draft and polish the wording",
+            "Look at the headings and correct any typos",
+            "Check the fixture then patch the problem",
+            "Review and amend the draft",
+            "Please lock the branch",
+            "Chuck the old config",
+            "Check both checkboxes",
+            "Read only; tidy the heading",
+            "Check the file.\nSquash the commits",
+            "Please verify the file, also prettify the table",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(chat_evidence.look_only(message))
+        for message in (
+            "Please inspect the file, then tell me what changed",
+            "Kindly read the report and summarize it",
+            "No edits. Could you compare the files and let me know what differs?",
+            "Check my patch, please",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(chat_evidence.look_only(message))
+
     def test_owner_messages(self):
         classify = getattr(chat_evidence, "look_only", lambda _: None)
         for message, expected in OWNER_MESSAGES:
@@ -474,9 +545,12 @@ class OwnerCheck(unittest.TestCase):
         self.assertTrue(chat_evidence.look_only("Could you check if this looks right"))
         self.assertTrue(chat_evidence.look_only("Review the check in the script"))
 
-    def test_round_two_negated_work_words(self):
+    def test_only_explicit_no_change_clauses_allow_the_prefix(self):
         with Sandbox() as box:
             _, output = owner_reply(box, "Chek it but dont run or restart it", "booknocheck")
+            self.assertFalse(book(box)["look_only"])
+            self.assertNotIn("you asked for a check", output)
+            _, output = owner_reply(box, "Chek it but dont touch or modify it", "booknocheck")
             self.assertTrue(book(box)["look_only"])
             self.assertIn("you asked for a check", output)
             _, output = owner_reply(box, "Chek it but do not run it and restart the pane", "booknocheck")

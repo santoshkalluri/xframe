@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import tempfile
 import time
 
 FOLDER_FILES = 5000
@@ -29,15 +30,79 @@ class FolderLook(Exception):
     """The folder could not be looked at in time (or git failed): said in a note, never fatal."""
 
 
-def git_result(folder, *args, deadline=None, snapshot_seconds=SNAPSHOT_SECONDS, read_only=False):
-    left = None if deadline is None else deadline - time.monotonic()
-    if left is not None and left <= 0:
-        raise FolderLook("xframe could not compare the folder's files in time")
+def scratch_parent(*folders):
+    # tempfile.gettempdir() may create a probe file before returning the directory.
+    parent = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
+    if any(parent.is_relative_to(folder) for folder in folders):
+        parent = Path("/tmp").resolve()
+        if any(parent.is_relative_to(folder) for folder in folders):
+            raise FolderLook("xframe could not create scratch space outside the folder")
+    return parent
+
+
+def _index_copy(path):
+    if not path.is_absolute():
+        raise FolderLook("xframe could not locate the Git index")
     try:
-        command = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false"] if read_only else ["git"]
-        return subprocess.run([*command, "-C", str(folder), *args], capture_output=True,
-                              text=False, env={**os.environ, "LC_ALL": "C"} if read_only else None,
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise FolderLook("xframe could not read the Git index")
+            data = handle.read(HASH_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    if len(data) > HASH_BYTES:
+        raise FolderLook("xframe did not look at the Git index because it was too large")
+    # A split index has a 'link' extension with a four-byte size and at least one object ID.
+    # Reject any plausible header before Git reads a copy. Even a read touches the shared index.
+    offset = data.find(b"link", 12)
+    while offset >= 0:
+        start = offset + 8
+        if 20 <= int.from_bytes(data[offset + 4:start], "big") <= len(data) - start - 20:
+            raise FolderLook("xframe did not read a possible split Git index")
+        offset = data.find(b"link", offset + 4)
+    return data
+
+
+def git_result(folder, *args, deadline=None, snapshot_seconds=SNAPSHOT_SECONDS, isolated=False):
+    folder = Path(folder)
+    command = ["git", "--no-pager", "--no-optional-locks",
+               "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", str(folder)]
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_TRACE")}
+    if isolated:
+        env = {key: value for key, value in env.items() if not key.startswith("GIT_")}
+        env.update(GIT_CEILING_DIRECTORIES=str(folder.parent),
+                   GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
+        command[1:1] = ["-c", "core.attributesFile=/dev/null"]
+    env.update(LC_ALL="C", GIT_TRACE2="0", GIT_TRACE2_EVENT="0", GIT_TRACE2_PERF="0",
+               GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+
+    def run(*arguments):
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            raise FolderLook("xframe could not compare the folder's files in time")
+        return subprocess.run([*command, *arguments], capture_output=True, env=env,
                               timeout=left if left is not None else 30, stdin=subprocess.DEVNULL)
+
+    try:
+        if not isolated and args[0] in ("ls-files", "check-ignore", "diff"):
+            index = run("rev-parse", "--path-format=absolute", "--git-path", "index")
+            if index.returncode:
+                raise FolderLook("xframe could not locate the Git index")
+            original = Path(os.fsdecode(index.stdout.removesuffix(b"\n")))
+            data = _index_copy(original)
+            top = run("rev-parse", "--show-toplevel")
+            if top.returncode:
+                raise FolderLook("xframe could not locate the Git worktree")
+            worktree = Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve()
+            # Freeze the checked bytes so a concurrent index replacement cannot slip a split index in.
+            parent = scratch_parent(worktree, original.resolve().parent)
+            with tempfile.TemporaryDirectory(prefix="xframe-index-", dir=parent) as tmp:
+                copy = Path(tmp) / "index"
+                if data is not None:
+                    copy.write_bytes(data)
+                env["GIT_INDEX_FILE"] = str(copy)
+                return run(*args)
+        return run(*args)
     except subprocess.TimeoutExpired:
         raise FolderLook(f"xframe could not compare the folder's files in time (git took over "
                          f"{snapshot_seconds:g} s)") from None
@@ -48,6 +113,29 @@ def git_result(folder, *args, deadline=None, snapshot_seconds=SNAPSHOT_SECONDS, 
 def _git(folder, *args, deadline=None, snapshot_seconds=SNAPSHOT_SECONDS):
     result = git_result(folder, *args, deadline=deadline, snapshot_seconds=snapshot_seconds)
     return result.stdout if result.returncode == 0 else None
+
+
+def git_paths(git, *, directories=False):
+    flags = ("--directory", "--no-empty-directory") if directories else ()
+    # Git's --modified and status can read content through the repository's filters.
+    return git("ls-files", "-t", "-z", "--full-name", "--cached", "--others",
+               "--exclude-standard", *flags, "--", ".")
+
+
+def git_dirty(git, head, *, untracked=None):
+    # An untracked entry or a staged delta proves dirtiness. Unstaged tracked content is
+    # intentionally unchecked because Git can invoke clean filters to compare it.
+    if untracked is None:
+        found = git("ls-files", "-z", "--others", "--exclude-standard", "--directory",
+                    "--no-empty-directory", "--", ":/")
+        untracked = found.returncode == 0 and bool(found.stdout)
+    if untracked:
+        return True
+    if head:
+        staged = git("diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
+                     "--no-renames", "--ignore-submodules=all", head, "--")
+        if staged.returncode == 0 and staged.stdout:
+            return True
 
 
 def _stat_values(info):
@@ -76,7 +164,7 @@ def snapshot(folder, ignored=None, *, file_limit=FOLDER_FILES, walk_seconds=WALK
     """The job folder's files now; only that folder counts, paths relative to it. First every
     file's size and time (exact; files git ignores too), up to FOLDER_FILES files and WALK_SECONDS.
     For the check's look (ignored paths supplied), stop at the walk's limit.
-    Otherwise, over the limit inside a git repository: what `git status -- .` lists for the folder (coarse:
+    Otherwise, over the limit inside a git repository: tracked and unignored paths (coarse:
     untracked folders as the folder only, "name/"), {"coarse": True}. Over and no repository:
     {"over": True}. Too slow or a git error: {"error": why}. Never raises."""
     started = time.monotonic()
@@ -103,11 +191,11 @@ def _ignored_chat_dirs(folder, deadline):
         return []
     try:
         ignored = git_result(folder, "check-ignore", "--", *(name + "/" for name in candidates),
-                             deadline=deadline, read_only=True)
+                             deadline=deadline)
         if ignored.returncode:
             return []
         tracked = git_result(folder, "ls-files", "-z", "--", *candidates,
-                             deadline=deadline, read_only=True)
+                             deadline=deadline)
     except FolderLook:
         return []
     if tracked.returncode:
@@ -187,36 +275,37 @@ def _walk(folder, deadline, ignored, file_limit, chat, pruned=()):
 
 def _git_look(folder, deadline, file_limit, snapshot_seconds):
     def git(*args):
-        return _git(folder, *args, deadline=deadline, snapshot_seconds=snapshot_seconds)
+        return git_result(folder, *args, deadline=deadline, snapshot_seconds=snapshot_seconds)
 
     top = git("rev-parse", "--show-toplevel")
-    if not top:
+    if top.returncode:
         return {"kind": "none", "root": str(folder), "files": {}, "over": True}
-    top = Path(top.decode().strip())
+    top = Path(os.fsdecode(top.stdout.removesuffix(b"\n")))
     inside = os.path.relpath(Path(folder).resolve(), top.resolve())        # the folder, from the repo's top
     prefix = "" if inside == "." else inside.rstrip("/") + "/"
-    head = (git("rev-parse", "HEAD") or b"").decode().strip() or None
-    listed = (git("status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", ".") or b"").split(b"\0")
-    if len(listed) > file_limit:
+    head = git("rev-parse", "--verify", "-q", "HEAD")
+    listed = git_paths(git, directories=True)
+    if listed.returncode:
+        raise FolderLook("xframe could not list the folder's Git paths")
+    entries = listed.stdout.split(b"\0", file_limit + 1)
+    if len(entries) > file_limit + 1:
         return {"kind": "none", "root": str(folder), "files": {}, "over": True}
-    files, skip = {}, False
-    for entry in listed:
-        if skip:                              # the old name of a rename
-            names, skip = [entry.decode("utf-8", "replace")], False
-        elif len(entry) < 4:
+    files = {}
+    for entry in entries:
+        if not entry:
             continue
-        else:
-            names, skip = [entry[3:].decode("utf-8", "replace")], entry[:1] in (b"R", b"C")
-        for name in names:
-            if prefix and name.rstrip("/") + "/" == prefix:   # the whole job folder is untracked: git cannot tell
-                return {"kind": "none", "root": str(folder), "files": {}, "over": True}
-            if prefix and not name.startswith(prefix):
-                continue                                  # outside the job folder: never counted
+        name = os.fsdecode(entry[2:])
+        if prefix and name.rstrip("/") + "/" == prefix:   # the whole job folder is untracked
+            return {"kind": "none", "root": str(folder), "files": {}, "over": True}
+        if name.startswith(prefix):
+            if time.monotonic() >= deadline:
+                raise FolderLook("xframe could not compare the folder's files in time")
             files[name[len(prefix):]] = _stat(top / name)
     home = Path(folder).resolve() == Path.home().resolve()
     if home:      # the home folder: its hidden top-level folders are other programs' own (.codex, .semgrep)
         files = {name: value for name, value in files.items() if not name.startswith(".")}
-    return {"kind": "git", "root": str(folder), "head": head, "prefix": prefix, "top": str(top), "files": files,
+    return {"kind": "git", "root": str(folder), "head": head.stdout.decode("ascii").strip() if not head.returncode else None,
+            "prefix": prefix, "top": str(top), "files": files,
             "coarse": True, "home": home}
 
 
@@ -229,7 +318,8 @@ def changes(before, after, *, snapshot_seconds=SNAPSHOT_SECONDS):
     changed = {n for n in names if before["files"].get(n) != after["files"].get(n)}
     if after["kind"] == "git" and before["head"] and after["head"] and before["head"] != after["head"]:
         try:
-            committed = _git(after["root"], "diff", "--name-only", "-z", before["head"], after["head"], "--", ".",
+            committed = _git(after["root"], "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
+                             "--no-renames", "--ignore-submodules=all", before["head"], after["head"], "--", ".",
                              deadline=time.monotonic() + snapshot_seconds, snapshot_seconds=snapshot_seconds) or b""
         except FolderLook:
             committed = b""                    # the commits' files are not listed; the rest is

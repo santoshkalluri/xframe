@@ -358,7 +358,7 @@ class Review(unittest.TestCase):
             payloads["user"]["text"] = "owner line\n" * 20_000
             payloads["text"]["text"] = "old claim line\n" * 20_000 + "last claim line"
             commands = payloads["chat_evidence"]["commands"]
-            commands[0].update(check=True, stale=True)
+            commands[0].update(check=True, ended_before_change=True)
             commands.extend([commands[0]] * 1000)
             with box.db:
                 for kind in ("user", "text", "chat_evidence"):
@@ -377,7 +377,7 @@ class Review(unittest.TestCase):
             claim = pack.split(CLAIM + "\n", 1)[1]
             self.assertTrue(claim.startswith("cut here:"))
             self.assertIn("last claim line", claim)
-            self.assertIn("check · stale", pack)
+            self.assertIn("names a test runner · ended before the last change xframe saw", pack)
             self.assertIn("last failure line", pack)
 
             with box.db:
@@ -715,7 +715,7 @@ class Review(unittest.TestCase):
         with Sandbox() as box:
             fixture(box)
             repo(box.workspace, "note.txt", "removed.txt")
-            ws = plain_source(box, "Look at the notes. Do not change any files. [fake:book]")
+            ws = plain_source(box, "Look at the notes. Do not change any files [fake:book]")
             self.assertTrue(book(box)["look_only"])
             self.assertIn("Files xframe saw\nxframe read the owner's message as a request to look only. "
                           "3 files changed during the reply.\n", preview(box, ws))

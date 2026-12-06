@@ -20,6 +20,8 @@ import folder_snapshot
 import history
 import linemode
 import scrollback
+import reply_places
+import reply_pack
 from agents import base as events
 from helpers import ROOT, Sandbox
 from test_app import plain_screen, until
@@ -124,6 +126,19 @@ class ChatEvidence(unittest.TestCase):
             self.assertEqual(history.reply_evidence(box.db, turn)["text"], line)
             self.assertEqual(book(box)["text"], line)
             self.assertIn(line + "\n", scrollback.render(box.db, [ws.session], 0, False))
+
+    def test_saved_reply_drops_all_retired_test_parts(self):
+        with Sandbox() as box:
+            ws, _ = plain(box, "booknocheck")
+            turn = box.db.execute("SELECT id FROM turns").fetchone()[0]
+            line = "you asked for a check · 1 file changed in sub/ · 1 command, 1 failed"
+            for suffix in ("", " xframe saw"):
+                for timing in ("tests last ran before the last change", "tests ran after the last change"):
+                    old = line + " · last test run failed · " + timing + suffix
+                    box.db.execute("UPDATE turn_events SET payload=json_set(payload, '$.text', ?) "
+                                   "WHERE turn_id=? AND kind='chat_evidence'", (old, turn))
+                    self.assertEqual(history.reply_evidence(box.db, turn)["text"], line)
+                    self.assertIn(line + "\n", scrollback.render(box.db, [ws.session], 0, False))
 
     def test_plain_evidence_earlier_lists_the_latest_five_numbered_replies(self):
         with Sandbox() as box:
@@ -340,6 +355,59 @@ def places(root):
 
 
 class WhereTheReplyWorked(unittest.TestCase):
+    def test_git_look_leaves_the_shared_split_index_timestamp_alone(self):
+        with Sandbox() as box:
+            root = box.workspace
+            repo(root, "note.txt")
+            git(box, "update-index", "--split-index")
+            shared, = (root / ".git").glob("sharedindex.*")
+            os.utime(shared, ns=(10**9, 10**9))
+            _, output = plain(box, "bookquiet")
+            self.assertNotIn("xframe saw:", output)
+            self.assertEqual(shared.stat().st_mtime_ns, 10**9)
+            self.assertIn("xframe did not read a possible split Git index.", book(box)["notes"])
+
+    def test_git_looks_never_run_configured_programs_or_refresh_index(self):
+        with Sandbox() as box:
+            root = box.workspace
+            (root / ".gitattributes").write_text("note.txt filter=fixture diff=fixture\n")
+            repo(root, "note.txt", ".gitattributes")
+            (root / ".git/info/exclude").write_text("ignored/\n")
+            (root / "ignored").mkdir()
+            (root / "ignored/file").touch()
+            marker = box.dir / "programs-ran"
+            helper = box.dir / "helper"
+            helper.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{marker}'\ncat\n")
+            helper.chmod(0o755)
+            for option, command in (
+                ("filter.fixture.clean", f"{helper} clean"),
+                ("filter.fixture.smudge", f"{helper} smudge"),
+                ("diff.external", f"{helper} external"),
+                ("diff.fixture.command", f"{helper} driver"),
+                ("diff.fixture.textconv", f"{helper} textconv"),
+                ("core.fsmonitor", str(helper)),
+            ):
+                git(box, "config", option, command)
+            index = root / ".git/index"
+            saved_index = (index.read_bytes(), index.stat().st_mtime_ns)
+            started = time.time_ns()
+            (root / "note.txt").write_text("changed bytes\n")
+            _, output = plain(box, "bookquiet")
+            self.assertNotIn("xframe saw:", output)
+            scoped = reply_places.look(root, set(), (), started, time.time_ns(),
+                                       time.monotonic() + 2, "size")
+            self.assertEqual([row["path"] for row in scoped["files"]], ["note.txt"])
+            coarse = folder_snapshot.snapshot(root, file_limit=2)
+            self.assertEqual(coarse["kind"], "git")
+            self.assertIn("note.txt", coarse["files"])
+            row, = scoped["files"]
+            _, changes = reply_pack.file_lines([(root, row, {"exact_paths": True})])
+            self.assertIn("+changed bytes", changes[0])
+            with self.subTest("Git started a configured program"):
+                self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
+            with self.subTest("Git wrote the index"):
+                self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), saved_index)
+
     def test_scoped_deletions_require_a_file_tool_report(self):
         with Sandbox() as box:
             large_folder(box.workspace)
@@ -395,7 +463,7 @@ class WhereTheReplyWorked(unittest.TestCase):
                 ("plain project", "literal.txt", "changed"): hashlib.sha256(b"cd").hexdigest(),
                 (".", "top.txt", "changed"): hashlib.sha256(b"top").hexdigest(),
             })
-            self.assertEqual(saved["projects"][0]["source"]["dirty"], True)
+            self.assertIsNone(saved["projects"][0]["source"]["dirty"])
             self.assertTrue(saved["projects"][0]["source"]["commit"])
             self.assertEqual(saved["commands"][0]["cwd"], str(box.workspace / "council"))
             self.assertIn(line, scrollback.render(box.db, [turn["native_id"]], 0, False))
@@ -467,7 +535,7 @@ class WhereTheReplyWorked(unittest.TestCase):
             git_result = folder_snapshot.git_result
 
             def slow_git(*args, **kwargs):
-                if "status" in args:
+                if "--others" in args:
                     raise folder_snapshot.FolderLook("generated timeout")
                 return git_result(*args, **kwargs)
 
@@ -515,7 +583,9 @@ class WhereTheReplyWorked(unittest.TestCase):
                                            text=True).strip()
             saved = book(box)
             council = next((p["source"] for p in saved.get("projects", []) if p["path"] == "council"), {})
-            self.assertEqual(council, {"commit": head, "dirty": False, "commits": [head]})
+            self.assertEqual(council, {"commit": head, "dirty": None, "commits": [head]})
+            self.assertIn("xframe did not check unstaged tracked content for Git dirtiness in council/.",
+                          saved["notes"])
 
     def test_home_skip_is_only_in_evidence(self):
         with Sandbox() as box, patch.dict(os.environ, {"HOME": str(box.workspace)}):

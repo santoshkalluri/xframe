@@ -22,6 +22,9 @@ import redact
 import textsafe
 
 OVERLAP_NOTE = "Another agent was also working during this reply; some of these changes may be its."
+_RETIRED_EVIDENCE_SUFFIX = re.compile(
+    r"(?: · (?:no test run seen|last test run failed|tests (?:last ran before|ran after) the last change"
+    r"(?: xframe saw)?))+$")
 
 
 def initialize(db):
@@ -180,7 +183,7 @@ def _event_payload(kind, payload):
     data = textsafe.stored(json.loads(payload))
     if kind == "chat_evidence":
         if isinstance(data.get("text"), str):
-            data["text"] = data["text"].removesuffix(" · no test run seen")
+            data["text"] = _RETIRED_EVIDENCE_SUFFIX.sub("", data["text"])
         for item, key in _evidence_paths(data):
             if encoded := item.pop(key + "_key", None):
                 item[key] = textsafe.path_from_key(encoded)

@@ -1,8 +1,7 @@
 """Conservative redaction of high-confidence secret shapes before anything is stored.
 
 Applied to what goes into the database (the turn event log and the input history),
-never to what is shown live. Only shapes that are very unlikely to be anything else
-are replaced, so ordinary text is left alone:
+and to command labels. The recognized forms are:
 
   - private key blocks (-----BEGIN ... PRIVATE KEY----- ... -----END ...)
   - provider keys with known prefixes: sk-ant-, sk-proj-, sk-, ghp_/gho_/ghu_/ghs_/ghr_,
@@ -15,6 +14,9 @@ are replaced, so ordinary text is left alone:
   - curl's -u / --user user:password (the password)
   - assignments of password/passwd/secret/api_key/apikey/token/access_key/auth_token
     to a bare value of at least 6 characters, or to a quoted value of any length
+    (e.g. API_KEY=..., "password": "...")
+  - values of shell flags and environment assignments whose names contain key,
+    token, secret, password, passwd or auth, including short values
 
 Not redacted: secrets with no recognisable shape (a bare random string, a password in a
 sentence), cookies passed other ways than a Cookie header (curl -b), credentials in a URL
@@ -26,6 +28,79 @@ import re
 from textsafe import clean
 
 MARK = "[redacted: {}]"
+_KEY_WORDS = r"(?:key|token|secret|password|passwd|auth)"
+# These name input, attribution, and a model resource rather than a credential.
+_FLAG = rf"--?(?!(?:keyboard|author|tokenizer-path)(?![\w.-]))(?=[\w.-]*{_KEY_WORDS})[\w][\w.-]*"
+_ENV = rf"(?=[\w]*{_KEY_WORDS})[a-z_]\w*"
+_MASKED = re.compile(r"\[redacted: [^\]\r\n]+\]")
+_BACKTICK = "\x60"
+_SECRET_HEAD = re.compile(
+    rf"""(?<![\w-])(?:"""
+    rf"""(?P<wrap>['"])(?:{_FLAG}|{_ENV})="""
+    rf"""|(?P<quote>['"]?){_FLAG}(?P=quote)(?:=|(?:[ \t]+|\\\r?\n)+)"""
+    rf"""|{_ENV}=)""",
+    re.I)
+
+
+def _value_end(value, start, wrap):
+    if masked := _MASKED.match(value, start):
+        return masked.end()
+    closing = [wrap] if wrap else []
+    index = start
+    while index < len(value):
+        char = value[index]
+        top = closing[-1] if closing else None
+        if char == "\\" and top != "'":
+            index += 2
+            continue
+        if char == top:
+            closing.pop()
+            if wrap and not closing:
+                break
+        elif top not in ("'", _BACKTICK):
+            if value.startswith("$(", index) or top != '"' and value.startswith(("<(", ">("), index):
+                closing.append(")")
+                index += 2
+                continue
+            if char == "$" and value[index + 1:index + 2] == "{":
+                closing.append("}")
+                index += 2
+                continue
+            if char == _BACKTICK or char in "'\"" and top != '"':
+                if not closing and index > start and char not in value[index + 1:]:
+                    after = value[index + 1:index + 2]
+                    if not (after.isalnum() or after == "_"):
+                        break
+                    index += 1          # a stray quote inside a bare value (first`second): still the value
+                    continue
+                closing.append(char)
+            elif char == "(" and top == ")":
+                closing.append(")")
+            elif not closing and (char.isspace() or char in ";&|<>()"):
+                break
+        index += 1
+    return index
+
+
+# Exactly what _mask_quoted_assignment leaves behind: the mark inside its quotes, or after an
+# opening quote that is never closed on that line.
+_KEPT_QUOTED = re.compile(r"""(["'\x60])\[redacted: secret\](?:\1|\\?(?=[\r\n]|\Z))""")
+
+
+def _mask_shell_secrets(value):
+    pieces, cursor = [], 0
+    for match in _SECRET_HEAD.finditer(value):
+        if match.start() < cursor:
+            continue
+        start = match.end()
+        end = _value_end(value, start, match["wrap"])
+        if _KEPT_QUOTED.match(value, start):
+            continue                    # already masked as a quoted assignment: keep its quotes
+        if end > start:
+            pieces.extend((value[cursor:start], MARK.format("secret")))
+            cursor = end
+    return "".join((*pieces, value[cursor:]))
+
 
 _QUOTED_ASSIGNMENT = re.compile(
     r"""(?i)(?P<key>(?:password|passwd|secret|api[ _-]?key|auth[_-]?token|access[_-]?key|token)"""
@@ -82,6 +157,7 @@ def text(value):
     if not isinstance(value, str) or not value:
         return value
     value = _QUOTED_ASSIGNMENT.sub(_mask_quoted_assignment, value)
+    value = _mask_shell_secrets(value)
     for pattern, replace in PATTERNS:
         value = pattern.sub(replace, value)
     return value
