@@ -106,6 +106,26 @@ class NextSend(unittest.TestCase):
 
             run(box, again)
 
+    def test_an_agent_only_tabbed_to_is_the_target_on_reopen(self):
+        with Sandbox() as box:
+            async def save(pilot, app):
+                await send(pilot, app, "/claude")
+                await say(pilot, app, "Claude Code speaks last")
+                await send(pilot, app, "/codex")                 # selected, no model chosen, nothing sent
+                chat = app.thread.id
+                await exit_chat(pilot, app)
+                return chat
+
+            chat = run(box, save)
+
+            async def again(pilot, app):
+                await reopen(pilot, app, chat)
+                selected = app.agent_of(app.current)
+                await say(pilot, app, "For the agent I had selected")
+                return selected, box.turn_calls()[-1]["agent"]
+
+            self.assertEqual(run(box, again), ("codex", "codex"))
+
     def test_second_codex_entry_is_restored_without_a_selection_key(self):
         with Sandbox() as box:
             async def save(pilot, app):

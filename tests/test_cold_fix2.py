@@ -85,5 +85,19 @@ class CodeIsNotASecret(unittest.TestCase):
                          "cli --password [redacted: secret] DB_PASSWORD=[redacted: secret]")
 
 
+class SavedTerminalCommand(unittest.TestCase):
+    def test_a_terminal_command_is_saved_with_the_command_line_masking(self):
+        import sessions
+        with Sandbox() as box:
+            sessions.initialize(box.db)
+            error = sessions.store_terminal_run(box.db, "chat-1", 1.0, 2.0, box.workspace,
+                                                "deploy --password hunter2 TOKEN=abc123", "done", "ended", 0)
+            self.assertIsNone(error)
+            saved = sessions.terminal_runs(box.db, "chat-1")[0]["command"]
+        self.assertNotIn("hunter2", saved)
+        self.assertNotIn("abc123", saved)
+        self.assertIn("deploy --password", saved)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1311,8 +1311,8 @@ class XframeApp(Team, Jobs, Actions, App):
         previous = sessions.setting(self.entry_db, key) or ""
         if ws.session:
             target = ws.session if keep_used or ws.session == previous else ""
-        else:
-            target = ws.entry_choice or ""
+        else:       # not used yet: its saved choice, or (an agent he only tabbed to) the entry itself
+            target = ws.entry_choice or f"entry:{self.current}"
         if target != previous:
             sessions.set_setting(self.entry_db, key, target)
 
@@ -3098,6 +3098,8 @@ class XframeApp(Team, Jobs, Actions, App):
         target = sessions.setting(self.entry_db, f"chat.target:{conversation}")
         last = placed.get(target) or next((key for key, pane in self.panes.items()
                                           if target and pane.ws.entry_choice == target), None)
+        if last is None and target and target.startswith("entry:") and target[6:] in self.panes:
+            last = target[6:]
         last = last or placed.get(found.get("last_session"))
         if last is not None:
             self.select(last)

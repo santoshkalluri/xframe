@@ -248,7 +248,7 @@ def store_terminal_run(db, conversation, started, finished, cwd, command, output
         with db:
             db.execute("INSERT INTO terminal_runs(conversation, started, finished, cwd, command, output, state, code) "
                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                       stored((conversation, started, finished, path_key(cwd), redact.text(command),
+                       stored((conversation, started, finished, path_key(cwd), redact.command(command),
                                redact.text(output), state, code)))
     except sqlite3.Error as exc:
         return str(exc)
