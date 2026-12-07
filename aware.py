@@ -114,29 +114,36 @@ class Facts:
     files: list
     commands: list
     verdicts: list
+    files_recorded: bool = True
+    commands_recorded: bool = True
+    overlap: bool = False
 
 
-def facts(db, turn_id, *, whole_reply=False):
+def facts(db, turn_id):
     prompts = [asked for _, asked in history.user_messages(db, turn_id)]
     book = history.reply_evidence(db, turn_id) or {}
     verdicts = list(history.chat_reviews(db, turn_id))
     if prompts and (source := prompts[0].get("review_turn")):
         verdicts.extend(review.results_for(db, source, turn_id))
     commands = book.get("commands")
+    commands_recorded = commands is not None
     if commands is None:
         commands = chat_evidence.commands(db, turn_id, {})
-    if whole_reply:
-        answer = "\n\n".join(reply_pack.answer_text(data) for kind, data in history.turn_events(db, turn_id)
-                             if kind == "text" and data.get("text", "").strip())
-    else:
-        claim = history.final_answer(db, turn_id)
-        answer = reply_pack.answer_text(claim) if claim else ""
+        for cmd in commands:
+            cmd["check"] = chat_evidence.is_check(command_text(cmd), cmd.get("exit_code"))
+    claim = history.final_answer(db, turn_id)
+    answer = reply_pack.answer_text(claim) if claim else ""
     return Facts(
         "\n".join(filter(None, (owner_words(asked) for asked in prompts))),
         answer,
-        list(dict.fromkeys(reply_pack.file_name(row) for row in book.get("files", ())
-                           if row.get("path") and row.get("kind") not in ("reported", None))),
-        commands, verdicts)
+        file_names(book), commands, verdicts,
+        "files" in book and not book.get("files_note") and book.get("files_checked") is not False,
+        commands_recorded or bool(commands), history.OVERLAP_NOTE in book.get("notes", ()))
+
+
+def file_names(book):
+    return list(dict.fromkeys(reply_pack.file_name(row) for row in book.get("files", ())
+                              if row.get("path") and row.get("kind") not in ("reported", None)))
 
 
 def count(number, noun):
@@ -155,28 +162,48 @@ def verdict_text(verdict):
     return verdict.get("name") or agents.name(verdict["agent"]), review.verdict_label(verdict)
 
 
-def item(turn_id, who, data):
+def path_list(files, extra):
+    if not files:
+        return ""
+    names = [quote(path, inline=True) for path in files]
     paths = []
-    for index, path in enumerate(data.files):
-        paths.append(quote(path, inline=True))
-        left = len(data.files) - index - 1
-        if len(", ".join(paths)) + (len(f", +{left} more") if left else 0) > 105:
-            paths[-1] = f"+{left + 1} more"
-            break
+    left = len(files)
+    # The item already reserved room for the omitted-name count.
+    room = extra + len(f"+{left} more")
+    full = ", ".join(names)
+    if len(full) <= room:
+        return " (" + full + ")"
+    for name in names:
+        used = len(name) + (2 if paths else 0)
+        suffix = len(f", +{left - 1} more") if left > 1 else 0
+        if used + suffix <= room:
+            paths.append(name)
+            room -= used
+            left -= 1
+    if left:
+        paths.append(f"+{left} more")
+    return " (" + ", ".join(paths) + ")"
+
+
+def item(turn_id, who, data, *, had_exit=False, extra=0):
     failed = sum(map(chat_evidence._failed, data.commands))
-    parts = [f"turn {turn_id}", who, "owner asked " + quote(data.owner, inline=True, limit=84),
-             "xframe saw " + count(len(data.files), "file")]
-    if paths:
-        parts[-1] += " (" + ", ".join(paths) + ")"
-    parts.append(command_count(len(data.commands), failed))
-    checks = [cmd for cmd in data.commands if cmd.get("check") and cmd.get("end") is not None]
-    # Books saved by older builds can have a status without an end stamp.
-    if not checks:
-        checks = [cmd for cmd in data.commands if cmd.get("check")]
-    if checks:
-        check = max(checks, key=lambda cmd: cmd.get("end") or 0)
+    parts = [f"turn {turn_id}", who, "owner asked " + quote(data.owner, inline=True, limit=84)]
+    if data.files_recorded or data.files:
+        parts.append("xframe saw " + count(len(data.files), "file") + path_list(data.files, extra))
+    if not data.files_recorded:
+        parts.append("file changes not recorded" if not data.files else "other file changes not recorded")
+    if data.overlap:
+        parts.append("files may be the other agent's: both worked at once")
+    parts.append(command_count(len(data.commands), failed) if data.commands_recorded else "commands not recorded")
+    # Older books can lack start stamps. Read those in saved order.
+    checks = (cmd for cmd in reversed(data.commands) if cmd.get("check"))
+    if check := max(checks, key=lambda cmd: cmd.get("start") or 0, default=None):
         text = quote(command_text(check), command=True, inline=True, limit=94)
-        status = chat_evidence.command_status(check)
+        state = check.get("state")
+        if check.get("exit_code") is None and state in ("running", "stopped"):
+            status = "stopped" if state == "stopped" or had_exit else "did not finish"
+        else:
+            status = chat_evidence.command_status(check)
         stale = ", ended before the last change" if check.get("ended_before_change") else ""
         parts.append(f"last check {text} ({status}{stale})")
     if data.verdicts:
@@ -231,29 +258,53 @@ def _prepare(db, conversation, native_id, name, cue, already):
     lookup = f"Look up a turn by ID, for example xframe find --turn {missed[0]['id']}."
     items, ids, authors, files = [], [], {}, set()
     commands = failed = 0
+    missing_files = missing_commands = overlap = False
+    recorded_files = recorded_commands = False
     length = len(header) + len(lookup) + 1
     older = ""
     for row in missed:
         turn_id = row["id"]
-        label = entry_name(row["native_id"], row["agent"])
+        agent = row["agent"]
+        label = agent_name = agents.name(agent)
+        model = (row["model"] or "").partition(" · ")[0]
+        if model:
+            label += " " + (agents.get(agent).display_model(model) if agents.known(agent) else model)
         data = facts(db, turn_id)
-        line = item(turn_id, quote(label, inline=True, limit=60), data)
+        who = quote(label, inline=True, limit=60)
+        had_exit = history.exit_recorded(db, turn_id)
+        line = item(turn_id, who, data, had_exit=had_exit)
         left = len(missed) - len(items) - 1
         next_older = (f"{count(left, 'older turn')} left out. /catchup show lists them. "
                       'Search with xframe find "words".') if left else ""
-        if length + len(line) + 1 + (len(next_older) + 1 if next_older else 0) > LIMIT:
+        room = LIMIT - length - len(line) - 1 - (len(next_older) + 1 if next_older else 0)
+        if room < 0:
             break
+        if data.files:
+            line = item(turn_id, who, data, had_exit=had_exit, extra=room)
         length += len(line) + 1
         older = next_older
         items.append(line)
         ids.append(turn_id)
-        authors.setdefault(label, None)
+        row_label = agent_name if entry_name(row["native_id"], agent) == agent_name else label
+        authors.setdefault(row_label, None)
         files.update(data.files)
         commands += len(data.commands)
         failed += sum(map(chat_evidence._failed, data.commands))
+        missing_files |= not data.files_recorded
+        missing_commands |= not data.commands_recorded
+        recorded_files |= data.files_recorded or bool(data.files)
+        recorded_commands |= data.commands_recorded
+        overlap |= data.overlap
     block = "\n".join(filter(None, (header, older, *reversed(items), lookup)))
     authors = [quote(label, inline=True, limit=35)[1:-1] for label in authors]
     who = " and ".join(authors) if len(authors) <= 2 else "other entries"
-    row = (f"with what {who} did since: {count(len(ids), 'turn')} · {count(len(files), 'file')} · "
-           f"{command_count(commands, failed)}")
+    file_row = count(len(files), "file")
+    if missing_files:
+        file_row = f"{file_row} recorded, some not recorded" if recorded_files else "files not recorded"
+    if overlap:
+        file_row += " (overlap)"
+    command_row = command_count(commands, failed)
+    if missing_commands:
+        command_row = (f"{command_row} recorded, some not recorded" if recorded_commands else "commands not recorded")
+    row = f"with what {who} did since: {count(len(ids), 'turn')} · {file_row} · {command_row}"
     return Added(block, tuple(ids), row, cue)

@@ -298,9 +298,12 @@ def main():
         try:
             path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
             out(lookup.read(path, Path.cwd(), args.words, args.turn))
+        except lookup.TurnNotFound as exc:
+            out(str(exc))
+            parser.exit(1)
         except ValueError as exc:
-            parser.exit(2, str(exc) + "\n")
-        except (sqlite3.Error, OSError):
+            parser.exit(2, one_line(str(exc)) + "\n")
+        except (sqlite3.Error, OSError, KeyboardInterrupt, *lookup.BAD_EVENT):
             parser.exit(1, "xframe cannot read the saved record.\n")
         return
     args.db = args.db or ROOT / "database/state.db"

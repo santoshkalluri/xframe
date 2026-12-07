@@ -180,7 +180,8 @@ class Awareness(unittest.TestCase):
         self.assertIn(ROW, scrollback.render(self.db, [focus.session], 0, colour=False))
         self.assertIn(ROW, line_mode(self.box, f"/resume {self.codex.session}", "/catchup show"))
         source = review.latest(self.db, focus.thread.id, self.box.workspace, focus.session)
-        self.assertIn(f"xframe's message\n{ROW} 1 turn · 0 files · 0 commands\n\n", review.pack(source))
+        self.assertIn(f"xframe's message\n{ROW} 1 turn · files not recorded · commands not recorded\n\n",
+                      review.pack(source))
         matches = saved_find.scan(str(self.box.db_path), saved_find.parse('"Awareness receiver words."'),
                                   None, threading.Event())
         hit = next(hit for hit in matches.hits if hit.turn_id == turn_id)
