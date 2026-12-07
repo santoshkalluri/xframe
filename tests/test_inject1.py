@@ -240,7 +240,7 @@ class SkillHints(unittest.TestCase):
         output = line_mode(self.box, f"/resume {codex.session}", "/skills")
         self.assertIn("cues sent 1 · cues followed by skill use 1", output)
         self.assertIn("orchard · codex home · named 0 · used 2", output)
-        self.assertIn("web-recipe · claude home · named 0 · used 2", output)
+        self.assertIn("web-recipe · claude home · named 0 · used 0", output)
 
     def test_used_before_a_hint_suppresses_it(self):
         with patch.dict(os.environ, {"FAKE_SKILL_NAME": "web-recipe"}):

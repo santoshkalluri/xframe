@@ -579,7 +579,9 @@ def cue(agent, pins, commands=(), *, skill_cue=True):
     names = [display_name(item.name) for item in pins]
     prefix = "\nThe owner pinned: "
     full = prefix + ", ".join(names) + "." if names else ""
-    for line in knowledge.cue_lines(commands, limit - len(block), len(full)):
+    offered = []
+    for name, line in knowledge.cue_lines(commands, limit - len(block), len(full)):
+        offered.append(name)
         block += "\n" + line
     if names:
         guidance = " Use a pinned skill when this is its kind of task."
@@ -603,8 +605,7 @@ def cue(agent, pins, commands=(), *, skill_cue=True):
                     block += line
                     names = [*shown, more]
                     break
-    return Added("cue", block, pins=tuple(names), skill_cue=skill_cue,
-                 offered=tuple(item.name for item in commands))
+    return Added("cue", block, pins=tuple(names), skill_cue=skill_cue, offered=tuple(offered))
 
 
 def reminder(files, agent):
@@ -748,7 +749,9 @@ def select(catalog, message, agent, state, blocked, pins=(), commands=()):
     elif since_cue >= 5:
         cue_reason = "five turns since the last"
     if cue_reason and (pinned or own_skills or commands):
-        return cue(agent, pinned, commands, skill_cue=bool(pinned or own_skills)), f"cue: {cue_reason}"
+        addition = cue(agent, pinned, commands, skill_cue=bool(pinned or own_skills))
+        if addition.skill_cue or addition.offered:
+            return addition, f"cue: {cue_reason}"
 
     if state.reminder_compacted or state.turns - state.last_reminder >= 8:
         if addition := reminder(catalog.instructions, agent):
@@ -787,12 +790,13 @@ def totals(db, folder, catalog):
     cues, cues_used = 0, 0
     by_resource = defaultdict(set)
     for item in catalog.entries:
-        by_resource[item.resource].add(item.key)
+        key = item.agent, item.key
+        by_resource[item.agent, item.resource].add(key)
         if item.native_skill:
-            by_resource[item.native_skill].add(item.key)
+            by_resource[item.agent, item.native_skill].add(key)
     last_turn, used_here = None, set()
-    for turn, outcome, kind, payload in db.execute("""
-        SELECT t.id, t.outcome, e.kind, CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END
+    for turn, agent, outcome, kind, payload in db.execute("""
+        SELECT t.id, s.agent, t.outcome, e.kind, CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END
           FROM agent_sessions s JOIN turns t ON t.native_id=s.native_id
           JOIN turn_events e ON e.turn_id=t.id
          WHERE s.workspace=? AND (e.kind='skill_access' OR
@@ -806,16 +810,16 @@ def totals(db, folder, catalog):
         data = json.loads(payload)
         if kind == "skill_access":
             for key in data.get("keys", ()):
-                used_here.update(by_resource.get(key, ()))
+                used_here.update(by_resource.get((agent, key), ()))
         elif outcome == "completed":
             hint, result = data["skill_hint"], data.get("skill_used")
             if hint.get("kind") == "cue" and hint.get("skill_cue", True):
                 cues += 1
                 cues_used += bool(result)
             elif key := hint.get("key"):
-                named[key] += hint.get("kind") == "named"
+                named[agent, key] += hint.get("kind") == "named"
                 if result is True:  # Also handles older receipts without a tool event.
-                    used_here.add(key)
+                    used_here.add((agent, key))
     used.update(used_here)
     return named, used, cues, cues_used
 
@@ -887,8 +891,9 @@ async def command(db, folder, argument):
             if too_long:
                 tags += " · name too long to hint"
             description = quote(item.text, inline=True, limit=105)
-            lines.append(f"{display_name(item.name)} · {item.source}{tags} · named {named[item.key]}"
-                         f" · used {used[item.key]}\n  {description}")
+            key = item.agent, item.key
+            lines.append(f"{display_name(item.name)} · {item.source}{tags} · named {named[key]}"
+                         f" · used {used[key]}\n  {description}")
         return "\n".join(lines if catalog.entries else [*lines, "No skills found for this folder."])
     matches = catalog.names.get(name.removeprefix("/").casefold())
     if not matches:

@@ -141,7 +141,7 @@ class SkillRules(unittest.TestCase):
                     self.assertNotIn("used motion", skills.saved_row(user))
         out = line_mode(self.box, "/skills")
         self.assertIn("cues sent 1 · cues followed by skill use 0", out)
-        self.assertIn("motion · claude home · named 4 · used 3", out)
+        self.assertIn("motion · claude home · named 1 · used 0", out)
 
     def test_n4_receiver_wins_when_the_other_catalog_is_full(self):
         claude = make_skill(self.box.workspace / ".claude", "control", "Claude folder copy.")

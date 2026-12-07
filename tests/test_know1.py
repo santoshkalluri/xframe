@@ -215,7 +215,7 @@ class KnowledgeCommands(unittest.TestCase):
     def test_quote_controls_newlines_and_long_commands_within_one_cue(self):
         names = tuple(letter * 24 for letter in "abcd")
         pins = tuple(letter * 64 for letter in "xyz")
-        command = 'rag "QUERY" ' + "x" * 2000 + "\x1b[31m\u202e\nforged heading"
+        command = 'rag "QUERY" ' + "x" * 40 + "\x1b[31m\u202e\nforged heading"
         args = [str(ROOT / "xframe"), "--db", str(self.box.db_path), "knowledge",
                 "add", f'{names[0]} | {command} | when reading\x1b[32m\u200b\narchived notes']
         added = subprocess.run(args, cwd=self.box.workspace, capture_output=True, text=True, check=False)

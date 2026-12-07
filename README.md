@@ -100,12 +100,14 @@ Register a retrieval command you already use with
 `/knowledge add rag | rag "QUERY" --limit 5 | when looking up archived terminal behavior`.
 Use the literal word `QUERY` where the agent should put its query. Names use
 letters, digits, and dashes, up to 24 characters. The description can be up
-to 160 characters. You can save up to four commands.
+to 160 characters and the command can be up to 200 characters. You can save up
+to four commands.
 
 XFrame offers available commands in the task-start cue. The agent decides when
-to run them and checks any hits it uses. XFrame records observed runs from the
-agent's shell tool events. `/knowledge` shows offers and runs in the current
-folder and marks programs that are missing from the agent's PATH.
+to run them and checks any hits it uses. Runs are counted from the command the
+agent sent because xframe cannot see processes. `/knowledge` shows offers and
+runs in the current folder and marks commands that are too long or missing
+from the agent's PATH.
 
 Use `/knowledge remove NAME` to delete an entry. Use `/knowledge off` and
 `/knowledge on` to switch knowledge cues for all folders. Add a name to
