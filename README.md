@@ -258,7 +258,7 @@ they are sent: a crash loses them.
                         and Codex credits when reported
     /evidence           what xframe saw in the last finished reply; /evidence earlier picks one,
                         and /evidence all shows the full list
-    /catchup show       see the turns the selected agent missed
+    /catchup show       see finished turns xframe has not sent the selected agent
     /catchup send       send those turns to the selected agent in a new turn. Add a message
                         after /catchup send to tell the agent what to do now.
     /fresh show         preview the hand-over for the selected agent.
@@ -269,6 +269,11 @@ they are sent: a crash loses them.
     /close              close the selected entry here and its own window (its chat is kept)
     /help               keys, commands, each agent's state and how its turns run
     /exit               leave
+
+Catch-up and hand-overs keep the newest turns that fit and say how many older turns
+they left out. A completed send or hand-over closes those older turns too. The
+short line says `cut to fit` when content was trimmed and `not sent` if the agent
+never got the message. Both commands require a chat without a running team job.
 
 Local command output goes above any running replies. Ctrl+End brings you back to the
 live transcript. A reply's evidence line says when it saw commands and could not check

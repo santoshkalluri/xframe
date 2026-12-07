@@ -606,6 +606,8 @@ class Workspace:
         workspace = self.run_folder()
         native_id = await asyncio.to_thread(self.adapter.start_session, workspace, title)
         self._stopped_before_start()     # Esc while the session was being created: keep nothing
+        if fresh_from and catchup.team_active(self.db, self.thread.id):
+            raise ProtocolError(catchup.CHAT_ONLY)
         if self.thread.id is None:
             self.thread.id = str(uuid.uuid4())
         model = self.entry_model if self.entry_model is not None else self.model()
@@ -633,6 +635,8 @@ class Workspace:
             self.path = str(prompt.folder)
         try:
             if isinstance(prompt, fresh.Send):
+                if catchup.team_active(self.db, self.thread.id):
+                    raise ProtocolError(catchup.CHAT_ONLY)
                 if self.task is not None:
                     raise ProtocolError(fresh.CHAT_ONLY)
                 if self.session is None or not self.thread.id:
@@ -686,6 +690,8 @@ class Workspace:
             names, pending, waiting = prompt.context() if prompt.context else ({}, (), ())
             pack = await fresh.read(self.db, self.thread.id, fresh_from, prompt.name,
                                     names=names, pending=pending, waiting=waiting)
+            if catchup.team_active(self.db, self.thread.id):
+                raise ProtocolError(catchup.CHAT_ONLY)
             prompt = fresh.Request(pack, prompt.words, sessions.context_of(self.db, fresh_from))
             self._stopped_before_start()
             native_id = await self._start_session(prompt, fresh_from=fresh_from)
@@ -744,16 +750,28 @@ class Workspace:
         style = "" if reviewing or catching_up or fresh_from or (plan and not advice) else simple_line(self.db)
         # What is stored as your message is your own words; the added style line is kept apart.
         item = getattr(prompt, "item", None)          # the attached reply: which turn it was (never sent twice)
-        log.event("user", text=prompt.shown if plan or reviewing or catching_up or fresh_from else str(prompt),
-                  **({"review_turn": prompt.source_id} if reviewing else {}),
-                  **({"catchup_turns": prompt.included, "catchup_prompt": str(prompt),
-                      "catchup_words": prompt.words} if catching_up else {}),
-                  **({"fresh_divider": prompt.divider, "fresh_prompt": str(prompt),
-                      "fresh_words": prompt.words, "fresh_turns": prompt.included} if fresh_from else {}),
-                  **({"shown": prompt.shown, "relay": relay} if relay else {}),
-                  **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
-                  **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
-                  **({"style": style} if style else {}))
+        pack_request = catching_up or bool(fresh_from)
+        delivery = None
+        user = dict(text=prompt.shown if pack_request or plan or reviewing else str(prompt),
+                    **({"review_turn": prompt.source_id} if reviewing else {}),
+                    **({"pack_summary": prompt.summary} if pack_request else {}),
+                    **({"catchup_turns": prompt.included, "catchup_left_out": prompt.left_out,
+                        "catchup_prompt": str(prompt), "catchup_words": prompt.words} if catching_up else {}),
+                    **({"fresh_divider": prompt.divider, "fresh_prompt": str(prompt), "fresh_words": prompt.words,
+                        "fresh_turns": prompt.included, "fresh_left_out": prompt.left_out} if fresh_from else {}),
+                    **({"shown": prompt.shown, "relay": relay} if relay else {}),
+                    **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
+                    **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
+                    **({"style": style} if style else {}))
+        user_seq = log.event("user", **user)
+
+        def record_delivery(delivered):
+            nonlocal delivery
+            delivery = delivered
+            line = catchup.request_line(prompt, delivered, refreshing=bool(fresh_from))
+            log.event("user", replace_seq=user_seq, **{**user, "text": line, "pack_delivered": delivered})
+            return catchup.Delivery(line)
+
         sent = f"{prompt}\n\n{style}" if style else prompt
         observe = self.observe_replies and not plan and self.task is None and log.turn_id is not None
         recorder = self._recorder = Recorder(log, command_details=observe)
@@ -805,9 +823,13 @@ class Workspace:
                         observation.end()
                 if isinstance(event, (events.TextDelta, events.Text, events.Tool)):
                     answered = True
+                    if pack_request and delivery is None:
+                        yield record_delivery(True)
                 if isinstance(event, events.Exit) and event.interrupted:
                     delivered = await self._delivered(adapter, native_id, before)
                     event = dataclasses.replace(event, delivered=delivered)
+                    if pack_request and delivery != delivered:
+                        yield record_delivery(delivered)
                     if not delivered:
                         not_sent = True
                         text = ("The hand-over stopped before it was sent." if fresh_from else
@@ -824,6 +846,8 @@ class Workspace:
                     if notice:
                         recorder.add(notice)
                         yield notice
+                elif isinstance(event, events.Exit) and pack_request and delivery is None:
+                    yield record_delivery(self.turn.sent)
                 if isinstance(event, events.Model):
                     reported_model = event.name
                 if isinstance(event, events.ContextWindow):

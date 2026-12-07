@@ -67,7 +67,8 @@ COMMANDS = [
     ("/sessions", "Open a saved chat", "resume history conversation"),
     ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply.", "files commands observed"),
     ("/review", "Ask another agent to review the last reply. /review show previews the request.", "verdict second opinion"),
-    ("/catchup", "See missed turns with /catchup show. Send them with /catchup send [message].", "missed turns preview"),
+    ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
+     "missed turns preview"),
     ("/fresh", "Start a fresh session with /fresh [message]. Preview its hand-over with /fresh show.", "fresh session"),
     ("/providers", "API providers (F2)", "endpoint key model silk"),
     ("/model", "Which model the agent uses", "models alias"),
@@ -427,7 +428,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             refreshing = refreshing or bool(divider)
             single = bool(divider or data.get("catchup_turns"))
             compact = data.get("review_turn") or single
-            items.append(UserMessage(data.get("shown", data.get("text", "")) if data.get("relay") else data.get("text", ""),
+            shown = catchup.saved_line(data, logged) if single else data.get("text", "")
+            items.append(UserMessage(data.get("shown", shown) if data.get("relay") else shown,
                                      g, row["agent"] if not compact and agents.known(row["agent"]) else None,
                                      relay=data.get("relay"), label=label, single=single, divider=divider))
         elif kind == "text":
@@ -3587,7 +3589,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if self.is_command(word):
                 if word == "/catchup" and not self.terminal_mode and self.ws.task is None:
                     words = catchup.send_words(argument)
-                    if words is not None:
+                    if words is not None and not catchup.team_active(self.ws.db, self.thread.id):
                         self.send_composed(text, catchup_words=words)
                         return
                 self.composer.set_value("")
@@ -3641,7 +3643,7 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         self.pane.pending = False                # keep the entry if the next key switches away
         if catchup_words is not None:
-            text = catchup.Send(catchup_words, self.entry_name(agent), self.ws, self.catchup_context)
+            text = catchup.Send(catchup_words, self.entry_name(agent), self.catchup_context)
         else:
             text = self.take_attachment(text, typed if escape_slash else text)
         self.save_draft()
@@ -3805,6 +3807,10 @@ class XframeApp(Team, Jobs, Actions, App):
                         pane.turn_user.divider = event.divider
                     pane.turn_user.refresh(layout=True)
                     continue
+                if isinstance(event, catchup.Delivery):
+                    pane.turn_user.text = event.line
+                    pane.turn_user.refresh(layout=True)
+                    continue
                 if isinstance(event, fresh.Finished):
                     clean_end = event.active
                     if not clean_end:
@@ -3815,7 +3821,8 @@ class XframeApp(Team, Jobs, Actions, App):
                     message = event.text
                     if prompt.words:
                         where = self.return_catchup_words(prompt.words)
-                        message = f"{catchup.EMPTY_WITH_WORDS} and your message is {where}."
+                        if message != catchup.CHAT_ONLY:
+                            message = f"{catchup.EMPTY_WITH_WORDS} and your message is {where}."
                     await self.note(message)
                     clean_end = empty_catchup = True
                     continue
@@ -3972,7 +3979,8 @@ class XframeApp(Team, Jobs, Actions, App):
                     stopped = bool(event.interrupted)
                     if event.delivered is False and not isinstance(prompt, fresh.Send):
                         self.give_back(prompt, pane.key)      # the agent never had it: it is yours again
-                        self.drop_user_band(pane)
+                        if not isinstance(prompt, catchup.Send):
+                            self.drop_user_band(pane)
                 if not isinstance(event, events.TextDelta):
                     self.refresh_status()        # (a delta changes nothing there: the tick redraws it)
         except ProtocolError as exc:
@@ -3984,7 +3992,8 @@ class XframeApp(Team, Jobs, Actions, App):
             if isinstance(prompt, fresh.Send):
                 if not isinstance(exc, StoppedBeforeStart):
                     await self.note(str(exc), in_turn=pane)
-                await self.note(fresh.previous(prompt.name), in_turn=pane)
+                if str(exc) != catchup.CHAT_ONLY:
+                    await self.note(fresh.previous(prompt.name), in_turn=pane)
             elif isinstance(prompt, review.Request):
                 message = "Review stopped before it was sent." if isinstance(exc, StoppedBeforeStart) else str(exc)
                 await self.note(message, in_turn=pane)

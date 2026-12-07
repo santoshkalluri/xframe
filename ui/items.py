@@ -548,6 +548,8 @@ class UserMessage(Widget):
         first_room = max(4, width - 2 - tag.cell_len - 2 - mark.cell_len)
         rest_room = max(4, width - 2)
         if self.single:
+            if hasattr(self.text, "fit"):
+                text = self.text.fit(first_room)
             text = cut(text, first_room, g.ellipsis)
         rows = []                       # plain text of each visual line
         for paragraph in text.split("\n"):

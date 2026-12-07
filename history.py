@@ -177,7 +177,7 @@ class TurnLog:
         self.seq += 1
         return self.seq
 
-    def event(self, kind, *, for_turn=None, **payload):
+    def event(self, kind, *, for_turn=None, replace_seq=None, **payload):
         if self.on_save is None and (self.turn_id is None or self.error):
             return
 
@@ -196,7 +196,7 @@ class TurnLog:
                 elif (encoded := textsafe.path_key(path)) != path:
                     item[key + "_key"] = encoded
         data = json.dumps(textsafe.stored(redact.deep(payload)))   # no secrets, no control bytes stored
-        self._event(kind, data, None, for_turn)
+        return self._event(kind, data, replace_seq, for_turn)
 
     def text_event(self, data, replace_seq):
         """Write a reply payload already cleaned and encoded by the recorder."""
@@ -222,6 +222,7 @@ class TurnLog:
                                     "SELECT ?, COALESCE(MAX(seq), 0)+1, ?, ?, ? FROM turn_events WHERE turn_id=?",
                                     (for_turn, stamp, kind, data, for_turn))
         self._submit(write, replace_seq)
+        return seq
 
     def model(self, name):
         self._submit(lambda: self._update("model=?", name))
@@ -556,6 +557,26 @@ def conversation_turns(db, conversation, max_turns=None):
                           (conversation, conversation)).fetchall()
     return db.execute(query + " ORDER BY COALESCE(finished, started) DESC, id DESC LIMIT ?",
                       (conversation, conversation, max_turns)).fetchall()[::-1]
+
+
+def catchup_headers(db, conversation, native_ids):
+    """Read turn headers newest first without loading the saved prompts or evidence."""
+    return db.execute("""
+        WITH focus AS (SELECT value FROM json_each(?))
+        SELECT t.*,
+               (json_extract(e.payload, '$.plan') OR json_extract(e.payload, '$.advice')) AS job_prompt,
+               CASE WHEN t.native_id IN focus AND t.outcome = 'completed' THEN
+                   COALESCE(json_extract(e.payload, '$.fresh_turns'),
+                            json_extract(e.payload, '$.catchup_turns')) END AS carried_turns,
+               CASE WHEN t.native_id IN focus AND t.outcome = 'completed' THEN
+                   COALESCE(json_extract(e.payload, '$.fresh_left_out'),
+                            json_extract(e.payload, '$.catchup_left_out')) END AS omitted_turns
+        FROM turns t LEFT JOIN turn_events e ON e.id = (
+            SELECT id FROM turn_events WHERE turn_id = t.id AND kind = 'user' ORDER BY seq LIMIT 1)
+        WHERE t.task_id IS NULL AND (t.conversation = ? OR (t.conversation IS NULL AND t.native_id IN
+            (SELECT native_id FROM agent_sessions WHERE conversation = ?)))
+        ORDER BY COALESCE(t.finished, t.started) DESC, t.id DESC
+        """, (json.dumps(native_ids), conversation, conversation))
 
 
 def load_conversation(db, conversation, max_turns=40):

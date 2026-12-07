@@ -7,6 +7,7 @@ redacted there), followed by how to get back to them.
 
 import history
 import agents
+import catchup
 import fresh
 import review
 from textsafe import clean
@@ -42,7 +43,7 @@ def render(db, native_ids, since, colour=True):
                     if divider := data.get("fresh_divider"):
                         say(divider, "2")
                         refreshing = True
-                    say("> " + data.get("text", ""), "1")
+                    say("> " + catchup.saved_line(data, logged), "1")
                 elif kind == "text":
                     say(data.get("text", ""))
                 elif kind == "tool_end":

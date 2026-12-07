@@ -342,7 +342,7 @@ class FreshSession(unittest.TestCase):
             self.assertNotEqual(sessions.context_of(box.db, new), sessions.context_of(box.db, codex.session))
             self.assertIsNotNone(sessions.context_of(box.db, new))
             own = line_mode(box, f"/resume {codex.session}", "/catchup show")
-            self.assertIn("Nothing to catch up: Codex has seen every turn", own)
+            self.assertIn("Nothing to catch up: xframe has sent Codex every finished turn of this chat.", own)
             other = line_mode(box, f"/resume {claude.session}", "/catchup show")
             for expected in ("fresh session for Codex: finished", WORDS, "fresh-note.txt", "exit 0"):
                 self.assertIn(expected, other)

@@ -29,11 +29,11 @@ from ui.app import Outgoing
 from ui.items import Line
 from workspace import Recorder, Workspace
 
-INTRO = ("xframe catch-up: what happened in this chat since you last replied. Built by xframe from its own "
-         "records; the other agent's own words are marked as its account.")
+INTRO = ("xframe catch-up: what happened in this chat that xframe has not sent you. Built by xframe from its "
+         "own records. The other agent's own words are marked as its account.")
 HEADINGS = ("Turns you missed", "The owner's messages", "Files xframe saw change", "Commands xframe saw",
             "Reviews", "The other agent's last answer (its account, not evidence)")
-NOTHING = "Nothing to catch up: Codex has seen every turn of this chat."
+NOTHING = "Nothing to catch up: xframe has sent Codex every finished turn of this chat."
 OVERLAP = "Another agent was also working during this reply; some of these changes may be its."
 
 
@@ -293,10 +293,12 @@ class Catchup(unittest.TestCase):
             talk(unrelated, "Different chat [fake:bookquiet]")
             pack = show(box, claude)
             self.assertEqual(part(pack, HEADINGS[0]).splitlines(),
-                             ["Codex default: finished", "Codex generated-third: finished"])
+                             ["Codex default: finished", "Codex generated-third: finished"] * 2)
             owner = part(pack, HEADINGS[1])
+            self.assertLess(owner.index("Codex first"), owner.index("Third entry's first"))
+            self.assertLess(owner.index("Third entry's first"), owner.index("Codex latest"))
             self.assertLess(owner.index("Codex latest"), owner.index("Third entry latest"))
-            for absent in ("Third entry's first", "Claude answered", "Different chat", "Codex first"):
+            for absent in ("Claude answered", "Different chat"):
                 self.assertNotIn(absent, pack)
 
     def test_running_stopped_failed_and_overlap(self):
@@ -521,6 +523,7 @@ class Catchup(unittest.TestCase):
             fixture(box)
             repo(box.workspace, "note.txt", "removed.txt")
             codex = plain_source(box, "First message [fake:book]")
+            first = codex.turn_id
             claude = add_entry(box, codex, "claude")
             talk(codex, "Latest message [fake:bookquiet]")
             (box.workspace / "added.txt").write_text("new file line\n" * 90_000)
@@ -537,9 +540,16 @@ class Catchup(unittest.TestCase):
             # Saved legacy turns and verdicts where running the same stand-in adds no coverage.
             for i in range(120):
                 turn = history.TurnLog(box.db, writer.session, writer.agent)
-                turn.event("chat_review", reviewer_turn=i + 10_000, agent="claude", name="Claude Code",
+                turn.event("chat_review", reviewer_turn=i + 10_000, agent="claude", name="Claude Code " + "z" * 100,
                            verdict="needs revision", no_command=False)
                 turn.finish(0, "completed")
+            # Keep the evidence-heavy turns within the newest group that fits, followed by a turn with no answer.
+            newest = history.TurnLog(box.db, writer.session, writer.agent)
+            newest.finish(0, "completed")
+            with box.db:
+                for offset, turn_id in enumerate((first, codex.turn_id, newest.turn_id), 1):
+                    box.db.execute("UPDATE turns SET finished=(SELECT max(finished) FROM turns)+? WHERE id=?",
+                                   (offset, turn_id))
             for i in range(24):
                 sid = sessions.create_session(box.db, "claude", str(box.workspace), "Generated running entry",
                                               conversation=codex.thread.id, native_id=f"running-{i}",
@@ -548,7 +558,8 @@ class Catchup(unittest.TestCase):
             pack = show(box, claude)
             self.assertLess(len(pack), 40_000)
             self.assertRegex(pack.split("\n\n", 2)[1], r"cut here: [1-9][0-9]* more lines")
-            for heading in HEADINGS[:-1]:
+            self.assertIn("older turns left out", pack)
+            for heading in HEADINGS[1:-1]:
                 self.assertRegex(part(pack, heading), r"cut here: [1-9][0-9]* more lines", heading)
             self.assertIn("last owner line", part(pack, HEADINGS[1]))
             self.assertIn("To Codex default:", part(pack, HEADINGS[1]))
