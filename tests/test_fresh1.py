@@ -116,7 +116,7 @@ class FreshSession(unittest.TestCase):
             line_mode(box, f"/resume {codex.session}", "/fresh " + "z" * 42000)
             prompt = turns(box)[-1][2]
             self.assertLessEqual(len(prompt), 40000)
-            self.assertRegex(prompt.partition("What to do now\n")[2], r"cut here: \d+ more lines")
+            self.assertRegex(prompt.partition("What to do now\n")[2], r"cut here: \d+ more characters")
 
     def test_divider_short_line_and_full_saved_prompt_live_and_reopened(self):
         with Sandbox() as box:

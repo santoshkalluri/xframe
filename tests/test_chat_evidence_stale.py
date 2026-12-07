@@ -550,6 +550,7 @@ class OwnerCheck(unittest.TestCase):
             _, output = owner_reply(box, "Chek it but dont run or restart it", "booknocheck")
             self.assertFalse(book(box)["look_only"])
             self.assertNotIn("you asked for a check", output)
+            (box.workspace / "sample.py").write_text("before the next reply")
             _, output = owner_reply(box, "Chek it but dont touch or modify it", "booknocheck")
             self.assertTrue(book(box)["look_only"])
             self.assertIn("you asked for a check", output)

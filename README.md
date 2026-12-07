@@ -266,12 +266,14 @@ they are sent: a crash loses them.
                         This can save tokens on long jobs. It does nothing for short jobs. The default, /tool-cap off, lets Codex decide.
     /usage              plan usage per agent, with reset times, where and when it was seen,
                         and Codex credits when reported
-    /evidence           what xframe saw in the last finished reply. In full-screen mode,
-                        /evidence earlier opens the reply picker and /evidence all opens the full list.
+    /evidence           what xframe saw in the selected entry's last completed ordinary reply,
+                        or the latest saved reply if there is none. In full screen,
+                        /evidence earlier opens the reply picker and /evidence all expands the
+                        rows for the evidence record you are viewing.
     /evidence structure changed code and check timing for the selected entry's last reply.
                         Use /evidence structure earlier to find another reply (plain mode uses a number).
                         Map leads can be incomplete or out of date. They give no proof that tests passed.
-    /review [agent]     ask another agent to review the selected agent's last finished ordinary reply
+    /review [agent]     ask another agent to review the selected entry's last completed ordinary reply
     /review show        preview the review request. Sending it reads the folder again.
     /catchup show       see finished turns xframe has not sent the selected agent
     /catchup send       send those turns to the selected agent in a new turn. Add a message
@@ -285,9 +287,19 @@ they are sent: a crash loses them.
     /help               keys, commands, each agent's state and how its turns run
     /exit               leave
 
-In plain mode, `/evidence` shows the last reply's full evidence list.
+In plain mode, `/evidence` shows all rows for the same default reply.
 `/evidence earlier` lists recent replies by number. Use `/evidence N` to open
-one, with 1 for the last reply. `/evidence all` prints the usage for `/evidence N`.
+one, with 1 for the latest saved reply in the chat. `/evidence all` prints the usage for `/evidence N`.
+
+File evidence leaves out Python bytecode caches. When the first folder look
+was cut short, a write can be visible without knowing whether the file existed
+before. xframe labels those rows `written`. Evidence can name literal shell
+redirects through directory links outside the chat folder. Those destinations
+are unchecked.
+
+Reviews ask for `verdict: accepted` or `verdict: needs revision`. xframe reads
+the first verdict label in the first five non-empty lines. A running team job
+in the chat blocks reviews.
 
 Catch-up and hand-overs keep the newest turns that fit and say how many older turns
 they left out. A completed send or hand-over closes those older turns too. The

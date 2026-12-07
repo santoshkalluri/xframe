@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from hashlib import sha256
 from itertools import chain
 import os
 import re
@@ -295,12 +296,15 @@ def look_only(message):
             words = words[len(polite.split()):]
         if not words:
             continue
+        if words[0] == "only" and len(words) > 1:
+            words = words[1:]
         if any(starts(words, phrase) for phrase in _OTHER_MEANINGS) or (
                 words[0] == "check" and any(word in ("box", "boxes", "checkbox", "checkboxes")
                                             for word in words[1:3])):
             return False
         saw_request = True
-        if any(starts(words, phrase, typos=True) for phrase in _NO_CHANGES) or any(
+        cue = [word for word in words[:3] if word != "-"]
+        if any(starts(cue, phrase, typos=True) for phrase in _NO_CHANGES) or any(
                 starts(words, f"{negation} {verb}", typos=True) for negation in _NEGATE for verb in _CHANGE):
             saw_no_changes = True
         elif any(starts(words, phrase) for phrase in _TELL) or any(
@@ -348,6 +352,19 @@ def _starting_look(folder, ignored, deadline):
             nested.append({"path": path.relative_to(folder).as_posix(), "commit": commit})
     if nested:
         look["start_commits"] = nested
+    if look.get("kind") == "walk":
+        # Keep the extra read small and tied to the first look's metadata.
+        budget = structure_symbols.TOTAL_BYTES
+        hash_deadline = min(deadline, time.monotonic() + structure_symbols.READ_SECONDS)
+        hashes = look["hashes"] = {}
+        for name, info in look["files"].items():
+            if time.monotonic() >= hash_deadline or budget <= 0:
+                break
+            if info[0] <= min(structure_symbols.FILE_BYTES, budget):
+                _, digest = folders.describe(folder / name, expected=info, deadline=hash_deadline)
+                if digest:
+                    hashes[name] = digest
+                    budget -= info[0]
     return look
 
 
@@ -430,6 +447,12 @@ def _files(folder, before, after, deadline, before_sources):
                 note, digest = folders.describe(folder / path, expected=info, deadline=deadline)
             else:
                 note = "xframe ran out of time to hash it"
+        if kind == "changed" and digest and info[4] == before["files"][path][4]:
+            prior = before.get("hashes", {}).get(path)
+            if prior is None and path in before_sources:
+                prior = sha256(before_sources[path]).hexdigest()
+            if prior == digest:
+                continue
         result.append({"path": path, "kind": kind, "hash": digest,
                        **folders.change_metadata(info),
                        **({"note": note} if note and digest is None else {})})
@@ -443,7 +466,39 @@ def _files(folder, before, after, deadline, before_sources):
             new = b"" if kind == "removed" else structure_symbols.read_source(folder / path, after["files"][path])
             if new is not None:
                 row.update(structure_symbols.changed_parts(old, new))
-    return result
+    return _renamed_files(folder, before, result, deadline)
+
+
+def _renamed_files(folder, before, rows, deadline):
+    removed = {row["path"] for row in rows if row["kind"] == "removed"}
+    added = {row["path"]: row for row in rows if row["kind"] == "new"}
+    if not removed or not added:
+        return rows
+    commits = ([{"path": ".", "commit": before["start_commit"]}] if before.get("start_commit") else [])
+    commits.extend(before.get("start_commits", ()))
+    renamed = set()
+    for saved in commits:
+        if time.monotonic() >= deadline:
+            break
+        project = folder / saved["path"]
+        commit = saved["commit"]
+        changes = ("--name-status", "-z", "--relative", "--no-ext-diff", "--no-textconv",
+                   "--ignore-submodules=all", "--diff-filter=R", "--find-renames", "--")
+        for endpoint in ("HEAD", "--cached"):
+            revision = (commit, endpoint) if endpoint == "HEAD" else (endpoint, commit)
+            try:
+                diff = folders.git_result(project, "diff", *revision, *changes, deadline=deadline)
+            except folders.FolderLook:
+                break
+            if diff.returncode:
+                continue
+            fields = diff.stdout.removesuffix(b"\0").split(b"\0")
+            for status, old, new in zip(fields[::3], fields[1::3], fields[2::3]):
+                old, new = (str(Path(saved["path"]) / os.fsdecode(name)) for name in (old, new))
+                if status.startswith(b"R") and old in removed and old not in renamed and new in added:
+                    added.pop(new).update(kind="renamed", renamed_from=old)
+                    renamed.add(old)
+    return [row for row in rows if row["path"] not in renamed]
 
 
 def _failed_book(reason="could not look at the folder"):
@@ -456,9 +511,9 @@ def _finish_safely(folder, ignored, before, tools, sent_at_ns, end, deadline, to
     try:
         linked_output = reply_places.outside_link_output(folder, tools, min(deadline, time.monotonic() + .02))
         book = _finish(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limit, before_sources)
-        if linked_output:
-            book["notes"].append("A command redirected output through a directory link outside the chat folder "
-                                 f"({path_label(linked_output)}). Changes there were not checked.")
+        for path in linked_output:
+            book["notes"].append("A command named an output redirect through a directory link outside the chat folder "
+                                 f"({path_label(path)}). Changes there were not checked.")
         return book
     except (OSError, ValueError, RecursionError):
         return _failed_book()
@@ -634,6 +689,13 @@ def path_label(name):
                    ("Cc", "Cf", "Cs", "Zl", "Zp") else char for char in redact.text(name))
 
 
+def file_label(row, path=None):
+    label = path_label(row["path"] if path is None else path)
+    if old := row.get("renamed_from"):
+        return f"{path_label(old)} -> {label}"
+    return label
+
+
 def scope_note(reason, projects, *, commands_only=False):
     cutoff = reply_places.cutoff_note(reason)
     named = list(dict.fromkeys(path_label(reply_places.label(p["path"])) for p in projects))
@@ -714,7 +776,7 @@ def details(book, *, row_limit=None):
     def file_rows(files):
         rows = []
         for file in take(files):
-            path = path_label(file["path"])
+            path = file_label(file)
             note = f" · {file['note']}" if file.get("note") else ""
             rows.append((file["kind"], path + note))
         return rows

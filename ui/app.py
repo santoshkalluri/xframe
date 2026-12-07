@@ -66,9 +66,10 @@ SEND_NOW_OPTION = "Send waiting messages now when you send a second one (on/off)
 COMMANDS = [
     ("/new", "Start a new chat", "clear fresh reset conversation"),
     ("/sessions", "Open a saved chat", "resume history conversation"),
-    ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply.", "files commands observed"),
+    ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply or /evidence all to expand its rows.",
+     "files commands observed"),
     ("/evidence structure", reply_structure.HELP, "files structure callers tests check timing"),
-    ("/review", "Ask another agent to review the selected agent's last finished ordinary reply. "
+    ("/review", "Ask another agent to review the selected entry's last completed ordinary reply. "
                 "/review show previews the request.", "verdict second opinion"),
     ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
      "missed turns preview"),
@@ -433,6 +434,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             plan = "advice" if data.get("advice") else bool(data.get("plan"))
             divider = data.get("fresh_divider", "")
             refreshing = refreshing or bool(divider)
+            if divider and row["outcome"] not in ("completed", "running"):
+                divider = fresh.rolled_back_divider(divider)
             single = bool(divider or data.get("catchup_turns"))
             compact = data.get("review_turn") or single
             shown = catchup.saved_line(data, logged) if single else data.get("text", "")
@@ -3191,19 +3194,24 @@ class XframeApp(Team, Jobs, Actions, App):
                                             native_id=session) if not structure or session else [])
         if not replies:
             await self.note("No finished replies in this entry." if structure else "No finished replies in this chat.")
-        elif not mode:
-            self.start_evidence(replies[0]["id"], structure=structure)
+            return
+        default_id = None if structure else review.latest_id(self.ws.db, self.thread.id, self.ws.session)
+        default_id = default_id or replies[0]["id"]
+        if not mode:
+            self.start_evidence(default_id, structure=structure)
         elif mode == "all":
             previous = self.evidence_turn
-            turn_id = previous[1] if previous and previous[0] == self.thread.id else replies[0]["id"]
+            turn_id = previous[1] if previous and previous[0] == self.thread.id else default_id
             self.start_evidence(turn_id, show_all=True)
         elif mode == "earlier":
             choices = [Choice(row["id"], [(one_line(redact.terminal(row["prompt"] or ""), 100), PLAIN),
                                           (agents.name(row["agent"]), DIM),
                                           (relative_time(row["started"]), DIM)])
-                       for row in replies[1:]]
+                       for row in replies if row["id"] != default_id]
             kind = "evidence-structure" if structure else "evidence"
-            self.open_chooser(Picker(kind, "Choose an earlier reply", choices, empty="No earlier replies."))
+            title, empty = (("Choose an earlier reply", "No earlier replies.") if structure
+                            else ("Choose a reply", "No other replies."))
+            self.open_chooser(Picker(kind, title, choices, empty=empty))
         else:
             await self.note("Use /evidence, /evidence all or /evidence earlier.")
 
@@ -3887,6 +3895,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     async def _run_turn(self, prompt, pane, settings):
         ws = pane.ws
+        previous_session = ws.session if isinstance(prompt, fresh.Send) else None
         pane.busy_since = time.monotonic()
         turn_agent = ws.agent                    # the turn keeps its own agent
         pane.activity = "starting"           # until the agent says anything
@@ -4117,7 +4126,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if isinstance(prompt, fresh.Send):
                 if not isinstance(exc, StoppedBeforeStart):
                     await self.note(str(exc), in_turn=pane)
-                if str(exc) != catchup.CHAT_ONLY:
+                if str(exc) != fresh.TEAM_ONLY:
                     await self.note(fresh.previous(prompt.name), in_turn=pane)
             elif isinstance(prompt, review.Request):
                 message = "Review stopped before it was sent." if isinstance(exc, StoppedBeforeStart) else str(exc)
@@ -4146,6 +4155,9 @@ class XframeApp(Team, Jobs, Actions, App):
             elif not pane.turn_over:
                 self.give_back(prompt, pane.key)   # it may never have reached the agent: keep the text
         finally:
+            if previous_session and ws.session == previous_session and pane.turn_user and pane.turn_user.divider:
+                pane.turn_user.divider = fresh.rolled_back_divider(pane.turn_user.divider)
+                pane.turn_user.refresh(layout=True)
             # The reply can end while a steer is waiting for an answer. Return any unread
             # messages before releasing the pane for its next reply.
             if not (self._closing or self._closed):

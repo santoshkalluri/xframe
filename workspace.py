@@ -636,7 +636,7 @@ class Workspace:
         try:
             if isinstance(prompt, fresh.Send):
                 if catchup.team_active(self.db, self.thread.id):
-                    raise ProtocolError(catchup.CHAT_ONLY)
+                    raise ProtocolError(fresh.TEAM_ONLY)
                 if self.task is not None:
                     raise ProtocolError(fresh.CHAT_ONLY)
                 if self.session is None or not self.thread.id:
@@ -680,6 +680,8 @@ class Workspace:
         if status.state == "not logged in":
             raise ProtocolError(status.reason)
         await self._require_trust()
+        if isinstance(prompt, review.Request) and catchup.team_active(self.db, self.thread.id):
+            raise ProtocolError(review.CHAT_ONLY)
         if isinstance(prompt, catchup.Send):
             prompt = await prompt.prepare(self.db, self.thread.id, self.session)
             self._stopped_before_start()
@@ -691,7 +693,7 @@ class Workspace:
             pack = await fresh.read(self.db, self.thread.id, fresh_from, prompt.name,
                                     names=names, pending=pending, waiting=waiting)
             if catchup.team_active(self.db, self.thread.id):
-                raise ProtocolError(catchup.CHAT_ONLY)
+                raise ProtocolError(fresh.TEAM_ONLY)
             prompt = fresh.Request(pack, prompt.words, sessions.context_of(self.db, fresh_from))
             self._stopped_before_start()
             native_id = await self._start_session(prompt, fresh_from=fresh_from)

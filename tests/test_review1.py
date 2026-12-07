@@ -87,7 +87,8 @@ class Review1(unittest.TestCase):
                 text = build()
                 self.assertLessEqual(len(text), 7025)
                 self.assertIn("FIRST REQUIREMENT", text)
-                self.assertRegex(text, r"cut here: [1-9][0-9]* more lines")
+                unit = "characters" if kind == "hand-over instructions" else "lines"
+                self.assertRegex(text, rf"cut here: [1-9][0-9]* more {unit}")
                 self.assertTrue(text.endswith("REQUIRED AT END"))
 
     def test_large_file_list_leaves_room_for_newest_diffs(self):

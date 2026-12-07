@@ -72,7 +72,8 @@ def _from_working_folder(directory, path):
 
 
 def outside_link_output(root, tools, deadline):
-    """Find a literal redirect whose parent resolves through a link outside the chat."""
+    """Collect literal redirects whose parents resolve through links outside the chat."""
+    paths = {}
     for _, cwd, command, state in tools:
         if time.monotonic() >= deadline:
             break
@@ -84,7 +85,7 @@ def outside_link_output(root, tools, deadline):
             directory = _from_working_folder(directory, leading)
         for word in _literal_paths(rest, redirects_only=True):
             if time.monotonic() >= deadline:
-                return None
+                return paths.values()
             target = _from_working_folder(directory, word)
             if target is None:
                 continue
@@ -92,11 +93,12 @@ def outside_link_output(root, tools, deadline):
             if not named.is_relative_to(root):
                 continue
             try:
-                if not target.parent.resolve().is_relative_to(root):
-                    return str(named.relative_to(root))
+                parent = target.parent.resolve()
+                if not parent.is_relative_to(root):
+                    paths.setdefault(parent / target.name, str(named.relative_to(root)))
             except (OSError, ValueError, RuntimeError):
                 continue
-    return None
+    return paths.values()
 
 
 def _directory(root, path):
@@ -214,7 +216,7 @@ def _git_candidates(git, project, root, source, notes):
         name = os.fsdecode(row[2:])
         if name.endswith("/") or project == root and "/" in name:
             continue
-        yield name, "untracked" if row.startswith(b"? ") else "changed"
+        yield name
 
 
 def _commits(git, start, end):
@@ -250,7 +252,7 @@ def _plain_candidates(project, root, deadline, notes):
             if time.monotonic() >= deadline:
                 raise folders.FolderLook("time")
             if not entry.is_dir(follow_symlinks=False):
-                yield entry.name, "changed"
+                yield entry.name
 
 
 def _file(project, path, kind, info, deadline, note=""):
@@ -277,7 +279,7 @@ def _scan(project, root, ignored, start, end, deadline, source, notes, found):
     try:
         candidates = (_git_candidates(git, project, root, source, notes) if _git_marker(project)
                       else _plain_candidates(project, root, deadline, notes))
-        for relative, kind in candidates:
+        for relative in candidates:
             if time.monotonic() >= deadline:
                 raise folders.FolderLook("time")
             path = project / relative
@@ -287,7 +289,7 @@ def _scan(project, root, ignored, start, end, deadline, source, notes, found):
             info = folders._stat(path, strict=True)
             checked = True
             if _ctime(info, start, end) and not stat.S_ISDIR(info[4]):
-                found[path] = _file(name, path, kind, info, deadline)
+                found[path] = _file(name, path, "written", info, deadline)
         if source.get("commit") and (commits := _commits(git, start, end)):
             source["commits"] = commits
     except folders.FolderLook as exc:
@@ -326,8 +328,8 @@ def look(root, ignored, tools, start, end, deadline, reason, tool_limit=False):
         info = folders._stat(path, strict=True)
         if not (kind == "removed" and info is None) and not _ctime(info, start, end):
             kind = "reported"
-        elif kind in ("reported", "removed"):
-            kind = "removed" if info is None else "changed"
+        else:
+            kind = "removed" if info is None else "written"
         note = "file unavailable while xframe was reading it" if info is None and kind != "removed" else ""
         found[path] = _file(str(project.relative_to(root)), path, kind, info, deadline, note)
     for project in (*selected, root):

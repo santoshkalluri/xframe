@@ -41,8 +41,7 @@ OWNER = "Update the generated notes."
 HEADINGS = ("Owner's message", "Review instructions", "Files xframe saw",
             "Commands xframe saw (run by the first agent)", "The first agent's account (not evidence)")
 CLAIM = HEADINGS[-1]
-VERDICTS = ("accepted", "needs revision", "insufficient evidence", "incorrect conclusion", "blocked",
-            "human judgment required")
+VERDICTS = ("accepted", "needs revision")
 SENT = "/review → Claude Code: Codex's reply · 3 files · 2 commands"
 NO_COMMAND = " · the reviewer ran no command"
 OVERLAP = "Another agent was also working during this reply; some of these changes may be its."
@@ -383,8 +382,8 @@ class Review(unittest.TestCase):
             self.assertIn(saved["notes"][0], pack)
             self.assertIn("diff --git a/edit.txt b/edit.txt", pack)
             self.assertIn("diff --git a/shell.txt b/shell.txt", pack)
-            self.assertIn("changed plain project/literal.txt · SHA-256", pack)
-            self.assertRegex(pack, r"changed plain project/literal.txt · SHA-256 [a-f0-9]+\n"
+            self.assertIn("written plain project/literal.txt · SHA-256", pack)
+            self.assertRegex(pack, r"written plain project/literal.txt · SHA-256 [a-f0-9]+\n"
                                    r"no earlier copy to compare with")
 
     def test_bounds_and_cut_marks_in_every_variable_part(self):
@@ -425,7 +424,7 @@ class Review(unittest.TestCase):
                                "WHERE turn_id=? AND kind='text' AND json_extract(payload, '$.partial') IS NOT TRUE",
                                ("first claim words " + "x" * 20_000 + " last claim words", turn))
             claim = preview(box, ws).split(CLAIM + "\n", 1)[1].split("\n\n", 1)[0]
-            self.assertIn("cut here: 1 more lines", claim)
+            self.assertRegex(claim, r"cut here: [1-9][0-9]* more characters")
             self.assertTrue(claim.endswith(" last claim words"))
             self.assertNotIn("first claim words", claim)
 
@@ -494,11 +493,12 @@ class Review(unittest.TestCase):
                     self.assertNotIn("Attached to the owner's message", pack)
                     self.assertNotIn("Generated reply text.", pack)
 
-    def test_every_verdict_only_from_first_nonempty_line_in_line_mode(self):
+    def test_verdict_from_first_five_nonempty_lines_in_line_mode(self):
         cases = [(f"\n  VeRdiCt: {v.upper()}  ", v) for v in VERDICTS]
-        cases += [("No verdict here.\nverdict: accepted", "no verdict given"),
-                  ("verdict: accepted.", "no verdict given"),
-                  ("**verdict: accepted**", "no verdict given")]
+        cases += [("No verdict here.\nverdict: accepted", "accepted"),
+                  ("verdict: accepted.", "verdict not understood: accepted."),
+                  ("**verdict: accepted**", "accepted"),
+                  ("verdict: insufficient evidence", "verdict not understood: insufficient evidence")]
         for first, result in cases:
             with self.subTest(first=first), Sandbox(FAKE_REVIEW_FIRST=first) as box:
                 fixture(box)
@@ -554,14 +554,14 @@ class Review(unittest.TestCase):
             plain_partner(box, ws)
             output = line_mode(box, f"/resume {ws.session}", "/review claude")
             self.assertIn("1 file changed during the review, which was look-only", output)
-            self.assertIn("reviewed by Claude Code: incorrect conclusion" + NO_COMMAND, output)
+            self.assertIn("reviewed by Claude Code: verdict not understood: incorrect conclusion" + NO_COMMAND, output)
             self.assertTrue(book(box)["look_only"])
             self.assertEqual([f["path"] for f in book(box)["files"]], ["reviewer.txt"])
             with box.db:
                 box.db.execute("UPDATE turn_events SET payload=json_set(payload, '$.text', ?) "
                                "WHERE kind='chat_evidence' AND turn_id=(SELECT max(id) FROM turns)",
                                ("the reviewer changed 1 file although asked to look only",))
-            evidence = line_mode(box, f"/resume {ws.session}", "/evidence")
+            evidence = line_mode(box, f"/resume {ws.session}", "/evidence 1")
             self.assertIn("1 file changed during the review, which was look-only", evidence)
             self.assertNotIn("the reviewer changed", evidence)
 

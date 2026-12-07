@@ -515,7 +515,7 @@ def _files(preview, on_cut, limit=None, *, whole=False):
         coverage.insert(0, chat_evidence.scope_note(
             scoped[0].get("cutoff"), projects.values(),
             commands_only=not any(book["files"] for book in scoped) and any(book["commands"] for book in scoped)))
-    summaries, changes = reply_pack.file_summaries(union.values(), on_cut=on_cut)
+    summaries, changes = reply_pack.file_summaries(union.values(), on_cut=on_cut, current_fingerprint=True)
     before = list(dict.fromkeys(notes))
     if changes:
         before.extend((reply_pack.DIFF_NOTE, ""))

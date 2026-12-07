@@ -58,8 +58,7 @@ class CatchupSend(unittest.TestCase):
                 with patch.dict(os.environ, {"FAKE_MODE": "bookplaces"}):
                     line_mode(box, f"/resume {claude.session}", "Work in generated projects.")
                 files = part(show(box, codex), HEADINGS[2])
-                self.assertIn("written xframe/.venv/keep.txt", files)
-                [written] = [row for row in files.splitlines() if row.startswith("written ")]
+                [written] = [row for row in files.splitlines() if row.startswith("written xframe/.venv/keep.txt ")]
                 limit = files.index(written) + len(written) + len("\ncut here: 99 more lines")
                 with patch.multiple(catchup, FILES_LIMIT=limit if clipped else catchup.FILES_LIMIT,
                                     COMMAND_COUNT=1 if clipped else catchup.COMMAND_COUNT,
