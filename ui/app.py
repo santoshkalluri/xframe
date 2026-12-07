@@ -474,7 +474,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
         if line is not None:
             items.append(line)
     elif row["outcome"] == "interrupted":
-        items.append(warn_line(g, "This turn never finished: XFRAME stopped while it ran."))
+        items.append(warn_line(g, history.TURN_NEVER_FINISHED))
     if evidence_line:
         items.append(Line("", evidence_line, style=DIM, single=True, tight=True))
     return items
@@ -1085,6 +1085,10 @@ class XframeApp(Team, Jobs, Actions, App):
         self.draft_slot = None
         self.draft_value = None
         self.draft_snapshot = None
+        self.draft_revision = None
+        self.draft_recipient = None
+        self.selection_writes = {}
+        self.selection_retry = None
         self.auto_send_now = sessions.setting(db, "autosend") == "on"
         self.order = []                  # agents in the order they joined this conversation
         self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
@@ -1306,19 +1310,62 @@ class XframeApp(Team, Jobs, Actions, App):
         entries = [(key, p.agent, p.ws.entry_model, p.ws.entry_effort) for key, p in self.panes.items()]
         sessions.set_setting(self.entry_db, self.START_ENTRIES, json.dumps(entries))
 
-    def remember_target(self, *, keep_used=False):
-        """Save the selected entry by session or by its saved choice before the first send."""
-        if not self.thread.id:
-            return
+    def entry_target(self):
         ws = self.ws
-        key = f"chat.target:{self.thread.id}"
-        previous = sessions.setting(self.entry_db, key) or ""
-        if ws.session:
-            target = ws.session if keep_used or ws.session == previous else ""
-        else:       # not used yet: its saved choice, or (an agent he only tabbed to) the entry itself
-            target = ws.entry_choice or f"entry:{self.current}"
-        if target != previous:
-            sessions.set_setting(self.entry_db, key, target)
+        return [ws.session, ws.entry_choice, ws.agent, ws.entry_model, ws.entry_effort]
+
+    def remember_target(self):
+        """Commit the chat target in the same write that used to save just last_agent."""
+        ws = self.ws
+        selected = json.dumps([self.current, ws.agent, ws.entry_model, ws.entry_effort]) if not ws.session else ""
+        self.selection_writes.update({"last_agent": ws.agent, self.START_ENTRY: selected})
+        if self.thread.id:
+            self.selection_writes[f"chat.target:{self.thread.id}"] = json.dumps(self.entry_target())
+        self.flush_selection()
+
+    def flush_selection(self):
+        if self.selection_retry is not None:
+            self.selection_retry.stop()
+            self.selection_retry = None
+        if not self.selection_writes:
+            return
+        db = self.entry_db
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        db.execute("PRAGMA busy_timeout=0")
+        try:
+            saved = sessions.set_settings(db, self.selection_writes.items())
+        finally:
+            db.execute(f"PRAGMA busy_timeout={timeout}")
+        if saved:
+            self.selection_writes.clear()
+        elif not (self.leaving or self._closing or self._closed):
+            self.selection_retry = self.set_timer(0.25, self.flush_selection)
+
+    def target_entry(self, target):
+        """Find the session or saved model choice, even if its pane key changed."""
+        if isinstance(target, str):  # Targets saved by older versions.
+            if target.startswith("entry:") and target[6:] in self.panes:
+                return target[6:]
+            return next((key for key, pane in self.panes.items()
+                         if target in (pane.ws.session, pane.ws.entry_choice)), None)
+        if not isinstance(target, list) or len(target) != 5:
+            return None
+        session, choice, agent, model, effort = target
+        keys = self.entries_of(agent)
+        exact = next((key for key in keys if (session and self.panes[key].ws.session == session)
+                      or (choice and self.panes[key].ws.entry_choice == choice)), None)
+        if exact is None:
+            exact = next((key for key in keys if self.panes[key].ws.entry_model == model), None)
+        if exact is None and not session:
+            exact = next((key for key in keys if not self.panes[key].ws.session
+                          and not self.panes[key].ws.entry_choice), None)
+            if exact is None and choice and keys and len(self.panes) < self.MAX_ENTRIES:
+                # The selection or draft can still have the model if saving the unused entry failed.
+                exact = self.new_entry_key(agent)
+                self.make_pane(exact, agent, model=model, effort=effort).ws.entry_choice = choice
+        if exact is not None:
+            self.panes[exact].ws.entry_model, self.panes[exact].ws.entry_effort = model, effort
+        return exact
 
     def reset_entries(self, entries):
         old, self.panes = self.panes, {}
@@ -1777,13 +1824,7 @@ class XframeApp(Team, Jobs, Actions, App):
         for pane in self.panes.values():
             pane.ws.save_growing_reply()
         self.save_draft()
-        self.remember_target(keep_used=True)
-        selected = ""
-        if not self.ws.session and self.ws.entry_choice:
-            ws = self.ws
-            selected = json.dumps([self.current, ws.agent, ws.entry_model, ws.entry_effort])
-        if selected or sessions.setting(self.entry_db, self.START_ENTRY):
-            sessions.set_setting(self.entry_db, self.START_ENTRY, selected)
+        self.flush_selection()
         super().exit(result, return_code, message)
 
     def facts(self, probe=True):
@@ -2811,11 +2852,12 @@ class XframeApp(Team, Jobs, Actions, App):
         if key == self.current or key not in self.panes:
             return
         self.cancel_review()
+        self.stamp_draft()
         self.previous_entry, self.current = self.current, key
         if not self.switch_mode:
             self.drop_unused(keep=key)       # (while Tab is down a tap may still be taken back)
         self.transcript.refresh_band_labels()
-        sessions.set_setting(self.ws.db, "last_agent", self.agent_of(key))
+        self.remember_target()
         self.exit_armed = 0.0
         if not self.switch_mode:
             self.update_attachment_target()
@@ -2893,8 +2935,10 @@ class XframeApp(Team, Jobs, Actions, App):
         unused = (not pane.ws.session and not pane.replying and not pane.ws.busy
                   and not any(a == self.current for a, _ in self.queue) and self.current not in self.windows)
         if unused:
+            self.stamp_draft()
             pane.ws.set_model(value)                   # nothing said yet: the same entry, another model
             self.remember_entries()
+            self.remember_target()
             self.update_attachment_target()
             self.update_placeholder()                  # "Message Claude Code opus": every step
             self.refresh_status()
@@ -3090,7 +3134,6 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.add(error_line(self.glyphs, "Unknown XFRAME conversation."))
             return
         self.save_draft()
-        self.remember_target()
         try:
             placed = self.restore_entries(conversation, found["entries"])
         except ProtocolError as exc:
@@ -3099,18 +3142,14 @@ class XframeApp(Team, Jobs, Actions, App):
         self.thread.id = conversation
         self.attachment = None
         self.order = list(placed.values())
-        target = sessions.setting(self.entry_db, f"chat.target:{conversation}")
-        last = placed.get(target) or next((key for key, pane in self.panes.items()
-                                          if target and pane.ws.entry_choice == target), None)
-        if last is None and target and target.startswith("entry:") and target[6:] in self.panes:
-            last = target[6:]
-        last = last or placed.get(found.get("last_session"))
-        if last is not None:
-            self.select(last)
-        elif self.current not in self.panes:
-            self.current = next(iter(self.panes))
-        self.previous_entry = None          # reopening selected the last speaker on its own
-        self.load_draft()
+        target = sessions.setting(self.entry_db, f"chat.target:{conversation}") or ""
+        try:
+            target = json.loads(target)
+        except ValueError:
+            pass  # Older databases stored a plain session or choice key.
+        self.load_draft(target, fallback=placed.get(found.get("last_session")))
+        self.previous_entry = None
+        self.remember_target()
         self.queue.clear()
         for pane in self.panes.values():
             pane.paused = False
@@ -3300,11 +3339,11 @@ class XframeApp(Team, Jobs, Actions, App):
         """/new: the window is cleared and starts a fresh conversation; each agent gets a new
         session the first time it is sent a message."""
         self.save_draft()
-        self.remember_target()
         self.reset_entries(self.start_entries())
         for pane in self.panes.values():
             pane.ws.new_conversation()
         self.load_draft()
+        self.remember_target()
         if carry:
             if self.composer.text:
                 self.unsent.appendleft((self.composer.text, self.attachment))
@@ -3815,6 +3854,7 @@ class XframeApp(Team, Jobs, Actions, App):
                 if pane.activity == "starting" and not isinstance(event, SessionStarted):
                     pane.activity = "working"        # the agent has answered
                 if isinstance(event, SessionStarted):
+                    self.remember_target()
                     self.save_draft()
                     if ws.session not in self.closing_transcript:
                         self.closing_transcript.append(ws.session)
@@ -4072,7 +4112,13 @@ class XframeApp(Team, Jobs, Actions, App):
         return {"text": self.composer.text, "attachment": self.attachment,
                 "parked": [list(message) for message in self.unsent]}
 
-    def load_draft(self):
+    def stamp_draft(self):
+        """An edit belongs to the entry selected before the next switch."""
+        if self.is_mounted_input() and self.composer.revision != self.draft_revision:
+            self.draft_revision = self.composer.revision
+            self.draft_recipient = self.entry_target()
+
+    def load_draft(self, target=None, *, fallback=None):
         self.draft_slot = self.draft_key()
         self.draft_value = sessions.setting(self.entry_db, self.draft_slot)
         empty = {"text": "", "attachment": None, "parked": []}
@@ -4080,6 +4126,11 @@ class XframeApp(Team, Jobs, Actions, App):
             saved = json.loads(self.draft_value) if self.draft_value is not None else empty
         except ValueError:
             saved = empty
+        recipient = saved.get("recipient")
+        key = self.target_entry(recipient) or self.target_entry(target) or fallback
+        if key is not None:
+            self.select(key)
+        self.draft_recipient = self.entry_target()
         self.draft_snapshot = saved
         self.unsent = deque(saved["parked"])
         self.composer.position = None
@@ -4087,6 +4138,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.set_attachment(saved["attachment"])
         if not saved["text"] and saved["attachment"] is None and self.unsent:
             self.restore_unsent(*self.unsent.popleft())
+        self.draft_revision = self.composer.revision
 
     def save_draft_later(self):
         if self.draft_timer is not None:
@@ -4100,7 +4152,10 @@ class XframeApp(Team, Jobs, Actions, App):
         if self.draft_slot is None:
             return
         slot = self.draft_key()
+        self.stamp_draft()
         draft = self.current_draft() if self.is_mounted_input() else self.draft_snapshot
+        if any(draft.values()) and "recipient" not in draft:
+            draft["recipient"] = self.draft_recipient
         if slot == self.draft_slot and draft == self.draft_snapshot:
             return
         value = json.dumps(textsafe.stored(redact.deep(draft))) if any(draft.values()) else None
@@ -4403,6 +4458,9 @@ class XframeApp(Team, Jobs, Actions, App):
         self.order = [k for k in self.order if k != key]
         self.reorder()
         self.current = target
+        if was_current:
+            self.draft_recipient = self.entry_target()
+            self.save_draft_later()
         self.drop_unused(keep=target)
         if why is None:
             self.remember_entries()
@@ -4428,7 +4486,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def select_refresh(self):
         """After the selection changed without select(): the same refreshes."""
-        sessions.set_setting(self.ws.db, "last_agent", self.agent_of(self.current))
+        self.remember_target()
         self.update_attachment_target()
         self.transcript.refresh_band_labels()
         self.refold()
@@ -4937,6 +4995,8 @@ class XframeApp(Team, Jobs, Actions, App):
                                       "it would go back to its own author."))
 
     def set_attachment(self, item):
+        if self.draft_slot is not None and item is not None and self.attachment is None and not self.composer.text:
+            self.draft_recipient = self.entry_target()
         self.attachment = item
         if self.draft_slot is not None:
             self.save_draft_later()

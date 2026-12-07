@@ -23,6 +23,7 @@ import redact
 import textsafe
 
 OVERLAP_NOTE = "Another agent was also working during this reply; some of these changes may be its."
+TURN_NEVER_FINISHED = "This turn never finished: XFRAME stopped while it ran."
 _RETIRED_EVIDENCE_SUFFIX = re.compile(
     r"(?: · (?:no test run seen|last test run failed|tests (?:last ran before|ran after) the last change"
     r"(?: xframe saw)?))+$")
@@ -248,8 +249,25 @@ class TurnLog:
 def interrupt_running_turn(db, turn_id, finished):
     """Close a linked turn during recovery, inside the caller's transaction."""
     if turn_id is not None:
-        db.execute("UPDATE turns SET outcome='interrupted', finished=? WHERE id=? AND outcome='running'",
-                   (finished, turn_id))
+        return db.execute("UPDATE turns SET outcome='interrupted', finished=? WHERE id=? AND outcome='running'",
+                          (finished, turn_id)).rowcount
+    return 0
+
+
+def recover_running_turns(db, conversation=None):
+    """Close turns whose session locks were released, inside the caller's transaction."""
+    from sessions import database_lock_held
+
+    query = "SELECT id, native_id FROM turns WHERE outcome='running'"
+    params = ()
+    if conversation is not None:
+        query += (" AND (conversation=? OR (conversation IS NULL AND native_id IN "
+                  "(SELECT native_id FROM agent_sessions WHERE conversation=?)))")
+        params = (conversation, conversation)
+    finished = time.time()
+    return sum(interrupt_running_turn(db, turn_id, finished)
+               for turn_id, native_id in db.execute(query, params).fetchall()
+               if database_lock_held(db, native_id) is False)
 
 
 def overlapping_turn(db, turn_id, *, pending=()):

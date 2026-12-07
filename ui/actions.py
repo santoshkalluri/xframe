@@ -445,8 +445,10 @@ class Actions(ProviderMenu):
                 await self.note(f"{name} is already open here: selected it. "
                                 "Close it first (/close) to give this entry that model instead.")
             return
+        self.stamp_draft()
         pane.ws.set_model(value)                     # the same entry and session, another model
         self.remember_entries()
+        self.remember_target()
         self.update_attachment_target()
         self.update_placeholder()
         self.refresh_status()
@@ -460,8 +462,10 @@ class Actions(ProviderMenu):
         if value and value not in levels:
             await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"))
             return
+        self.stamp_draft()
         self.ws.set_effort(value)
         self.remember_entries()
+        self.remember_target()
         self.refresh_status()
         await self.note(f"Effort for {self.entry_name(self.current)}: {value or 'default'}, from your next message.")
 
