@@ -989,10 +989,13 @@ class QuietMarkdown(Markdown):
 
     def grids_ready(self, start, end):
         ready = True
-        for placement in getattr(self, "table_placements", ()):
-            if placement.region.y < end and start < placement.region.bottom:
-                ready = placement.widget.ensure_grid() and ready
+        for table in self.grids_in(start, end):
+            ready = table.ensure_grid() and ready
         return ready
+
+    def grids_in(self, start, end):
+        return (placement.widget for placement in getattr(self, "table_placements", ())
+                if placement.region.y < end and start < placement.region.bottom)
 
     def preload_grids(self, start, end):
         for placement in getattr(self, "table_placements", ()):
@@ -1902,6 +1905,8 @@ class Transcript(WindowColumn, VerticalScroll):
         self.paint_y = None
         self.thumb_fraction = None
         self.keyboard_paging = False
+        self.reflowing_anchor = False
+        self.loading_selection = False
 
     def on_mount(self):
         self.watch(self.screen, "selections", self.selection_changed, init=False)
@@ -1942,6 +1947,32 @@ class Transcript(WindowColumn, VerticalScroll):
         return self.rows.positions[row] + offset + (
             nested.positions.get(item, 0) if nested is not None else 0
         )
+
+    def selection_span(self, start, end):
+        def bounds(widget):
+            leaf = None
+            while widget is not self:
+                parent = widget.parent
+                if isinstance(parent, ReplyBlock):
+                    row = parent.rows.mounted.get(widget)
+                    if row in parent.rows.positions:
+                        leaf = parent.rows.positions[row], row.height
+                elif parent is self:
+                    row = self.rows.mounted.get(widget)
+                    if row in self.rows.positions:
+                        offset, height = leaf if leaf is not None else (0, row.height)
+                        top = self.rows.positions[row] + offset
+                        return top, top + height
+                    break
+                if parent is None:
+                    break
+                widget = parent
+            return None
+
+        first, last = bounds(start), bounds(end)
+        if first is not None and last is not None:
+            return min(first[0], last[0]), max(first[1], last[1])
+        return None
 
     def rebase_scroll(self, delta):
         self.set_reactive(Widget.scroll_y, self.scroll_y + delta)
@@ -1999,7 +2030,7 @@ class Transcript(WindowColumn, VerticalScroll):
                     self.paint_y = near
         self.vertical_scrollbar.position = self.paint_y
         self.request_window()
-        if self.screen._selecting:
+        if self.screen._selecting or self.reflowing_anchor or self.loading_selection:
             self.paint_range = None
             return full
         start, end = max(0, self.paint_y - 3), self.paint_y + height + 3
@@ -2029,6 +2060,8 @@ class Transcript(WindowColumn, VerticalScroll):
             self.window_pending = False
 
     async def _update_window(self):
+        if self.loading_selection:
+            return
         rows = self.rows
         area = self.scrollable_content_region
         height = area.height
@@ -2080,17 +2113,25 @@ class Transcript(WindowColumn, VerticalScroll):
             start_widget = selection.start.content_widget or selection.start.container
             if self in start_widget.ancestors:
                 selected.add(start_widget)
-                painted = self.paint_y if self.paint_y is not None else y
-                anchor = painted + selection.start.pointer_start_offset.y - area.y
-                ranges[0] = (min(start, anchor), max(end, anchor + 1))
-                if selection.end is not None:
-                    if selection.screen_offset.y >= area.bottom:
-                        ranges.append((anchor, rows.height))
-                    elif selection.screen_offset.y < area.y:
-                        ranges.append((0, anchor + 1))
         protected = set(selected)
         for widget in selected:
             protected.update(widget.ancestors)
+        mounted, preparing_large_reply = self.mount_ranges(ranges, viewport, protected, drag)
+        if mounted:
+            async def refresh_after_mount():
+                await asyncio.gather(*mounted)
+                if self.is_attached and self.rows is rows:
+                    self.refresh(layout=True)
+                    if drag and self.screen._selecting:
+                        self.call_after_refresh(self.refresh_drag_end)
+
+            if preparing_large_reply:
+                self.run_worker(refresh_after_mount(), group="transcript-mount")
+            else:
+                await refresh_after_mount()
+
+    def mount_ranges(self, ranges, viewport, protected, drag):
+        rows = self.rows
         want = {row for start, end in ranges for row in rows.near(start, end)}
         preparing_large_reply = False
         with self.app.batch_update():
@@ -2118,18 +2159,49 @@ class Transcript(WindowColumn, VerticalScroll):
                                                    ranges, protected, drag)
                 elif isinstance(widget, Reply) and row in rows.positions:
                     self.prepare_grids(widget, rows.positions[row], ranges, protected, drag)
-        if mounted:
-            async def refresh_after_mount():
-                await asyncio.gather(*mounted)
-                if self.is_attached and self.rows is rows:
-                    self.refresh(layout=True)
-                    if drag and self.screen._selecting:
-                        self.call_after_refresh(self.screen._update_select)
+        return mounted, preparing_large_reply
 
-            if preparing_large_reply:
-                self.run_worker(refresh_after_mount(), group="transcript-mount")
-            else:
-                await refresh_after_mount()
+    async def fill_selection(self, start, end, span, protected):
+        # A wheel jump can leave a gap anywhere between the two endpoints.
+        # Load those rows from the transcript before extracting their text.
+        keep = set(protected)
+        for widget in protected:
+            keep.update(widget.ancestors)
+        # Keep the current window in place while loading the missing rows.
+        top = self.scroll_offset.y
+        height = self.scrollable_content_region.height
+        viewport = [(top, top + height)]
+        self.loading_selection = True
+        try:
+            mounted, _ = self.mount_ranges([span, *viewport], viewport, keep, drag=True)
+            await asyncio.gather(*mounted)
+            for reply, _ in self.replies_in(span):
+                if not reply.streaming:
+                    await reply.markdown._mounted_event.wait()
+            with self.app.batch_update():
+                # Use the real widget widths for copied bands and to locate
+                # deferred Markdown tables, even outside the viewport.
+                self.screen._refresh_layout()
+            span = self.selection_span(start, end)
+            if span is None:
+                return
+            grids = [table for reply, top in self.replies_in(span) if not reply.streaming
+                     for table in reply.markdown.grids_in(span[0] - top, span[1] - top)]
+            await asyncio.gather(*(table.mount_grid() for table in grids if table.body is None))
+        finally:
+            self.loading_selection = False
+            self.refresh(layout=True)
+
+    def replies_in(self, span):
+        start, end = span
+        for row in self.rows.near(start, end):
+            top = self.rows.positions[row]
+            if isinstance(row.widget, Reply):
+                yield row.widget, top
+            elif row.nested is not None:
+                for child in row.nested.near(start - top, end - top):
+                    if isinstance(child.widget, Reply):
+                        yield child.widget, top + row.nested.positions[child]
 
     def prepare_grids(self, reply, top, ranges, protected, drag):
         if reply.streaming:

@@ -550,7 +550,7 @@ class StatusLine(OutsideSelection, Static):
             where = Text("terminal", style=meta_style("green", bold=True))
             where.append(f" {g.dot} " + tilde(app.terminal_folder), style=DIM)
             copied = time.monotonic() - app.copied_at < app.COPIED_SECONDS
-            return ([(0, where)] + ([(2, Text("copied", style=DIM))] if copied else [])
+            return ([(0, where)] + ([(2, Text(app.copy_status, style=DIM))] if copied else [])
                     + ([(0, warning)] if warning is not None else [])
                     + ([(0, saving)] if saving is not None else [])
                     + ([(1, state)] if len(running) else []))
@@ -564,7 +564,7 @@ class StatusLine(OutsideSelection, Static):
                 chat = Text(f"{'↓' if g.fancy else 'v'} {app.unseen_reply} replied", style=ACCENT)
         # The agents, their models and efforts are on the agents line above the input.
         if time.monotonic() - app.copied_at < app.COPIED_SECONDS:
-            chat = Text("copied", style=DIM)                        # quiet, for a moment
+            chat = Text(app.copy_status, style=DIM)                 # quiet, for a moment
         auto = app.auto
         auto_label = ""
         if auto:
@@ -1107,6 +1107,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.exchange_agents = set()     # entries that have sent a message in this sitting
         self.closed_names = {}           # entry key -> the name it had when /close ended it
         self.copied_at = 0.0             # a selection was copied: "copied" on the footer a moment
+        self.copy_status = "copied"
         self.voice = None                # the hidden Claude Code session for voice (voice.Hidden)
         self.dictation = None            # holding Space in the input (voice.Dictation)
         self.voice_chip = ""             # "listening" / "transcribing" at the end of the agents line
@@ -4277,19 +4278,25 @@ class XframeApp(Team, Jobs, Actions, App):
         raw = self.screen.get_selected_text()
         return plain_selection(raw) if raw else ""
 
-    def on_text_selected(self, event):
+    async def on_text_selected(self, event):
         """Mouse released after a drag: the selection goes to the clipboard at once (the first of
         wl-copy / xclip / xsel / pbcopy, and OSC 52 as well); "copied" shows for a moment."""
+        complete = True
         try:
+            if isinstance(self.screen, TranscriptScreen):
+                complete = await self.screen.complete_selection()
             text = self.selected_text()
         finally:
             if isinstance(self.screen, TranscriptScreen):
                 self.screen.finish_selection_copy()
-        if not text.strip():
+        if not text.strip() and complete:
             return
-        from ui import clipboard
-        self.copy_to_clipboard(text)                       # OSC 52 (and Textual's own copy)
-        self.run_worker(functools.partial(clipboard.copy, text), thread=True, group="clipboard")
+        if text.strip():
+            from ui import clipboard
+            self.copy_to_clipboard(text)                   # OSC 52 (and Textual's own copy)
+            self.run_worker(functools.partial(clipboard.copy, text), thread=True, group="clipboard")
+        count = len(text.splitlines())
+        self.copy_status = "copied" if complete else f"copied only {count} {'row' if count == 1 else 'rows'}"
         self.copied_at = time.monotonic()
         self.refresh_status()
         self.set_timer(self.COPIED_SECONDS + 0.05, self.refresh_status)

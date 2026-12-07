@@ -1,6 +1,7 @@
 """Keep transcript selection in document order, independent of painted rows."""
 
 from textual import errors, events
+from textual.geometry import Offset
 from textual.screen import Screen
 from textual.selection import SELECT_ALL, SelectEnd, Selection
 
@@ -63,9 +64,82 @@ class TranscriptScreen(Screen):
         # entire new screen, including blank rows and the space beyond old edges.
         if self.stack_updates and self.is_attached:
             self._compositor._dirty_regions.add(size.region)
-        super()._screen_resized(size)
+            anchor = self.reading_place() if size.width != self._compositor.size.width else None
+        else:
+            anchor = None
+        if anchor is None:
+            super()._screen_resized(size)
+            return
+        transcript, widget, offset, screen_row = anchor
+        with self.app.batch_update():
+            # Keep the old text widget in the layout while it is rewrapped,
+            # even if the old row number now points outside that widget.
+            transcript.reflowing_anchor = True
+            try:
+                super()._screen_resized(size)
+            finally:
+                transcript.reflowing_anchor = False
+            try:
+                self.find_widget(widget)
+            except errors.NoWidget:
+                return
+            line = self.line_at_offset(widget, offset)
+            area = transcript.scrollable_content_region
+            delta = widget.content_region.y + line - area.y - screen_row
+            target = max(0, min(transcript.max_scroll_y, transcript.scroll_offset.y + delta))
+            if target != round(transcript.scroll_y):
+                transcript.rebase_scroll(target - round(transcript.scroll_y))
+                # The coordinates now refer to the new wrap. Skip anchoring
+                # to the previous layout again on this pass.
+                transcript.paint_y = target
+            super()._screen_resized(size)
+
+    @staticmethod
+    def line_offset(widget, line, *, from_end=False):
+        strip = widget.render_line(line)
+        for segment in reversed(list(strip)) if from_end else strip:
+            if segment.style is not None and (offset := segment.style.meta.get("offset")) is not None:
+                x, y = offset
+                if y is not None:
+                    return Offset(x + len(segment.text) if from_end else x, y)
+        return None
+
+    @classmethod
+    def line_at_offset(cls, widget, target):
+        found = 0
+        for line in range(widget.content_size.height):
+            offset = cls.line_offset(widget, line)
+            if offset is not None:
+                if offset.transpose > target.transpose:
+                    break
+                found = line
+        return found
+
+    def reading_place(self):
+        for transcript in self.query(Transcript):
+            if transcript.pinned or transcript.paint_y is None:
+                continue
+            area = transcript.scrollable_content_region
+            candidates = []
+            for widget, (_, clip) in self._compositor.visible_widgets.items():
+                if not widget.allow_select or widget.is_container or owning_transcript(widget) is not transcript:
+                    continue
+                region = widget.content_region
+                visible = region.intersection(clip).intersection(area)
+                if visible:
+                    candidates.append((visible.y, visible.x, region.y, widget))
+            for y, x, top, widget in sorted(candidates, key=lambda item: item[:2]):
+                offset = self.line_offset(widget, y - top)
+                if offset is not None:
+                    return transcript, widget, offset, y - area.y
+        return None
 
     def _forward_event(self, event):
+        if isinstance(event, events.MouseUp) and self._auto_select_scroll_timer is not None:
+            state = self._select_state
+            transcript = owning_transcript(state.start.container) if state else None
+            if transcript is not None:
+                transcript.refresh_drag_end()
         if (isinstance(event, events.MouseDown) and event.button == 1
                 and not event.is_forwarded and self.app.mouse_captured is None):
             try:
@@ -81,6 +155,22 @@ class TranscriptScreen(Screen):
                         # already queued at the app, still reaches the thumb.
                         self.app.capture_mouse(widget)
         super()._forward_event(event)
+
+    def _start_auto_scroll(self, widget, direction, speed):
+        if isinstance(widget, Transcript) and direction < 0 and widget.pinned:
+            widget.initial_end = False
+            widget.release_anchor()
+        super()._start_auto_scroll(widget, direction, speed)
+
+    def _check_auto_scroll(self, select_widget, mouse_coordinate, delta_y):
+        state = self._select_state
+        transcript = owning_transcript(state.start.container) if state else None
+        if transcript is not None:
+            area = transcript.scrollable_content_region
+            if not area.y <= mouse_coordinate[1] < area.bottom:
+                self._stop_auto_scroll()
+                return
+        super()._check_auto_scroll(select_widget, mouse_coordinate, delta_y)
 
     def recover_transcript_selection(self, error, previous=()):
         if not any(owning_transcript(widget) for widget in (*self.selections, *previous)):
@@ -136,19 +226,19 @@ class TranscriptScreen(Screen):
             transcript = owning_transcript(state.start.container)
             if transcript is not None and start is not None and start.allow_select:
                 area = transcript.scrollable_content_region
-                past_end = state.screen_offset.y >= area.bottom
-                past_start = state.screen_offset.y < area.y
-                if past_start or past_end:
-                    self._selecting = True
-                    self.select_rows(transcript, state, start, None, past_start)
-                    transcript.request_window()
-                    return
-                if end is None or not end.allow_select:
+                if (end is None or not end.allow_select or owning_transcript(end) is not transcript
+                        or not area.y <= state.screen_offset.y < area.bottom):
                     state = self.resolve_gap(transcript, state)
+                    if state is None:
+                        return
                     end = state.end.content_widget
-                if end is not None and owning_transcript(end) is transcript and (
-                        start is not end or state.end.content_offset is None):
-                    self._selecting = True
+                    if end is start:
+                        first, last = state.start.content_offset, state.end.content_offset
+                        if last.transpose < first.transpose:
+                            first, last = last, first + (1, 0)
+                        self.selections = {start: Selection(first, last)}
+                        return
+                if start is not end or state.end.content_offset is None:
                     self.select_rows(transcript, state, start, end)
                     return
         super()._watch__select_state(state)
@@ -161,48 +251,76 @@ class TranscriptScreen(Screen):
                 and all(parent.display for parent in widget.ancestors_with_self))
 
     def resolve_gap(self, transcript, state):
-        # A blank cell still ends the drag at a particular row. Resolve it
-        # against the current paint once, so a wheel move can't turn the same
-        # gap into a different endpoint.
+        # A gap ends at a painted row. A widget can extend much further
+        # than the part of it that the viewport shows.
         pointer = state.screen_offset
-        backwards = pointer.transpose < state.start.pointer_start_offset.transpose
-        end = state.end.container
-        if end.is_container or not end.allow_select:
-            candidates = ((widget, region) for widget in self.selectable_rows(transcript)
-                          if (region := widget.content_region))
+        area = transcript.scrollable_content_region
+        backwards = (pointer.y < area.y or
+                     (pointer.y < area.bottom and pointer.transpose
+                      < state.start.pointer_start_offset.transpose))
+        candidates = []
+        for widget in self.selectable_rows(transcript):
+            if (geometry := self._compositor.visible_widgets.get(widget)) is None:
+                continue
+            _, clip = geometry
+            region = widget.content_region.intersection(clip).intersection(area)
+            if not region:
+                continue
             if backwards:
-                end, _ = min(((widget, region) for widget, region in candidates
-                              if region.bottom > pointer.y),
-                             key=lambda item: (item[1].y, item[1].x), default=(None, None))
+                y = max(region.y, pointer.y)
+                if y < region.bottom:
+                    candidates.append((Offset(region.x, y), widget))
             else:
-                end, _ = max(((widget, region) for widget, region in candidates
-                              if region.y <= pointer.y),
-                             key=lambda item: (item[1].y, item[1].x), default=(None, None))
-        if end is not None and owning_transcript(end) is transcript:
-            state = state.update_end(pointer, SelectEnd(end.parent, end, None))
-            self.set_reactive(Screen._select_state, state)
-        return state
+                y = min(region.bottom - 1, pointer.y)
+                if y >= region.y:
+                    candidates.append((Offset(region.right - 1, y), widget))
+        candidates.sort(key=lambda item: item[0].transpose, reverse=not backwards)
+        for cell, end in candidates:
+            offset = self.line_offset(end, cell.y - end.content_region.y, from_end=not backwards)
+            if offset is not None:
+                state = state.update_end(pointer, SelectEnd(end.parent, end, offset))
+                self.set_reactive(Screen._select_state, state)
+                return state
+        return None
 
-    def select_rows(self, transcript, state, start, end, past_start=False):
+    def select_rows(self, transcript, state, start, end):
         # The window mounts its children in transcript order. Offscreen rows
         # may have no coordinates even though their content can be copied.
         widgets = list(self.selectable_rows(transcript))
         positions = {widget: i for i, widget in enumerate(widgets)}
-        if start not in positions or (end is not None and end not in positions):
+        if start not in positions or end not in positions:
             super()._watch__select_state(state)
             return
         first = positions[start]
-        last = positions[end] if end is not None else (0 if past_start else len(widgets) - 1)
+        last = positions[end]
         lo, hi = sorted((first, last))
         chosen = dict.fromkeys(widgets[lo:hi + 1], SELECT_ALL)
         start_offset, end_offset = state.start.content_offset, state.end.content_offset
-        backwards = (past_start or first > last or
-                     (first == last and state.screen_offset.transpose
-                      < state.start.pointer_start_offset.transpose))
+        backwards = first > last
         chosen[start] = Selection(None, start_offset) if backwards else Selection(start_offset, None)
-        if end is not None and end is not start:
+        if end is not start:
             chosen[end] = Selection(end_offset, None) if backwards else Selection(None, end_offset)
         self.selections = chosen
+
+    async def complete_selection(self):
+        """Fill gaps between the endpoints before copying a transcript drag."""
+        state = self._select_state
+        if state is None or state.end is None or state.is_single_content_widget:
+            return True
+        start, end = state.start.content_widget, state.end.content_widget
+        transcript = owning_transcript(start) if start is not None else None
+        if transcript is None or end is None or owning_transcript(end) is not transcript:
+            return True
+        span = transcript.selection_span(start, end)
+        if span is None:
+            return False
+        if not transcript.rows.ready(*span):
+            await transcript.fill_selection(start, end, span, {*self.selections, start, end})
+            if self._select_state is not state:
+                return False
+            self.select_rows(transcript, state, start, end)
+            span = transcript.selection_span(start, end)
+        return span is not None and transcript.rows.ready(*span)
 
     def get_selected_text(self):
         if not self.selections:
