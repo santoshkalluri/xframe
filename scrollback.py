@@ -11,6 +11,7 @@ import history
 import agents
 import catchup
 import fresh
+import reply_pack
 import review
 from textsafe import clean
 
@@ -51,6 +52,8 @@ def render(db, native_ids, since, colour=True):
                         say(divider, "2")
                         refreshing = True
                     say("> " + catchup.saved_line(data, logged), "1")
+                    if data.get("earlier_turn"):
+                        say("  " + reply_pack.attachment_note(data), "2")
                 elif kind == "text":
                     say(data.get("text", ""))
                 elif kind == "tool_end":

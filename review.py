@@ -143,7 +143,7 @@ def _select(db, conversation, native_id):
         if asked.get("relay") and not owner and "\n\n(xframe auto:" in asked.get("text", ""):
             continue
         messages = [data for _, data in history.user_messages(db, turn_id) if data.get("mid")]
-        if owner.strip() or messages or asked.get("relay") or carried:
+        if owner.strip() or messages or asked.get("relay") or asked.get("earlier_turn") or carried:
             if outcome != "completed":
                 if not skipped:
                     skipped = ("The newest turn was stopped; this reviews the reply before it."

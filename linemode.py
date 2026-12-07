@@ -7,7 +7,9 @@ are no menus: /claude or /codex (one command per agent), /resume 3f2a9c1e.
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, contextmanager
+from hashlib import sha256
 import json
+import os
 import re
 import signal
 import sqlite3
@@ -29,7 +31,7 @@ import saved_find
 import sessions
 import usage
 from sessions import ProtocolError
-from textsafe import clean, one_line, out
+from textsafe import clean, one_line, out, stored
 from version import VERSION
 from workspace import SessionStarted, Workspace, relative_time, tilde
 
@@ -40,6 +42,7 @@ HELP = f"""  /new               start a new chat
   /find "Q317: pane is busy"
   /find file:ui/app.py by:codex
   /find open N       open a numbered result. Use since:YYYY-MM-DD or chat:here to filter.
+  /find attach 1     attach result 1 to your next message. /find attach off removes it.
   /compact-at        show limits, or set one (150k, claude 150k, codex off)
   /tool-cap          show or set the Codex tool-result cap (500 to 10,000 tokens, or off)
   /usage             show plan usage and credits
@@ -99,12 +102,16 @@ def show(event):
 async def turn(ws, prompt):
     streamed = False
     request = prompt if isinstance(prompt, review.Request) else None
+    quote_line = getattr(prompt, "earlier_turn", "")
     empty = None
     ws.observe_replies = True
     async with aclosing(ws.send(prompt)) as stream:
         async for event in stream:
             if isinstance(event, SessionStarted):
                 continue
+            if quote_line:
+                out("  " + quote_line)
+                quote_line = ""
             if isinstance(event, (catchup.Request, fresh.Request)):
                 if isinstance(event, fresh.Request):
                     out(event.divider)
@@ -386,6 +393,25 @@ def recover_turns(db, conversation=None):
 
 
 def find_command(ws, argument, hits):
+    words = argument.split()
+    if words[:1] == ["attach"]:
+        slot, draft = find_draft(ws)
+        pick = words[1] if len(words) == 2 else ""
+        if pick == "off":
+            saved = draft.get("attachment")
+            if saved is None or not saved.get("quote"):
+                out("  No earlier turn is attached.")
+            elif save_find_attachment(ws, slot, draft, None):
+                out("  Earlier turn removed.")
+            return hits
+        number = int(pick) if re.fullmatch(r"[0-9]{1,3}", pick) else 0
+        if not 1 <= number <= len(hits):
+            out("  Give a number from the last /find list.")
+            return hits
+        item = saved_find.attachment(ws.db, hits[number - 1])
+        if save_find_attachment(ws, slot, draft, item):
+            out(f"  Attached earlier turn · {saved_find.quote_label(item, short=True)} · {saved_find.quote_size(item)}")
+        return hits
     if match := re.fullmatch(r"open(?:\s+(\d{1,3}))?", argument):
         number = int(match[1]) if match[1] else 0
         if not 1 <= number <= len(hits):
@@ -415,8 +441,9 @@ def find_command(ws, argument, hits):
         out(f"  Opened {hit.chat_name} · {hit.date}")
         out(f"  Find match · {hit.speaker} · {hit.snippet}")
         label = saved_find.entry_labels(ws.db, chat, {hit.native_id: (row["agent"], row["model"])})
-        for source in saved_find.sources(ws.db, hit.turn_id, label[hit.native_id]):
-            out(f"  {source.speaker}")
+        for source in saved_find.sources(ws.db, hit.turn_id, label[hit.native_id], show_attachment=True):
+            if source.speaker:
+                out(f"  {source.speaker}")
             out(source.text)
         return hits
     try:
@@ -448,6 +475,29 @@ def find_command(ws, argument, hits):
     return results.hits
 
 
+def find_draft(ws):
+    if ws.thread.id:
+        slot = f"draft:chat:{ws.thread.id}"
+    else:
+        slot = "draft:folder:" + sha256(os.fsencode(ws.path)).hexdigest()
+    value = sessions.setting(ws.db, slot)
+    try:
+        draft = json.loads(value) if value else {}
+    except ValueError:
+        draft = {}
+    return slot, draft
+
+
+def save_find_attachment(ws, slot, draft, item):
+    draft = {"text": "", "parked": [], **draft, "attachment": item}
+    value = (json.dumps(stored(redact.deep(draft)))
+             if any(draft[key] for key in ("text", "parked", "attachment")) else None)
+    if sessions.write_draft(ws.db, slot, value):
+        return True
+    out("  Could not save the earlier turn attachment. Try again.")
+    return False
+
+
 def run(db):
     ws = Workspace(db)
     selected = {}
@@ -465,6 +515,7 @@ def run(db):
             return
         if len(entry.encode(sys.stdin.encoding or "utf-8", sys.stdin.errors or "replace")) == 4095:
             out("  Warning: this line may have been cut by the terminal.")
+        typed = entry
         entry = entry.strip()
         if search := saved_find.command(entry):
             command, argument = "/find", search[0]
@@ -626,10 +677,19 @@ def run(db):
                     out("  " + closed_line(sessions.last_closed))
             elif command.startswith("/") and not ("/" in command[1:] or "." in command or "~" in command):
                 out(f"  {command} is not a command (/help lists them); start with // to send it as a message")
-            elif entry:
+            else:
+                slot, saved = find_draft(ws)
+                item = saved.get("attachment")
+                if item and item.get("quote"):
+                    sent = typed.lstrip()[1:] if entry.startswith("//") else typed
+                    quote = saved_find.Quote(sent, typed, item)
+                    send(ws, quote)
+                    save_find_attachment(ws, slot, saved, None)
+                    continue
                 if entry.startswith("//"):
                     entry = entry[1:]
-                send(ws, entry)
+                if entry:
+                    send(ws, entry)
         except ProtocolError as exc:
             from workspace import NeedsTrust
             if isinstance(exc, NeedsTrust) and exc.state == "ask":
@@ -637,5 +697,7 @@ def run(db):
                     f"your message again (it was not sent).")
             else:
                 out(f"  {str(exc).replace('ctrl+t', '/native').replace(' Answer below.', '')}")
+            if isinstance(exc, saved_find.QuoteUnavailable) and command != "/find":
+                draft = typed
             if command == "/catchup" and words:
                 draft = return_catchup_words(ws, words, "Nothing was sent")

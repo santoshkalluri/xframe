@@ -42,6 +42,21 @@ class Find:
         self.find_scan = None
         return True
 
+    def attach_find_result(self):
+        self.follow_input()
+        choice = self.chooser.current()
+        if choice is None:
+            return
+        try:
+            item = saved_find.attachment(self.entry_db, choice.value)
+        except (saved_find.QuoteUnavailable, sqlite3.Error):
+            self.run_worker(self.find_note(saved_find.UNAVAILABLE))
+            return
+        self.close_chooser(resume_auto=False)
+        if self.find_preview:
+            self.remember_target()
+        self.set_attachment(item, now=True)
+
     async def show_find(self, query, conversation, cancelled):
         try:
             database = saved_find.source_database(self.entry_db)

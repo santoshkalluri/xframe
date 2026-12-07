@@ -37,6 +37,7 @@ import chat_evidence
 import reply_structure
 import history
 import redact
+import reply_pack
 import review
 import saved_find
 import sessions
@@ -444,7 +445,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             shown = catchup.saved_line(data, logged) if single else data.get("text", "")
             items.append(UserMessage(data.get("shown", shown) if data.get("relay") else shown,
                                      g, row["agent"] if not compact and agents.known(row["agent"]) else None,
-                                     relay=data.get("relay"), label=label, single=single, divider=divider))
+                                     relay=data.get("relay"), label=label, single=single, divider=divider,
+                                     earlier_turn=reply_pack.attachment_note(data) if data.get("earlier_turn") else ""))
         elif kind == "text":
             has_reply = True
             source = data.get("text", "")
@@ -2073,6 +2075,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.chooser.is_open:
             if self.chooser.picker.kind == "palette":
                 return [f"{g.up_down} move", "tab complete", f"{g.enter} run", "esc close"]
+            if self.chooser.picker.kind == "find":
+                return [f"{g.enter} open", "ctrl+r attach", "esc close"]
             return [f"{g.up_down} move", f"{g.enter} select", "esc close"]
         if self.find_scan is not None:
             return ["Searching saved turns", "esc cancel"]
@@ -2159,7 +2163,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         for number, ((agent, message), label) in enumerate(zip(shown, labels)):
             said = getattr(message, "shown", message)
             first = said.strip().splitlines()[0] if said.strip() else ""
-            if getattr(message, "relay", None):
+            if isinstance(message, saved_find.Quote):
+                first = (first + "  " if first else "") + "with an earlier turn"
+            elif getattr(message, "relay", None):
                 first = (first + "  " if first else "") + f"{'↪' if self.glyphs.fancy else '->'} with {message.relay}'s reply"
             tag = f"  {arrow} {self.entry_name(agent)}"
             why = short = ""
@@ -2730,7 +2736,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.select(agent)
             self.composer.set_value(getattr(text, "typed", getattr(text, "shown", text)))
             if getattr(text, "item", None):
-                self.set_attachment(text.item)       # it comes back attached, as it was
+                self.set_attachment(text.item, now=isinstance(text, saved_find.Quote))
             if not any(a == agent for a, _ in self.queue):
                 self.panes[agent].paused = False
             self.show_queue()
@@ -2823,7 +2829,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 continue          # only offer what this agent supports
             if name == "/find":
                 phrase, path = saved_find.HELP[1:3]
-                text = f"Search saved turns. Try {phrase} or {path}"
+                text = f"Ctrl+R attaches an earlier turn. Try {phrase} or {path}"
             rows.append(Choice(name, [(name, PLAIN), (text, DIM)], search=extra))
             if name == "/sessions":
                 rows.extend(self.agent_rows())       # /claude, /codex: right after the conversations
@@ -3688,6 +3694,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             ("F2", "choose or manage API providers"),
             ("ctrl+t", "open the chosen agent in its own window"),
             ("ctrl+r", "attach another agent's last reply to your next message (again: an older one)"),
+            ("ctrl+r", "in /find, attach the highlighted earlier turn. Try /find pane."),
             ("alt+r", f"auto: replies pass between the two agents by themselves (at most {self.auto_limit()}; "
                       f"esc stops)"),
             ("ctrl+s", "/simple on or off: a line asking the agents for short, plain answers"),
@@ -3909,6 +3916,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         item = self.attachment
         if item is not None:
             self.set_attachment(None)
+            if item.get("quote"):
+                return saved_find.Quote(text, shown, item)
             return Outgoing(relay_prompt(text, item), shown, self.relay_name(item), item)
         return Outgoing(text, shown, None, None) if shown != text else text
 
@@ -3929,7 +3938,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             pane.he_chatted = True               # his own entry now: a team job's end never closes it
         pane.pending = False                     # a message makes a not-yet-used entry real
         pane.last_used = time.monotonic()
-        if not from_composer:
+        # Generated prompts can use this route too. Only the editor takes an earlier turn.
+        if not from_composer and not (self.attachment or {}).get("quote"):
             text = self.take_attachment(text, text)
         self.action_to_bottom()                 # what you send is never out of sight
         if not (pane.replying or pane.ws.busy or pane.paused or agent in self.windows):
@@ -3978,7 +3988,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         compact = isinstance(text, (catchup.Send, fresh.Send))
         pane.turn_user = UserMessage(getattr(text, "shown", text), self.glyphs,
                                      None if compact or isinstance(text, review.Request) else pane.agent,
-                                     relay=getattr(text, "relay", None), label=pane.band_label, single=compact)
+                                     relay=getattr(text, "relay", None), label=pane.band_label, single=compact,
+                                     earlier_turn=getattr(text, "earlier_turn", ""))
         # Textual registers the widgets immediately. Keep the pane reserved
         # before yielding, including when a message just left the queue.
         self.transcript.mount(pane.turn_user)
@@ -4383,12 +4394,17 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def stamp_draft(self):
         """An edit belongs to the entry selected before the next switch."""
-        if (self.is_mounted_input() and self.composer.revision != self.draft_revision
+        if not self.is_mounted_input():
+            return
+        text = self.composer.text
+        if (self.composer.revision != self.draft_revision
                 and self.chooser_draft is None and self.find_draft is None
                 and not (self.ask is not None and self.ask.kind == "provider-field")
-                and saved_find.command(self.composer.text) is None):
+                and saved_find.command(text) is None):
             self.draft_revision = self.composer.revision
-            self.draft_recipient = self.entry_target()
+            if not (self.attachment and self.attachment.get("quote")
+                    and (not text or self.is_command_text(text))):
+                self.draft_recipient = self.entry_target()
 
     def load_draft(self, target=None, *, fallback=None, read_only=False):
         self.draft_slot = self.draft_key()
@@ -4470,12 +4486,17 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             where = self.return_to_input(prompt.typed)
             self.run_worker(self.note(f"Nothing was sent and your message is {where}.", local=True))
             return
+        quote = isinstance(prompt, saved_find.Quote)
         item = getattr(prompt, "item", None)
         prompt = getattr(prompt, "typed", getattr(prompt, "shown", prompt))
         if not prompt and item is None:
             return
         if self.input_free_for_return():
+            if quote and agent in self.panes:
+                self.select(agent)
             self.restore_unsent(prompt, item)
+            if quote:
+                self.save_draft()
             if agent == self.current:
                 return
             where = "it is back in the input"
@@ -4838,6 +4859,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     def action_relay(self):
         """Ctrl+R: attach a finished reply; again: cycle to the next one, then detach."""
         self.finish_intro()
+        if self.chooser.is_open and self.chooser.picker.kind == "find":
+            self.attach_find_result()
+            return
         if self.terminal_mode:
             self.run_worker(self.note("Ctrl+R attaches a reply to a message: /terminal goes back to messages."))
             return
@@ -4845,7 +4869,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if not found:
             self.run_worker(self.note("No finished reply from another agent to attach yet."))
             return
-        if self.attachment is None:
+        if self.attachment is None or self.attachment.get("quote"):
             self.set_attachment(found[0], now=True)
             return
         ids = [r["id"] for r in found]
@@ -4936,8 +4960,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 if index is None:
                     break
                 text = self.queue[index][1]
-                # A catch-up, plan or Alt+R pass must start its own turn. Keep its place in line.
-                if isinstance(text, catchup.Send) or getattr(text, "plan", None) is not None or (
+                # Catch-up, earlier turns, plans and Alt+R passes start their own turn.
+                if isinstance(text, (catchup.Send, saved_find.Quote)) or getattr(text, "plan", None) is not None or (
                         self.auto is not None and text is self.auto.get("ball")):
                     break
                 self.queue.pop(index)
@@ -4960,7 +4984,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                       and getattr(t, "plan", None) is None), None)
         if index is not None:
             text = self.queue[index][1]
-            return (pane, None, None) if isinstance(text, catchup.Send) else (pane, text, index)
+            return (pane, None, None) if isinstance(text, (catchup.Send, saved_find.Quote)) else (pane, text, index)
         text = self.composer.text
         return pane, (text if text.strip() else None), None
 
@@ -5302,7 +5326,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def update_attachment_target(self):
         if self.attachment is not None:
-            if self.attachment["session"] == self.ws.session:
+            if not self.attachment.get("quote") and self.attachment["session"] == self.ws.session:
                 self.move_attachment()
             else:
                 self.show_relay()
@@ -5319,6 +5343,13 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return
         from ui.theme import meta_style
         g = self.glyphs
+        if item.get("quote"):
+            title = saved_find.quote_label(item, short=True)
+            text = f"  earlier turn · {title} · {saved_find.quote_size(item)}"
+            line.update(Text(text, style=meta_style("yellow"), no_wrap=True, overflow="ellipsis"))
+            line.display = True
+            self.refresh_status()
+            return
         source = next((key for key, pane in self.panes.items() if pane.ws.session == item["session"]), None)
         name = self.entry_name(source) if source is not None else self.relay_name(item)
         newest = next((r for r in self.relay_replies() if r["session"] == item["session"]), None)

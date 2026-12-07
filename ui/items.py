@@ -475,11 +475,13 @@ class UserMessage(Widget):
     DEFAULT_CSS = "UserMessage { height: auto; width: 1fr; margin-top: 1; }"
     SHOWN_LINES = 6
 
-    def __init__(self, text, glyphs, agent=None, terminal=False, relay=None, label=None, *, single=False, divider=""):
+    def __init__(self, text, glyphs, agent=None, terminal=False, relay=None, label=None, *,
+                 single=False, divider="", earlier_turn=""):
         super().__init__()
         self.text = text
         self.label = label              # the entry's name when it is not just the agent's ("Codex gpt-6.2-sol")
         self.relay = relay              # "Codex": "↪ with Codex's reply" after the text, in yellow
+        self.earlier_turn = earlier_turn
         self.glyphs = glyphs
         self.single = single
         self.divider = divider
@@ -520,7 +522,6 @@ class UserMessage(Widget):
         tag = Text()
         prompt, prompt_look = g.prompt, None
         if self.terminal:
-            from ui.theme import meta_style
             prompt = "$"
             prompt_look = meta_style("green", bold=True) + (looks[0] if looks else PLAIN)
             tag.append("terminal", style=meta_style("green") + (looks[0] if looks else PLAIN))
@@ -541,7 +542,6 @@ class UserMessage(Widget):
         console = Console(width=width, file=io.StringIO(), legacy_windows=False)
         mark = Text()
         if self.relay:
-            from ui.theme import meta_style
             mark.append("   ")
             mark.append(f"{'↪' if g.fancy else '->'} with {self.relay}'s reply",
                         style=meta_style("yellow") + (looks[0] if looks else PLAIN))
@@ -593,6 +593,9 @@ class UserMessage(Widget):
             if looks:
                 line.append(" " * max(0, width - line.cell_len), style=looks[0])
             out.append(line)
+        if self.earlier_turn:
+            out.append(Text("  " + cut(self.earlier_turn, width - 2, g.ellipsis),
+                            style=meta_style("yellow"), no_wrap=True))
         return out
 
     def render(self):
@@ -2437,7 +2440,8 @@ def item_row(widget):
         return row
     if isinstance(widget, UserMessage):
         make = partial(UserMessage, widget.text, widget.glyphs, widget.agent, widget.terminal,
-                       widget.relay, widget.label, single=widget.single, divider=widget.divider)
+                       widget.relay, widget.label, single=widget.single, divider=widget.divider,
+                       earlier_turn=widget.earlier_turn)
         return Row(make=make, top=top)
     from ui.terminal import CommandOutput
     if isinstance(widget, CommandOutput) and widget.stored_end is not None:
