@@ -68,6 +68,7 @@ TAKEN_BACK = re.compile(r"\b(?:actually,?\s+no(?:t|pe)?|wait,?\s+no|no,?\s+wait|
                         r"actually,?\s+(?:don['’]?t|do\s+not|wait)|(?:don['’]?t|do\s+not)\s+use\s+(?:it|that))\b")
 # A slash name is a request at the start of a sentence or right after a request verb ("run /name on
 # this"); "i saw /name in the docs" only talks about it.
+SLASH_VERB = re.compile(rf"\b(?:{REQUEST}|with|using|via)\s+(?:the\s+)?$")     # "... the notes with /name"
 SLASH_LEAD = re.compile(rf"^\s*{LEAD_IN}(?:(?:can|could|would|will)\s+(?:you|u|we)\s+)?(?:please\s+)?"
                         rf"(?:{REQUEST}\s+)?$")
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$")
@@ -402,7 +403,7 @@ class Catalog:
                 before, after = sentence[:match.start()], sentence[match.end():]
                 standalone = not before.strip() and not after.strip(" .!?")
                 quoted = bool(before) and before[-1] in QUOTES     # the string "/name" is talked about
-                asked = bool(SLASH_LEAD.match(before))
+                asked = bool(SLASH_LEAD.match(before) or SLASH_VERB.search(before))
                 forbidden = quoted or not asked or TAKEN_BACK.search(after + " " + later) or not standalone and (
                     question or NOT_NOW.search(own_clause(before)) or not_now_after(after))
                 (others if forbidden else asks).append((0, number, match.start(), -len(name), name, bool(forbidden)))

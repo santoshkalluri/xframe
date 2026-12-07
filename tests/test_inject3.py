@@ -452,7 +452,8 @@ class OwnerPhrasing(unittest.TestCase):
                "i use the motion skill every day", "we use web-recipe at work", "you use the motion skill too much")
 
     # Cold round 7: take-backs, postponements, questions and statements the first rule let through.
-    ROUND7_ASKS = ("dont use the motion skill, use the web-recipe skill",
+    ROUND7_ASKS = ("please review the generated notes with /web-recipe.", "check the header using /motion",
+                   "dont use the motion skill, use the web-recipe skill",
                    "use the web-recipe skill. actually no, use the motion skill",
                    "dont use the motion skill. use the web-recipe skill",
                    "use the motion skill but not for the footer")
