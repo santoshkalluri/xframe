@@ -230,7 +230,7 @@ class NoMessageIsLost(unittest.TestCase):
                 await until(pilot, lambda: app.panes["codex"].ws.turn is not None, timeout=20)
                 await send(pilot, app, "codex waits")
                 await pilot.press("tab")                                   # a tap: to Claude Code
-                await until(pilot, lambda: app.current == "claude", timeout=3)
+                await until(pilot, lambda: app.input_target == "claude", timeout=3)
                 await pilot.press("escape")                                # only ends the gesture
                 await pilot.pause(0.3)
                 after_gesture = (list(app.queue), app.composer.text, app.panes["claude"].ws.turn is not None)
@@ -410,7 +410,7 @@ class OtherAgentsFold(unittest.TestCase):
         self.assertRegex(text, r"●  Codex  [^\n]*done|●  Codex  [^\n]*\d+(\.\d)?s")
         self.assertGreaterEqual(bottom[0], bottom[1] - 1)
 
-    def test_a_lone_tab_opens_the_folded_replies_soon_after_the_tap(self):
+    def test_a_lone_tab_opens_the_folded_replies_when_the_tap_settles(self):
         with Sandbox(FAKE_DELAY="0.05") as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "claude")
@@ -426,12 +426,17 @@ class OtherAgentsFold(unittest.TestCase):
                 before = folds(app)
                 await pilot.press("tab")                                  # a lone Tab: to Codex
                 await asyncio.sleep(0.85)
-                return before, folds(app), app.switch_mode
+                preview = app.input_target
+                pending = folds(app)
+                await until(pilot, lambda: not app.switch_mode, timeout=3)
+                return before, preview, pending, folds(app), app.current
             import asyncio
-            before, after, still = run(box, scenario, size=(146, 32))
+            before, preview, pending, after, selected = run(box, scenario, size=(146, 32))
         self.assertEqual(len(before), 1)
-        self.assertTrue(still)                                            # the gesture has not ended
-        self.assertEqual(after, [])                                       # but its replies are open
+        self.assertEqual(preview, "codex")
+        self.assertEqual(pending, before)                                 # an arrow could still follow
+        self.assertEqual(after, [])
+        self.assertEqual(selected, "codex")
 
     def test_a_running_reply_of_the_other_agent_is_one_live_line_and_opens_running(self):
         with Sandbox(FAKE_DELAY="0.15") as box:

@@ -753,7 +753,7 @@ class AgentsLine(OutsideSelection, Static):
             else:
                 chip.append(g.dot_on, style=meta_style("green" if working else "red"))
             name = agents.get(agent).short_name if level >= 3 else agents.name(agent)
-            chip.append("  " + name, style=agent_style(agent, bold=key == app.current))   # wide circles
+            chip.append("  " + name, style=agent_style(agent, bold=key == app.input_target))   # wide circles
             _, effort = app.next_model(key)
             shown = names.get(key) if level >= 2 else app.display_model(key)
             if shown and shown != "default":
@@ -823,7 +823,7 @@ class AgentsLine(OutsideSelection, Static):
                     spare -= extra
         hidden = 0
         while chips and self.needed([c for _, c in chips] + extras + ([Text(f"+{hidden}")] if hidden else [])) > width:
-            drop = next((i for i in range(len(chips) - 1, -1, -1) if chips[i][0] != self.app.current), None)
+            drop = next((i for i in range(len(chips) - 1, -1, -1) if chips[i][0] != self.app.input_target), None)
             if drop is None:
                 break
             chips.pop(drop)
@@ -1133,17 +1133,22 @@ class XframeApp(Team, Jobs, Actions, App):
         self.switch_mode = False         # Tab held or tapped: arrows open a program or change the model
         self.switch_browsed = False      # an arrow already stepped the model in this hold
         self.switch_timer = None
-        self.switch_origin = None
+        self.switch_target = None       # where ordinary input will go if this turns out to be a tap
+        self.switch_refusal = ""
         self.switch_held = False
         self.switch_last_tab = 0.0
         self.switch_last_event = 0.0
-        self.switch_last_arrow = 0.0
         self.switch_previous = ""
 
     # -- layout ---------------------------------------------------------------
     @property
     def pane(self):
         return self.panes[self.current]
+
+    @property
+    def input_target(self):
+        """The entry shown in the input, including a tap that has yet to settle."""
+        return self.switch_target if self.switch_target in self.panes else self.current
 
     @property
     def ws(self):
@@ -1665,6 +1670,7 @@ class XframeApp(Team, Jobs, Actions, App):
             # unbracketed paste's line break must stay between its lines).
             self.app_focus = True
             self.finish_intro()
+            self.end_switch_mode()
             self.composer.focus()
             self.composer.insert("\n" if line_break else event.character)
             return
@@ -1713,6 +1719,7 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         event.stop()
         self.finish_intro()
+        self.end_switch_mode()
         composer.focus()
         composer.insert(clean(event.text.replace(PLACEHOLDER, "\x1b"), tab=None))
 
@@ -1958,7 +1965,7 @@ class XframeApp(Team, Jobs, Actions, App):
                    "esc take back last waiting")
         else:                            # with the automatic relay on, its own label says "esc stops"
             esc = "esc interrupt" if self.auto is None else None
-        if self.exit_armed:
+        if self.exit_armed and not self.switch_mode:
             return ["ctrl+c again to exit"]
         if self.terminal_mode and not self.chooser.is_open and self.ask is None and not self.switch_mode:
             # The input is a shell prompt here: Esc never puts a waiting message into it.
@@ -1972,8 +1979,9 @@ class XframeApp(Team, Jobs, Actions, App):
         if self.switch_mode:
             order = native_tab_order()
             left, right = ("←", "→") if g.fancy else ("left", "right")
-            return [f"{left} {agents.name(order[0])} window", f"{right} {agents.name(order[-1])} window",
-                    f"{g.up_down} model", "esc done"]
+            model = f"{g.up_down} {self.entry_name(self.current)} model"
+            return [model, f"{left} {agents.name(order[0])} window", f"{right} {agents.name(order[-1])} window",
+                    "esc done"]
         switch = (["tab agent", f"tab+{g.left_right} open in its own window"] if len(agents.ids()) > 1
                   else [f"tab+{g.left_right} open in its own window"])
         stop = ["esc stop the task"] if self.esc_stops_task() else []
@@ -2011,7 +2019,7 @@ class XframeApp(Team, Jobs, Actions, App):
         elif self.welcome.agents and not any(a.installed or a.state == "checking" for a in self.welcome.agents):
             text = "no agent installed"
         else:
-            text = f"Message {self.entry_name(self.current)}"
+            text = f"Message {self.entry_name(self.input_target)}"
         self.composer.placeholder = text
         self.update_prompt()
 
@@ -2019,7 +2027,7 @@ class XframeApp(Team, Jobs, Actions, App):
         """The input's marker in the selected agent's colour."""
         try:
             marker = (Text("$", style=meta_style("green", bold=True)) if self.terminal_mode
-                      else Text(self.glyphs.prompt, style=agent_style(self.agent_of(self.current), True)))
+                      else Text(self.glyphs.prompt, style=agent_style(self.agent_of(self.input_target), True)))
             self.query_one("#prompt", Gutter).update(marker)
         except NoMatches:
             pass
@@ -2293,24 +2301,26 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.welcome.remove()
 
     # -- keys -----------------------------------------------------------------
-    def composer_key(self, key):
+    def composer_key(self, event):
         """Keys the chooser takes before the text area. Returns True when handled."""
+        key = event.key
         self.finish_intro()       # any key ends the opening animation; the key still counts
         chooser = self.chooser
         if not chooser.is_open and self.ask is None:
             self.owner_typed_at = time.time()    # typing in the input (a card's own keys do not count)
+        if self.switch_mode and not self.switch_active_at(event.time):
+            self.end_switch_mode()
         if self.switch_mode:
             if key == "tab":
-                self.switch_tab_again()              # a held Tab's key repeat, or another tap
+                self.switch_tab_again(event.time)    # a held Tab's key repeat, or another tap
                 return True
-            if key in ("left", "right", "up", "down") and self.gesture_arrow():
+            if key in ("left", "right", "up", "down"):
                 if key in ("left", "right"):
                     self.switch_open_program(key)
                 else:
-                    self.switch_step_model(-1 if key == "up" else 1)
+                    self.switch_step_model(-1 if key == "up" else 1, event.time)
                 return True
-            # Any other key (or an arrow that is not part of the gesture): the gesture is over;
-            # the key is handled as usual (a tap already selected the entry it is typed for).
+            # Resolve the tap before the input handles the key.
             self.end_switch_mode()
         if key == "space" and time.monotonic() - getattr(self, "swallow_spaces_at", -1e9) < 0.3:
             self.swallow_spaces_at = time.monotonic()      # the rest of a hold that found voice stale
@@ -2321,7 +2331,7 @@ class XframeApp(Team, Jobs, Actions, App):
             self.dictation.other_key()               # a piece not final yet is final now
         if not chooser.is_open:
             if key == "tab" and self.ask is None:
-                self.start_switch_mode()             # Tab (held or tapped) + arrows: agent and model
+                self.start_switch_mode(event.time)   # Tab (held or tapped) + arrows: agent and model
                 return True
             if key == "tab":
                 return True                          # in a question Tab does nothing
@@ -2441,6 +2451,7 @@ class XframeApp(Team, Jobs, Actions, App):
             # Nothing to pick: no list at all, one line saying what to do; the input stays free.
             self.run_worker(self.note(picker.empty))
             return
+        self.end_switch_mode()
         self.chooser.open(picker)
         self.update_placeholder()
         self.refresh_status()
@@ -2471,13 +2482,13 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def action_escape(self):
         self.finish_intro()
+        if self.switch_mode:
+            self.end_switch_mode()                  # Esc finishes the Tab gesture
+            return
         if not self.queue and self.cancel_review():
             return
         if self.attachment is not None:
             self.set_attachment(None)               # before any other meaning of Esc
-            return
-        if self.switch_mode:
-            self.end_switch_mode()                  # Esc only leaves the mode
             return
         if self.chooser.is_open:
             kind = self.chooser.picker.kind
@@ -2665,89 +2676,50 @@ class XframeApp(Team, Jobs, Actions, App):
     # A terminal sees no key-up, only key events, so the gesture is read from their timing
     # (measured with real key events in Tilix: repeat after 500-660 ms, then every 30 ms; a held
     # key stops repeating for good once another key is pressed).
-    REPEAT_GAP = 0.08             # a Tab this soon after the previous Tab: key repeat (Tab is held)
-    COMBO_SECONDS = 0.55          # no hold yet: an arrow this soon after the last Tab is a combo
+    REPEAT_GAP = 0.07             # between 30–40 ms repeats and taps at least 80 ms apart
+    COMBO_SECONDS = 1.0           # a lone Tab may still be followed by an arrow: longer than a keyboard's
+                                  # repeat delay (660 ms on X by default), so a held Tab has repeated by then
     ARROW_KEEP = 1.2              # a hold or a gesture arrow keeps arrows in the gesture this long
-    GESTURE_SECONDS = 1.2         # the gesture ends this long after its last event
 
-    def start_switch_mode(self):
-        """Tab: a tap at once (the next entry is selected), and the gesture begins. Tab + an
-        arrow acts on the entry selected before the gesture (switch_origin)."""
-        now = time.monotonic()
+    def start_switch_mode(self, now):
+        """Show where a tap will go. Keep the selection intact for a possible chord."""
         self.switch_mode = True
         self.switch_browsed = False          # no arrow yet in this gesture
-        self.switch_origin = self.current
         self.switch_held = False
         self.switch_last_tab = now
         self.switch_last_event = now
-        self.switch_last_arrow = 0.0
         self.switch_previous = "tab"
         self.switch_tap()
         self.keep_switch_mode()
 
-    def switch_tab_again(self):
-        """Another Tab in the gesture. Close to the previous one: key repeat, the hold is
-        confirmed and the selection goes back to the origin. Otherwise another tap (one more
-        entry); after a hold, it is a new press: a new gesture."""
-        now = time.monotonic()
+    def switch_tab_again(self, now):
+        """A close pair establishes a hold. A spaced Tab may be another tap."""
         gap, self.switch_last_tab = now - self.switch_last_tab, now
         self.switch_last_event = now
         if gap < self.REPEAT_GAP:
-            if not self.switch_held:
-                self.switch_held = True
-                if not self.switch_browsed:
-                    self.back_to_origin()    # a tap's step is undone (an arrow's stays)
+            self.switch_held = True
+            self.switch_target = None
+            self.switch_refusal = ""
         elif self.switch_held or self.switch_previous == "arrow":
-            # Pressed again after a hold or an arrow (Tab was released in between): a new start.
-            self.switch_held = False
-            self.switch_browsed = False
-            self.switch_origin = self.current
-            self.switch_tap()
+            self.start_switch_mode(now)     # new press after a hold or an arrow
+            return
         else:
-            self.switch_tap()                # another tap: one more entry
+            self.switch_tap()
         self.switch_previous = "tab"
         self.keep_switch_mode()
 
-    def gesture_arrow(self):
-        """Whether an arrow now belongs to the Tab gesture: while Tab is held (its last event at
-        most ARROW_KEEP ago), right after a Tab before any repeat (COMBO_SECONDS), or right after
-        another gesture arrow (ARROW_KEEP; a held Tab sends no repeat after an arrow)."""
-        now = time.monotonic()
-        if self.switch_held and now - self.switch_last_event <= self.ARROW_KEEP:
-            return True
-        if not self.switch_held and now - self.switch_last_tab <= self.COMBO_SECONDS:
-            return True
-        return self.switch_previous == "arrow" and now - self.switch_last_arrow <= self.ARROW_KEEP
-
-    def back_to_origin(self):
-        """The selection as it was before this gesture (a tap may have moved it)."""
-        if self.switch_origin and self.current != self.switch_origin:
-            self.select(self.switch_origin)
-
-    OPEN_AFTER_TAP = 0.7          # a tap's folded replies open this soon when no key repeat came
+    def switch_active_at(self, stamp):
+        """Check the deadline even when the timer has not had a turn yet."""
+        return self.switch_mode and stamp - self.switch_last_event <= self.switch_seconds
 
     def switch_tap(self):
-        """A tap: the next entry on the line is selected at once; its folded replies open
-        OPEN_AFTER_TAP later unless a key repeat (a hold) took the tap back by then."""
-        order = list(self.panes)                     # every entry, in line order
+        """Advance the visible selection without saving or opening folded replies yet."""
+        order = list(self.panes)
         if len(order) > 1:
-            target = order[(order.index(self.current) + 1) % len(order)]
-            if self.refusal(target):
-                self.run_worker(self.note(self.refusal(target)))
-            else:
-                self.select(target)
-                self.set_timer(self.OPEN_AFTER_TAP, functools.partial(self.open_after_tap, target))
-        self.refresh_status()
-
-    def open_after_tap(self, target):
-        if self.switch_mode and not self.switch_held and self.current == target:
-            self.refold()                            # (the gesture's end opens them anyway)
-
-    def finish_tap(self):
-        """(Taps act at once now; kept for callers.)"""
-
-    def cancel_tap(self):
-        """(Taps act at once now; kept for callers.)"""
+            target = order[(order.index(self.input_target) + 1) % len(order)]
+            self.switch_refusal = self.refusal(target)
+            if not self.switch_refusal:
+                self.switch_target = target
 
     def refusal(self, key):
         """Why that agent is not selected (it cannot be used here), or ""."""
@@ -2762,8 +2734,8 @@ class XframeApp(Team, Jobs, Actions, App):
         """Tab + Left/Right: the own program of the leftmost / rightmost agent on the bar (Codex /
         Claude Code) on its session of this conversation, in a NEW terminal window; this window
         stays as it is. The selection does not change."""
-        if not self.switch_browsed:
-            self.back_to_origin()
+        self.switch_target = None
+        self.switch_refusal = ""
         order = native_tab_order()
         agent = order[0] if key == "left" else order[-1]
         # The selected entry when it is that agent's, else that agent's most recently used one.
@@ -2774,24 +2746,27 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         self.open_window(target)
 
-    def switch_step_model(self, step):
+    def switch_step_model(self, step, stamp):
         """Tab + Up/Down (or the wheel): one step through the model list of the agent selected
-        before the gesture. The first arrow starts from that entry (a tap's step is undone);
-        each further arrow goes on from where the previous one landed, so Down again and again
-        visits every model in turn."""
-        if not self.switch_browsed:
-            self.back_to_origin()
+        before the gesture. Each further arrow goes on from where the previous one landed."""
+        self.switch_target = None
+        self.switch_refusal = ""
         self.switch_browsed = True
-        now = time.monotonic()
-        self.switch_last_event = self.switch_last_arrow = now
+        self.switch_last_event = stamp
         self.switch_previous = "arrow"
         self.step_model(step)
         self.keep_switch_mode()
 
-    def keep_switch_mode(self, seconds=None):
+    @property
+    def switch_seconds(self):
+        return self.ARROW_KEEP if self.switch_held or self.switch_browsed else self.COMBO_SECONDS
+
+    def keep_switch_mode(self):
         if self.switch_timer is not None:
             self.switch_timer.stop()
-        self.switch_timer = self.set_timer(seconds or self.GESTURE_SECONDS, self.end_switch_mode)
+        remaining = self.switch_last_event + self.switch_seconds - time.monotonic()
+        self.switch_timer = self.set_timer(max(0.001, remaining), self.end_switch_mode)
+        self.update_placeholder()
         self.refresh_status()
 
     def end_switch_mode(self):
@@ -2800,6 +2775,13 @@ class XframeApp(Team, Jobs, Actions, App):
             self.switch_timer = None
         if self.switch_mode:
             self.switch_mode = False
+            target, self.switch_target = self.input_target, None
+            refusal, self.switch_refusal = self.switch_refusal, ""
+            if refusal:
+                self.run_worker(self.note(refusal))
+            if target != self.current:
+                self.select(target)
+                return
             self.drop_unused(keep=self.current)
             self.update_placeholder()            # an unused entry left behind is gone: its name too
             self.refold()          # where the Tab left the selection
@@ -2813,7 +2795,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.cancel_review()
         self.previous_entry, self.current = self.current, key
         if not self.switch_mode:
-            self.drop_unused(keep=key)       # (while Tab is down a tap may still be taken back)
+            self.drop_unused(keep=key)       # a model browse can still return to an unused entry
         self.transcript.refresh_band_labels()
         sessions.set_setting(self.ws.db, "last_agent", self.agent_of(key))
         self.exit_armed = 0.0

@@ -33,11 +33,11 @@ def run(box, scenario, size=SIZE):
 
 
 async def to(pilot, app, key):
-    """A tapped Tab (the selection changes a quarter second later), then Esc ends the mode."""
+    """Tap Tab and use Escape to settle the preview."""
     while app.current != key:
         before = app.current
         await pilot.press("tab")
-        await until(pilot, lambda: app.current != before, timeout=3)
+        await until(pilot, lambda: app.input_target != before, timeout=3)
         await pilot.press("escape")
         await pilot.pause(0.05)
 
@@ -60,7 +60,6 @@ def prompts(box, agent=None):
 
 class SwitchMode(unittest.TestCase):
     def test_a_tapped_tab_selects_at_once(self):
-        # Since the real-keyboard rules: a tap acts on the Tab event itself (no quarter second).
         with Sandbox() as box:
             async def scenario(pilot, app):
                 start = app.current
@@ -69,8 +68,8 @@ class SwitchMode(unittest.TestCase):
                 app.select = lambda key: (shown.append(key), original(key))
                 await pilot.press("tab")
                 await pilot.pause(0.05)
-                early = app.current
-                await pilot.pause(0.4)
+                early = app.input_target
+                await until(pilot, lambda: not app.switch_mode, timeout=3)
                 return start, early, app.current, shown
             start, early, later, shown = run(box, scenario)
             self.assertNotEqual(early, start)
@@ -108,7 +107,7 @@ class SwitchMode(unittest.TestCase):
                 typed, after_letter = app.composer.text, app.switch_mode
                 await pilot.press("tab")
                 lit = app.switch_mode
-                await pilot.pause(1.6)
+                await until(pilot, lambda: not app.switch_mode, timeout=3)
                 return typed, after_letter, lit, app.switch_mode
             typed, after_letter, lit, later = run(box, scenario)
             self.assertEqual(typed, "x")

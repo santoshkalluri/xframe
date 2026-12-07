@@ -372,11 +372,13 @@ class HeldTabBrowsesTheModels(unittest.TestCase):
                     for gap in (0.1, 0.2, 0.3):
                         await keyboard(app, [(0, "tab")])
                         await pilot.pause(0.02)
-                        seen.append(app.current)
+                        seen.append(app.input_target)
                         await asyncio.sleep(gap)
-                    return order, seen
-                order, seen = run(box, scenario)
+                    await until(pilot, lambda: not app.switch_mode, timeout=3)
+                    return order, seen, app.current
+                order, seen, selected = run(box, scenario)
                 self.assertEqual(seen, [order[i % count] for i in (1, 2, 3)])   # one step per tap
+                self.assertEqual(selected, seen[-1])
 
     def test_a_model_with_its_own_entry_selects_it_and_separate_gestures_go_on(self):
         with Sandbox() as box:
