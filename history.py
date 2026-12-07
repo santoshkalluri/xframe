@@ -273,8 +273,10 @@ def recover_running_turns(db, conversation=None):
         query += (" AND (conversation=? OR (conversation IS NULL AND native_id IN "
                   "(SELECT native_id FROM agent_sessions WHERE conversation=?)))")
         params = (conversation, conversation)
-    finished = time.time()
-    return sum(interrupt_running_turn(db, turn_id, finished)
+    # The end is the last moment the turn is known to have lived (its last saved event), not the
+    # time of this recovery: a later end would overlap turns that ran after it died.
+    last = "SELECT max(t.started, coalesce((SELECT max(stamp) FROM turn_events WHERE turn_id=t.id), 0)) FROM turns t WHERE t.id=?"
+    return sum(interrupt_running_turn(db, turn_id, db.execute(last, (turn_id,)).fetchone()[0])
                for turn_id, native_id in db.execute(query, params).fetchall()
                if database_lock_held(db, native_id) is False)
 

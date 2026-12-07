@@ -316,7 +316,12 @@ class Catchup(unittest.TestCase):
             talk(focus, "A failed attempt by the focused entry [fake:bookfail]")
             running = history.TurnLog(box.db, writer.session, writer.agent)
             running.event("user", text="The running turn's words")
-            pack = show(box, focus)
+            # Another window still owns that turn: it holds the session's lock. A turn that no
+            # window owns is closed as interrupted when the chat is resumed.
+            import fcntl
+            with (sessions.database_lock_dir(box.db) / writer.session).open("a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                pack = show(box, focus)
             self.assertIn("Codex generated-writer has an unfinished turn; it is not included.", pack)
             self.assertEqual(part(pack, HEADINGS[0]).splitlines(),
                              ["Codex generated-writer: failed", "Codex generated-writer: stopped"])
@@ -341,7 +346,9 @@ class Catchup(unittest.TestCase):
 
             # Older books could record a warning based on the abandoned turn.
             payload(box, finished, "chat_evidence", "notes", [OVERLAP])
-            self.assertNotIn(OVERLAP, part(show(box, focus), HEADINGS[2]))
+            # The turn stays as it is here: resuming would close a turn that no window owns.
+            with patch.object(linemode, "recover_turns"):
+                self.assertNotIn(OVERLAP, part(show(box, focus), HEADINGS[2]))
             local = catchup.load(box.db, focus.thread.id, focus.session, focus.name, pending=(abandoned,))
             self.assertTrue(local.overlap)
 
