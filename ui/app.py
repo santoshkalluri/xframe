@@ -1081,6 +1081,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     def __init__(self, db, path=None, typeahead=""):
         super().__init__(ansi_color=True)
         self.typeahead = typeahead          # keys typed before the app could read them
+        self.input_action_done = None
+        self.input_action_allows_typing = False
         self.started_at = time.time()
         self.register_theme(THEME)
         self.theme = "xframe"
@@ -1112,6 +1114,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.failed_saves = set()
         self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
         self.unsent = deque()            # returned messages waiting for an empty input
+        self.unsent_recall_revision = None
         self.draft_timer = None
         self.draft_slot = None
         self.draft_value = None
@@ -1761,6 +1764,19 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return
         if isinstance(event, tevents.MouseDown) and self.switch_mode:
             self.end_switch_mode()                   # a click ends the Tab gesture at once
+        if (isinstance(event, (tevents.Key, tevents.Paste)) and not event.is_forwarded
+                and len(self.screen_stack) == 1):
+            composer = self.focused
+            if self.input_action_done is not None and not isinstance(composer, Composer):
+                composer = self.composer
+                composer.focus()
+            if isinstance(composer, Composer):
+                # Keep bindings and text in the same input queue during a saved-chat open.
+                if isinstance(event, tevents.Key):
+                    self.app_focus = True
+                    self.screen._clear_tooltip()
+                composer._forward_event(event)
+                return
         line_break = isinstance(event, tevents.Key) and event.key in ("enter", "ctrl+j", "alt+enter")
         if (isinstance(event, tevents.Key) and not event.is_forwarded
                 and (line_break or (event.is_printable and event.character))
@@ -2418,6 +2434,29 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.welcome.remove()
 
     # -- keys -----------------------------------------------------------------
+    async def wait_input_action(self, *, typing=False):
+        while self.input_action_done is not None and not (typing and self.input_action_allows_typing):
+            await self.input_action_done.wait()
+
+    def run_input_action(self, action, *args, allows_typing=False):
+        """Leave later keys and pastes in the composer queue until this action settles."""
+        previous = self.input_action_done
+        done = self.input_action_done = asyncio.Event()
+        self.input_action_allows_typing = allows_typing and (previous is None or self.input_action_allows_typing)
+
+        async def run():
+            try:
+                if previous is not None:
+                    await previous.wait()
+                await action(*args)
+            finally:
+                if self.input_action_done is done:
+                    self.input_action_done = None
+                done.set()
+
+        # A message submitted before this command gets to route on the app queue first.
+        self.call_later(lambda: self.run_worker(run()))
+
     def composer_key(self, event):
         """Keys the chooser takes before the text area. Returns True when handled."""
         key = event.key
@@ -2452,8 +2491,13 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 return True
             if key == "tab":
                 return True                          # in a question Tab does nothing
-            if key == "up" and self.unsent and self.input_free_for_return():
-                self.restore_unsent(*self.unsent.popleft())
+            continuing_recall = (self.composer.revision == self.unsent_recall_revision
+                                  and self.attachment is None and self.ask is None and not self.terminal_mode)
+            if key == "up" and self.unsent and (self.input_free_for_return() or continuing_recall):
+                text, item = self.unsent.popleft()
+                self.restore_unsent(text, item)
+                if item is None and self.composer.recall_history_position(text):
+                    self.unsent_recall_revision = self.composer.revision
                 return True
             return False
         shortcut = chooser.picker.keys.get(key, None) if not self.composer.text else None
@@ -2501,7 +2545,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                                              or typed in HIDDEN):
                 self.close_chooser(resume_auto=typed != "/find")
                 self.composer.set_value("")
-                self.run_worker(self.command(typed, ""))
+                self.run_input_action(self.command, typed, "", allows_typing=typed in agent_commands())
                 return True
             if choice is None:
                 if not chooser.matches and picker.kind == "palette":
@@ -2523,11 +2567,16 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 self.send_composed(self.composer.text)
             elif action == "run":
                 self.composer.set_value("")
-                self.run_worker(self.command(command, argument))
+                self.run_input_action(self.command, command, argument, allows_typing=command in agent_commands())
             return
         if not message.picker.keeps_input and not held_draft:
             self.composer.set_value("")
-        self.run_worker(self.picked(message.picker.kind, message.choice.value, message.picker))
+        kind, value = message.picker.kind, message.choice.value
+        if kind in ("sessions", "palette", "agents", "model", "effort"):
+            self.run_input_action(self.picked, kind, value, message.picker,
+                                  allows_typing=kind == "palette" and value in agent_commands())
+        else:
+            self.run_worker(self.picked(kind, value, message.picker))
 
     def is_command_text(self, text):
         return (self.ask is None and text.startswith("/") and not text.startswith("//")
@@ -3855,8 +3904,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     self.run_worker(self.command(word, argument.strip()))
                 elif word == "/fresh":
                     self.run_worker(self.command(word, argument.strip(), recipient=self.current, typed=text))
-                else:
+                elif word == "/close":
                     self.call_later(self.command, word, argument.strip())
+                else:
+                    self.run_input_action(self.command, word, argument.strip(), allows_typing=word in agent_commands())
                 return
             near = None if self.looks_like_path(word) else closest_command(word)
             if near:
@@ -4044,6 +4095,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         clean_end = False
         empty_catchup = False
         stopped = False
+        stop_notice = None
         turn_model, turn_context = "", None      # what this reply's own stream said
         add = functools.partial(self.add, in_turn=pane)
         block = pane.block
@@ -4192,6 +4244,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                         pane.running_tools.pop(event.id, None)
                     pane.activity = next(reversed(pane.running_tools.values())).tool_name if pane.running_tools else "working"
                 elif isinstance(event, events.Notice):
+                    if (event.level == "xframe"
+                            and event.text == f"Stopped before {ws.name} had your message: nothing was sent."):
+                        stop_notice = event.text
+                        continue  # Show it with the actual destination when Exit returns the message.
                     if event.compaction and event.compaction.get("boundary_id"):
                         pane.live_context = None
                         if pane.running_line is not None:
@@ -4247,7 +4303,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                                  and done is not None and done.ok)
                     stopped = bool(event.interrupted)
                     if event.delivered is False:
-                        self.give_back(prompt, pane.key)      # the agent never had it: it is yours again
+                        self.give_back(prompt, pane.key, stop_notice=stop_notice)
                         if not isinstance(prompt, (catchup.Send, fresh.Send)):
                             self.drop_user_band(pane)
                 if not isinstance(event, events.TextDelta):
@@ -4273,12 +4329,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 pane.paused = False
                 await self.mark_needs(pane.key, "trust")
             elif isinstance(exc, StoppedBeforeStart):
-                await self.note(str(exc).removesuffix(" Your message is back in the input."), in_turn=pane)
+                stop_notice = str(exc).removesuffix(" Your message is back in the input.")
             else:
                 await add(error_line(self.glyphs, str(exc)))
             if isinstance(exc, StoppedBeforeStart) or (
                     not isinstance(exc, NeedsTrust) and not isinstance(prompt, fresh.Send)):
-                self.give_back(prompt, pane.key)
+                self.give_back(prompt, pane.key, stop_notice=stop_notice)
             if isinstance(exc, StaleSession) and not isinstance(prompt, (review.Request, fresh.Send)):
                 self.ask_new_conversation()
         except Exception as exc:  # keep the app alive; show what broke
@@ -4473,7 +4529,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.ws.remember(text)
         return "in the input history (press Up)"
 
-    def give_back(self, prompt, agent=None):
+    def give_back(self, prompt, agent=None, *, stop_notice=None):
         """Put an unsent message in the shared input or park it until Up."""
         if isinstance(prompt, review.Request):
             return
@@ -4497,11 +4553,17 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.restore_unsent(prompt, item)
             if quote:
                 self.save_draft()
+            if stop_notice is not None:
+                self.run_worker(self.note(f"{stop_notice} Your message is back in the input."))
+                return
             if agent == self.current:
                 return
             where = "it is back in the input"
         else:
-            self.unsent.append((prompt, item))
+            if stop_notice is None:
+                self.unsent.append((prompt, item))
+            else:
+                self.unsent.appendleft((prompt, item))
             self.save_draft_later()
             where = "press Up on an empty input to get it back"
         self.run_worker(self.note(f"your message to {self.entry_name(agent)} was not sent; {where}"))

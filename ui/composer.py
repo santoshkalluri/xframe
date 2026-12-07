@@ -182,6 +182,7 @@ class Composer(TextArea):
         """
         from textsafe import clean
         from ui.paste import PLACEHOLDER
+        await self.app.wait_input_action(typing=True)
         self.app.finish_intro()
         self.app.end_switch_mode()
         event.prevent_default()
@@ -196,7 +197,8 @@ class Composer(TextArea):
 
     async def _on_key(self, event):
         key = event.key
-        if self.app.composer_key(event):
+        await self.app.wait_input_action(typing=event.is_printable)
+        if await self.app._check_bindings(key, priority=True) or self.app.composer_key(event):
             event.stop()
             event.prevent_default()
             return
@@ -261,6 +263,15 @@ class Composer(TextArea):
             text.append(key.character)
         if len(text) > 1:
             event.character = "".join(text)
+
+    def recall_history_position(self, text):
+        """Continue browsing from the draft that was just recalled with Up."""
+        for position in range(len(self.entries) - 1, -1, -1):
+            if self.entries[position] == text:
+                self.position = position
+                self.draft = ""
+                return True
+        return False
 
     def history_step(self, step):
         if self.position is None:

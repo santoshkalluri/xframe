@@ -854,8 +854,6 @@ class Workspace:
                         text = ("The hand-over stopped before it was sent." if fresh_from else
                                 "Review stopped before it was sent." if reviewing else
                                 f"Stopped before {self.name} had your message: nothing was sent.")
-                        if not (pack_request or reviewing):
-                            text += " Your message is back in the input."
                         notice = events.Notice(text, "xframe")
                     elif not answered:
                         notice = events.Notice(f"It reached {self.name} before the stop: {self.name} has your "

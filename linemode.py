@@ -344,6 +344,55 @@ def first_open_session(db, conversation, rows):
                  and not sessions.setting(db, f"closed:{sid}")), None)
 
 
+def save_selection(ws):
+    if ws.thread.id:
+        model = ws.entry_model if ws.entry_model is not None else ws.starting_model(ws.agent)
+        target = [ws.session, ws.entry_choice, ws.agent, model or "", ws.effort() or ""]
+        sessions.set_setting(ws.db, f"chat.target:{ws.thread.id}", json.dumps(target))
+
+
+def resume_selected(ws, row):
+    """The id opens the chat. Its saved target chooses the entry within that chat."""
+    db = ws.db
+    conversation = row["conversation"] or row["native_id"]
+    target = sessions.setting(db, f"chat.target:{conversation}") or ""
+    try:
+        target = json.loads(target)
+    except ValueError:
+        pass  # Older versions saved a bare session id or choice key.
+    unused, options = None, None
+    if isinstance(target, list) and len(target) == 5:
+        sid, choice, agent, model, effort = target
+        if isinstance(agent, str) and all(isinstance(value, str) for value in (model, effort)):
+            options = model, effort
+            if sid is None:
+                unused = choice, agent, model, effort
+        target = sid
+    if isinstance(target, str) and target:
+        sid = sessions.fresh_sessions(db, conversation).get(target, target)
+        if sessions.conversation_of(db, sid) == conversation and not sessions.setting(db, f"closed:{sid}"):
+            ws.resume(sid)
+            if options is not None:
+                ws.entry_model, ws.entry_effort = options
+            return
+        unused = next((entry for entry in sessions.unused_entries(db, conversation) if entry[0] == target), None)
+    if unused is not None and agents.known(unused[1]):
+        choice, agent, model, effort = unused
+        if choice is None or not sessions.setting(db, choice):
+            rows = db.execute("SELECT native_id FROM agent_sessions WHERE conversation=? AND agent=? "
+                              "AND model=? ORDER BY updated DESC", (conversation, agent, model))
+            if sid := first_open_session(db, conversation, rows):
+                ws.resume(sid)
+                ws.entry_model, ws.entry_effort = model, effort
+                return
+        ws.new_conversation()
+        ws.set_agent(agent)
+        ws.thread.id = conversation
+        ws.entry_choice, ws.entry_model, ws.entry_effort = choice, model, effort
+    else:
+        ws.resume(row["native_id"])
+
+
 def show_structure(ws, argument):
     if argument == "earlier":
         replies = history.evidence_replies(ws.db, ws.thread.id, limit=5, native_id=ws.session) if ws.session else []
@@ -559,6 +608,7 @@ def run(db):
                                                if row[1] == key), None)
                                 if choice is not None:
                                     ws.entry_choice, _, ws.entry_model, ws.entry_effort = choice
+                    save_selection(ws)
                     out(f"  agent: {ws.name}")
             elif command == "/sessions":
                 for row in ws.all_sessions()[:20]:
@@ -582,15 +632,15 @@ def run(db):
                     out("  give a unique id prefix from /sessions")
                 else:
                     previous = ws.thread.id
-                    row = ws.resume(matches[0]["native_id"])
+                    resume_selected(ws, matches[0])
                     recover_turns(db, ws.thread.id)
                     if ws.thread.id != previous:
                         selected.clear()
-                    name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
+                    name = sessions.conversation_name(ws.db, ws.thread.id)
                     count = len(history.conversation_turns(db, ws.thread.id))
                     turns = "1 saved turn. The full screen shows it." if count == 1 else (
                         f"{count} saved turns. The full screen shows them.")
-                    out(f"  resumed {agents.name(row['agent'])}: {one_line(name, 60)}. {turns}")
+                    out(f"  resumed {ws.name}: {one_line(name, 60)}. {turns}")
                     if sessions.fresh_was_cut(db, ws.thread.id, ws.session):
                         out(fresh.previous(ws.name))
             elif command == "/evidence":

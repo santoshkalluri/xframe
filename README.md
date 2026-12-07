@@ -626,7 +626,9 @@ A typed line longer than about 4,000 bytes is cut by the terminal before xframe 
 A paste with several lines is read line by line, so each line is sent or run on its own.
 There is no waiting list or 20-message limit. Lines typed during a reply are read after it, in order.
 Ctrl+C during a reply drops lines typed ahead. A failed reply still lets those lines run.
-`/resume` continues the chat without printing its old turns. The full screen shows them.
+`/resume ID` continues the chat without printing its old turns. The full screen shows them.
+Plain mode uses the chat's saved agent and model when available.
+`/claude` and `/codex` save the selection for the next time you open the chat in either mode.
 
 ## Benchmark
 
