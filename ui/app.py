@@ -2913,14 +2913,20 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if key == self.exit_armed_key and now - self.exit_armed <= 2:
             self.run_input_action(self.leave_now)
             return
+        listed = self.chooser.is_open or self.ask is not None or self.find_scan is not None
         if key == "ctrl+c":
-            if self.terminal_run is not None:
+            if listed:
+                self.action_escape()                      # the first press closes the list
+            elif self.terminal_run is not None:
                 self.terminal_run.stop()
             elif self.turn_ws is not None:
                 for pane in self.replying_panes:
                     pane.ws.interrupt()
-            elif not self.chooser.is_open and self.ask is None and self.composer.text:
+            elif self.composer.text:
                 self.composer.set_value("")
+        elif not listed and self.composer.text:
+            self.composer.action_delete_right()           # while typing, ctrl+d is the delete key
+            return
         self.exit_armed = now
         self.exit_armed_key = key
         self.refresh_status()
@@ -3825,7 +3831,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             ("space", "hold to talk; your words land in the input (/voice turns it off)"),
             ("pgup pgdn", "scroll the chat or move a page in /sessions and /find"),
             ("ctrl+c", "interrupt, clear the input, twice to exit"),
-            ("ctrl+d", "press twice to exit"),
+            ("ctrl+d", "press twice to exit when the input is empty"),
             ("//text", "send a message that starts with /"),
             ("alt+t", "open the task card (or plan) that waits for you, as /tasks does; a card that arrives "
                       "while you type never takes your keys"),

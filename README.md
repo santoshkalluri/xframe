@@ -188,7 +188,7 @@ hint and stay in the input. XFRAME never clears text it did not act on.
     pgup / pgdn    scroll; the transcript follows new output unless you scrolled up
                    move one page through the /sessions and /find lists
     ctrl+c         interrupt, else clear the input, else twice to exit
-    ctrl+d         exit when the input is empty
+    ctrl+d         twice: exit, when the input is empty (while typing it deletes forward)
 
 A terminal receives the Tab press and its repeats. Tab immediately shows where the next
 message will go. An arrow within one second uses the shortcut without switching agents.
@@ -225,7 +225,7 @@ open only says so. When no window can be opened (no display, plain SSH, an unkno
 terminal, the terminal failed), one line says why and how to set `XFRAME_TERMINAL`;
 ctrl+t and `/native` do the same as Tab+arrow for the chosen entry. It can open while
 another entry is replying. Its own reply must stop before its window opens. `/close` closes the
-selected entry and its window. Leaving XFRAME (/exit, ctrl+c twice, ctrl+d, closing its window,
+selected entry and its window. Leaving XFRAME (/exit, ctrl+c twice, ctrl+d twice, closing its window,
 SIGTERM or SIGHUP) closes every window it opened, records those visits as finished, and stops
 its running replies, a running terminal-mode command and the hidden voice session; nothing it
 did not start is touched.
@@ -645,10 +645,12 @@ settings and Esc are the only limits.
 
 ### Plain line mode
 
-A typed line longer than about 4,000 bytes is cut by the terminal before xframe sees it.
-A paste with several lines is read line by line, so each line is sent or run on its own.
+Each Enter ends one line, however fast the lines are typed. A paste that the terminal marks as a
+paste (bracketed paste) becomes one draft and waits for Enter; without those marks every pasted
+line break sends or runs one line. Long lines are read whole; a paste of more than about 4,000
+characters made while a reply prints can be cut by the terminal, and xframe prints a warning.
 There is no waiting list or 20-message limit. Lines typed during a reply are read after it, in order.
-Ctrl+C during a reply drops lines typed ahead. A failed reply still lets those lines run.
+Ctrl+C during a reply keeps lines already entered. A failed reply still lets those lines run.
 `/resume ID` continues the chat without printing its old turns. The full screen shows them.
 The ID names an agent's entry, as its `/sessions` row shows. That entry opens and becomes the chat's saved recipient, so the full screen opens on it too. `/claude` and `/codex` in plain mode are saved the same way.
 `/claude` and `/codex` save the selection for the next time you open the chat in either mode.

@@ -223,8 +223,9 @@ class InputAttacks(unittest.TestCase):
                 await until(pilot, lambda: any(r.state == "running" for r in items(app, ToolRow)))
                 await pilot.press(*"next one", "enter")      # waits its turn
                 states["queued"] = [text for _, text in app.queue]
-                await pilot.press("ctrl+d")                   # running, empty input: nothing
+                await pilot.press("ctrl+d")                   # running, empty input: arms, does not exit
                 states["ctrl+d running"] = app.is_running
+                await pilot.press("right")                    # another key disarms
                 await pilot.press("ctrl+c")                   # running: interrupts
                 await until(pilot, lambda: app.busy_since is None)
                 await pilot.pause(0.2)
