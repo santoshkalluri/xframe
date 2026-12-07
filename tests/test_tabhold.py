@@ -182,13 +182,15 @@ class TabHold(unittest.TestCase):
             tty.wait(0.8)
             self.assertIn("draft before Tab", tty.text)
             self.assertIn("↑↓ Claude Code model", tty.text)
-            self.assertEqual(sessions.setting(box.db, "last_agent"), saved)
+            # The entry the screen shows is saved at once, so a hard end in this second keeps it;
+            # the draft carries its own recipient, and the chord below puts the selection back.
             self.assertFalse(box.turn_calls())
             tty.type(ARROWS["down"] + b"\r")
             tty.until(lambda: bool(box.turn_calls()))
             turn = box.turn_calls()[0]
             self.assertEqual(turn["agent"], "claude")
             self.assertIn("draft before Tab", turn["argv"])
+            self.assertIn(sessions.setting(box.db, "last_agent"), (saved, "claude"))
 
     def test_two_and_three_taps_at_repeat_delay_and_faster(self):
         for gap in (0.08, 0.25, 0.66, 2.1):

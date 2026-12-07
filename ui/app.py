@@ -1334,17 +1334,19 @@ class XframeApp(Team, Jobs, Actions, App):
         entries = [(key, p.agent, p.ws.entry_model, p.ws.entry_effort) for key, p in self.panes.items()]
         sessions.set_setting(self.entry_db, self.START_ENTRIES, json.dumps(entries))
 
-    def entry_target(self):
-        ws = self.ws
+    def entry_target(self, key=None):
+        ws = self.panes[key].ws if key in self.panes else self.ws
         return [ws.session, ws.entry_choice, ws.agent, ws.entry_model, ws.entry_effort]
 
-    def remember_target(self):
-        """Commit the chat target in the same write that used to save just last_agent."""
-        ws = self.ws
-        selected = json.dumps([self.current, ws.agent, ws.entry_model, ws.entry_effort]) if not ws.session else ""
+    def remember_target(self, key=None):
+        """Commit the chat target in the same write that used to save just last_agent. With a key:
+        the entry a Tab tap shows before it settles, so that a hard end in that second keeps it."""
+        key = key if key in self.panes else self.current
+        ws = self.panes[key].ws if key in self.panes else self.ws
+        selected = json.dumps([key, ws.agent, ws.entry_model, ws.entry_effort]) if not ws.session else ""
         self.selection_writes.update({"last_agent": ws.agent, self.START_ENTRY: selected})
         if self.thread.id:
-            self.selection_writes[f"chat.target:{self.thread.id}"] = json.dumps(self.entry_target())
+            self.selection_writes[f"chat.target:{self.thread.id}"] = json.dumps(self.entry_target(key))
         self.flush_selection()
 
     def flush_selection(self):
@@ -2816,6 +2818,7 @@ class XframeApp(Team, Jobs, Actions, App):
             self.switch_refusal = self.refusal(target)
             if not self.switch_refusal:
                 self.switch_target = target
+                self.remember_target(target)     # saved now; end_switch_mode saves what it settles on
 
     def refusal(self, key):
         """Why that agent is not selected (it cannot be used here), or ""."""
@@ -2878,6 +2881,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if target != self.current:
                 self.select(target)
                 return
+            self.remember_target()               # a tap that an arrow took back: the saved entry too
             self.drop_unused(keep=self.current)
             self.update_placeholder()            # an unused entry left behind is gone: its name too
             self.refold()          # where the Tab left the selection
