@@ -28,8 +28,9 @@ def previous(name):
 
 class Send(str):
     """A fresh turn takes a new snapshot before starting the agent."""
-    def __new__(cls, words, name, context=None):
-        request = super().__new__(cls, f"/fresh {words}".rstrip())
+    def __new__(cls, words, name, context=None, *, typed=None):
+        request = super().__new__(cls, typed if typed is not None else f"/fresh {words}".rstrip())
+        request.typed = str(request)
         request.words, request.name, request.context = words, name, context
         request.shown = catchup._short(f"fresh session for {name}", words)
         return request

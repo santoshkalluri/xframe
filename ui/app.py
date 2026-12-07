@@ -79,7 +79,7 @@ COMMANDS = [
     ("/tasks", "Jobs: /tasks <what to do> makes a task list; /tasks alone lists the jobs", "task todo job new"),
     ("/team", "A supervisor plans and picks a worker per task; /team record, /team notes", "supervisor workers team"),
     ("/benchmark", "Run or reopen a benchmark trial", "trial bench"),
-    ("/native", "Open the chosen agent in its own window", "open terminal handoff tui window"),
+    ("/native", "Open the chosen agent in its own window when that entry is idle", "open terminal handoff tui window"),
     ("/close", "Close this agent's session here and its window", "end remove entry session window"),
     ("/terminal", "Run shell commands in this folder; the agents do not see them", "shell command bash cd"),
     ("/voice", "Hold Space to talk (uses Claude Code's voice); /voice turns it on or off", "speech dictate microphone talk"),
@@ -414,7 +414,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
     items, tools, done, end, reading = [], {}, None, None, None
     compaction_point = None
     evidence_line = ""
-    plan, proposed, refreshing = False, False, False
+    plan, proposed, refreshing, has_reply = False, False, False, False
     for kind, data in logged:
         if kind == "text" and plan:
             if not proposed:                 # a /tasks list or team advice: a short line, never the raw answer
@@ -440,6 +440,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
                                      g, row["agent"] if not compact and agents.known(row["agent"]) else None,
                                      relay=data.get("relay"), label=label, single=single, divider=divider))
         elif kind == "text":
+            has_reply = True
             source = data.get("text", "")
             body, separator, tail = source.rpartition("\n")
             if data.get("truncated") and separator and tail.startswith("cut here: "):
@@ -480,8 +481,13 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
         tool.seal()
     seconds = (row["finished"] or row["started"]) - row["started"]
     if end is not None:
+        agent = row["agent"] if agents.known(row["agent"]) else None
+        dropped = (has_reply and done is None and end.get("interrupted")
+                   and agent is not None and agents.get(agent).keeps_partial_reply is False)
+        if end.get("seconds") is not None:
+            seconds = end["seconds"]
         line = turn_end(g, name, seconds, len(tools), end.get("interrupted"), done, show_cost,
-                        agent=row["agent"] if agents.known(row["agent"]) else None,
+                        partial_dropped=dropped, agent=agent,
                         model=one_line(row["model"] or "", 60).partition(" · ")[0], context=reading,
                         failed=end.get("code") not in (0, None), compaction_point=compaction_point)
         if line is not None:
@@ -2048,7 +2054,7 @@ class XframeApp(Team, Jobs, Actions, App):
             esc = ("esc needs empty input to take back waiting" if self.composer.text else
                    "esc take back last waiting")
         else:                            # with the automatic relay on, its own label says "esc stops"
-            esc = "esc interrupt" if self.auto is None else None
+            esc = "esc interrupt" if self.auto is None and self.escape_target() is not None else None
         if self.exit_armed and not self.switch_mode:
             return ["ctrl+c again to exit"]
         if self.terminal_mode and not self.chooser.is_open and self.ask is None and not self.switch_mode:
@@ -2070,7 +2076,7 @@ class XframeApp(Team, Jobs, Actions, App):
                   else [f"tab+{g.left_right} open in its own window"])
         stop = ["esc stop the task"] if self.esc_stops_task() else []
         target = self.stop_target() if self.running else None
-        hear = [] if target is None or target.job_turn else [
+        hear = [] if target is None or target.job_turn or target.stopping else [
             "alt+x stop it and send yours" if any(a == target.key for a, _ in self.queue) else "alt+x stop it"]
         now = self.send_now_target() if self.running else None
         send = ["alt+s send now"] if now is not None and now[1] is not None and not now[0].job_turn else []
@@ -2179,7 +2185,7 @@ class XframeApp(Team, Jobs, Actions, App):
         return text
 
     # -- transcript -----------------------------------------------------------
-    async def add(self, widget, in_turn=None, *, mutable=False):
+    async def add(self, widget, in_turn=None, *, mutable=False, local=False):
         """Into the window's transcript. Only a running reply's own output (in_turn: its agent's
         Pane) goes into its block. Local chat commands put their output above live exchanges."""
         if self.leaving:
@@ -2197,7 +2203,7 @@ class XframeApp(Team, Jobs, Actions, App):
             before = line if line is not None and line.parent is pane.block else None
             await pane.block.add_item(widget, before=before, mutable=mutable)
         else:
-            local = _local_command.get() and isinstance(widget, Line) and not mutable
+            local = (local or _local_command.get()) and isinstance(widget, Line) and not mutable
             before = self.first_live_band() if local else None
             await transcript.mount(widget, before=before)
             if not mutable:
@@ -2300,13 +2306,15 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def refold(self):
         """The selected agent's exchanges show in full (its unread replies open at the bottom, in
-        the order they finished, and the view goes there); another agent's running exchange is
-        one line in place. Finished exchanges once read never fold again."""
+        the order they finished, and the view goes there). Its running exchange unfolds below them.
+        Another agent's running exchange is one line in place. Finished replies once read never fold again."""
         try:
             transcript = self.transcript
         except NoMatches:
             return
         active = self.collapsing()
+        at_bottom = transcript.scroll_y >= transcript.max_scroll_y - 1
+        live_parts = ()
         for ex in self.exchanges:
             if ex.quiet:
                 continue                             # the team plan's quiet line stays open
@@ -2315,6 +2323,8 @@ class XframeApp(Team, Jobs, Actions, App):
                 self.drop_fold(ex)
                 for widget in ex.parts():
                     widget.display = True
+                if ex.running and ex.agent == self.current:
+                    live_parts = ex.parts()
             elif not mine and ex.fold is None and ex.parts():
                 ex.fold = Fold(ex)
                 transcript.mount(ex.fold, before=ex.parts()[0])
@@ -2327,7 +2337,9 @@ class XframeApp(Team, Jobs, Actions, App):
             self.unread_exchanges.clear()
         for ex in sorted(opened, key=lambda e: e.finished):
             self.open_exchange(ex, move=True)
-        if opened:
+        for widget in live_parts:
+            transcript.move_to_end(transcript.rows.mounted[widget])
+        if opened or (live_parts and at_bottom):
             transcript.call_after_refresh(transcript.to_end)
         self.refresh_agents_line()
 
@@ -2346,8 +2358,8 @@ class XframeApp(Team, Jobs, Actions, App):
             line.shown = key
             line.refresh()
 
-    async def note(self, text, tight=False, in_turn=None):
-        await self.add(info_line(self.glyphs, text, tight), in_turn=in_turn)
+    async def note(self, text, tight=False, in_turn=None, *, local=False):
+        await self.add(info_line(self.glyphs, text, tight), in_turn=in_turn, local=local)
 
     async def chat_header(self, title, detail=""):
         """A chat starts on a clean area with a header saying which chat it is."""
@@ -2652,7 +2664,7 @@ class XframeApp(Team, Jobs, Actions, App):
                 self.terminal_takeback_hinted = True
                 self.run_worker(self.note("Messages are waiting: leave /terminal first, then esc takes one back."))
             return
-        target = self.stop_target()
+        target = self.escape_target()
         if target is not None and isinstance(target.turn_prompt, fresh.Send):
             self.stop_reply(target)
             return
@@ -2692,7 +2704,7 @@ class XframeApp(Team, Jobs, Actions, App):
     def escape_stop_pending(self):
         if self.terminal_run is not None:
             return self.terminal_run.output.stopping
-        target = self.stop_target()
+        target = self.escape_target()
         if target is not None:
             return target.stopping
         return self.job_stopping is not None
@@ -3320,12 +3332,12 @@ class XframeApp(Team, Jobs, Actions, App):
     # belongs to is refused with one plain line; reading things (help, usage, tasks list,
     # benchmark) is fine. The running turn keeps its own agent. Selecting an agent (/claude,
     # /codex), /model and /effort are fine: they act on the next message only.
-    BUSY_REFUSED = {"/new", "/sessions", "/native", "/trust"}
+    BUSY_REFUSED = {"/new", "/sessions", "/trust"}
     WAITING_REFUSED = {"/new", "/sessions"}      # waiting messages belong to this conversation
 
     @local_output
     @guarded
-    async def command(self, name, argument, *, recipient=None):
+    async def command(self, name, argument, *, recipient=None, typed=None):
         if name == "/evidence structure":     # the command picker can pass the whole name
             name, argument = "/evidence", "structure"
         name = ALIASES.get(name, name)
@@ -3337,8 +3349,9 @@ class XframeApp(Team, Jobs, Actions, App):
         switch = agent_commands().get(name)
         if (self.running and name in self.BUSY_REFUSED) or (self.queue and name in self.WAITING_REFUSED):
             if self.running:
-                stop_key = "alt+x" if self.queue else "esc"
-                await self.note(f"A reply is running: {name} waits until it ends. Press {stop_key} to stop it first.")
+                stop = ("Press esc" if not self.queue else "Press alt+x" if self.stop_target() is not None
+                        else "Select its entry and press alt+x")
+                await self.note(f"A reply is running: {name} waits until it ends. {stop} to stop it first.")
             else:
                 await self.note(f"Messages are waiting: {name} waits until they are sent (enter) or "
                                 f"taken back (esc).")
@@ -3355,7 +3368,7 @@ class XframeApp(Team, Jobs, Actions, App):
         elif name == "/evidence":
             await self.evidence_command(argument)
         elif name == "/fresh":
-            await self.fresh_command(argument, recipient or self.current)
+            await self.fresh_command(argument, recipient or self.current, typed=typed)
         elif switch:
             await self.switch_agent(switch)
         elif name == "/native":
@@ -3574,8 +3587,7 @@ class XframeApp(Team, Jobs, Actions, App):
             ("//text", "send a message that starts with /"),
             ("alt+t", "open the task card (or plan) that waits for you, as /tasks does; a card that arrives "
                       "while you type never takes your keys"),
-            ("alt+x", "stop the selected agent's reply now; your message waiting for it goes at once (no reply: "
-                      "stop the task)"),
+            ("alt+x", "stop the selected entry's reply and send its waiting message (no reply there: stop the task)"),
             ("alt+s", "send your message now; the model keeps working and reads it at its next step"),
             ("a  r  v", "on a task's review card: accept, reject and try again, view the work"),
             ("s  l", "on a cut-off or failed task: start it again, leave it"),
@@ -3705,7 +3717,7 @@ class XframeApp(Team, Jobs, Actions, App):
                 if word == "/catchup":
                     self.run_worker(self.command(word, argument.strip()))
                 elif word == "/fresh":
-                    self.run_worker(self.command(word, argument.strip(), recipient=self.current))
+                    self.run_worker(self.command(word, argument.strip(), recipient=self.current, typed=text))
                 else:
                     self.call_later(self.command, word, argument.strip())
                 return
@@ -3755,7 +3767,7 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         self.pane.pending = False                # keep the entry if the next key switches away
         if catchup_words is not None:
-            text = catchup.Send(catchup_words, self.entry_name(agent), self.catchup_context)
+            text = catchup.Send(catchup_words, self.entry_name(agent), self.catchup_context, typed=typed)
         else:
             text = self.take_attachment(text, typed if escape_slash else text)
         self.save_draft()
@@ -3932,7 +3944,7 @@ class XframeApp(Team, Jobs, Actions, App):
                     self.drop_user_band(pane)
                     message = event.text
                     if prompt.words:
-                        where = self.return_catchup_words(prompt.words)
+                        where = self.return_to_input(prompt.words)
                         if message != catchup.CHAT_ONLY:
                             message = f"{catchup.EMPTY_WITH_WORDS} and your message is {where}."
                     await self.note(message)
@@ -4090,9 +4102,9 @@ class XframeApp(Team, Jobs, Actions, App):
                     clean_end = (event.code == 0 and not event.interrupted
                                  and done is not None and done.ok)
                     stopped = bool(event.interrupted)
-                    if event.delivered is False and not isinstance(prompt, fresh.Send):
+                    if event.delivered is False:
                         self.give_back(prompt, pane.key)      # the agent never had it: it is yours again
-                        if not isinstance(prompt, catchup.Send):
+                        if not isinstance(prompt, (catchup.Send, fresh.Send)):
                             self.drop_user_band(pane)
                 if not isinstance(event, events.TextDelta):
                     self.refresh_status()        # (a delta changes nothing there: the tick redraws it)
@@ -4120,7 +4132,8 @@ class XframeApp(Team, Jobs, Actions, App):
                 await self.note(str(exc).removesuffix(" Your message is back in the input."), in_turn=pane)
             else:
                 await add(error_line(self.glyphs, str(exc)))
-            if not isinstance(exc, NeedsTrust) and not isinstance(prompt, fresh.Send):
+            if isinstance(exc, StoppedBeforeStart) or (
+                    not isinstance(exc, NeedsTrust) and not isinstance(prompt, fresh.Send)):
                 self.give_back(prompt, pane.key)
             if isinstance(exc, StaleSession) and not isinstance(prompt, (review.Request, fresh.Send)):
                 self.ask_new_conversation()
@@ -4287,13 +4300,13 @@ class XframeApp(Team, Jobs, Actions, App):
         if item is not None:
             self.set_attachment(item)
 
-    def return_catchup_words(self, words):
+    def return_to_input(self, text):
         if self.input_free_for_return():
-            self.restore_unsent(words, None)
+            self.restore_unsent(text, None)
             self.save_draft()
             return "back in the input"
-        self.composer.remember(words)
-        self.ws.remember(words)
+        self.composer.remember(text)
+        self.ws.remember(text)
         return "in the input history (press Up)"
 
     def give_back(self, prompt, agent=None):
@@ -4305,9 +4318,9 @@ class XframeApp(Team, Jobs, Actions, App):
         if pane is not None and pane.closing is not None:
             pane.closing.append(prompt)              # /close puts it back with the others
             return
-        if isinstance(prompt, catchup.Send) and prompt.words:
-            where = self.return_catchup_words(prompt.words)
-            self.run_worker(self.note(f"Nothing was sent and your message is {where}."))
+        if isinstance(prompt, (catchup.Send, fresh.Send)):
+            where = self.return_to_input(prompt.typed)
+            self.run_worker(self.note(f"Nothing was sent and your message is {where}.", local=True))
             return
         item = getattr(prompt, "item", None)
         prompt = getattr(prompt, "typed", getattr(prompt, "shown", prompt))
@@ -4696,10 +4709,15 @@ class XframeApp(Team, Jobs, Actions, App):
     stop_and_hear = frozenset()    # entries stopped with alt+x: their waiting message goes at once
 
     def stop_target(self):
-        """The reply alt+x stops: the selected entry's, else the only one running (Esc's rule)."""
+        """Alt+X only stops the selected entry's reply."""
+        pane = self.pane
+        return pane if pane.replying or pane.ws.busy else None
+
+    def escape_target(self):
+        """Esc can also stop the only running reply from another entry."""
+        selected = self.stop_target()
         running = self.replying_panes
-        chosen = [p for p in running if p.key == self.current]
-        return chosen[0] if chosen else (running[0] if len(running) == 1 else None)
+        return selected or (running[0] if len(running) == 1 else None)
 
     def stop_reply(self, pane):
         if pane.ws.interrupt():
@@ -4714,9 +4732,8 @@ class XframeApp(Team, Jobs, Actions, App):
             self.refresh_status()
 
     def action_stop_and_hear(self):
-        """alt+x: stop that reply now; his waiting message for it goes out at once (no pause), text
-        in the input stays there. No reply running: a task's try stops, as Esc stops it. A menu or
-        a question has his keys: nothing. A team's supervisor turn is left alone (Alt+T stops a job)."""
+        """Alt+X stops the selected entry's chat reply and sends its waiting message.
+        Menus and questions keep their keys. Alt+T handles team supervisor turns."""
         self.finish_intro()
         if self.chooser.is_open or self.ask is not None:
             return
@@ -4727,7 +4744,9 @@ class XframeApp(Team, Jobs, Actions, App):
             self.stop_and_hear = self.stop_and_hear | {target.key}
             self.stop_reply(target)
         elif self.job_run is not None:
-            self.job_stop_now(show_stopping=True)
+            self.job_stop_now(show_stopping=True)      # no reply here: a task's try stops, as Esc stops it
+        else:
+            self.run_worker(self.note(f"{self.entry_name(self.current)} has no running reply.", local=True))
 
     MID_SENT = "sent while it works · it reads it at its next step"
     SEND_NOW_CHAT_ONLY = "Alt+S works on a chat reply only."
@@ -5376,9 +5395,10 @@ class XframeApp(Team, Jobs, Actions, App):
             if not (isinstance(self.last_item, Line) and self.last_item.text.plain == said):
                 await self.note(said)                     # once in a row, never stacked
             return
-        ws = self.panes[key].ws
-        if ws.busy:
-            await self.note(f"A reply from {name} is running. Press esc to stop it before opening its window.")
+        pane = self.panes[key]
+        ws = pane.ws
+        if pane.replying or ws.busy:
+            await self.note(f"A reply from {name} is running. Stop it before opening its window.", local=True)
             return
         try:
             argv, cwd, lock = await ws.prepare_native()     # the same refusals and trust gate first
@@ -5430,6 +5450,7 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         code, reason = await self.watch_window(key)
         closed = list((self.windows.get(key) or {}).get("closed") or [])
+        tail = (self.windows.get(key) or {}).get("error_tail", "")
         finished = self.finish_window(key, code)
         if finished is None or self.leaving or self._closing or self._closed:
             return                               # /close or leaving already finished the visit
@@ -5438,6 +5459,8 @@ class XframeApp(Team, Jobs, Actions, App):
             await self.add(warn_line(self.glyphs, f"{name}'s own window: {reason}"))
         else:
             await self.note(window_closed(name, shown, ran, grew))
+            if tail:
+                await self.add(warn_line(self.glyphs, tail), local=True)
         from agents.base import closed_line
         line = closed_line([str(n) for n in closed])          # what its keeper closed (agents/keeper.py)
         if line:
@@ -5561,6 +5584,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if state.get("state") == "done":
                 window["ran"] = state.get("seconds")
                 window["closed"] = state.get("closed") or []
+                window["error_tail"] = state.get("error_tail") or ""
                 return state.get("code"), ""
             if state.get("state") == "ended":         # the program ended; its window shows why
                 window["ran"] = state.get("seconds")

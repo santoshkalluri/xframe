@@ -1002,6 +1002,8 @@ class Turn:
             yield Error(self.adapter.clean_output(f"Could not start {name}: {exc}"))
             yield Exit(None, time.monotonic() - started)
             return
+        if self.interrupted:             # the stop arrived before the process handle was ready
+            self._signal(signal.SIGTERM)
         if not on_stdin:
             self.sent = True             # the prompt is in its arguments
         stream_in = on_stdin and self.adapter.stdin_stream
