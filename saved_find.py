@@ -338,6 +338,8 @@ def sources(db, turn_id, entry, *, files_only=False, show_attachment=False):
                 yield Source(speaker, text)
             if show_attachment and data.get("earlier_turn"):
                 yield Source("", reply_pack.attachment_note(data))
+            if show_attachment and data.get("aware_row"):
+                yield Source("", data["aware_row"])
             continue
         if kind == "chat_evidence":
             for file in data.get("files", ()):
@@ -423,7 +425,7 @@ def excerpts(text, normalized, positions, count):
     return " … ".join(one_line(text[left:right]) for left, right in ranges)
 
 
-def scan(database, query, here, cancelled):
+def scan(database, query, here, cancelled, *, workspace=None):
     """Run in the worker. Check cancellation between turns and inside SQLite."""
     if isinstance(database, str):
         database = sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True, timeout=.15)
@@ -435,7 +437,7 @@ def scan(database, query, here, cancelled):
         db.set_progress_handler(lambda: int(cancelled.is_set()), 2000)
         try:
             db.execute("BEGIN")
-            return _scan(db, query, here, cancelled)
+            return _scan(db, query, here, cancelled, workspace=workspace)
         except sqlite3.OperationalError:
             if not cancelled.is_set():
                 raise
@@ -479,22 +481,48 @@ def candidate_turns(db, words):
     return found | {row[0] for row in db.execute("SELECT DISTINCT turn_id FROM turn_events WHERE kind='chat_review'")}
 
 
-def _scan(db, query, here, cancelled):
+def folder_entries(db, workspace):
+    """Visible chats and the native IDs in their open entries, including fresh ancestors."""
+    from agents import profiles
+    profiles.load(db, read_only=True)
+    aliases = sessions.fresh_sessions(db)
+    open_ids = {}
+    chats = {}
+    closed = {key.removeprefix("closed:") for key, in db.execute(
+        "SELECT key FROM settings WHERE key LIKE 'closed:%' AND value <> ''")}
+    for chat in sessions.list_conversations(db, workspace=workspace):
+        if chat["task_id"]:
+            continue
+        active = {entry["session"] for entry in chat["entries"]
+                  if entry["session"] not in closed and agents.known(entry["agent"])
+                  and not getattr(agents.get(entry["agent"]), "retired", False)}
+        if active:
+            chats[chat["id"]] = chat
+            open_ids.update((sid, chat["id"]) for sid in active)
+    open_ids.update((old, open_ids[active]) for old, active in aliases.items() if active in open_ids)
+    return chats, open_ids
+
+
+def _scan(db, query, here, cancelled, *, workspace=None):
     candidates = candidate_turns(db, query.words)
-    chats = {row["id"]: row for row in sessions.list_conversations(db)
-             if (not query.here or row["id"] == here) and chat_entries(db, row)}
+    if workspace is None:
+        chats = {row["id"]: row for row in sessions.list_conversations(db)
+                 if (not query.here or row["id"] == here) and chat_entries(db, row)}
+        eligible = None
+    else:
+        chats, eligible = folder_entries(db, workspace)
     native = {}
     for sid, conversation, agent, model in db.execute(
             "SELECT native_id, COALESCE(NULLIF(conversation, ''), native_id), agent, model FROM agent_sessions"):
         if conversation in chats:
             native.setdefault(conversation, {})[sid] = (agent, model)
-    labels = {chat: entry_labels(db, chats[chat], entries) for chat, entries in native.items()}
+    labels = {}
     names = {}
     hits = []
     total = 0
     for row in db.execute("""
         SELECT t.id, t.native_id, t.agent, COALESCE(t.finished, t.started) AS stamp,
-               COALESCE(NULLIF(s.conversation, ''), s.native_id) AS chat
+               COALESCE(NULLIF(s.conversation, ''), s.native_id) AS chat, t.task_id
         FROM turns t JOIN agent_sessions s ON s.native_id=t.native_id
         WHERE (? IS NULL OR COALESCE(t.finished, t.started)>=?)
         ORDER BY stamp DESC, t.id DESC
@@ -502,13 +530,15 @@ def _scan(db, query, here, cancelled):
         if cancelled.is_set():
             return Results([], 0)
         chat = row["chat"]
-        if chat not in chats:
+        if chat not in chats or (eligible is not None and (row["native_id"] not in eligible or row["task_id"])):
             continue
+        if candidates is not None and row["id"] not in candidates:
+            continue
+        if chat not in labels:
+            labels[chat] = entry_labels(db, chats[chat], native[chat])
         label = labels[chat][row["native_id"]]
         keys = (row["agent"].casefold(), label.casefold())
         if any(name not in keys for name in query.entries):
-            continue
-        if candidates is not None and row["id"] not in candidates:
             continue
         match = turn_match(db, row, query, label, details=len(hits) < LIMIT)
         if match is None:

@@ -264,7 +264,7 @@ def main():
     )
     parser.add_argument("--version", action="version", version="xframe " + VERSION)
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
-    parser.add_argument("--db", type=Path, default=ROOT / "database/state.db", help="SQLite run history path")
+    parser.add_argument("--db", type=Path, help="SQLite run history path")
     cmds = parser.add_subparsers(dest="action")
     from agents import profiles
     profiles.command_args(cmds)
@@ -279,6 +279,9 @@ def main():
     sub.add_argument("id")
     sub.add_argument("--answer", required=True, choices=bench.COLORS)
     sub.add_argument("--quote", required=True)
+    find = cmds.add_parser("find", help="Read saved chat turns in this folder")
+    find.add_argument("--turn", nargs="?", const="", metavar="ID", help="Read one saved turn")
+    find.add_argument("words", nargs="*", metavar="WORDS")
     show = cmds.add_parser("show", help="Read a saved run")
     show.add_argument("id")
     cmds.add_parser("list", help="List runs and their current stage")
@@ -287,7 +290,22 @@ def main():
     local.add_argument("--model", required=True, help="Name of an installed local model")
     local.add_argument("--case", default="a", choices=("a", "b"))
     local.add_argument("--port", type=int, default=11434, help="Ollama port on 127.0.0.1")
-    args = parser.parse_args()
+    args, extra = parser.parse_known_args()
+    if args.action == "find":
+        import lookup
+        if extra:
+            parser.exit(2, lookup.USAGE + "\n")
+        try:
+            path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
+            print(lookup.read(path, Path.cwd(), args.words, args.turn))
+        except ValueError as exc:
+            parser.exit(2, str(exc) + "\n")
+        except (sqlite3.Error, OSError):
+            parser.exit(1, "xframe cannot read the saved record.\n")
+        return
+    args.db = args.db or ROOT / "database/state.db"
+    if extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
     if args.action == "provider":
         db, problem = open_workspace_db(args.db)
         if problem:
@@ -350,6 +368,7 @@ def main():
             out(clean(problem), file=sys.stderr)
             sys.exit(1)
         code = 0
+        os.environ["XFRAME_FIND_DB"] = str(args.db.resolve())
         try:
             code = interactive(db)
         except (EOFError, KeyboardInterrupt):

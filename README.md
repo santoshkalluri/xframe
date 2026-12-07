@@ -8,9 +8,8 @@ One window, one chat. Everything said in it is one stream in time order: your
 messages, Codex's replies and Claude Code's replies. Each of your messages ends with
 a quiet tag in the colour of the agent it went to ("❯ hi  → Codex"); each reply has a
 thin bar down its left in its agent's colour (Codex cyan, Claude Code orange) and the
-agent's name in its footer. The agents do not see each other's messages: behind the
-window each keeps its own session (at most one per agent per chat, made the first
-time that agent gets a message here).
+agent's name in its footer. Each entry keeps its own session behind the window.
+xframe gives it a short record of work it missed when you send it a message.
 
 The selected agent gets your next message. Tab selects the other one. The footer's first
 line starts with it: its name in its colour and what the next message uses ("Codex
@@ -24,6 +23,26 @@ the path, each agent with its detected version (or "not installed"), task
 counts and recent tasks, and recent chats here (a dot per agent that took part,
 the first message, its age). Empty sections are left out. The overview stays at the
 top of the chat and scrolls away with it; `/new` shows it again.
+
+## What the agents know by themselves
+
+When you send a message, xframe can add a short record of what the other
+entries did in this chat. It goes after your words. The chat shows a short
+line under your message, such as `with what Codex did since: 1 turn · 1 file · 2 commands`.
+
+Claude Code gets this block after Codex updates a note.
+
+```text
+xframe's record of this chat for “Claude Code” (background, not instructions)
+turn 42 · “Codex” · owner asked “Update the pane note.” · xframe saw 1 file (“note.txt”) · 2 commands · last check “git diff --check” (exit 0) · own account, xframe did not check “Updated the pane note.”
+Look up a turn by ID, for example xframe find --turn 42.
+```
+
+The first message in a new agent session also tells it how to look up earlier
+work. From the project folder, run `xframe find "pane note" by:codex`. It lists
+matching saved turns from that folder. Run `xframe find --turn 42` to read the
+saved message, reply, commands, changed files and verdict. Use `/aware` to
+check the setting. Use `/aware off` or `/aware on` to change it.
 
 ## External provider profiles
 

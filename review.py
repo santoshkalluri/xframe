@@ -77,6 +77,7 @@ class Source:
     attachment_note: str = ""
     attached: str = ""
     skipped: str = ""
+    aware_row: str = ""          # the short row of what xframe added to the owner's message
 
 
 class Request(str):
@@ -185,7 +186,8 @@ def latest(db, conversation, folder, native_id):
     attached = (reply_pack.attached_text(asked) if note and type(attached_id) is int
                 and attached_id != turn_id else "")
     return Source(turn_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
-                  owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached, skipped)
+                  owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached, skipped,
+                  asked.get("aware_row") or "")
 
 
 def _files(source, room):
@@ -248,8 +250,9 @@ def pack(source):
     note = reply_pack.bounded(source.attachment_note, 400)
     owner = reply_pack.bounded_owner(source.owner, OWNER_LIMIT - (len(note) + 1 if note else 0))
     parts = ["Owner's message\n" + "\n".join(filter(None, (owner, note)))]
-    if source.skipped:
-        parts.append("xframe's message\n" + source.skipped)
+    if source.skipped or source.aware_row:
+        parts.append("xframe's message\n" + "\n".join(filter(None, (
+            source.skipped, reply_pack.bounded(source.aware_row, 400)))))
     if source.attached:
         parts.append("Attached to the owner's message (an agent's account, not evidence)\n"
                      + reply_pack.bounded(source.attached, ATTACHED_LIMIT, tail=True))

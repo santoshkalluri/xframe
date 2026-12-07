@@ -20,6 +20,7 @@ import time
 
 import agents
 from agents import base as events
+import aware
 import catchup
 import chat_evidence
 import fresh
@@ -53,6 +54,7 @@ HELP = f"""  /new               start a new chat
                      {reply_structure.PROOF}
   /review AGENT     ask another agent to review the selected agent's last finished ordinary reply
   /review show      show the review request without sending it
+  /aware [on|off]   show or set automatic chat awareness
   /catchup show     show turns xframe has not sent this agent
   /catchup send     send those turns, with your message if given
   /fresh show       preview the selected agent's hand-over
@@ -72,7 +74,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/resume",
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -115,6 +117,9 @@ async def turn(ws, prompt):
             if isinstance(event, (catchup.Request, fresh.Request)):
                 if isinstance(event, fresh.Request):
                     out(event.divider)
+                continue
+            if isinstance(event, aware.Added):
+                out("  " + event.shown)
                 continue
             if isinstance(event, catchup.Delivery):
                 out(event.line)
@@ -713,6 +718,8 @@ def run(db):
                     asyncio.run(review_command(ws, argument))
                 except KeyboardInterrupt:
                     out("\n  interrupted")
+            elif command == "/aware":
+                out(aware.command(db, argument))
             elif command == "/catchup":
                 words = catchup.send_words(argument)
                 if argument != "show" and words is None:
@@ -736,7 +743,7 @@ def run(db):
                 elif not ws.thread.id:
                     out(f"No chat is open for {redact.terminal(ws.name)}.")
                 else:
-                    preview = catchup.load(db, ws.thread.id, ws.session, ws.name)
+                    preview = catchup.load(db, ws.thread.id, ws.session, ws.name, show_awareness=True)
                     out(review.catchup_display(preview), tab=None)
             elif command == "/fresh":
                 try:

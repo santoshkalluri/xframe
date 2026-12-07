@@ -32,6 +32,7 @@ from textual.worker import get_current_worker
 import agents
 from agents import base as events
 from agents.profiles import Provider
+import aware
 import catchup
 import fresh
 import chat_evidence
@@ -76,6 +77,7 @@ COMMANDS = [
     ("/evidence structure", reply_structure.HELP, "files structure callers tests check timing"),
     ("/review", "Ask another agent to review the selected entry's last completed ordinary reply. "
                 "/review show previews the request.", "verdict second opinion"),
+    ("/aware", "Show or set automatic chat awareness (on/off)", "history automatic lookup"),
     ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
      "missed turns preview"),
     ("/fresh", "Start a fresh session with /fresh [message]. Preview its hand-over with /fresh show.", "fresh session"),
@@ -433,6 +435,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             # Sent while it worked (alt+s): where it was read, in the reply, as it was shown live.
             read = Text(one_line(redact.terminal(data.get("text", "")), 300))
             read.append("  read", style=DIM)
+            if row_text := aware.saved_row(data):
+                read.append("\n  " + row_text, style=DIM)
             items.append(Line("›", read))
             continue
         if kind == "user":
@@ -447,7 +451,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             items.append(UserMessage(data.get("shown", shown) if data.get("relay") else shown,
                                      g, row["agent"] if not compact and agents.known(row["agent"]) else None,
                                      relay=data.get("relay"), label=label, single=single, divider=divider,
-                                     earlier_turn=reply_pack.attachment_note(data) if data.get("earlier_turn") else ""))
+                                     earlier_turn=reply_pack.attachment_note(data) if data.get("earlier_turn") else "",
+                                     awareness=aware.saved_row(data)))
         elif kind == "text":
             has_reply = True
             source = redact.terminal(data.get("text", ""))
@@ -3586,6 +3591,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.open_chooser(self.sessions_picker())
         elif name == "/evidence":
             await self.evidence_command(argument)
+        elif name == "/aware":
+            await self.note(aware.command(self.ws.db, argument))
         elif name == "/fresh":
             await self.fresh_command(argument, recipient or self.current, typed=typed)
         elif switch:
@@ -4181,6 +4188,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     pane.turn_user.text = event.shown
                     if isinstance(event, fresh.Request):
                         pane.turn_user.divider = event.divider
+                    pane.turn_user.refresh(layout=True)
+                    continue
+                if isinstance(event, aware.Added):
+                    pane.turn_user.awareness = event.shown
                     pane.turn_user.refresh(layout=True)
                     continue
                 if isinstance(event, catchup.Delivery):
@@ -5204,6 +5215,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if event.state == "read":
             said = Text(one_line(redact.terminal(getattr(item, "shown", text)), 300))
             said.append("  read", style=DIM)
+            if event.awareness:
+                said.append("\n  " + event.awareness, style=DIM)
             line.text = said
             if line.is_attached:
                 try:
@@ -5341,6 +5354,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 return
         other = self.relay_name(item)
         text = Outgoing(relay_prompt("", item) + "\n\n" + self.AUTO_NOTE.format(other=other), "", other, item)
+        text.automatic = True
         self.auto["ball"] = text
         pane = self.panes[target]
         if pane.replying or pane.ws.busy or pane.paused or target in self.windows or pane.needs \

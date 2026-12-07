@@ -122,6 +122,7 @@ def add_mode(prompt):
 
 
 def mode_for(prompt):
+    prompt = (prompt or "").partition("\n\nxframe's record of this chat for ")[0]
     if (prompt or "").startswith("Owner's message\n"):
         return "review"
     if (prompt or "").strip() == "/compact":
@@ -149,7 +150,7 @@ def mode_for(prompt):
         auto = auto_mode()
         if auto:
             return auto
-    match = re.search(r"\[fake:([a-z]+)\]", prompt or "")
+    match = re.search(r"\[fake:([a-z]+)\]", prompt)
     return match.group(1) if match else os.environ.get("FAKE_MODE", "normal")
 
 
@@ -1549,6 +1550,10 @@ def appserver_turn(out, stop, thread, turn, mode):
             if not note("item/agentMessage/delta", {"itemId": key, "delta": text[start:start + size]}):
                 return False
         return item("agentMessage", {"id": key, "text": text})
+
+    if reply := os.environ.get("FAKE_AWARE_REPLY"):
+        message(reply, size=len(reply))
+        return completed()
 
     if mode in ("secstream", "sectiming", "secprovider"):
         key = os.environ.get("XFRAME_PROVIDER_KEY") if mode == "secprovider" else "sk-" + "Generated" * 4

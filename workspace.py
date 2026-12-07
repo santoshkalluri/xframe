@@ -18,6 +18,7 @@ import time
 
 import agents
 from agents import base as events
+import aware
 import catchup
 import chat_evidence
 import folder_snapshot
@@ -616,7 +617,8 @@ class Workspace:
         await sessions.save_session(self.db, self.agent, workspace, title, self.task, native_id,
                                     conversation=self.thread.id,
                                     model=model, effort=self.effort(),
-                                    entry_choice=self.entry_choice if not fresh_from else None, fresh_from=fresh_from)
+                                    entry_choice=self.entry_choice if not fresh_from else None, fresh_from=fresh_from,
+                                    awareness=task is None)
         if task:
             try:
                 with self.db:
@@ -723,6 +725,13 @@ class Workspace:
                       if adapter.session_record_supported else None)
             self._stopped_before_start()
             prepared_quote = prompt.prepare(self.db) if isinstance(prompt, saved_find.Quote) else None
+            ordinary = (self.observe_replies and self.task is None
+                        and not isinstance(prompt, (review.Request, catchup.Request, fresh.Request))
+                        and getattr(prompt, "plan", None) is None
+                        and not getattr(prompt, "automatic", False))
+            addition = (aware.prepare(self.db, self.thread.id, native_id, self.name)
+                        if ordinary and aware.enabled(self.db) and not catchup.team_active(self.db, self.thread.id)
+                        else None)
             folder = self._session_workspace()
             config = None
             config_notice = ""
@@ -806,8 +815,13 @@ class Workspace:
         sent = prompt if prepared_quote is None else prepared_quote
         if style:
             sent = f"{sent}\n\n{style}"
+        if addition:
+            sent = addition.append(sent)
         observe = self.observe_replies and not plan and self.task is None and log.turn_id is not None
         recorder = self._recorder = Recorder(log, command_details=observe)
+        if addition:
+            recorder.aware_ids.update(addition.ids)
+            recorder.aware_cue = addition.cue
         observation = None
         book = None
         code, interrupted, done = None, False, None
@@ -846,6 +860,18 @@ class Workspace:
                 recorder.add(notice)
                 yield notice
             async for event in adapter.stream_events(self.turn):
+                reached_on_stop = None
+                if addition:
+                    if isinstance(event, events.Exit):
+                        if event.interrupted:
+                            reached_on_stop = await self._delivered(adapter, native_id, before)
+                        reached = self.turn.sent if reached_on_stop is None else reached_on_stop
+                    else:
+                        reached = isinstance(event, (events.TextDelta, events.Text, events.Tool))
+                    if reached:
+                        log.event("user", replace_seq=user_seq, **user, **addition.saved())
+                        yield addition
+                        addition = None
                 self.last_event_at = time.monotonic()
                 point = None
                 if not plan and isinstance(event, events.TextDelta):
@@ -885,7 +911,8 @@ class Workspace:
                     if pack_request and delivery is None:
                         yield record_delivery(True)
                 if isinstance(event, events.Exit) and event.interrupted:
-                    delivered = await self._delivered(adapter, native_id, before)
+                    delivered = (await self._delivered(adapter, native_id, before)
+                                 if reached_on_stop is None else reached_on_stop)
                     event = dataclasses.replace(event, delivered=delivered)
                     if pack_request and delivery != delivered:
                         yield record_delivery(delivered)
@@ -1076,8 +1103,16 @@ class Workspace:
             return False, "no reply runs"
         style = simple_line(self.db)
         recorder = self._recorder
-        pending = recorder.sending_steer(text) if recorder is not None else None
-        if await turn.steer(events.StyledSteer(str(text), style) if style else str(text)):
+        addition = None
+        if (recorder is not None and recorder.command_details and aware.enabled(self.db)
+                and not getattr(text, "automatic", False) and not catchup.team_active(self.db, self.thread.id)):
+            additions = [added for _, added in recorder.steers.values() if added]
+            ids = recorder.aware_ids.union(*(added.ids for added in additions))
+            cue = not recorder.aware_cue and not any(added.cue for added in additions)
+            addition = aware.prepare(self.db, self.thread.id, self.session, self.name, cue=cue, already=ids)
+        pending = recorder.sending_steer(text, addition) if recorder is not None else None
+        sent = events.StyledSteer(str(text), style, awareness=addition) if style or addition else str(text)
+        if await turn.steer(sent):
             return True, ""
         if pending is not None:
             recorder.steers.pop(pending, None)
@@ -1290,10 +1325,12 @@ class Recorder:
         self.dropped = None      # the answer it was writing when a mid-run message was read (kept once)
         self.steers = {}
         self.steer_order = 0
+        self.aware_ids = set()
+        self.aware_cue = False
 
-    def sending_steer(self, text):
+    def sending_steer(self, text, addition):
         self.steer_order += 1
-        self.steers[self.steer_order] = text
+        self.steers[self.steer_order] = (text, addition)
         return self.steer_order
 
     @staticmethod
@@ -1410,9 +1447,14 @@ class Recorder:
         elif isinstance(event, events.Steered) and event.state == "read":
             self.dropped = "".join(self.buffer).strip() or None
             self.flush()                     # what it had written so far comes before it
-            order = next((key for key, text in self.steers.items() if text == event.text), None)
-            sent = self.steers.pop(order, event.text)
+            order = next((key for key, (text, _) in self.steers.items() if text == event.text), None)
+            sent, addition = self.steers.pop(order, (event.text, None))
             fields = {"mid_order": order} if order is not None else {}
+            if addition:
+                self.aware_ids.update(addition.ids)
+                self.aware_cue = self.aware_cue or addition.cue
+                fields.update(addition.saved())
+                event.awareness = addition.shown
             if relay := getattr(sent, "relay", None):
                 fields.update(shown=sent.shown, relay=relay)
             if event.style:

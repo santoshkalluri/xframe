@@ -262,20 +262,16 @@ def sent_words(asked):
     return ""
 
 
-def load(db, conversation, native_id, name, *, names=None, pending=(), whole=False):
-    """Read the saved records on the caller's SQLite thread. The file look happens in pack()."""
-    preview = Preview(reply_pack.safe(name))
-    if not conversation:
-        return preview
-    entries = {row["native_id"]: row for row in db.execute(
-        "SELECT native_id, agent, model, workspace FROM agent_sessions WHERE conversation=? ORDER BY rowid",
-        (conversation,))}
-    aliases = sessions.fresh_sessions(db, conversation)
+def carried_turns(row):
+    for field in ("carried_turns", "omitted_turns", "aware_turns"):
+        if row[field]:
+            yield from json.loads(row[field])
+
+
+def entry_names(entries, aliases, turns, names=None):
+    """Give each active entry its saved label, including numbered duplicates."""
     active = {sid: row for sid, row in entries.items() if aliases.get(sid, sid) == sid}
     counts = Counter(row["agent"] for row in active.values())
-    focus = aliases.get(native_id, native_id)
-    focus_sessions = [sid for sid in entries if aliases.get(sid, sid) == focus]
-    turns = list(history.catchup_headers(db, conversation, focus_sessions))
     names = names or {}
 
     def base_name(session, agent):
@@ -305,6 +301,22 @@ def load(db, conversation, native_id, name, *, names=None, pending=(), whole=Fal
         session = aliases.get(session, session)
         return labels[session] if session in labels else base_name(session, agent)
 
+    return entry_name
+
+
+def load(db, conversation, native_id, name, *, names=None, pending=(), whole=False, show_awareness=False):
+    """Read the saved records on the caller's SQLite thread. The file look happens in pack()."""
+    preview = Preview(reply_pack.safe(name))
+    if not conversation:
+        return preview
+    entries = {row["native_id"]: row for row in db.execute(
+        "SELECT native_id, agent, model, workspace FROM agent_sessions WHERE conversation=? ORDER BY rowid",
+        (conversation,))}
+    aliases = sessions.fresh_sessions(db, conversation)
+    focus = aliases.get(native_id, native_id)
+    focus_sessions = [sid for sid in entries if aliases.get(sid, sid) == focus]
+    turns = list(history.catchup_headers(db, conversation, focus_sessions))
+    entry_name = entry_names(entries, aliases, turns, names)
     if native_id in entries:
         preview.focus = entry_name(native_id, entries[native_id]["agent"])
 
@@ -328,9 +340,7 @@ def load(db, conversation, native_id, name, *, names=None, pending=(), whole=Fal
                 unfinished_turns.append((row, who))
         if not whole and session == focus:
             if not incomplete:
-                for field in ("carried_turns", "omitted_turns"):
-                    if row[field]:
-                        covered.update(json.loads(row[field]))
+                covered.update(carried_turns(row))
         elif live:
             running.setdefault(session, who)
         elif incomplete:
@@ -394,7 +404,7 @@ def load(db, conversation, native_id, name, *, names=None, pending=(), whole=Fal
             preview.reviews[turn_id] = verdict
         if not request:
             newest_ordinary = turn_id
-        preview.messages.extend(_messages(prompts, who))
+        preview.messages.extend(_messages(prompts, who, show_awareness=show_awareness))
 
         if whole and turn_id not in pending and (answer := history.final_answer(db, turn_id)):
             key = aliases.get(session, session)
@@ -435,14 +445,15 @@ def load(db, conversation, native_id, name, *, names=None, pending=(), whole=Fal
     return preview
 
 
-def _messages(prompts, who):
+def _messages(prompts, who, *, show_awareness=False):
     for stamp, asked in prompts:
         if asked.get("review_turn"):
             continue
         words = (asked.get("fresh_words", "") if asked.get("fresh_divider") else
                  sent_words(asked) if asked.get("catchup_turns") else reply_pack.owner_words(asked))
         attachment = reply_pack.attachment_note(asked)
-        message = "\n".join(filter(None, (words if words.strip() else "", attachment)))
+        row = asked.get("aware_row") if show_awareness else ""
+        message = "\n".join(filter(None, (words if words.strip() else "", attachment, row)))
         if message:
             yield stamp, who, message
 

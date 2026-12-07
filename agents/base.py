@@ -112,6 +112,7 @@ class Steered:
     text: str
     state: str = "read"
     style: str = ""
+    awareness: str = ""
 
     @classmethod
     def from_sent(cls, sent, state):
@@ -119,10 +120,11 @@ class Steered:
 
 
 class StyledSteer(str):
-    """The wire text, with the owner's words and style kept apart for the saved chat."""
+    """The wire text, with the owner's words kept apart from appended text."""
 
-    def __new__(cls, words, style):
-        sent = super().__new__(cls, f"{words}\n\n{style}")
+    def __new__(cls, words, style, *, awareness=None):
+        wire = f"{words}\n\n{style}" if style else words
+        sent = super().__new__(cls, awareness.append(wire) if awareness else wire)
         sent.words = words
         sent.style = style
         return sent
