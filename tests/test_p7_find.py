@@ -223,13 +223,14 @@ class SavedFind(unittest.IsolatedAsyncioTestCase):
             await self.wait_results(app, pilot)
             await pilot.press("enter")
             await until(pilot, lambda: app.thread.id == "panes" and "Find match" in plain_screen(app))
-            self.assertEqual(app.ws.session, self.codex)
+            self.assertEqual(app.ws.session, self.claude)
 
             sessions.set_setting(self.db, f"closed:{self.codex}", "1")
             await self.type_line(app, pilot, "/find Lapis-715")
             await self.wait_results(app, pilot)
             await pilot.press("enter")
-            await until(pilot, lambda: app.ws.session == self.claude)
+            await until(pilot, lambda: all(pane.ws.session != self.codex for pane in app.panes.values()))
+            self.assertEqual(app.ws.session, self.claude)
             self.assertEqual(sessions.setting(self.db, "chat.target:panes"), self.claude)
             await self.type_line(app, pilot, "/find Aster-521")
             await self.wait_results(app, pilot)
@@ -401,7 +402,7 @@ class SavedFind(unittest.IsolatedAsyncioTestCase):
             await self.wait_results(app, pilot)
             await pilot.press("enter")
             await until(pilot, lambda: app.thread.id == "export" and "Find match" in plain_screen(app))
-            self.assertEqual(app.pane.agent, "claude")
+            self.assertEqual(app.pane.agent, "codex")
             self.assertEqual(app.composer.text, "Export draft for Codex")
             await pilot.pause(.35)
             self.assertEqual(list(self.db.iterdump()), before)
@@ -416,14 +417,16 @@ class SavedFind(unittest.IsolatedAsyncioTestCase):
         app = XframeApp(self.db, self.box.workspace)
         async with app.run_test(size=(146, 32)) as pilot:
             await ready(pilot, app)
-            for action, expected in (("tab", self.codex), ("/codex", self.extra),
-                                     ("/claude", self.claude), ("/model gpt-6.2-sol", self.codex),
-                                     ("draft", self.extra)):
+            for action, saved, expected in (("tab", self.claude, self.extra), ("/codex", self.claude, self.extra),
+                                            ("/claude", self.extra, self.claude),
+                                            ("/model gpt-6.2-sol", self.extra, self.codex),
+                                            ("draft", self.claude, self.claude)):
                 with self.subTest(action=action):
+                    sessions.set_setting(self.db, "chat.target:panes", saved)
                     await self.type_line(app, pilot, "/find Aster-521")
                     await self.wait_results(app, pilot)
                     await pilot.press("enter")
-                    await until(pilot, lambda: app.find_preview and app.ws.session == self.extra)
+                    await until(pilot, lambda: app.find_preview and app.ws.session == saved)
                     if action == "tab":
                         await pilot.press("tab")
                         self.assertTrue(app.switch_mode)
@@ -437,10 +440,11 @@ class SavedFind(unittest.IsolatedAsyncioTestCase):
                     await until(pilot, lambda: not app.find_preview and app.ws.session == expected)
                     self.assertEqual(stored_target()[0], expected)
                     self.assertEqual(sessions.setting(self.db, "last_agent"), app.pane.agent)
-            await until(pilot, lambda: sessions.setting(self.db, "draft:chat:panes"))
+            await until(pilot, lambda: json.loads(
+                sessions.setting(self.db, "draft:chat:panes") or "{}").get("text") == "new draft")
             draft = json.loads(sessions.setting(self.db, "draft:chat:panes"))
             self.assertEqual(draft["text"], "new draft")
-            self.assertEqual(draft["recipient"][0], self.extra)
+            self.assertEqual(draft["recipient"][0], self.claude)
 
             native = entry(self.db, self.box.workspace, "preview-send", "claude", "Preview send")
             turn(self.db, native, "claude", NEW + 9, "Find the send marker", "Preview-send marker.")

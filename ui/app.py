@@ -1119,7 +1119,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.draft_revision = None
         self.draft_recipient = None
         self.selection_writes = {}
-        self.selection_retry = None
         self.chooser_draft = None
         self.usage_reset_at = None
         self.find_drafts = {}       # drafts kept in this window during read-only chat opens
@@ -1355,7 +1354,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         ws = self.panes[key].ws if key in self.panes else self.ws
         return [ws.session, ws.entry_choice, ws.agent, ws.entry_model, ws.entry_effort]
 
-    def remember_target(self, key=None):
+    def remember_target(self, key=None, *, retarget_draft=False):
         """Commit the chat target in the same write that used to save just last_agent. With a key:
         the entry a Tab tap shows before it settles, so that a hard end in that second keeps it.
         A selection saved here ends a read-only find preview."""
@@ -1366,25 +1365,14 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.selection_writes.update({"last_agent": ws.agent, self.START_ENTRY: selected})
         if self.thread.id:
             self.selection_writes[f"chat.target:{self.thread.id}"] = json.dumps(self.entry_target(key))
-        self.flush_selection()
-
-    def flush_selection(self):
-        if self.selection_retry is not None:
-            self.selection_retry.stop()
-            self.selection_retry = None
-        if not self.selection_writes:
-            return
-        db = self.entry_db
-        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
-        db.execute("PRAGMA busy_timeout=0")
-        try:
-            saved = sessions.set_settings(db, self.selection_writes.items())
-        finally:
-            db.execute(f"PRAGMA busy_timeout={timeout}")
-        if saved:
-            self.selection_writes.clear()
-        elif not (self.leaving or self._closing or self._closed):
-            self.selection_retry = self.set_timer(0.25, self.flush_selection)
+        if retarget_draft and self.is_mounted_input():
+            draft = self.current_draft()
+            item = draft["attachment"]
+            # An earlier turn attached to an empty input keeps the recipient it was attached for.
+            if draft["text"].strip() or not (item and item.get("quote")):
+                self.draft_recipient = self.entry_target(key)
+                self.draft_revision = self.composer.revision
+        self.save_draft()
 
     def target_entry(self, target):
         """Find the session or saved model choice, even if its pane key changed."""
@@ -1887,7 +1875,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         for pane in self.panes.values():
             pane.ws.save_growing_reply()
         self.save_draft()
-        self.flush_selection()
         super().exit(result, return_code, message)
 
     def facts(self, probe=True):
@@ -2489,6 +2476,14 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if picker.kind == "find" and (search := saved_find.command(typed)) is not None:
                 self.start_find(search[0])
                 return True
+            if picker.kind == "palette" and self.chooser_draft is not None:
+                word, _, argument = typed.partition(" ")
+                if self.is_command(word):
+                    self.close_chooser(resume_auto=word != "/find")
+                    self.run_worker(self.command(word, argument.strip(), recipient=self.current, typed=typed))
+                    return True
+                if " " in typed or self.looks_like_path(word) or chooser.current() is None:
+                    return True                       # the command filter cannot replace the held draft
             if picker.kind == "palette" and " " in typed:
                 self.close_chooser()          # a command with words after it: Enter submits it
                 return False
@@ -2541,6 +2536,14 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         text = self.composer.text
         chooser = self.chooser
         picker = chooser.picker if chooser.is_open else None
+        if (picker is not None and picker.kind == "find" and self.find_draft is not None
+                and not chooser.query and self.is_command_text(text)):
+            draft = self.find_draft[0]
+            self.close_chooser(resume_auto=False)
+            self.composer.set_value(text)
+            self.open_chooser(self.palette())
+            self.chooser_draft = draft
+            picker = chooser.picker
         if (picker is not None and picker.separate_filter and self.is_command_text(text)
                 and not chooser.query and not Composer.snapshot_text(self.chooser_draft or ("", {})).strip()):
             # "/" on this list's empty filter is the command list, as on every other list. Only
@@ -2560,6 +2563,14 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             picker = None
         if picker is not None and picker.keeps_input:
             return                                   # a question about the draft: the draft stays
+        if picker is not None and picker.kind == "palette" and self.chooser_draft is not None:
+            if not slash:
+                self.close_chooser()
+            else:
+                query = text[1:].partition(" ")[0]
+                if chooser.query != query:
+                    chooser.filter(query)
+            return
         if picker is not None and picker.kind != "palette":
             if chooser.query != text:                # unchanged: keep the row the arrows chose
                 chooser.filter(text)
@@ -2813,7 +2824,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def action_page(self, step):
         self.finish_intro()
-        self.transcript.keyboard_page(step)
+        if self.chooser.is_open and self.chooser.picker.kind in ("find", "sessions"):
+            self.chooser.page(step)
+        else:
+            self.transcript.keyboard_page(step)
 
     def action_to_bottom(self):
         self.finish_intro()
@@ -2872,8 +2886,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.switch_last_event = now
         if gap < self.REPEAT_GAP:
             self.switch_held = True
+            had_tap = self.switch_target is not None
             self.switch_target = None
             self.switch_refusal = ""
+            if had_tap:
+                self.remember_target(retarget_draft=True)
         elif self.switch_held or self.switch_previous == "arrow":
             self.start_switch_mode(now)     # new press after a hold or an arrow
             return
@@ -2894,7 +2911,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.switch_refusal = self.refusal(target)
             if not self.switch_refusal:
                 self.switch_target = target
-                self.remember_target(target)     # saved now; end_switch_mode saves what it settles on
+                self.remember_target(target, retarget_draft=True)
         if self.find_preview:
             self.remember_target()
 
@@ -2926,12 +2943,15 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     def switch_step_model(self, step, stamp):
         """Tab + Up/Down (or the wheel): one step through the model list of the agent selected
         before the gesture. Each further arrow goes on from where the previous one landed."""
+        had_tap = self.switch_target is not None
         self.switch_target = None
         self.switch_refusal = ""
         self.switch_browsed = True
         self.switch_last_event = stamp
         self.switch_previous = "arrow"
-        self.step_model(step)
+        change = self.step_model(step)
+        if had_tap and change not in ("selected", "changed", "new"):
+            self.remember_target(retarget_draft=True)
         self.keep_switch_mode()
 
     @property
@@ -2944,6 +2964,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         remaining = self.switch_last_event + self.switch_seconds - time.monotonic()
         self.switch_timer = self.set_timer(max(0.001, remaining), self.end_switch_mode)
         self.update_placeholder()
+        if self.attachment is not None:
+            self.show_relay()
         self.refresh_status()
 
     def end_switch_mode(self):
@@ -2959,11 +2981,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if target != self.current:
                 self.select(target)
                 return
-            self.remember_target()               # a tap that an arrow took back: the saved entry too
             self.drop_unused(keep=self.current)
             self.update_placeholder()            # an unused entry left behind is gone: its name too
             self.refold()          # where the Tab left the selection
             self.update_attachment_target()
+            self.remember_target(retarget_draft=True)
             self.refresh_status()
 
     def select(self, key, *, remember=True):
@@ -2972,19 +2994,17 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return
         self.cancel_review()
         self.cancel_structure()
-        if remember:
-            self.stamp_draft()
         self.previous_entry, self.current = self.current, key
         if remember and not self.switch_mode:
             self.drop_unused(keep=key)       # a model browse can still return to an unused entry
         self.transcript.refresh_band_labels()
-        if remember:
-            self.remember_target()
         self.exit_armed = 0.0
         if remember and not self.switch_mode:
             self.update_attachment_target()
         elif self.attachment is not None:
             self.show_relay()
+        if remember:
+            self.remember_target(retarget_draft=True)
         if not self.switch_mode:
             self.refold()          # its folded exchanges open; another's running one folds
         self.update_placeholder()
@@ -3032,9 +3052,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.bell()                      # only one model to choose from
             return
         self.browse_value = values[index]
-        self.apply_model(values[index])
         # No note: the agents line shows the new model at once, and a note while a reply runs
         # would be drawn inside that reply's block.
+        return self.apply_model(values[index])
 
     def apply_model(self, value):
         """Tab+Up/Down and /model choose the ENTRY for that model: a used entry of this agent
@@ -3057,11 +3077,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         unused = (not pane.ws.session and not pane.replying and not pane.ws.busy
                   and not any(a == self.current for a, _ in self.queue) and self.current not in self.windows)
         if unused:
-            self.stamp_draft()
             pane.ws.set_model(value)                   # nothing said yet: the same entry, another model
             self.remember_entries()
-            self.remember_target()
             self.update_attachment_target()
+            self.remember_target(retarget_draft=True)
             self.update_placeholder()                  # "Message Claude Code opus": every step
             self.refresh_status()
             return "changed"
@@ -3322,16 +3341,15 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         except ValueError:
             pass  # Older databases stored a plain session or choice key.
         fallback = placed.get(found.get("last_session"))
-        if hit is not None:
-            key = self.target_entry(hit.native_id) or self.target_entry(target) or fallback
+        if hit is not None and same_chat:
+            recipient = self.current_draft().get("recipient")
+            key = self.target_entry(recipient) or self.target_entry(target) or fallback
             if key is not None:
                 self.select(key, remember=False)
-            if not same_chat:
-                self.load_draft(read_only=True)
-            else:
-                self.show_relay()
+            self.show_relay()
         else:
             self.load_draft(target, fallback=fallback)
+        if hit is None:
             self.remember_target()
         self.previous_entry = None
         self.queue.clear()
@@ -3699,13 +3717,15 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                       f"esc stops)"),
             ("ctrl+s", "/simple on or off: a line asking the agents for short, plain answers"),
             ("space", "hold to talk; your words land in the input (/voice turns it off)"),
-            ("pgup pgdn", "scroll the chat"),
+            ("pgup pgdn", "scroll the chat or move a page in /sessions and /find"),
             ("ctrl+c", "interrupt, clear the input, twice to exit"),
             ("ctrl+d", "exit when the input is empty (twice while a turn runs)"),
             ("//text", "send a message that starts with /"),
             ("alt+t", "open the task card (or plan) that waits for you, as /tasks does; a card that arrives "
                       "while you type never takes your keys"),
-            ("alt+x", "stop the selected entry's reply and send its waiting message (no reply anywhere: stop the task)"),
+            ("alt+x", "stop the selected entry's reply and send its waiting message. "
+                      "If the selected entry is idle and another entry is replying, nothing stops. "
+                      "If no reply is running anywhere, stop the running team task."),
             ("alt+s", "send your message now; the model keeps working and reads it at its next step"),
             ("a  r  v", "on a task's review card: accept, reject and try again, view the work"),
             ("s  l", "on a cut-off or failed task: start it again, leave it"),
@@ -4406,7 +4426,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     and (not text or self.is_command_text(text))):
                 self.draft_recipient = self.entry_target()
 
-    def load_draft(self, target=None, *, fallback=None, read_only=False):
+    def load_draft(self, target=None, *, fallback=None):
         self.draft_slot = self.draft_key()
         self.draft_value = sessions.setting(self.entry_db, self.draft_slot)
         empty = {"text": "", "attachment": None, "parked": []}
@@ -4417,19 +4437,17 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         disk_value, draft = self.find_drafts.pop(self.draft_slot, (None, None))
         if draft is None or disk_value != self.draft_value:
             draft = saved
-        recipient = draft.get("recipient")
-        if not read_only:
-            key = self.target_entry(recipient) or self.target_entry(target) or fallback
-            if key is not None:
-                self.select(key)
+        key = self.target_entry(draft.get("recipient")) or self.target_entry(target) or fallback
+        if key is not None:
+            self.select(key, remember=False)
         self.draft_snapshot = saved
         self.unsent = deque(draft["parked"])
         self.composer.position = None
         self.composer.set_value(draft["text"])
         self.set_attachment(draft["attachment"])
-        if not read_only and not draft["text"] and draft["attachment"] is None and self.unsent:
+        if not draft["text"] and draft["attachment"] is None and self.unsent:
             self.restore_unsent(*self.unsent.popleft())
-        self.draft_recipient = recipient if read_only else self.entry_target()
+        self.draft_recipient = self.entry_target()
         self.draft_revision = self.composer.revision
 
     def save_draft_later(self):
@@ -4441,20 +4459,38 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.draft_timer is not None:
             self.draft_timer.stop()
             self.draft_timer = None
-        if self.draft_slot is None or self.find_preview:
+        draft = None
+        if self.draft_slot is not None and not self.find_preview:
+            slot = self.draft_key()
+            self.stamp_draft()
+            draft = self.current_draft() if self.is_mounted_input() else self.draft_snapshot
+            if draft is not None and (saved_find.command(draft["text"]) is not None
+                                      or (slot == self.draft_slot and draft == self.draft_snapshot)):
+                draft = None
+        if draft is None and not self.selection_writes:
             return
-        slot = self.draft_key()
-        self.stamp_draft()
-        draft = self.current_draft() if self.is_mounted_input() else self.draft_snapshot
-        if draft is None or saved_find.command(draft["text"]) is not None:
-            return
-        if slot == self.draft_slot and draft == self.draft_snapshot:
-            return
-        value = json.dumps(textsafe.stored(redact.deep(draft))) if any(draft.values()) else None
-        # A new chat gets its id on its first send. Leave another window's folder draft alone.
-        previous = (self.draft_slot, self.draft_value) if slot != self.draft_slot and self.draft_value else None
-        if sessions.write_draft(self.entry_db, slot, value, previous):
-            self.draft_slot, self.draft_value, self.draft_snapshot = slot, value, draft
+        db = self.entry_db
+        settings = self.selection_writes.items()
+        timeout = None
+        if settings:
+            # Tab still responds when another connection holds the write lock.
+            timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+            db.execute("PRAGMA busy_timeout=0")
+        try:
+            if draft is None:
+                saved = sessions.set_settings(db, settings)
+            else:
+                value = json.dumps(textsafe.stored(redact.deep(draft))) if any(draft.values()) else None
+                # A new chat gets its id on the first send. Leave another window's folder draft alone.
+                previous = (self.draft_slot, self.draft_value) if slot != self.draft_slot and self.draft_value else None
+                saved = sessions.write_draft(db, slot, value, previous, settings=settings)
+        finally:
+            if timeout is not None:
+                db.execute(f"PRAGMA busy_timeout={timeout}")
+        if saved:
+            self.selection_writes.clear()
+            if draft is not None:
+                self.draft_slot, self.draft_value, self.draft_snapshot = slot, value, draft
         elif not (self.leaving or self._closing or self._closed):
             self.save_draft_later()
 
@@ -4859,6 +4895,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     def action_relay(self):
         """Ctrl+R: attach a finished reply; again: cycle to the next one, then detach."""
         self.finish_intro()
+        self.end_switch_mode()
         if self.chooser.is_open and self.chooser.picker.kind == "find":
             self.attach_find_result()
             return
@@ -4908,6 +4945,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         """Alt+X stops the selected entry's chat reply and sends its waiting message.
         Menus and questions keep their keys. Alt+T handles team supervisor turns."""
         self.finish_intro()
+        self.end_switch_mode()
         if self.chooser.is_open or self.ask is not None:
             return
         target = self.stop_target()
@@ -4993,6 +5031,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         that waits for it, else what is in the input. The agent keeps working and reads it at its
         next step. A menu or a question has his keys: nothing. Only a chat reply takes it."""
         self.finish_intro()
+        self.end_switch_mode()
         if self.chooser.is_open or self.ask is not None:
             return
         found = self.send_now_target()
@@ -5093,6 +5132,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def action_auto_relay(self):
         self.finish_intro()
+        self.end_switch_mode()
         if self.auto is not None:
             self.stop_auto("you pressed alt+r again")
             return
@@ -5357,7 +5397,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         count = len(item["text"].splitlines())
         size = f" ({count} line{'s' if count != 1 else ''})"
         arrow = '→' if g.fancy else '->'
-        head = f"  {'↪' if g.fancy else '->'} {which} is attached {arrow} {self.entry_name(self.current)}  "
+        head = f"  {'↪' if g.fancy else '->'} {which} is attached {arrow} {self.entry_name(self.input_target)}  "
         room = max(8, (self.size.width or 100) - len(head) - len(size) - 4)
         words = " ".join(clean(plain_words(item["text"])).split())
         if len(words) > room:
@@ -5786,5 +5826,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         """ctrl+t, /native: the selected agent's own program in its own window, as Tab+Left/Right
         do; this window stays usable."""
         self.finish_intro()
+        self.end_switch_mode()
         self.close_chooser()
         self.open_window(key or self.current)

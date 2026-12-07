@@ -143,6 +143,18 @@ class Chooser(Widget):
             return
         self.index = (self.index + step) % len(self.matches)
         self._skip_disabled(step)
+        self.show_selection()
+
+    def page(self, step):
+        if not self.matches:
+            return
+        index = max(0, min(len(self.matches) - 1, self.index + step * self.visible_rows()))
+        while index != self.index and not self.matches[index].enabled:
+            index -= step
+        self.index = index
+        self.show_selection()
+
+    def show_selection(self):
         rows = self.visible_rows()
         if self.index < self.top:
             self.top = self.index

@@ -229,20 +229,21 @@ class DraftRecovery(unittest.TestCase):
                 "SELECT value FROM settings WHERE key='last_agent'").fetchone()[0] == "claude",
                 "retry of the selection write")
 
-    def test_saved_draft_entry_wins_over_newer_selection(self):
+    def test_tab_retargets_a_saved_draft_before_sigterm(self):
         with Sandbox() as box, terminal(box) as app:
             self.two_agents(app)
             app.keys("Tab")
             app.wait_screen("Message Claude Code")
-            app.type("route one draft wins")
-            app.wait(lambda: draft_text(box, "route one draft wins"), "saved draft")
+            app.type("route one draft before Tab")
+            app.wait(lambda: draft_text(box, "route one draft before Tab"), "saved draft")
             app.keys("Tab")
+            app.wait_screen("Claude Code model")
             app.stop(signal.SIGTERM)
             app.start()
             app.open_chat()
-            app.wait_screen("route one draft wins")
+            app.wait_screen("route one draft before Tab")
             app.keys("Enter")
-            self.assertEqual(received(app, "route one draft wins")["agent"], "claude")
+            self.assertEqual(received(app, "route one draft before Tab")["agent"], "codex")
 
 
 @unittest.skipUnless(TMUX, "tmux is required")
