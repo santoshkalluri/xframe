@@ -60,6 +60,16 @@ The feature is on by default. XFrame uses the first eligible addition in this or
   It includes pins for the folder and prefers the receiving agent's copies.
   If space is tight, XFrame drops paths first and shows `+N more pinned`
   if any names still cannot fit.
+
+XFrame reads the skills of each agent from the agent's own folder and from the
+project. In the agent's own folder a skill may be a link to a folder elsewhere
+in your home (one shared skills folder for both agents); in a project, a link
+that leaves the project is skipped.
+
+A pin is the strongest lever. In a small real check (Claude Code on opus 5.5,
+short tasks) the plain cue named a fitting skill in two of seven replies and
+opened none; with the skill pinned the same kind of task opened it. Codex
+opened a fitting skill on the plain cue in eleven of twelve replies.
 - **Instruction reminder.** After eight ordinary turns from the start or the
   last reminder, or after compaction, a task message can carry the paths and
   quoted headings from the top two levels of that agent's instruction files. A named

@@ -465,3 +465,37 @@ class OwnerPhrasing(unittest.TestCase):
                     with self.subTest(message=message):
                         addition, _ = skills.select(catalog, message, "claude", skills.Session(), set())
                         self.assertEqual(getattr(addition, "kind", None) == "named", expected)
+
+
+class LinkedHomeSkills(unittest.TestCase):
+    """The owner keeps most skills as links from the agent's home to one shared folder."""
+
+    def test_a_link_in_the_agents_home_counts_inside_the_owners_home_only(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import skills
+        import trust
+        with Sandbox() as box, tempfile.TemporaryDirectory() as tmp:
+            home = Path(trust.real(tmp)) / "home"
+            for place, name in ((home / "shared", "linked-draw"), (Path(trust.real(tmp)) / "elsewhere", "far-away")):
+                folder = place / name
+                folder.mkdir(parents=True)
+                (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Generated {name} skill.\n---\n")
+                for agent_home in (os.environ["CLAUDE_CONFIG_DIR"], os.environ["CODEX_HOME"]):
+                    (Path(agent_home) / "skills").mkdir(parents=True, exist_ok=True)
+                    (Path(agent_home) / "skills" / name).symlink_to(folder, target_is_directory=True)
+            project = Path(box.workspace) / ".claude" / "skills"
+            project.mkdir(parents=True)
+            (project / "project-link").symlink_to(home / "shared" / "linked-draw", target_is_directory=True)
+            with patch.object(skills, "owner_home", lambda: home, create=True):
+                catalog = skills.Index().load(box.workspace)
+                found = {(item.agent, item.name) for item in catalog.entries}
+                self.assertEqual(found, {("claude", "linked-draw"), ("codex", "linked-draw")})
+                for agent in ("claude", "codex"):
+                    addition, _ = skills.select(catalog, "use the linked-draw skill and draw a router", agent,
+                                                skills.Session(), set())
+                    self.assertEqual(addition.kind, "named")
+                    self.assertIn("linked-draw", addition.block)
+                    if agent == "codex":        # Codex is pointed at the file, Claude Code at the skill's name
+                        self.assertIn(str(home / "shared" / "linked-draw" / "SKILL.md"), addition.block)
