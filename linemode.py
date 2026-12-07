@@ -14,6 +14,7 @@ import catchup
 import chat_evidence
 import history
 import redact
+import reply_structure
 import review
 import sessions
 import usage
@@ -29,6 +30,8 @@ HELP = """  /new               start a new chat
   /tool-cap          show or set the Codex tool-result cap (500 to 10,000 tokens, or off)
   /usage             show plan usage and credits
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
+  /evidence structure [N]  show changed code and check timing for this entry's reply
+  /evidence structure earlier  list replies. Map leads give no proof that tests passed.
   /review AGENT     ask another agent to review the last reply
   /review show      show the review request without sending it
   /catchup show     show turns xframe has not sent this agent
@@ -227,6 +230,28 @@ async def show_usage(ws):
         out(f"  tool cap    Codex {cap}")
 
 
+def show_structure(ws, argument):
+    if argument == "earlier":
+        replies = history.evidence_replies(ws.db, ws.thread.id, limit=5, native_id=ws.session) if ws.session else []
+        out("  Use /evidence structure N (1 = last reply in this entry).")
+        for number, reply in enumerate(replies, 1):
+            out(f"  {number}  {one_line(redact.terminal(reply['prompt'] or ''), 80)}")
+        return
+    if argument and (not argument.isdecimal() or len(argument) >= 10):
+        out("  Use /evidence structure, /evidence structure N or /evidence structure earlier.")
+        return
+    number = int(argument or "1")
+    replies = history.evidence_replies(ws.db, ws.thread.id, limit=number, native_id=ws.session) if ws.session else []
+    if not 1 <= number <= len(replies):
+        out("  No finished reply at that position in this entry.")
+        return
+    book = history.reply_evidence(ws.db, replies[number - 1]["id"])
+    for title, rows in reply_structure.details(book, ws.run_folder()):
+        out("  " + title)
+        for label, value in rows:
+            out(f"    {label + '  ' if label else ''}{value}")
+
+
 def run(db):
     ws = Workspace(db)
     selected = {}
@@ -303,7 +328,10 @@ def run(db):
                     name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
                     out(f"  resumed {agents.name(row['agent'])}: {one_line(name, 60)}")
             elif command == "/evidence":
-                if not argument or argument.isdecimal() and len(argument) < 10:
+                topic, _, position = argument.partition(" ")
+                if topic == "structure":
+                    show_structure(ws, position.strip())
+                elif not argument or argument.isdecimal() and len(argument) < 10:
                     number = int(argument or "1")
                     replies = history.evidence_replies(db, ws.thread.id, limit=number)
                     if 1 <= number <= len(replies):

@@ -266,6 +266,8 @@ def overlapping_turn(db, turn_id, *, pending=()):
 
 
 def _evidence_paths(book):
+    if book.get("folder"):
+        yield book, "folder"
     for row in book.get("files", ()):
         yield row, "path"
         if row.get("project") is not None:
@@ -343,7 +345,7 @@ def exit_recorded(db, turn_id):
                       (turn_id,)).fetchone() is not None
 
 
-def evidence_replies(db, conversation, limit=-1):
+def evidence_replies(db, conversation, limit=-1, *, native_id=None):
     """Reply identities and first owner message for the evidence picker."""
     return db.execute("""
         SELECT t.id, t.agent, t.started,
@@ -353,10 +355,11 @@ def evidence_replies(db, conversation, limit=-1):
         WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
                (SELECT native_id FROM agent_sessions WHERE conversation=?)))
           AND t.task_id IS NULL AND t.outcome NOT IN ('running', 'native')
+          AND (? IS NULL OR t.native_id=?)
           AND NOT EXISTS (SELECT 1 FROM turn_events u WHERE u.turn_id=t.id AND u.kind='user'
                AND (json_extract(u.payload, '$.plan') OR json_extract(u.payload, '$.advice')))
         ORDER BY COALESCE(t.finished, t.started) DESC, t.id DESC LIMIT ?
-        """, (conversation, conversation, limit)).fetchall()
+        """, (conversation, conversation, native_id, native_id, limit)).fetchall()
 
 
 def reply_evidence(db, turn_id):

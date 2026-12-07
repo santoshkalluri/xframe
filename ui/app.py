@@ -33,6 +33,7 @@ from agents import base as events
 from agents.profiles import Provider
 import catchup
 import chat_evidence
+import reply_structure
 import history
 import redact
 import review
@@ -65,6 +66,7 @@ COMMANDS = [
     ("/new", "Start a new chat", "clear fresh reset conversation"),
     ("/sessions", "Open a saved chat", "resume history conversation"),
     ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply.", "files commands observed"),
+    ("/evidence structure", reply_structure.HELP, "files structure callers tests check timing"),
     ("/review", "Ask another agent to review the last reply. /review show previews the request.", "verdict second opinion"),
     ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
      "missed turns preview"),
@@ -301,14 +303,17 @@ def _flat(sections):
     return text
 
 
-def evidence_sections(db, turn_id, show_all):
+def evidence_sections(db, turn_id, show_all, structure_folder=None):
     book = history.reply_evidence(db, turn_id)
-    details = (chat_evidence.details(book, row_limit=None if show_all else 60) if book is not None
-               else [("xframe has no saved evidence for this reply.", [])])
-    details.extend((line, []) for line in review.lines(db, turn_id, history.evidence_review_events(db, turn_id)))
+    if structure_folder is not None:
+        details = reply_structure.details(book, structure_folder)
+    else:
+        details = (chat_evidence.details(book, row_limit=None if show_all else 60) if book is not None
+                   else [("xframe has no saved evidence for this reply.", [])])
+        details.extend((line, []) for line in review.lines(db, turn_id, history.evidence_review_events(db, turn_id)))
     parts = ([[(title if start == 0 else None, rows[start:start + 24])]
               for title, rows in details for start in range(0, max(len(rows), 1), 24)]
-             if show_all else [details])
+             if show_all or structure_folder is not None else [details])
     prepared = []
     for part in parts:
         sections = [(Text(title, style=DIM) if title is not None else None,
@@ -318,10 +323,10 @@ def evidence_sections(db, turn_id, show_all):
     return prepared
 
 
-def evidence_from_database(path, turn_id, show_all):
+def evidence_from_database(path, turn_id, show_all, structure_folder=None):
     with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
-        return evidence_sections(db, turn_id, show_all)
+        return evidence_sections(db, turn_id, show_all, structure_folder)
 
 
 def window_closed(name, model="", ran=None):
@@ -2985,8 +2990,8 @@ class XframeApp(Team, Jobs, Actions, App):
             target, source = value
             if target == self.current:
                 await self.start_auto(source)
-        elif kind == "evidence":
-            self.start_evidence(value)
+        elif kind in ("evidence", "evidence-structure"):
+            self.start_evidence(value, structure=kind == "evidence-structure")
         elif kind == "newconv":
             if value == "yes":
                 await self.new_conversation(carry=self.composer.text)
@@ -3004,19 +3009,24 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         await self.resume_conversation(conversation)
 
-    def start_evidence(self, turn_id, *, show_all=False):
-        self.run_worker(self.show_reply_evidence(turn_id, show_all=show_all), group="evidence", exclusive=True)
+    def start_evidence(self, turn_id, *, show_all=False, structure=False):
+        self.run_worker(self.show_reply_evidence(turn_id, show_all=show_all, structure=structure),
+                        group="evidence", exclusive=True)
 
     @local_output
     @guarded
-    async def show_reply_evidence(self, turn_id, *, show_all=False):
+    async def show_reply_evidence(self, turn_id, *, show_all=False, structure=False):
         conversation = self.thread.id
-        self.evidence_turn = (conversation, turn_id)
+        entry = self.current
+        structure_folder = self.ws.run_folder() if structure else None
+        if not structure:
+            self.evidence_turn = (conversation, turn_id)
         request = self.evidence_request = object()
         self.evidence_building = False
 
         def still_here():
-            return self.evidence_request is request and self.thread.id == conversation and not self.leaving
+            return (self.evidence_request is request and self.thread.id == conversation and not self.leaving
+                    and (not structure or self.current == entry))
 
         def show_progress():
             if still_here():
@@ -3035,11 +3045,11 @@ class XframeApp(Team, Jobs, Actions, App):
 
                 def from_copy():
                     with closing(copy):
-                        return evidence_sections(copy, turn_id, show_all)
+                        return evidence_sections(copy, turn_id, show_all, structure_folder)
 
                 parts = await asyncio.to_thread(from_copy)
             else:
-                parts = await asyncio.to_thread(evidence_from_database, path, turn_id, show_all)
+                parts = await asyncio.to_thread(evidence_from_database, path, turn_id, show_all, structure_folder)
             if not still_here():
                 return
             if len(parts) == 1:
@@ -3061,21 +3071,30 @@ class XframeApp(Team, Jobs, Actions, App):
                 self.refresh_status()
 
     async def evidence_command(self, argument):
-        replies = history.evidence_replies(self.ws.db, self.thread.id, limit=-1 if argument == "earlier" else 1)
+        command, _, position = argument.partition(" ")
+        structure = command == "structure"
+        mode = position.strip() if structure else argument
+        if structure and mode not in ("", "earlier"):
+            await self.note("Use /evidence structure or /evidence structure earlier.")
+            return
+        session = self.ws.session if structure else None
+        replies = (history.evidence_replies(self.ws.db, self.thread.id, limit=-1 if mode == "earlier" else 1,
+                                            native_id=session) if not structure or session else [])
         if not replies:
-            await self.note("No finished replies in this chat.")
-        elif not argument:
-            self.start_evidence(replies[0]["id"])
-        elif argument == "all":
+            await self.note("No finished replies in this entry." if structure else "No finished replies in this chat.")
+        elif not mode:
+            self.start_evidence(replies[0]["id"], structure=structure)
+        elif mode == "all":
             previous = self.evidence_turn
             turn_id = previous[1] if previous and previous[0] == self.thread.id else replies[0]["id"]
             self.start_evidence(turn_id, show_all=True)
-        elif argument == "earlier":
+        elif mode == "earlier":
             choices = [Choice(row["id"], [(one_line(redact.terminal(row["prompt"] or ""), 100), PLAIN),
                                           (agents.name(row["agent"]), DIM),
                                           (relative_time(row["started"]), DIM)])
                        for row in replies[1:]]
-            self.open_chooser(Picker("evidence", "Choose an earlier reply", choices, empty="No earlier replies."))
+            kind = "evidence-structure" if structure else "evidence"
+            self.open_chooser(Picker(kind, "Choose an earlier reply", choices, empty="No earlier replies."))
         else:
             await self.note("Use /evidence, /evidence all or /evidence earlier.")
 
@@ -3213,6 +3232,8 @@ class XframeApp(Team, Jobs, Actions, App):
     @local_output
     @guarded
     async def command(self, name, argument):
+        if name == "/evidence structure":     # the command picker can pass the whole name
+            name, argument = "/evidence", "structure"
         name = ALIASES.get(name, name)
         if name != "/evidence":
             self.action_to_bottom()
@@ -3490,6 +3511,9 @@ class XframeApp(Team, Jobs, Actions, App):
             if name == "/terminal":
                 rows.append(("", Text("each command starts fresh (cd is kept, variables are not); "
                                       "full-screen programs need a real terminal window", style=DIM)))
+            if name == "/evidence structure":
+                rows.append(("", Text("Use /evidence structure earlier to pick an earlier reply in this entry.",
+                                      style=DIM)))
             if name == "/sessions":
                 for command, key in agent_commands().items():
                     rows.append((command, Text(f"Select {agents.name(key)}", style=DIM)))

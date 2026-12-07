@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -305,6 +306,33 @@ def stale_book(mode, command):
 STALE_BOOK_MODES = ("bookstale", "bookfresh", "bookcheckfail", "booknocheck",
                     "bookcheckonly", "booksame", "bookremoved", "bookwrapped",
                     "bookuncertain", "booknotes", "booknotestest", "bookmultiline")
+
+
+def structure_book(mode, command):
+    time.sleep(.18)  # Let xframe finish its initial folder read.
+
+    def edit():
+        source = Path("core.py")
+        text = re.sub(r"return value \+ (\d+)", lambda m: f"return value + {int(m[1]) + 1}", source.read_text())
+        if os.environ.get("P6_EXTRA_SYMBOL"):
+            text += "\n\ndef extra():\n    return 1\n\n\nclass Settings:\n    retries = 1\n"
+        source.write_text(text)
+
+    def check():
+        python = os.environ["P6_PYTHON"]
+        log = Path(os.environ["FAKE_LOG"]).with_name("check-runs")
+        with log.open("a") as runs:
+            runs.write("check\n")
+        command(f"{shlex.quote(python)} -m unittest test_sample", [python, "-m", "unittest", "test_sample"])
+
+    if os.environ.get("P6_SECOND_FILE"):
+        with Path("decoy.py").open("a") as source:
+            source.write("\nGLOBAL_MARKER = 1\n")
+        time.sleep(1.05)
+    first, last = (check, edit) if mode == "structurebefore" else (edit, check)
+    first()
+    time.sleep(1.05)  # Older saved timings establish order only across whole seconds.
+    last()
 
 
 def book_places(root, write, command):
@@ -1528,6 +1556,19 @@ def appserver_turn(out, stop, thread, turn, mode):
                                       "completedAtMs": time.time_ns() // 1_000_000})
 
         stale_book(mode, command)
+        message(BOOK_REPLY)
+        return completed()
+
+    if mode in ("structurebefore", "structureafter"):
+        def command(text, argv):
+            data = {"id": "structure-check", "command": text, "startedAtMs": time.time_ns() // 1_000_000}
+            item("commandExecution", {**data, "status": "inProgress"}, started=True)
+            result = subprocess.run(argv, capture_output=True, text=True)
+            item("commandExecution", {**data, "status": "failed" if result.returncode else "completed",
+                                      "completedAtMs": time.time_ns() // 1_000_000,
+                                      "exitCode": result.returncode, "aggregatedOutput": result.stderr})
+
+        structure_book(mode, command)
         message(BOOK_REPLY)
         return completed()
 
