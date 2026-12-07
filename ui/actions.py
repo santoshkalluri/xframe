@@ -171,7 +171,7 @@ class Actions(ProviderMenu):
             if catchup.team_active(writer.ws.db, conversation):
                 await self.note(catchup.CHAT_ONLY)
             else:
-                await self.add(Line("", Text(pack.text)))
+                await self.add(Line("", Text(pack.preview)))
 
     def fresh_context(self):
         names, pending = self.catchup_context()

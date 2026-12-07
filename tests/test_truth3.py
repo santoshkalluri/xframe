@@ -174,7 +174,7 @@ class Truth3(unittest.TestCase):
 
             run(box, scenario)
 
-    def test_verdict_uses_first_label_in_first_five_non_empty_lines(self):
+    def test_verdict_uses_first_label_anywhere_in_reply(self):
         aliases = {
             "accepted": ("accepted", "accept", "approve", "approved", "lgtm", "looks good"),
             "needs revision": ("needs revision", "needs changes", "revise", "reject", "rejected",
@@ -189,7 +189,7 @@ class Truth3(unittest.TestCase):
                          "verdict not understood: Need More Time")
         self.assertEqual(review.verdict_for("one\n\ntwo\nthree\nfour\n5. verdict: lgtm"), "accepted")
         self.assertEqual(review.verdict_for("Review summary\n“**Verdict**: Looks good”"), "accepted")
-        self.assertEqual(review.verdict_for("one\n\ntwo\nthree\nfour\nfive\n> verdict: approve"), "none given")
+        self.assertEqual(review.verdict_for("one\n\ntwo\nthree\nfour\nfive\n> verdict: approve"), "accepted")
         self.assertEqual(review.verdict_label({"verdict": "insufficient evidence"}), "insufficient evidence")
 
     def test_handover_pairs_reread_content_with_its_fingerprint(self):

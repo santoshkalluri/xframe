@@ -10,13 +10,12 @@ import history
 import scrollback
 import sessions
 from test_app import plain_screen, until
-from test_catchup import HEADINGS, INTRO, add_entry, part, show
+from test_catchup import ENDING, HEADINGS, INTRO, add_entry, part, show
 from test_chat_evidence import REPLY, large_folder, places
 from test_review import line_mode, plain_source
 from test_step16 import run, send, settle, to
 from ui.items import Line, UserMessage
 
-ENDING = "Read this catch-up and answer in two or three lines about what you understood. Change nothing."
 EMPTY = "Nothing to catch up: xframe has sent Claude Code every finished turn of this chat."
 SHORT = "catch-up sent to Claude Code: 2 turns · 2 files · 2 commands"
 WORDS = "please check the note"
@@ -102,7 +101,7 @@ class CatchupSend(unittest.TestCase):
                     commands = part(preview, HEADINGS[3])
                     for command in ("printf shell > shell.txt", "printf cd > literal.txt", "printf top > top.txt"):
                         self.assertIn(command, commands)
-                    self.assertEqual(part(preview, HEADINGS[-1]), REPLY)
+                    self.assertEqual(part(preview, HEADINGS[-1]), REPLY + "\n\n" + ENDING)
                     self.assertNotIn("Only in the delivered pack.", preview)
 
     def test_waiting_send_keeps_older_turns_and_empty_send_returns_words(self):
@@ -165,11 +164,16 @@ class CatchupSend(unittest.TestCase):
             run(box, scenario)
 
     def test_agent_receives_exact_shown_pack_and_ending(self):
-        for words, ending in (("", ENDING), (WORDS, "What to do now\n" + WORDS)):
+        for words in ("", WORDS):
             with self.subTest(words=words), Sandbox() as box:
                 codex = generated_files(box)
                 claude = add_entry(box, codex, "claude")
-                expected = show(box, claude) + "\n\n" + ending
+                shown = show(box, claude)
+                default_ending = "\n\n" + ENDING
+                self.assertTrue(shown.endswith(default_ending))
+                expected = shown
+                if words:
+                    expected = shown.removesuffix(default_ending) + "\n\nWhat to do now\n" + words
                 with box.db:
                     sessions.set_setting(box.db, "simple", "1")
                 os.environ.pop("XFRAME_NO_SIMPLE")
@@ -263,7 +267,8 @@ class CatchupSend(unittest.TestCase):
             with self.subTest(end=end), Sandbox() as box:
                 codex = plain_source(box, "Work the other entry missed.")
                 claude = add_entry(box, codex, "claude")
-                expected = show(box, claude) + "\n\n" + ENDING
+                expected = show(box, claude)
+                self.assertTrue(expected.endswith("\n\n" + ENDING))
                 os.environ["FAKE_GATE"] = str(box.dir / "hold")
                 os.environ["FAKE_MODE"] = "fable" if end == "failed" else "gate"
 

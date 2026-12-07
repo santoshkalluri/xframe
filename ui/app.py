@@ -3251,18 +3251,20 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return
         session = self.ws.session
         replies = (history.evidence_replies(self.ws.db, self.thread.id, limit=-1 if mode == "earlier" else 1,
-                                            native_id=session) if session else [])
+                                            native_id=session, entry_history=not structure) if session else [])
         if not replies:
             await self.note("No finished replies in this entry." if structure else "No finished replies in this chat.")
             return
-        default_id = None if structure else review.latest_id(self.ws.db, self.thread.id, self.ws.session)
-        default_id = default_id or replies[0]["id"]
-        if not mode:
-            self.start_evidence(default_id, structure=structure)
-        elif mode == "all":
-            previous = self.evidence_turn
+        default_id = replies[0]["id"] if structure else review.latest_id(self.ws.db, self.thread.id, session)
+        if mode in ("", "all"):
+            previous = self.evidence_turn if mode == "all" else None
             turn_id = previous[1] if previous and previous[0] == self.thread.id else default_id
-            self.start_evidence(turn_id, show_all=True)
+            if turn_id is None:
+                # Replies exist, but each answers a catch-up, a hand-over or a review request.
+                await self.note(f"{self.entry_name(self.current)} has no ordinary reply here yet. "
+                                "/evidence earlier lists its other replies.")
+            else:
+                self.start_evidence(turn_id, show_all=mode == "all", structure=structure)
         elif mode == "earlier":
             choices = [Choice(row["id"], [(one_line(redact.terminal(row["prompt"] or ""), 100), PLAIN),
                                           (agents.name(row["agent"]), DIM),

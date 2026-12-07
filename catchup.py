@@ -69,6 +69,10 @@ class Pack:
     counts: tuple[int, int, int] = (0, 0, 0)
     cut: bool = False
 
+    @property
+    def preview(self):
+        return self.text + "\n\n" + ENDING if self.included else self.text
+
 
 @dataclass(frozen=True)
 class NothingToSend:
@@ -118,11 +122,12 @@ class Request(str):
     def __new__(cls, pack, words):
         words = reply_pack.safe(words)
         original_words = words
-        ending = "\n\n" + ENDING
         if words:
             words = words_to_send(pack, words)
-            ending = OWNER_ENDING + words
-        request = super().__new__(cls, pack.text + ending)
+            text = pack.text + OWNER_ENDING + words
+        else:
+            text = pack.preview
+        request = super().__new__(cls, text)
         request.included, request.left_out, request.words = pack.included, pack.left_out, words
         request.summary = summary_fields(pack)
         if words != original_words:
@@ -581,7 +586,7 @@ def _answer(claim):
 
 
 def pack(preview):
-    return _build(preview).text
+    return _build(preview).preview
 
 
 def _build(preview):

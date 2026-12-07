@@ -3,9 +3,11 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import shlex
 
 import chat_evidence
 import redact
+import reply_places
 
 # One full second gives more room than millisecond rounding, coarse filesystem
 # timestamps, and short stream delays. The start receipt is still an estimate.
@@ -146,8 +148,15 @@ def _order(command, path, changed, steps, write_steps):
 def checks(commands):
     for number, command in enumerate(commands, 1):
         shell = command.get("shell", "")
+        exit_code = command.get("exit_code")
+        check_shell = shell
+        if exit_code is None and command.get("state") == "ok":
+            # Claude Code reports success without a numeric exit status.
+            entered, rest = reply_places._leading_cd(shell)
+            if entered and not any(operator for _, operator in chat_evidence._shell_tokens(rest.strip())):
+                check_shell = rest
         reading, background = chat_evidence._read_checks(
-            shell, command.get("exit_code"), matches=_matches) if shell else (None, False)
+            check_shell, exit_code, matches=_matches) if check_shell else (None, False)
         if not (reading is True if shell else command.get("check")):
             continue
         label = chat_evidence.command_label(command) or command.get("command") or "command text unavailable"
@@ -158,11 +167,81 @@ def checks(commands):
         yield command, f"#{number} {label}", foreground and not background
 
 
-def line(path, changed, commands, steps, write_steps):
+def _shell_removals(step, folder):
+    entered, command = reply_places._leading_cd(step.shell)
+    tokens = list(chat_evidence._shell_tokens(command.strip()))
+    if not tokens or any(operator for _, operator in tokens):
+        return
+    words, raw = chat_evidence._launch_words([word for word, _ in tokens])
+    if not words:
+        return
+    name = os.path.basename(words[0])
+    if name in ("rm", "unlink"):
+        args = raw[1:]
+    elif name == "git" and words[1:2] == ["rm"]:
+        args = raw[2:]
+    else:
+        return
+    options = True
+    files = []
+    for word in args:
+        if options and word == "--":
+            options = False
+        elif options and word.startswith("-"):
+            if word not in ("-f", "-r", "-R", "-rf", "-fr", "--force", "--recursive"):
+                return
+        elif reply_places._LITERAL_PATH.fullmatch(word):
+            files.append(shlex.split(word)[0])
+        else:
+            return
+    base = folder / step.cwd if step.cwd else folder
+    if entered:
+        base = reply_places._from_working_folder(base, entered)
+    if base is not None:
+        yield from (base / name for name in files)
+
+
+def removals(steps, folder):
+    """Attribute a removal only to a successful step naming that exact path."""
+    observed = {}
+    for step in steps.values():
+        if step.state != "ok" or not step.end:
+            continue
+        paths = [folder / name for name, kind in step.paths if kind == "removed"]
+        if not paths and step.shell and step.start:
+            paths = _shell_removals(step, folder)
+        for path in set(paths):
+            try:
+                path = path.parent.resolve() / path.name
+            except (OSError, RuntimeError, ValueError):
+                continue
+            observed[path] = step if path not in observed else None
+    return observed
+
+
+def _around_removal(check, removal):
+    if not check or not check.end:
+        return "Timing could not be placed", "check end unavailable"
+    if removal.start and check.end[0] < removal.start[0]:
+        return "Before the file's last change", "by the order of the agent's steps"
+    if not check.start:
+        return "Timing could not be placed", "check start unavailable"
+    if removal.end[0] < check.start[0]:
+        return "After the file's last change", "by the order of the agent's steps"
+    if not removal.start:
+        return "Timing could not be placed", "file change time unavailable"
+    return "Timing could not be placed", "steps overlapped"
+
+
+def line(path, changed, commands, steps, write_steps, removal=None):
     groups = {}
     for command, label, foreground in commands:
-        title = (_order(command, path, changed, steps, write_steps) if foreground
-                 else ("Timing could not be placed", "foreground check unverified"))
+        if not foreground:
+            title = "Timing could not be placed", "foreground check unverified"
+        elif removal is not None:
+            title = _around_removal(steps.get(command.get("id")), removal)
+        else:
+            title = _order(command, path, changed, steps, write_steps)
         groups.setdefault(title, []).append(label)
     if not groups:
         return "No command naming a test runner or check was recorded for this reply."

@@ -31,6 +31,7 @@ from workspace import Recorder, Workspace
 
 INTRO = ("xframe catch-up: what happened in this chat that xframe has not sent you. Built by xframe from its "
          "own records. The other agent's own words are marked as its account.")
+ENDING = "Read this catch-up and answer in two or three lines about what you understood. Change nothing."
 HEADINGS = ("Turns you missed", "The owner's messages", "Files xframe saw change", "Commands xframe saw",
             "Reviews", "The other agent's last answer (its account, not evidence)")
 NOTHING = "Nothing to catch up: xframe has sent Codex every finished turn of this chat."
@@ -108,7 +109,7 @@ class Catchup(unittest.TestCase):
             pack = show(box, focus)
             self.assertIn("latest turn file", part(pack, HEADINGS[2]))
             self.assertIn("> latest.txt", part(pack, HEADINGS[3]))
-            self.assertEqual(part(pack, HEADINGS[-1]), "The agent gave no final answer.")
+            self.assertEqual(part(pack, HEADINGS[-1]), "The agent gave no final answer.\n\n" + ENDING)
 
     def test_long_command_keeps_both_ends_in_catchup(self):
         with Sandbox() as box:
@@ -402,7 +403,7 @@ class Catchup(unittest.TestCase):
             self.assertEqual(part(pack, HEADINGS[4]), "reviewed by Claude Code: needs revision")
             self.assertIn("1 file changed during the review, which was look-only",
                           part(pack, HEADINGS[2]))
-            self.assertEqual(part(pack, HEADINGS[-1]), REPLY)
+            self.assertEqual(part(pack, HEADINGS[-1]), REPLY + "\n\n" + ENDING)
 
     def test_file_union_current_states_exact_names_and_missing_book(self):
         with Sandbox(FAKE_BOOK_REVIEW="1") as box:
@@ -581,7 +582,7 @@ class Catchup(unittest.TestCase):
                                (codex.turn_id,))
             answer_part = part(show(box, claude), HEADINGS[-1])
             self.assertTrue(answer_part.startswith("cut here:"))
-            self.assertTrue(answer_part.endswith("last answer line"))
+            self.assertTrue(answer_part.endswith("last answer line\n\n" + ENDING))
             self.assertNotIn("first owner line\n" * 500, pack)
 
     def test_redaction_in_owner_answer_commands_output_and_present_files(self):

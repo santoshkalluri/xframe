@@ -11,8 +11,9 @@ import fresh
 import history
 import reply_pack
 from test_app import plain_screen, until
+from test_catchup import HEADINGS, add_entry, part, show
 from test_chat_evidence import fixture, plain, repo
-from test_review import plain_source, preview
+from test_review import line_mode, plain_source, preview
 from test_step16 import run, send, settle, to
 from ui.items import Line
 
@@ -155,12 +156,12 @@ class Review1(unittest.TestCase):
                     with box.db:
                         box.db.execute("UPDATE turn_events SET payload=? WHERE turn_id=? AND kind='user'",
                                        (json.dumps(saved), ws.turn_id))
-                    packet = preview(box, ws)
-                    self.assertEqual(section(packet, "Owner's message"), words)
-                    if words:
-                        self.assertIn("xframe's message\n" + label + "\n\n", packet)
-                    else:
-                        self.assertNotIn(label, packet)
+                    output = line_mode(box, f"/resume {ws.session}", "/review show", "/evidence earlier")
+                    self.assertIn("No finished reply to review.", output)
+                    self.assertIn("  1  " + label, output)
+                    other = add_entry(box, ws, "claude")
+                    owner = f"To Codex:\n{words}" if words else "No saved owner messages in these turns."
+                    self.assertEqual(part(show(box, other), HEADINGS[1]), owner)
 
     def test_preview_and_send_match_after_a_slow_file(self):
         with Sandbox() as box:

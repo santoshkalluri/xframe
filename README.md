@@ -272,7 +272,7 @@ they are sent: a crash loses them.
     /usage              plan usage per agent, with reset times, where and when it was seen,
                         and Codex credits when reported
     /evidence           what xframe saw in the selected entry's last completed ordinary reply,
-                        or the latest saved reply if there is none. In full screen,
+                        including replies from before a fresh session. In full screen,
                         /evidence earlier opens the reply picker and /evidence all expands the
                         rows for the evidence record you are viewing.
     /evidence structure changed code and check timing for the selected entry's last finished reply.
@@ -281,7 +281,7 @@ they are sent: a crash loses them.
                         They give no proof that tests passed.
     /review [agent]     ask another agent to review the selected entry's last completed ordinary reply
     /review show        preview the review request. Sending it reads the folder again.
-    /catchup show       see finished turns xframe has not sent the selected agent
+    /catchup show       preview what /catchup send sends with no extra words
     /catchup send       send those turns to the selected agent in a new turn. Add a message
                         after /catchup send to tell the agent what to do now.
     /fresh show         preview the hand-over for the selected agent.
@@ -304,7 +304,7 @@ redirects through directory links outside the chat folder. Those destinations
 are unchecked.
 
 Reviews ask for `verdict: accepted` or `verdict: needs revision`. xframe reads
-the first verdict label in the first five non-empty lines. A running team job
+the first line starting with a verdict label anywhere in the reply. A running team job
 in the chat blocks reviews.
 
 Catch-up and hand-overs keep the newest turns that fit and say how many older turns
@@ -545,6 +545,9 @@ URL (`scheme://user:password@host`), quoted and bare values in
 and recognized API key and token headers, curl's `-u`/`--user user:password`,
 and `password`/`passwd`/`secret`/`token`/`api_key`/`auth_token`/`access_key`
 assignments of six or more characters, with markers like `[redacted: api key]`.
+Masking covers a quoted JSON credential or Bearer token on the following line
+and triple-quoted passwords. Shell variable references in API key and cookie
+headers stay readable.
 Tool output and command labels use the same masking on the live screen and in
 replay. Agent reply prose is shown as written live and masked when saved. Not redacted: secrets without
 one of these shapes (a bare random string, a password in a sentence), cookies

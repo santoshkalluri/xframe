@@ -119,7 +119,7 @@ class CatchupTruth(unittest.TestCase):
                 self.assertIn("Generated turn 12\n", show)
                 await send(pilot, app, "/catchup send")
                 await until(pilot, lambda: bool(last_prompt(box)))
-                self.assertTrue(last_prompt(box).startswith(show + "\n\n"))
+                self.assertEqual(last_prompt(box), show)
                 self.assertTrue(any("· 12 older turns left out" in text for text in bands(app)))
                 await pilot.press("escape")
                 await settle(pilot, app, 1)
