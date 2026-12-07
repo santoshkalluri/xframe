@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -305,6 +306,33 @@ def stale_book(mode, command):
 STALE_BOOK_MODES = ("bookstale", "bookfresh", "bookcheckfail", "booknocheck",
                     "bookcheckonly", "booksame", "bookremoved", "bookwrapped",
                     "bookuncertain", "booknotes", "booknotestest", "bookmultiline")
+
+
+def structure_book(mode, command):
+    time.sleep(.18)  # Let xframe finish its initial folder read.
+
+    def edit():
+        source = Path("core.py")
+        text = re.sub(r"return value \+ (\d+)", lambda m: f"return value + {int(m[1]) + 1}", source.read_text())
+        if os.environ.get("P6_EXTRA_SYMBOL"):
+            text += "\n\ndef extra():\n    return 1\n\n\nclass Settings:\n    retries = 1\n"
+        source.write_text(text)
+
+    def check():
+        python = os.environ["P6_PYTHON"]
+        log = Path(os.environ["FAKE_LOG"]).with_name("check-runs")
+        with log.open("a") as runs:
+            runs.write("check\n")
+        command(f"{shlex.quote(python)} -m unittest test_sample", [python, "-m", "unittest", "test_sample"])
+
+    if os.environ.get("P6_SECOND_FILE"):
+        with Path("decoy.py").open("a") as source:
+            source.write("\nGLOBAL_MARKER = 1\n")
+        time.sleep(1.05)
+    first, last = (check, edit) if mode == "structurebefore" else (edit, check)
+    first()
+    time.sleep(1.05)  # Older saved timings establish order only across whole seconds.
+    last()
 
 
 def book_places(root, write, command):
@@ -1531,6 +1559,57 @@ def appserver_turn(out, stop, thread, turn, mode):
         message(BOOK_REPLY)
         return completed()
 
+    def write_file_event(path, kind, content):
+        data = {"id": str(path), "changes": [{"path": str(path), "kind": {"type": kind}}]}
+        item("fileChange", {**data, "status": "inProgress"}, started=True)
+        if content is None:
+            path.unlink()
+        else:
+            path.write_bytes(content)
+        item("fileChange", {**data, "status": "completed"})
+
+    if mode in ("structurebefore", "structureafter", "structureplacesbefore", "structureplacesafter",
+                "structureplacesquiet"):
+        def command(text, argv, cwd=None):
+            data = {"id": "structure-check", "command": text, "startedAtMs": time.time_ns() // 1_000_000}
+            if cwd is not None:
+                data["cwd"] = str(cwd)
+            item("commandExecution", {**data, "status": "inProgress"}, started=True)
+            result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+            item("commandExecution", {**data, "status": "failed" if result.returncode else "completed",
+                                      "completedAtMs": time.time_ns() // 1_000_000,
+                                      "exitCode": result.returncode, "aggregatedOutput": result.stderr})
+
+        if mode.startswith("structureplaces"):
+            time.sleep(.18)
+            projects = [Path.cwd() / name for name in os.environ["P6_PLACE_PROJECTS"].split(os.pathsep)]
+
+            def check():
+                python = os.environ["P6_PYTHON"]
+                command(f"{shlex.quote(python)} -m unittest test_sample",
+                        [python, "-m", "unittest", "test_sample"], projects[0])
+
+            def edit():
+                for project in projects:
+                    core = project / "core.py"
+                    write_file_event(core, "update", re.sub(
+                        rb"value \+ (\d+)", lambda m: b"value + " + str(int(m[1]) + 1).encode(), core.read_bytes()))
+                mentioned = projects[0] / "decoy.py"
+                data = {"id": str(mentioned), "changes": [{"path": str(mentioned), "kind": {"type": "update"}}]}
+                item("fileChange", {**data, "status": "completed"})
+
+            if mode.endswith("before"):
+                check()
+                time.sleep(.05)
+            edit()
+            if mode.endswith("after"):
+                time.sleep(.05)
+                check()
+        else:
+            structure_book(mode, command)
+        message(BOOK_REPLY)
+        return completed()
+
     if mode == "bookliteral":
         for index, (command, cwd) in enumerate(json.loads(os.environ["FAKE_BOOK_LITERAL"])):
             data = {"id": str(index), "command": command, "cwd": cwd}
@@ -1543,15 +1622,6 @@ def appserver_turn(out, stop, thread, turn, mode):
     if mode in ("bookplaces", "bookcommand", "bookbounds", "bookcommit"):
         root = Path.cwd()
 
-        def write(path, kind, content):
-            data = {"id": str(path), "changes": [{"path": str(path), "kind": {"type": kind}}]}
-            item("fileChange", {**data, "status": "inProgress"}, started=True)
-            if content is None:
-                path.unlink()
-            else:
-                path.write_bytes(content)
-            item("fileChange", {**data, "status": "completed"})
-
         def command(text, cwd):
             data = {"id": str(cwd) + text, "command": text}
             if cwd is not None:
@@ -1561,7 +1631,7 @@ def appserver_turn(out, stop, thread, turn, mode):
             item("commandExecution", {**data, "exitCode": code, "status": "failed" if code else "completed"})
 
         if mode == "bookplaces":
-            book_places(root, write, command)
+            book_places(root, write_file_event, command)
             if gate := os.getenv("FAKE_BOOK_GATE"):
                 Path(gate).with_suffix(".ready").touch()
                 while not Path(gate).exists():

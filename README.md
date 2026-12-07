@@ -258,6 +258,9 @@ they are sent: a crash loses them.
                         and Codex credits when reported
     /evidence           what xframe saw in the last finished reply; /evidence earlier picks one,
                         and /evidence all shows the full list
+    /evidence structure changed code and check timing for the selected entry's last reply.
+                        Use /evidence structure earlier to find another reply (plain mode uses a number).
+                        Map leads can be incomplete or out of date. They give no proof that tests passed.
     /catchup show       see finished turns xframe has not sent the selected agent
     /catchup send       send those turns to the selected agent in a new turn. Add a message
                         after /catchup send to tell the agent what to do now.

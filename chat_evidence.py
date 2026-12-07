@@ -15,6 +15,7 @@ import folder_snapshot as folders
 import history
 import redact
 import reply_places
+import structure_symbols
 
 LOOK_SECONDS = .12
 END_SECONDS = .285
@@ -370,7 +371,7 @@ def _cutoff(look):
         return "time"
 
 
-def _finish(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limit):
+def _finish(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limit, before_sources):
     if reason := _cutoff(before):
         return reply_places.look(folder, ignored, tools, sent_at_ns, end, deadline, reason, tool_limit)
     deadline_exact = min(deadline, time.monotonic() + LOOK_SECONDS)
@@ -393,7 +394,7 @@ def _finish(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limi
         book["notes"].append("The first folder look was still running when xframe saw a tool call or the reply end. "
                              "Changed files were not compared.")
     else:
-        book["files"] = _files(folder, before, after, deadline_exact)
+        book["files"] = _files(folder, before, after, deadline_exact, before_sources)
     pruned = sorted(set((before or {}).get("pruned", ())) | set(after.get("pruned", ())))
     if pruned:
         book["notes"].append("Git-ignored dependency folders left out: " + ", ".join(p + "/" for p in pruned) + ".")
@@ -404,7 +405,7 @@ def _finish(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limi
     return book
 
 
-def _files(folder, before, after, deadline):
+def _files(folder, before, after, deadline, before_sources):
     paths = folders.changes(before, after)
     pruned = set(before.get("pruned", ())) | set(after.get("pruned", ()))
     result = []
@@ -419,9 +420,18 @@ def _files(folder, before, after, deadline):
                 note, digest = folders.describe(folder / path, expected=info, deadline=deadline)
             else:
                 note = "xframe ran out of time to hash it"
-        result.append({"path": path, "kind": kind, "hash": digest,
-                       **folders.change_times(info),
+        result.append({"path": path, "kind": kind, "hash": digest, **folders.change_times(info),
                        **({"note": note} if note and digest is None else {})})
+    # First keep the same file observations. Use any remaining time to compare source lines.
+    for row in result:
+        if time.monotonic() >= deadline:
+            break
+        path, kind = row["path"], row["kind"]
+        old = b"" if kind == "new" else before_sources.get(path)
+        if old is not None:
+            new = b"" if kind == "removed" else structure_symbols.read_source(folder / path, after["files"][path])
+            if new is not None:
+                row.update(structure_symbols.changed_parts(old, new))
     return result
 
 
@@ -446,6 +456,8 @@ class FolderObservation:
         self.loop = asyncio.get_running_loop()
         self.before = self.loop.run_in_executor(
             _LOOK_WORKERS, _starting_look, folder, ignored, time.monotonic() + LOOK_SECONDS)
+        self.source_read = self.loop.create_task(self._read_sources())
+        self.before_sources = {}
         self.before_look = None
         self.started = False
         self.after = None
@@ -455,10 +467,18 @@ class FolderObservation:
         self.owner_message = owner_message
         self.reviewing = reviewing
 
+    async def _read_sources(self):
+        look = await asyncio.shield(self.before)
+        return await self.loop.run_in_executor(_LOOK_WORKERS, structure_symbols.before_sources, self.folder, look)
+
     def saw_reply(self):
         if not self.started:
             self.started = True
             self.before_look = self.before.result() if self.before.done() else None
+            if self.source_read.done():
+                self.before_sources = self.source_read.result()
+            else:
+                self.source_read.cancel()
 
     def saw_tool(self, event):
         self.saw_reply()
@@ -483,7 +503,8 @@ class FolderObservation:
             self.observed_end = observed_end_ns / 1_000_000_000
             self.after = self.loop.run_in_executor(
                 _LOOK_WORKERS, _finish_safely, self.folder, self.ignored, self.before_look, tuple(self.tools.values()),
-                self.sent_at_ns, observed_end_ns, time.monotonic() + END_SECONDS - .015, self.tool_limit)
+                self.sent_at_ns, observed_end_ns, time.monotonic() + END_SECONDS - .015, self.tool_limit,
+                self.before_sources)
 
     async def save(self, log):
         self.end()
@@ -496,6 +517,7 @@ class FolderObservation:
                     "cutoff": _cutoff(self.before_look) or "time",
                     "notes": ["xframe ran out of time to look in the named folders."]}
         book["commands"] = commands(log.db, log.turn_id, self.tools)
+        book["folder"] = str(self.folder)
         if start_commit := (self.before_look or {}).get("start_commit"):
             book["start_commit"] = start_commit
         book["look_only"] = self.reviewing or look_only(self.owner_message)
@@ -526,16 +548,17 @@ def commands(db, turn_id, tools):
             row["shell"] = shell
         if data.get("cwd"):
             row["cwd"] = data["cwd"]
+        if data.get("started") is not None:
+            row["start"] = data["started"]
+            row["started_reported"] = True
         if kind == "tool_start":
-            if data.get("started") is not None:
-                row["start"] = data["started"]
-            elif row["start"] is None:
+            if row["start"] is None:
                 row["start"] = stamp
         else:
-            if data.get("started") is not None:
-                row["start"] = data["started"]
             row.update(end=data.get("ended", stamp), exit_code=data.get("exit_code"),
                        state=data.get("state"), duration=data.get("duration"))
+            if data.get("ended") is not None:
+                row["ended_reported"] = True
     rows = []
     for tool_id, row in by_id.items():
         if (not row["command"] and not row.get("shell")) or row["state"] == "denied" and row["exit_code"] is None:
@@ -553,7 +576,7 @@ def _mark_commands(commands, changed):
     newest = max((row["ctime_ns"] // 10**9
                   for row in changed if row["kind"] != "removed" and "ctime_ns" in row), default=None)
     for cmd in commands:
-        foreground = cmd.pop("foreground")
+        foreground = cmd["foreground"]
         cmd["ended_before_change"] = (cmd["check"] and foreground and newest is not None
                                       and cmd["end"] is not None and int(cmd["end"]) < newest)
 
