@@ -303,11 +303,11 @@ def _flat(sections):
     return text
 
 
-def evidence_sections(db, turn_id, show_all, structure_folder=None):
-    book = history.reply_evidence(db, turn_id)
+def evidence_sections(db, turn_id, show_all, structure_folder=None, cancelled=None):
     if structure_folder is not None:
-        details = reply_structure.details(book, structure_folder)
+        details = reply_structure.for_reply(db, turn_id, structure_folder, cancelled=cancelled)
     else:
+        book = history.reply_evidence(db, turn_id)
         details = (chat_evidence.details(book, row_limit=None if show_all else 60) if book is not None
                    else [("xframe has no saved evidence for this reply.", [])])
         details.extend((line, []) for line in review.lines(db, turn_id, history.evidence_review_events(db, turn_id)))
@@ -323,10 +323,10 @@ def evidence_sections(db, turn_id, show_all, structure_folder=None):
     return prepared
 
 
-def evidence_from_database(path, turn_id, show_all, structure_folder=None):
+def evidence_from_database(path, turn_id, show_all, structure_folder=None, cancelled=None):
     with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
-        return evidence_sections(db, turn_id, show_all, structure_folder)
+        return evidence_sections(db, turn_id, show_all, structure_folder, cancelled)
 
 
 def window_closed(name, model="", ran=None):
@@ -1097,6 +1097,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.terminal_takeback_hinted = False
         self.evidence_building = False
         self.evidence_request = None
+        self.structure_cancel = None
         self.evidence_turn = None
         self.unseen_reply = None         # an answer finished below the view: "↓ Codex replied"
         self.exchanges = []              # currently running exchanges
@@ -1759,6 +1760,7 @@ class XframeApp(Team, Jobs, Actions, App):
         if self.job_run is not None and self.job_run.ws is not None:
             turns.append(self.job_run.ws.turn)    # a task's try stops the same way
         self.leaving = True                       # nothing more is drawn from here on
+        self.cancel_structure()
         self.stop_turn_group()
         self.save_draft()
         for turn in turns:
@@ -1779,6 +1781,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.exit(return_code=code)
 
     def exit(self, result=None, return_code=0, message=None):
+        self.cancel_structure()
         for pane in self.panes.values():
             pane.ws.save_growing_reply()
         self.save_draft()
@@ -2273,6 +2276,7 @@ class XframeApp(Team, Jobs, Actions, App):
     async def clear_transcript(self, welcome=False):
         """Empty the window (another conversation). welcome=True: a new, empty conversation,
         so the welcome comes back; otherwise it is gone too."""
+        self.cancel_structure()
         self.evidence_request = self.evidence_turn = None
         self.evidence_building = False
         await self.drop_welcome()
@@ -2496,6 +2500,8 @@ class XframeApp(Team, Jobs, Actions, App):
             self.flow = None
         elif self.ask is not None:
             self.cancel_ask()
+        elif self.cancel_structure():
+            return
         elif self.auto is not None and not self.queue:
             self.stop_auto("you pressed esc")
         elif self.escape_stop_pending():
@@ -2816,6 +2822,7 @@ class XframeApp(Team, Jobs, Actions, App):
         if key == self.current or key not in self.panes:
             return
         self.cancel_review()
+        self.cancel_structure()
         self.previous_entry, self.current = self.current, key
         if not self.switch_mode:
             self.drop_unused(keep=key)       # (while Tab is down a tap may still be taken back)
@@ -3009,7 +3016,14 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         await self.resume_conversation(conversation)
 
+    def cancel_structure(self):
+        if self.structure_cancel is not None and not self.structure_cancel.is_set():
+            self.structure_cancel.set()
+            return True
+        return False
+
     def start_evidence(self, turn_id, *, show_all=False, structure=False):
+        self.cancel_structure()
         self.run_worker(self.show_reply_evidence(turn_id, show_all=show_all, structure=structure),
                         group="evidence", exclusive=True)
 
@@ -3019,6 +3033,7 @@ class XframeApp(Team, Jobs, Actions, App):
         conversation = self.thread.id
         entry = self.current
         structure_folder = self.ws.run_folder() if structure else None
+        cancelled = self.structure_cancel = threading.Event() if structure else None
         if not structure:
             self.evidence_turn = (conversation, turn_id)
         request = self.evidence_request = object()
@@ -3026,7 +3041,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
         def still_here():
             return (self.evidence_request is request and self.thread.id == conversation and not self.leaving
-                    and (not structure or self.current == entry))
+                    and (not structure or (self.current == entry and not cancelled.is_set())))
 
         def show_progress():
             if still_here():
@@ -3045,11 +3060,12 @@ class XframeApp(Team, Jobs, Actions, App):
 
                 def from_copy():
                     with closing(copy):
-                        return evidence_sections(copy, turn_id, show_all, structure_folder)
+                        return evidence_sections(copy, turn_id, show_all, structure_folder, cancelled)
 
                 parts = await asyncio.to_thread(from_copy)
             else:
-                parts = await asyncio.to_thread(evidence_from_database, path, turn_id, show_all, structure_folder)
+                parts = await asyncio.to_thread(evidence_from_database, path, turn_id, show_all, structure_folder,
+                                                cancelled)
             if not still_here():
                 return
             if len(parts) == 1:
@@ -3066,6 +3082,10 @@ class XframeApp(Team, Jobs, Actions, App):
             self.action_to_bottom()
         finally:
             timer.stop()
+            if cancelled is not None:
+                cancelled.set()
+                if self.structure_cancel is cancelled:
+                    self.structure_cancel = None
             if self.evidence_request is request:
                 self.evidence_building = False
                 self.refresh_status()
@@ -4280,6 +4300,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.set_timer(self.COPIED_SECONDS + 0.05, self.refresh_status)
 
     def on_unmount(self):
+        self.cancel_structure()
         self.job_stop_now()                          # a task's try is cut off, not left running
         self.stop_terminal()                         # also when XFRAME ends some other way
         self.stop_voice()
@@ -4386,6 +4407,8 @@ class XframeApp(Team, Jobs, Actions, App):
                 return
             armed.pop(key, None)
         # From here on nothing of it is sent or paused, and nothing it says goes elsewhere.
+        if was_current:
+            self.cancel_structure()
         if self.auto is not None and key in self.auto["keys"]:
             self.stop_auto("one of the two was closed")
         pane.closing = []

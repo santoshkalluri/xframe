@@ -5,7 +5,9 @@ are no menus: /claude or /codex (one command per agent), /resume 3f2a9c1e.
 """
 
 import asyncio
+import signal
 import sys
+import threading
 import time
 
 import agents
@@ -245,8 +247,24 @@ def show_structure(ws, argument):
     if not 1 <= number <= len(replies):
         out("  No finished reply at that position in this entry.")
         return
-    book = history.reply_evidence(ws.db, replies[number - 1]["id"])
-    for title, rows in reply_structure.details(book, ws.run_folder()):
+
+    def leave(signum, _):
+        raise SystemExit(128 + signum)
+
+    handlers = {}
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGHUP, signal.SIGTERM):
+                if signal.getsignal(signum) == signal.SIG_DFL:
+                    handlers[signum] = signal.signal(signum, leave)
+        sections = reply_structure.for_reply(ws.db, replies[number - 1]["id"], ws.run_folder())
+    except KeyboardInterrupt:
+        out("\n  interrupted")
+        return
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+    for title, rows in sections:
         out("  " + title)
         for label, value in rows:
             out(f"    {label + '  ' if label else ''}{value}")
