@@ -112,6 +112,25 @@ class StopAndHear(unittest.TestCase):
             (menu, _), outcome = run(box, scenario, size=(146, 40))
         self.assertEqual((menu, outcome), ("job-stopped", "interrupted"))
 
+    def test_a_reply_running_in_another_entry_keeps_the_task_running(self):
+        from test_supervisor import long_try, started
+        with long_try() as box:
+            async def scenario(pilot, app):
+                await started(pilot, app)
+                await until(pilot, lambda: app.try_steps, timeout=30)
+                busy, idle = ("codex", "claude")
+                await to(pilot, app, busy)
+                await send(pilot, app, "Keep running [fake:stubborn]")
+                await until(pilot, lambda: app.panes[busy].replying, timeout=20)
+                await to(pilot, app, idle)
+                await pilot.press("alt+x")
+                await pilot.pause(.6)
+                return (plain_screen(app), app.jobs.newest_attempt(1)["outcome"], app.panes[busy].replying,
+                        app.panes[busy].stopping)
+            screen, outcome, replying, stopping = run(box, scenario, size=(146, 40))
+        self.assertIn("Claude Code has no running reply.", screen)
+        self.assertEqual((outcome, replying, stopping), ("running", True, False))
+
     def test_a_supervisor_turn_is_left_alone_with_a_note(self):
         from test_supervisor import ONE, WRITES, started, team
         with team(ONE, WRITES, FAKE_ADVICE="wait") as box:
