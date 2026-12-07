@@ -29,12 +29,32 @@ USAGE = "/skills [on|off|why|block NAME|unblock NAME|pin NAME|unpin NAME]"
 MAX_FILE = 256 * 1024
 MAX_ENTRIES = 2000
 MAX_HINT = 500
+MAX_NAME = 64
 # A task message has this many meaningful words. Eight left out most of the owner's real task messages.
 TASK_WORDS = 5
 WORD = re.compile(r"[^\W_]+", re.UNICODE)
 SLASH = re.compile(r"(?<![\w/])/(\w[\w-]*)(?![\w/-]|\.[\w])")
 PROSE_TOKEN = re.compile(r"""[^\s<>"'“”‘’`]+""")
 SKILL_WORD = re.compile(r"\bskills?\b", re.I)
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n[ \t]*\n")
+NOT_NOW = re.compile(
+    r"\b(?:not|never|no|without|avoid(?:s|ed|ing)?|skip(?:s|ped|ping)?|stop(?:s|ped|ping)?|forbid\w*|except|"
+    r"instead\s+of|rather\s+than|later|after|once|when\s+i|if\s+i|cannot|"
+    r"(?:do|does|did|ca|wo|should|would|could|is|are|need|must|have|has)nt)\b|n['’]t\b"
+)
+QUESTION = re.compile(r"^\s*(?:what|which|who|why|how|when|where|can|could|should|would|"
+                      r"do\s+(?:you|u|we|i|they)|does|did|is|are|will)\b")
+REQUEST = r"(?:use|try|apply|invoke|run|load|follow|pick|choose)"
+REQUEST_END = re.compile(rf"\b({REQUEST}|with)\s+(?:(?:the|a|an)\s+)?(?:skill\s+)?[\"'“‘`]?$")
+LEAD_IN = r"(?:(?:okay|ok|hey|hmm|so|and|also|now|then|yeh|yes|please|pls)[\s,]+)*"
+WITH_START = re.compile(rf"^\s*{LEAD_IN}(?:with|check|compare|build|design|review|make|work|start|continue|test|"
+                        r"discuss|draft|write|fix|do|draw|create|animate|scan|audit|look|go|handle|run)\b")
+# "could you use ..." is how the owner asks for things: a request, not a question.
+POLITE = re.compile(rf"^\s*{LEAD_IN}(?:can|could|would|will)\s+(?:you|u|we)\b")
+# After the name only a postponement takes the request back, and only inside the same clause.
+DEFER = re.compile(r"\b(?:later|after|once|when\s+i|if\s+i)\b")
+STATEMENT = re.compile(r"\b(?:i|we|he|she|they|you|u)\s+$")
+CLAUSE_END = re.compile(r"[,;:]|\s(?:and|but|then)\s")
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$")
 UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)\s*$")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -250,18 +270,17 @@ def own_levels(folder, agent):
             break
 
 
-def candidates(folder):
-    for agent in ("claude", "codex"):
-        for level in trust.guidance_levels(folder, agent):
-            for box in trust.config_boxes(level, agent):
-                yield from skill_files(level, box / "skills", agent, f"folder {box.name}")
-            yield from instruction_files(trust.project_instructions(level, agent), agent, level)
-        for level in own_levels(folder, agent):
-            options = {"in_config": False} if agent == "claude" else {}
-            yield from instruction_files(trust.project_instructions(level, agent, **options), agent, level)
-        home = Path(trust.real(trust.agent_home(agent)))
-        yield from skill_files(home, home / "skills", agent, f"{agent} home", system=agent == "codex")
-        yield from instruction_files(trust.global_instructions(agent), agent)
+def candidates(folder, agent):
+    for level in trust.guidance_levels(folder, agent):
+        for box in trust.config_boxes(level, agent):
+            yield from skill_files(level, box / "skills", agent, f"folder {box.name}")
+        yield from instruction_files(trust.project_instructions(level, agent), agent, level)
+    for level in own_levels(folder, agent):
+        options = {"in_config": False} if agent == "claude" else {}
+        yield from instruction_files(trust.project_instructions(level, agent, **options), agent, level)
+    home = Path(trust.real(trust.agent_home(agent)))
+    yield from skill_files(home, home / "skills", agent, f"{agent} home", system=agent == "codex")
+    yield from instruction_files(trust.global_instructions(agent), agent)
 
 
 def instruction_files(paths, agent, level=None):
@@ -290,6 +309,11 @@ def prose(message):
     return PROSE_TOKEN.sub(replace_link, message.casefold())
 
 
+def not_now_after(after):
+    """A postponement right after the name ("... later", "... after I approve")."""
+    return bool(DEFER.search(CLAUSE_END.split(after, maxsplit=1)[0]))
+
+
 @dataclass
 class Catalog:
     entries: tuple[Entry, ...] = ()
@@ -306,22 +330,43 @@ class Catalog:
             self.name_patterns[name] = (len(parts) > 1, re.compile(rf"(?<![\w/.-]){literal}(?![\w/-]|\.[\w])"))
 
     def choose(self, message, agent):
-        """Look for names in owner prose. Descriptions and headings are never searched."""
-        message = prose(message)
-        matches = [(0, match.start(), -len(match[1]), match[1]) for match in SLASH.finditer(message)
-                   if match[1] in self.names]
-        has_skill_word = SKILL_WORD.search(message)
-        for name, (multiword, pattern) in self.name_patterns.items():
-            if not multiword and not has_skill_word:
-                continue
-            for match in pattern.finditer(message):
-                before, after = message[:match.start()], message[match.end():]
-                direct = (re.search(r"\b(?:use(?:\s+the)?|with\s+the)\s+$", before)
-                          and re.match(r"\s+skill\b", after))
-                matches.append((0 if direct else 1, match.start(), -len(match[0]), name))
+        return self.requests(message, agent)[0]
+
+    def for_agent(self, name, agent):
+        return min(self.names[name], key=lambda item: item.agent != agent)
+
+    def requests(self, message, agent):
+        """Look for affirmative requests in each sentence of the owner's words."""
+        matches, declined = [], []
+        for number, sentence in enumerate(SENTENCE_END.split(prose(message))):
+            question = ("?" in sentence or QUESTION.match(sentence)) and not POLITE.match(sentence)
+            for match in SLASH.finditer(sentence):
+                name = match[1]
+                if name not in self.names:
+                    continue
+                before, after = sentence[:match.start()], sentence[match.end():]
+                standalone = not before.strip() and not after.strip(" .!?")
+                forbidden = not standalone and (question or NOT_NOW.search(before) or not_now_after(after))
+                (declined if forbidden else matches).append((0, number, match.start(), -len(name), name))
+            has_skill_word = SKILL_WORD.search(sentence)
+            for name, (multiword, pattern) in self.name_patterns.items():
+                if not multiword and not has_skill_word:
+                    continue
+                for match in pattern.finditer(sentence):
+                    before, after = sentence[:match.start()], sentence[match.end():]
+                    verb = REQUEST_END.search(before)
+                    # The request verb stands right before the name, wherever the sentence began
+                    # ("i said use the X skill", "go ahead and use X").
+                    direct = bool(verb and (verb[1] != "with" or WITH_START.match(before)))
+                    # "since I use the X skill every day" states a habit; "could you use ..." asks.
+                    if direct and STATEMENT.search(before[:verb.start(1)]) and not POLITE.match(sentence):
+                        direct = False
+                    affirmative = direct and not (question or NOT_NOW.search(before) or not_now_after(after))
+                    (matches if affirmative else declined).append((0 if direct else 1, number,
+                                                                   match.start(), -len(match[0]), name))
         if matches:
-            return min(self.names[min(matches)[3]], key=lambda item: item.agent != agent)
-        return None
+            return self.for_agent(min(matches)[-1], agent), None
+        return None, self.for_agent(min(declined)[-1], agent) if declined else None
 
 
 class Index:
@@ -336,10 +381,13 @@ class Index:
         with self._lock:
             previous, catalog = self._folders.pop(folder, ({}, Catalog()))
             cached, entries = {}, []
-            for root, path, agent, source, kind in candidates(folder):
-                if len(entries) >= MAX_ENTRIES:
-                    break
-                self._add(root, path, agent, source, kind, previous, cached, entries)
+            for agent in ("claude", "codex"):
+                agent_entries = []
+                for root, path, owner, source, kind in candidates(folder, agent):
+                    if len(agent_entries) >= MAX_ENTRIES:
+                        break
+                    self._add(root, path, owner, source, kind, previous, cached, agent_entries)
+                entries.extend(agent_entries)
             if cached != previous:
                 catalog = Catalog(tuple(item for item in entries if isinstance(item, Entry)),
                                   tuple(item for item in entries if isinstance(item, InstructionFile)))
@@ -401,7 +449,6 @@ class Added:
     block: str
     item: Entry | None = None
     pins: tuple[str, ...] = ()
-    entries: tuple[Entry, ...] = ()
     used: bool | list[str] | None = None
     used_names: tuple[str, ...] = ()
 
@@ -418,9 +465,11 @@ class Added:
         return {"skill_hint": details, "skill_used": self.used}
 
     def finished(self, accesses, completed):
-        names = accesses.names(self.entries)
+        names = accesses.names()
         if self.kind == "cue":
             return replace(self, used=list(names) if names or completed else None)
+        if self.kind == "reminder":
+            return replace(self, used=list(names) if names else None)
         used = accesses.used(self.item)
         return replace(self, used=(used if used or completed else None), used_names=names)
 
@@ -430,7 +479,7 @@ class Added:
 
 
 def display_name(name):
-    return quote(name, inline=True, limit=64)[1:-1]
+    return quote(name, inline=True, limit=MAX_NAME + 2)[1:-1]
 
 
 def saved_row(asked):
@@ -468,8 +517,8 @@ def safe_path(path):
     return quoted if quoted == f"“{path}”" else ""
 
 
-def named_hint(item, agent, entries):
-    name = quote(item.name, inline=True, limit=64)
+def named_hint(item, agent):
+    name = quote(item.name, inline=True)
     if agent == item.agent == "claude":
         action = f"invoke the skill {name}"
     elif path := safe_path(item.path):
@@ -484,25 +533,37 @@ def named_hint(item, agent, entries):
     excerpt = quote(item.text, inline=True, limit=min(room, 200))
     if excerpt[-2] in ".?!…":
         suffix = suffix[1:]
-    return Added("named", f"{HEADER}\n{prefix}{excerpt}{suffix}", item=item, entries=entries)
+    return Added("named", f"{HEADER}\n{prefix}{excerpt}{suffix}", item=item)
 
 
-def cue(entries, agent, pins):
+def cue(agent, pins):
     block = f"{CUE_HEADER}\n{CUE_TEXT}"
-    names, pointers = [], []
-    line = "The owner pinned: {}. Use a pinned skill when this is its kind of task."
-    for item in pins:
-        name = display_name(item.name)
-        path = safe_path(item.path) if item.agent != agent else ""
-        if item.agent != agent and not path:
-            continue
-        extra = f"\n{name}: {path}" if path else ""
-        if len(block) + 1 + len(line.format(", ".join([*names, name]))) + sum(map(len, pointers)) + len(extra) <= MAX_HINT:
-            pointers.append(extra)
-            names.append(name)
+    names = [display_name(item.name) for item in pins]
     if names:
-        block += "\n" + line.format(", ".join(names)) + "".join(pointers)
-    return Added("cue", block, pins=tuple(names), entries=entries)
+        prefix = "\nThe owner pinned: "
+        full = prefix + ", ".join(names) + "."
+        guidance = " Use a pinned skill when this is its kind of task."
+        if len(block) + len(full) <= MAX_HINT:
+            block += full
+            if len(block) + len(guidance) <= MAX_HINT:
+                block += guidance
+            for item, name in zip(pins, names):
+                if agent == "codex" or item.agent != agent:
+                    if path := safe_path(item.path):
+                        pointer = f"\n{name}: {path}"
+                        if len(block) + len(pointer) <= MAX_HINT:
+                            block += pointer
+        else:
+            shown = names.copy()
+            while shown:
+                shown.pop()
+                more = f"+{len(names) - len(shown)} more pinned"
+                line = prefix + (" ".join((", ".join(shown), more)) if shown else more)
+                if len(block) + len(line) <= MAX_HINT:
+                    block += line
+                    names = [*shown, more]
+                    break
+    return Added("cue", block, pins=tuple(names))
 
 
 def reminder(files, agent):
@@ -542,7 +603,7 @@ def reminder(files, agent):
         for _, headings, shown in selected:
             if index >= len(headings):
                 continue
-            shown.append(quote(headings[index], inline=True, limit=42)[1:-1])
+            shown.append(quote(headings[index], inline=True, limit=42))
             remaining -= 1
             if len(render()) > 400:
                 shown.pop()
@@ -581,16 +642,16 @@ def session_state(db, native_id):
             continue
         if kind == "notice" and (data.get("compaction") or {}).get("boundary_id"):
             state.cue_compacted = state.reminder_compacted = True
-        elif kind == "skill_access":
+        elif kind == "skill_access" and outcome == "completed":
             state.used.update(data.get("keys", ()))
         elif kind == "user" and not data.get("mid"):
             if data.get("fresh_divider") and data.get("pack_delivered"):
                 state.handed_over = True
-            if not data.get("skill_ordinary", True) or any(data.get(key) for key in
-                    ("fresh_divider", "catchup_turns", "review_turn", "plan", "advice", "relay")):
+            if outcome != "completed" or not data.get("skill_ordinary", True) or any(data.get(key) for key in
+                    ("fresh_divider", "catchup_turns", "review_turn", "plan", "advice")):
                 continue
             hint = data.get("skill_hint") or {}
-            state.turns += outcome == "completed" or bool(hint)
+            state.turns += 1
             if hint.get("kind") == "cue":
                 state.last_cue = state.turns
                 state.cue_compacted = False
@@ -603,10 +664,14 @@ def session_state(db, native_id):
 
 
 def select(catalog, message, agent, state, blocked, pins=()):
-    item = catalog.choose(message, agent)
+    item, declined = catalog.requests(message, agent)
+    if declined is not None:
+        return None, f"nothing: the owner did not ask to use {display_name(declined.name)} now"
     named_silence = ""
     if item is not None:
         name = display_name(item.name)
+        if len(item.name) > MAX_NAME:
+            return None, f"nothing: {name} has a name too long to hint"
         if item.key in blocked:
             named_silence = f"blocked skill {name}"
         elif any(other.resource in state.used or other.native_skill in state.used
@@ -614,17 +679,25 @@ def select(catalog, message, agent, state, blocked, pins=()):
             named_silence = f"already used {name}"
         elif digest(item.name.casefold()) in state.seen:
             named_silence = f"already named {name}"
-        elif addition := named_hint(item, agent, catalog.entries):
+        elif addition := named_hint(item, agent):
             return addition, f"named: {name}"
         else:
             named_silence = f"skill path did not fit for {name}"
 
+    by_key = {item.key: item for item in catalog.entries if item.key not in blocked and len(item.name) <= MAX_NAME}
+    pinned = []
+    for key in pins:
+        if key in by_key:
+            item = catalog.for_agent(by_key[key].name.casefold(), agent)
+            if item.key in by_key:
+                pinned.append(item)
+    own_skills = any(item.agent == agent for item in by_key.values())
+    own_instructions = any(item.agent == agent for item in catalog.instructions)
+    if not (named_silence or pinned or own_skills or own_instructions):
+        return None, "nothing: no skill, pin or instruction file for this agent"
     # Words inside links and paths say nothing about the size of the request.
     if len(meaningful(words(prose(message)))) < TASK_WORDS:
         return None, "nothing: " + (named_silence or "short message")
-
-    by_key = {item.key: item for item in catalog.entries if item.key not in blocked}
-    pinned = [by_key[key] for key in pins if key in by_key]
     since_cue = state.turns - state.last_cue if state.last_cue is not None else 0
     cue_reason = ""
     if state.cue_compacted:
@@ -633,10 +706,8 @@ def select(catalog, message, agent, state, blocked, pins=()):
         cue_reason = "fresh hand-over" if state.handed_over else "first task message"
     elif since_cue >= 5:
         cue_reason = "five turns since the last"
-    if cue_reason:
-        addition = cue(catalog.entries, agent, pinned)
-        if addition.pins or any(item.agent == agent for item in by_key.values()):
-            return addition, f"cue: {cue_reason}"
+    if cue_reason and (pinned or own_skills):
+        return cue(agent, pinned), f"cue: {cue_reason}"
 
     if state.reminder_compacted or state.turns - state.last_reminder >= 8:
         if addition := reminder(catalog.instructions, agent):
@@ -647,7 +718,7 @@ def select(catalog, message, agent, state, blocked, pins=()):
         when = ("on the last turn", "one turn ago", "two turns ago", "three turns ago",
                 "four turns ago")[since_cue]
         return None, f"nothing: cue given {when}"
-    return None, "nothing: no skills for this agent or active pins"
+    return None, "nothing: instruction reminder is not due"
 
 
 def blocked_keys(db, folder):
@@ -656,11 +727,12 @@ def blocked_keys(db, folder):
         "SELECT key FROM settings WHERE key GLOB ? AND value='on'", (prefix + "*",))}
 
 
-async def prepare(db, folder, native_id, agent, message):
+async def prepare(db, folder, native_id, agent, message, *, catalog=None):
     try:
         if not enabled(db):
             return None, "off"
-        catalog = await asyncio.to_thread(INDEX.load, folder)
+        if catalog is None:
+            catalog = await asyncio.to_thread(INDEX.load, folder)
         return select(catalog, message, agent, session_state(db, native_id),
                       blocked_keys(db, folder), pin_keys(db, setting_key(folder, "pin")))
     except sqlite3.OperationalError:
@@ -687,8 +759,8 @@ def totals(db, folder, catalog):
         if item.native_skill:
             by_resource[item.native_skill].add(item.key)
     last_turn, used_here = None, set()
-    for turn, kind, payload in db.execute("""
-        SELECT t.id, e.kind, CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END
+    for turn, outcome, kind, payload in db.execute("""
+        SELECT t.id, t.outcome, e.kind, CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END
           FROM agent_sessions s JOIN turns t ON t.native_id=s.native_id
           JOIN turn_events e ON e.turn_id=t.id
          WHERE s.workspace=? AND (e.kind='skill_access' OR
@@ -703,7 +775,7 @@ def totals(db, folder, catalog):
         if kind == "skill_access":
             for key in data.get("keys", ()):
                 used_here.update(by_resource.get(key, ()))
-        else:
+        elif outcome == "completed":
             hint, result = data["skill_hint"], data.get("skill_used")
             if hint.get("kind") == "cue":
                 cues += 1
@@ -723,23 +795,32 @@ def pin_keys(db, key):
     return [value] if value else []
 
 
-def change_pins(db, key, matches, option, catalog):
+def change_selection(db, folder, key, matches, option, catalog):
     try:
         with db:
             # Take the write lock before reading the current list.
             db.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, '')", (key,))
-            pins = pin_keys(db, key)
+            blocked = blocked_keys(db, folder)
+            pins = [pin for pin in pin_keys(db, key) if pin not in blocked]
+            matched_keys = {item.key for item in matches}
             if option == "pin":
                 item = min(matches, key=lambda item: not item.source.startswith("folder "))
-                available = {skill.key for skill in catalog.entries}
+                if matched_keys & blocked:
+                    return f"{display_name(item.name)} is blocked. Unblock it first."
+                if len(item.name) > MAX_NAME:
+                    return f"{display_name(item.name)}: name too long to hint."
+                available = {skill.key for skill in catalog.entries if len(skill.name) <= MAX_NAME}
                 pins = [pin for pin in pins if pin in available]
                 if item.key not in pins:
                     if len(pins) >= 3:
                         return "This folder already has three pins. Unpin one first."
                     pins.append(item.key)
-            else:
-                remove = {item.key for item in matches}
-                pins = [pin for pin in pins if pin not in remove]
+            if option in ("block", "unblock"):
+                pairs = [(setting_key(folder, "block", item.key), "on" if option == "block" else "off")
+                         for item in matches]
+                sessions._put_settings(db, pairs)
+            if option in ("block", "unpin"):
+                pins = [pin for pin in pins if pin not in matched_keys]
             db.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(pins), key))
         return ""
     except sqlite3.Error:
@@ -768,7 +849,11 @@ async def command(db, folder, argument):
         named, used, cues, cues_used = totals(db, folder, catalog)
         lines = [label(), f"cues sent {cues} · cues followed by skill use {cues_used}"]
         for item in sorted(catalog.entries, key=lambda item: item.name.casefold()):
-            tags = (" · pinned" if item.key in pins else "") + (" · blocked" if item.key in blocked else "")
+            too_long = len(item.name) > MAX_NAME
+            tags = (" · blocked" if item.key in blocked else
+                    " · pinned" if item.key in pins and not too_long else "")
+            if too_long:
+                tags += " · name too long to hint"
             description = quote(item.text, inline=True, limit=105)
             lines.append(f"{display_name(item.name)} · {item.source}{tags} · named {named[item.key]}"
                          f" · used {used[item.key]}\n  {description}")
@@ -776,23 +861,19 @@ async def command(db, folder, argument):
     matches = catalog.names.get(name.removeprefix("/").casefold())
     if not matches:
         return f"No indexed skill named {quote(name, inline=True, limit=64)}."
-    if option in ("block", "unblock"):
-        pairs = [(setting_key(folder, "block", item.key), "on" if option == "block" else "off") for item in matches]
-        if not sessions.set_settings(db, pairs):
-            return "Could not save the skill hint setting."
-    elif error := change_pins(db, pin_key, matches, option, catalog):
+    if error := change_selection(db, folder, pin_key, matches, option, catalog):
         return error
     status = {"block": "blocked", "unblock": "unblocked", "pin": "pinned", "unpin": "unpinned"}[option]
-    return f"{quote(name, inline=True, limit=64)} {status}."
+    return f"{quote(name, inline=True)} {status}."
 
 
 READERS = {"cat", "sed", "head", "tail", "less", "more", "bat", "rg", "grep", "awk", "nl", "wc", "cut"}
-GUIDANCE_NAMES = {"SKILL.md", "AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md"}
+SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
 
 
-def shell_reads(command, folder):
-    """Recognize literal operands to common file readers. Don't guess at expansions or scripts."""
-    if not command or not any(name in command for name in GUIDANCE_NAMES):
+def shell_reads(command, folder, depth=0):
+    """Recognize literal operands to common file readers, including shell command strings."""
+    if not command or depth == 8:
         return set()
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
@@ -805,7 +886,10 @@ def shell_reads(command, folder):
         if word and all(char in ";&|" for char in word):
             if len(segment) == 2 and segment[0] == "cd" and word in {"&&", ";"} and not set(
                     segment[1]) & set("$~*?[]"):
-                folder = os.path.abspath(os.path.join(folder, segment[1]))
+                folder = Path(folder) / segment[1]
+            elif (len(segment) >= 3 and Path(segment[0]).name in SHELLS
+                  and segment[1] in {"-c", "-lc", "-cl"}):
+                found.update(shell_reads(segment[2], folder, depth + 1))
             else:
                 found.update(reader_paths(segment, folder))
             segment = []
@@ -830,7 +914,7 @@ def reader_paths(args, folder):
         elif arg == "<":
             skip = 0
         elif options and arg in ("-n", "-c") and reader in {"head", "tail"}:
-            continue
+            skip += 1
         elif options and arg in ("-e", "--regexp", "-g", "--glob", "-A", "-B", "-C", "-m"):
             skip += 1
         elif options and arg.startswith("-"):
@@ -839,38 +923,39 @@ def reader_paths(args, folder):
             skip -= 1
         else:
             files.append(arg)
-    return {read_path(path, folder) for path in files if Path(path).name in GUIDANCE_NAMES}
-
-
-def read_path(path, folder):
-    return Path(os.path.abspath(os.path.join(folder, path)))
+    return {Path(folder) / path for path in files if not (path.startswith("~") or set(path) & set("$*?[]"))}
 
 
 class Accesses:
     """Gather structured Skill calls and completed file reads from one tool stream."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, entries):
         self.folder = folder
+        self.entries = entries
+        self.resources = {item.path: item.resource for item in entries}
         self.pending = {}
         self.keys = set()
         self.native_names = set()
-        self.skill_paths = set()
 
     def tool(self, event):
         found = set()
         if event.skill:
             self.native_names.add(event.skill)
             found.add(digest("claude:" + event.skill.casefold()))
-        reads = {read_path(path, self.folder) for path in event.read_paths
-                 if Path(path).name in GUIDANCE_NAMES}
-        reads.update(shell_reads(event.command, event.cwd or self.folder))
-        if reads:
-            self.pending.setdefault(event.id, set()).update(reads)
+        if self.resources:
+            reads = {Path(self.folder) / path for path in event.read_paths}
+            reads.update(shell_reads(event.command, event.cwd or self.folder))
+            if reads:
+                self.pending.setdefault(event.id, set()).update(reads)
         if event.state in ("ok", "error", "denied"):
             paths = self.pending.pop(event.id, ())
             if event.state == "ok":
-                found.update(digest(str(path)) for path in paths)
-                self.skill_paths.update(path for path in paths if path.name == "SKILL.md")
+                for path in paths:
+                    try:
+                        if key := self.resources.get(path.resolve(strict=True)):
+                            found.add(key)
+                    except (OSError, RuntimeError, ValueError):
+                        continue
         fresh = found - self.keys
         self.keys.update(fresh)
         return sorted(fresh)
@@ -878,11 +963,9 @@ class Accesses:
     def used(self, item):
         return item.resource in self.keys or item.native_skill in self.keys
 
-    def names(self, entries):
-        by_name = {item.name.casefold(): item.name for item in entries if self.used(item)}
-        indexed_paths = {item.path for item in entries}
-        other_names = self.native_names | {path.parent.name for path in self.skill_paths - indexed_paths}
-        for name in sorted(other_names):
+    def names(self):
+        by_name = {item.name.casefold(): item.name for item in self.entries if self.used(item)}
+        for name in sorted(self.native_names):
             if name:
                 by_name.setdefault(name.casefold(), name)
         return tuple(sorted({display_name(name) for name in by_name.values()}, key=str.casefold))
