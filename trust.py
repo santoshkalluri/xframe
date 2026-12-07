@@ -611,6 +611,9 @@ def config_snapshot(adapter, folder):
     return snapshot
 
 
+CONFIG_CHANGE_PREFIX = "changed since "
+
+
 def config_notice(name, previous, current):
     if previous is None or current is None:
         return ""
@@ -620,6 +623,6 @@ def config_notice(name, previous, current):
     }
     if not changed:
         return ""
-    prefix = f"changed since {name}'s last turn here: "
+    prefix = f"{CONFIG_CHANGE_PREFIX}{name}'s last turn here: "
     names = sorted(changed, key=lambda path: (path.startswith("."), path.casefold()))
     return short(prefix + ", ".join(names), 130)

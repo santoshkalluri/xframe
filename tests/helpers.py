@@ -19,9 +19,10 @@ sys.path.insert(0, str(ROOT))
 class Sandbox:
     """Context manager: sets env for fakes and gives a fresh db + workspace dir."""
 
-    def __init__(self, agents=("claude", "codex"), trusted=True, **env):
+    def __init__(self, agents=("claude", "codex"), trusted=True, *, awareness=False, **env):
         self.agents = agents
         self.trusted = trusted
+        self.awareness = awareness
         self.extra = env
 
     def __enter__(self):
@@ -72,6 +73,12 @@ class Sandbox:
         self.db_path = self.dir / "state.db"
         self.db = sqlite3.connect(self.db_path)
         self.db.row_factory = sqlite3.Row
+        if not self.awareness:
+            # Older tests exercise the original prompt and manual catch-up.
+            self.db.executescript("""
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO settings VALUES ('aware', 'off');
+            """)
         return self
 
     def __exit__(self, *exc):

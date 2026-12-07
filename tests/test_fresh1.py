@@ -51,6 +51,7 @@ class FreshSession(unittest.TestCase):
                 original = claude.session
                 sessions.set_setting(box.db, "simple", "1")
                 os.environ.pop("XFRAME_NO_SIMPLE")
+                line_mode(box, f"/resume {original}")
                 before = saved(box.db)
                 calls = box.turn_calls()
                 preview = fresh_show(box, claude)
@@ -341,8 +342,8 @@ class FreshSession(unittest.TestCase):
             self.assertNotEqual(new, codex.session)
             self.assertNotEqual(sessions.context_of(box.db, new), sessions.context_of(box.db, codex.session))
             self.assertIsNotNone(sessions.context_of(box.db, new))
-            resume = f"/resume {codex.session}"
-            own = line_mode(box, resume, "/catchup show")
+            resume = f"/resume {new}"
+            own = line_mode(box, f"/resume {codex.session}", "/catchup show")
             self.assertIn("Nothing to catch up: xframe has sent Codex every finished turn of this chat.", own)
             other = line_mode(box, f"/resume {claude.session}", "/catchup show")
             for expected in ("fresh session for Codex: finished", WORDS, "fresh-note.txt", "exit 0"):

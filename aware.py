@@ -61,6 +61,44 @@ def saved_row(asked):
     return asked.get("aware_row") or (CUE_ROW if asked.get("aware_cue") else "")
 
 
+class EchoFilter:
+    """Keep an exact copy of attached context out of the agent's displayed reply."""
+
+    def __init__(self):
+        self.parts = []
+        self.pending = ""
+
+    def add(self, addition):
+        for part in (addition.block, CUE if addition.cue else ""):
+            if part and part not in self.parts:
+                self.parts.extend(("\n\n" + part, part))
+
+    def strip(self, text):
+        for part in self.parts:
+            text = text.replace(part, "")
+        return text
+
+    def feed(self, chunk):
+        if not self.parts:
+            return chunk
+        text = self.strip(self.pending + chunk)
+        cut = len(text)
+        # Hold a suffix that can still complete an exact echo in the next chunk.
+        for part in self.parts:
+            start = text.find(part[0], max(0, len(text) - len(part) + 1))
+            while 0 <= start < cut:
+                if part.startswith(text[start:]):
+                    cut = start
+                    break
+                start = text.find(part[0], start + 1)
+        self.pending = text[cut:]
+        return text[:cut]
+
+    def end(self):
+        tail, self.pending = self.pending, ""
+        return tail
+
+
 def owner_words(asked):
     if asked.get("fresh_divider"):
         return asked.get("fresh_words", "")

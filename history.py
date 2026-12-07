@@ -352,8 +352,10 @@ def load(db, native_id, max_turns=40):
 
 
 def turn_events(db, turn_id):
+    """Read chat events. Configuration snapshots are used to compare instructions."""
     logged = []
-    for kind, payload in db.execute("SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (turn_id,)):
+    for kind, payload in db.execute("SELECT kind, payload FROM turn_events "
+                                    "WHERE turn_id=? AND kind!='config_snapshot' ORDER BY seq", (turn_id,)):
         data = _event_payload(kind, payload)
         logged.append((kind, _saved_book(db, turn_id, data) if kind == "chat_evidence" else data))
     return logged

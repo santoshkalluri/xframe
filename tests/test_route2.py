@@ -158,7 +158,7 @@ class RouteTwo(unittest.TestCase):
                 with self.terminal(box, SIZES[0], plain=plain) as app:
                     if plain:
                         app.send("/find " + HIT)
-                        app.wait_screen("1.")
+                        app.wait_screen("1 saved turn matched")
                         app.send("/find open 1")
                         app.wait_screen("Find match")
                     else:
@@ -182,7 +182,7 @@ class RouteTwo(unittest.TestCase):
             }))
             with self.terminal(box, SIZES[0], plain=True) as app:
                 app.send("/find " + HIT)
-                app.wait_screen("1.")
+                app.wait_screen("1 saved turn matched")
                 app.send("/find open 1")
                 preview = app.wait_screen("Find match")
                 words = "R2 plain message for the saved model"

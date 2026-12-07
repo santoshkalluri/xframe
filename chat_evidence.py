@@ -647,6 +647,12 @@ def commands(db, turn_id, tools):
                        state=data.get("state"), duration=data.get("duration"))
             if data.get("ended") is not None:
                 row["ended_reported"] = True
+                # An agent can finish before xframe saves the start of a fast tool.
+                # Keep its finish time for ordering and use receipt times for duration.
+                start = row["start"]
+                if (row["duration"] is None and not row.get("started_reported")
+                        and start is not None and row["end"] <= start):
+                    row["duration"] = stamp - start
     rows = []
     for tool_id, row in by_id.items():
         if (not row["command"] and not row.get("shell")) or row["state"] == "denied" and row["exit_code"] is None:

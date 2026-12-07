@@ -297,7 +297,7 @@ def main():
             parser.exit(2, lookup.USAGE + "\n")
         try:
             path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
-            print(lookup.read(path, Path.cwd(), args.words, args.turn))
+            out(lookup.read(path, Path.cwd(), args.words, args.turn))
         except ValueError as exc:
             parser.exit(2, str(exc) + "\n")
         except (sqlite3.Error, OSError):

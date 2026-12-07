@@ -21,7 +21,7 @@ import scrollback
 import sessions
 from test_catchup import add_entry, talk
 from test_p5_send import last_prompt
-from test_review import line_mode, plain_source, plain_source
+from test_review import line_mode, plain_source
 from workspace import StoppedBeforeStart, Workspace
 
 HEADER = "xframe's record of this chat"
@@ -32,7 +32,7 @@ SECRET = "ghp_" + "aBc0123456" * 4
 
 class Awareness(unittest.TestCase):
     def setUp(self):
-        self.box = self.enterContext(Sandbox())
+        self.box = self.enterContext(Sandbox(awareness=True))
         self.db = self.box.db
         self.codex = Workspace(self.db, self.box.workspace)
 
@@ -179,8 +179,8 @@ class Awareness(unittest.TestCase):
         turn_id = self.db.execute("SELECT max(id) FROM turns").fetchone()[0]
         self.assertIn(ROW, scrollback.render(self.db, [focus.session], 0, colour=False))
         self.assertIn(ROW, line_mode(self.box, f"/resume {self.codex.session}", "/catchup show"))
-        self.assertEqual(review.latest(self.db, focus.thread.id, self.box.workspace, focus.session).handover,
-                         ROW + " 1 turn · 0 files · 0 commands")
+        source = review.latest(self.db, focus.thread.id, self.box.workspace, focus.session)
+        self.assertIn(f"xframe's message\n{ROW} 1 turn · 0 files · 0 commands\n\n", review.pack(source))
         matches = saved_find.scan(str(self.box.db_path), saved_find.parse('"Awareness receiver words."'),
                                   None, threading.Event())
         hit = next(hit for hit in matches.hits if hit.turn_id == turn_id)
@@ -202,6 +202,8 @@ class Awareness(unittest.TestCase):
         focus = add_entry(self.box, self.codex, "claude")
         for command in ("/catchup send", "/fresh", "/review codex"):
             with self.subTest(command=command):
+                if command == "/review codex":
+                    talk(focus, "An ordinary reply for the review. [fake:bookquiet]")
                 before = len(self.box.turn_calls())
                 self.record("New work for " + command, "New answer")
                 line_mode(self.box, f"/resume {focus.session}", command)

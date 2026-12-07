@@ -259,7 +259,7 @@ class Handoffs(unittest.TestCase):
             self.assertEqual(tool["summary"], "API_KEY=[redacted: secret]")
             self.assertIn(tool["summary"], live)
             self.assertNotIn(value, live)
-            self.assertIn(prose, live)
+            self.assertNotIn(prose, live)
             self.assertNotIn(prose, logged["text"]["text"])
 
 

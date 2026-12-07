@@ -314,12 +314,15 @@ class Source:
 
 def sources(db, turn_id, entry, *, files_only=False, show_attachment=False):
     """The saved text fields that belong to a turn, in recorded order."""
+    from trust import CONFIG_CHANGE_PREFIX
+
     for kind, raw in db.execute("""
         SELECT kind, payload FROM turn_events WHERE turn_id=?
-        AND kind IN ('user', 'text', 'error', 'tool_start', 'tool_end', 'chat_evidence', 'chat_review')
+        AND (kind IN ('user', 'text', 'error', 'tool_start', 'tool_end', 'chat_evidence', 'chat_review')
+             OR (? AND kind='notice'))
         AND (NOT ? OR kind='chat_evidence')
         ORDER BY seq, id
-        """, (turn_id, files_only)):
+        """, (turn_id, show_attachment, files_only)):
         try:
             data = json.loads(raw)
         except ValueError:
@@ -327,6 +330,11 @@ def sources(db, turn_id, entry, *, files_only=False, show_attachment=False):
         if not isinstance(data, dict):
             continue
         data = masked_event(kind, data)
+        if kind == "notice":
+            notice = data.get("text")
+            if data.get("level") == "xframe" and isinstance(notice, str) and notice.startswith(CONFIG_CHANGE_PREFIX):
+                yield Source("", notice)
+            continue
         if kind == "chat_review":
             if "verdict" in data and "agent" in data:
                 yield Source(data.get("name") or agents.name(data["agent"]), review.line(data))

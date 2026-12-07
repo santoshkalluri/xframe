@@ -803,7 +803,7 @@ class Workspace:
                     **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
                     **({"style": style} if style else {}))
         user_seq = log.event("user", **user)
-
+        config_seq = log.next_seq() if config is not None else None
 
         def record_delivery(delivered):
             nonlocal delivery
@@ -820,6 +820,7 @@ class Workspace:
         observe = self.observe_replies and not plan and self.task is None and log.turn_id is not None
         recorder = self._recorder = Recorder(log, command_details=observe)
         if addition:
+            recorder.echoes.add(addition)
             recorder.aware_ids.update(addition.ids)
             recorder.aware_cue = addition.cue
         observation = None
@@ -829,6 +830,7 @@ class Workspace:
         finished = False
         errors = 0
         stream = redact.Stream(adapter.output_secret(), already_clean=True)
+        echoes = recorder.echoes
         error_texts = []
         limited_now = False
         not_sent = False
@@ -875,18 +877,20 @@ class Workspace:
                 self.last_event_at = time.monotonic()
                 point = None
                 if not plan and isinstance(event, events.TextDelta):
-                    if not (safe := stream.feed(event.text)):
+                    if not (safe := stream.feed(echoes.feed(event.text))):
                         continue
                     if safe is not event.text:
                         event = events.TextDelta(safe)
                 elif not plan and isinstance(event, (events.Text, events.Tool, events.Steered,
                                                        events.Error, events.Exit)):
-                    if rest := stream.end():
+                    tail = echoes.end()
+                    if rest := (stream.feed(tail) if tail else "") + stream.end():
                         delta = events.TextDelta(rest)
                         recorder.add(delta)
                         yield delta
                     if isinstance(event, events.Text):
-                        event = events.Text(redact.terminal(redact.provider_key(event.text, stream.secret)))
+                        text = redact.provider_key(echoes.strip(event.text), stream.secret)
+                        event = events.Text(redact.terminal(text))
                 if isinstance(event, events.Notice):
                     event = dataclasses.replace(event, text=redact.terminal(event.text))
                 if isinstance(event, events.Error):
@@ -1005,8 +1009,8 @@ class Workspace:
         finally:
             recorder.flush()
             # Saving this after the stream keeps the receive times of tool events intact.
-            if config is not None and self.turn is not None and self.turn.sent:
-                log.event("config_snapshot", files=config)
+            if config_seq is not None and self.turn is not None and self.turn.sent:
+                log.event("config_snapshot", replace_seq=config_seq, files=config)
             if not finished and not fresh_from:
                 log.finish(code, history.outcome(code, interrupted, done))
             if observation is not None and not log.error:
@@ -1327,10 +1331,13 @@ class Recorder:
         self.steer_order = 0
         self.aware_ids = set()
         self.aware_cue = False
+        self.echoes = aware.EchoFilter()
 
     def sending_steer(self, text, addition):
         self.steer_order += 1
         self.steers[self.steer_order] = (text, addition)
+        if addition:
+            self.echoes.add(addition)
         return self.steer_order
 
     @staticmethod

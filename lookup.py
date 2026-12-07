@@ -29,6 +29,24 @@ def query_for(words):
     return query
 
 
+def _connect(path):
+    path = path.resolve()
+    wal = path.with_name(path.name + "-wal")
+    shm = path.with_name(path.name + "-shm")
+    flags = "mode=ro"
+    if wal.exists():
+        if not shm.exists():
+            raise sqlite3.OperationalError("SQLite's WAL index is unavailable")
+    else:
+        # SQLite can create sidecars even in mode=ro. Read an idle WAL database
+        # without opening a journal. Rollback databases keep normal locking.
+        with path.open("rb") as database:
+            database.seek(18)  # SQLite file-format write and read versions
+            if database.read(2) == b"\x02\x02":
+                flags += "&immutable=1"
+    return sqlite3.connect(path.as_uri() + "?" + flags, uri=True, timeout=.15)
+
+
 def read(path, folder, words, turn):
     if turn is not None:
         if words or not re.fullmatch(r"[0-9]{1,19}", turn) or not 0 < int(turn) < 2**63:
@@ -36,7 +54,7 @@ def read(path, folder, words, turn):
     else:
         query = query_for(words)
     if turn is None:
-        results = saved_find.scan(str(path.resolve()), query, None, Event(), workspace=folder)
+        results = saved_find.scan(_connect(path), query, None, Event(), workspace=folder)
         lines = [HEADER]
         for index, hit in enumerate(results.hits[:DISPLAY_LIMIT], 1):
             label = " · ".join(quote(value, inline=True, limit=90)
@@ -49,7 +67,7 @@ def read(path, folder, words, turn):
             lines.append(f"{results.total - DISPLAY_LIMIT:,} more matches. Narrow the search with a word or filter.")
         return "\n".join(lines)
 
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=.15)) as db:
+    with closing(_connect(path)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")

@@ -987,13 +987,13 @@ def claude_turn(native_id, mode):
             path.write_bytes(content)
             tool(kind, "Write" if kind == "add" else "Edit", {"file_path": str(path)}, "", False)
 
-        def command(text, cwd):
+        def place_command(text, cwd):
             if cwd is not None:
                 text = f"cd {cwd.name} && {text}"
             code = subprocess.run(text, shell=True).returncode
             tool(text, "Bash", {"command": text}, "", code != 0)
 
-        book_places(root, write, command)
+        book_places(root, write, place_command)
         stream_text(BOOK_REPLY)
         result(BOOK_REPLY)
         return
@@ -1555,11 +1555,16 @@ def appserver_turn(out, stop, thread, turn, mode):
         message(reply, size=len(reply))
         return completed()
 
-    if mode in ("secstream", "sectiming", "secprovider"):
+    if mode in ("secstream", "sectiming", "secprovider", "secfragment"):
         key = os.environ.get("XFRAME_PROVIDER_KEY") if mode == "secprovider" else "sk-" + "Generated" * 4
+        pause = .45
         if mode == "sectiming":
+            pause = 0
             chunks = [f"stream line {number:04d}: the generated reply stays readable.\n" for number in range(3000)]
             chunks.append("Timing reply finished.")
+        elif mode == "secfragment":
+            pause = 1
+            chunks = [key[:11], key[11:] + " stream after.\n"]
         else:
             chunks = ["Stream before " + key[:11], key[11:] + " stream after.\n"]
         msg = "sec-reply"
@@ -1568,8 +1573,7 @@ def appserver_turn(out, stop, thread, turn, mode):
                 "status": "failed", "exitCode": 1, "aggregatedOutput": "Tool output " + key})
         item("agentMessage", {"id": msg, "text": ""}, started=True)
         for chunk in chunks:
-            if not note("item/agentMessage/delta", {"itemId": msg, "delta": chunk},
-                        0 if mode == "sectiming" else .45):
+            if not note("item/agentMessage/delta", {"itemId": msg, "delta": chunk}, pause):
                 return
         item("agentMessage", {"id": msg, "text": "".join(chunks)})
         return completed()
@@ -1634,7 +1638,7 @@ def appserver_turn(out, stop, thread, turn, mode):
 
     if mode in ("structurebefore", "structureafter", "structureclock", "structureplacesbefore", "structureplacesafter",
                 "structureplacesquiet"):
-        def command(text, argv, cwd=None):
+        def structure_command(text, argv, cwd=None):
             data = {"id": "structure-check", "command": text}
             if mode != "structureclock":
                 data["startedAtMs"] = time.time_ns() // 1_000_000
@@ -1651,12 +1655,12 @@ def appserver_turn(out, stop, thread, turn, mode):
             time.sleep(.18)
             projects = [Path.cwd() / name for name in os.environ["P6_PLACE_PROJECTS"].split(os.pathsep)]
 
-            def check():
+            def check_place():
                 python = os.environ["P6_PYTHON"]
-                command(f"{shlex.quote(python)} -m unittest test_sample",
-                        [python, "-m", "unittest", "test_sample"], projects[0])
+                structure_command(f"{shlex.quote(python)} -m unittest test_sample",
+                                  [python, "-m", "unittest", "test_sample"], projects[0])
 
-            def edit():
+            def edit_places():
                 for project in projects:
                     core = project / "core.py"
                     write_file_event(core, "update", re.sub(
@@ -1666,14 +1670,14 @@ def appserver_turn(out, stop, thread, turn, mode):
                 item("fileChange", {**data, "status": "completed"})
 
             if mode.endswith("before"):
-                check()
+                check_place()
                 time.sleep(.05)
-            edit()
+            edit_places()
             if mode.endswith("after"):
                 time.sleep(.05)
-                check()
+                check_place()
         else:
-            structure_book(mode, command)
+            structure_book(mode, structure_command)
         message(BOOK_REPLY)
         return completed()
 
@@ -1689,7 +1693,7 @@ def appserver_turn(out, stop, thread, turn, mode):
     if mode in ("bookplaces", "bookcommand", "bookbounds", "bookcommit"):
         root = Path.cwd()
 
-        def command(text, cwd):
+        def book_command(text, cwd):
             data = {"id": str(cwd) + text, "command": text}
             if cwd is not None:
                 data["cwd"] = str(cwd)
@@ -1698,7 +1702,7 @@ def appserver_turn(out, stop, thread, turn, mode):
             item("commandExecution", {**data, "exitCode": code, "status": "failed" if code else "completed"})
 
         if mode == "bookplaces":
-            book_places(root, write_file_event, command)
+            book_places(root, write_file_event, book_command)
             if gate := os.getenv("FAKE_BOOK_GATE"):
                 Path(gate).with_suffix(".ready").touch()
                 while not Path(gate).exists():
@@ -1706,13 +1710,13 @@ def appserver_turn(out, stop, thread, turn, mode):
                         return interrupted()
         elif mode == "bookbounds":
             for n in range(8):
-                command("printf work > touched.txt", root / f"project-{n}")
+                book_command("printf work > touched.txt", root / f"project-{n}")
         elif mode == "bookcommit":
-            command("sleep 1.1 && printf commit > shell.txt && "
-                    "git -c user.name=Fixture -c user.email=fixture@example.test commit -qam Generated "
-                    "&& sleep 1.1", root / "council")
+            book_command("sleep 1.1 && printf commit > shell.txt && "
+                         "git -c user.name=Fixture -c user.email=fixture@example.test commit -qam Generated "
+                         "&& sleep 1.1", root / "council")
         else:
-            command("exit 7", None)
+            book_command("exit 7", None)
         message(BOOK_REPLY)
         return completed()
 
