@@ -143,7 +143,7 @@ hint and stay in the input. XFRAME never clears text it did not act on.
 
 ### Keys
 
-    enter          send to the selected agent; while a reply runs, the message waits (see below)
+    enter          send to the selected entry. If its entry is busy, the message waits (see below)
     ctrl+j         new line (also alt+enter, or \ then enter)
     up / down      previous / next input (kept per workspace)
     /              command list: type to filter, up/down, enter runs, tab completes
@@ -199,8 +199,8 @@ SIGTERM or SIGHUP) closes every window it opened, records those visits as finish
 its running replies, a running terminal-mode command and the hidden voice session; nothing it
 did not start is touched.
 
-Only one reply runs at a time in the window. Selecting the other agent while a reply
-runs is fine: it only decides what is sent next. `/exit`, ctrl+c and ctrl+d say once
+Each entry can run its own reply at the same time. Selecting another entry while a
+reply runs chooses where the next message goes. `/exit`, ctrl+c and ctrl+d say once
 whether a reply runs and how many messages wait; the same key again within a few
 seconds stops them and leaves. `/model` and `/effort` work during a reply (for the
 next message). `/new`, `/sessions`, `/native`, `/trust`, opening a program and
@@ -209,16 +209,16 @@ also while messages wait.
 
 ### Waiting messages
 
-Enter stamps a message with the agent selected at that moment. While a reply runs,
-it joins the window's one queue: nothing is cut off or replaced (at most 20; one line
-says so when full). The waiting messages are listed right above the input, oldest
+Enter sends to the entry selected at that moment. If its entry is busy, the message
+waits (at most 20 waiting across the window). One line says when the list is full.
+The waiting messages are listed right above the input, oldest
 first, each with its "→ Agent" tag ("1 waiting  …  → Claude Code"; more than four: the
 first three, then "+N more waiting"), so the queue can hold messages for both agents.
-When the reply ends cleanly the oldest one is sent to ITS agent, and so on, one at a
-time. Esc takes back the newest waiting one across all agents (into the empty input,
+When a reply ends cleanly, the oldest message waiting for that entry goes out.
+Esc takes back the newest waiting one across all agents (into the empty input,
 with its agent selected again). With a draft in the input, clear it first. With none
 waiting, Esc interrupts. A reply that fails or is
-interrupted leaves the queue paused: "N messages waiting
+interrupted pauses that entry's waiting messages: "N messages waiting
 · enter sends the next · esc takes them back". Waiting messages are not stored before
 they are sent: a crash loses them.
     //text         send a message that starts with /
@@ -331,11 +331,11 @@ turn and uses `codex exec`, and `/help` shows which path the last turn took.
 The state word follows real events: starting (nothing heard yet), working,
 writing (text is streaming), or the running tool's name.
 
-A native visit that sent nothing (Claude or Codex wrote nothing to their
-session record) is logged as "opened … nothing was sent", and a brand-new
-conversation that never got a message is not kept in `/sessions`. If the
-native program fails at once, its last error lines are shown after the
-screen comes back.
+When the agent's session record shows that a native visit sent no message,
+the live and reopened chat say "Nothing was sent." The exit printout says
+"opened … nothing was sent". A brand-new conversation that never got a
+message is not kept in `/sessions`. If the native program fails at once,
+its last error lines are shown after the screen comes back.
 
 Errors an agent reports are shown short: the first sentence in red and at most two
 quiet lines; the full text stays in the turn's log. A model's safety refusal (Claude:
@@ -457,7 +457,7 @@ SQLite (`database/state.db`, or `--db PATH`):
   final reply text, tool start/end with status and output, notices, errors,
   model and usage as reported, exit), with how it ended: completed, failed,
   interrupted, or crashed (no result from the agent). Resuming a conversation
-  replays its last 40 turns from this log. Turns typed in the native terminal
+  in the full screen replays all its turns from this log. Turns typed in the native terminal
   are not captured; a dim line marks where they happened.
 - `tasks` and `task_events`: objectives, agent, state, timeline.
 - `usage`: the latest reported usage per agent and window, with when it was
@@ -550,27 +550,34 @@ mark), `TERM=dumb` or no Textual (a plain line mode with `/claude`, `/codex`,
 `/resume ID`, `/sessions`, `/native`), no terminal (prints `--help`).
 `XFRAME_NO_ANIMATION=1` turns the animation off.
 
-Pastes stay pastes: a bracketed paste that contains escape sequences (a
+In the full screen, pastes stay pastes. A bracketed paste that contains escape sequences (a
 coloured log line) arrives whole, in order, with the sequences removed, and is
 never sent by itself, also when it arrives during the opening animation. A large
 paste (over 2,000 characters or 30 lines) is one piece in the input ("[pasted
 text #1: 30,000 lines, 1.5 MB]"; Backspace removes all of it) and in the
 transcript (its first lines and its size); it is sent in full.
 
-After a normal exit, every conversation that got a turn in this run (new or resumed) is printed once to the
-terminal in a compact plain form (from the redacted log; at most 400 lines,
+After a normal exit from the full screen, the turns from this run are printed
+in the order they were sent. The printout is compact and plain (from the redacted log, at most 400 lines,
 with a note when more were cut; no colour with `NO_COLOR` or when not a
 terminal), with one line on how to get back to them (`xframe`, then
 `/sessions`). A full-screen app cannot write into the terminal's scrollback
 while it runs, so inside XFRAME the transcript scrolls with pgup/pgdn; the
 printout is a record to scroll back to, not a way to continue.
 
-Limits: no history for native turns; replay shows at most the last 40 turns;
-one reply is shown up to 200,000 characters (the log keeps up to 1,000,000);
-at most 20 waiting messages per window, kept only in memory. XFRAME sets no execution or resource limits of
+The full screen shows up to 200,000 characters per reply (the log keeps up to
+1,000,000). It keeps up to 20 waiting messages per window in memory. XFRAME sets no execution or resource limits of
 its own (time, tokens, cost, processes) on what an agent does in a turn: those
 belong to the controller planned for roadmap phase 2; today the agent's own
 settings and Esc are the only limits.
+
+### Plain line mode
+
+A typed line longer than about 4,000 bytes is cut by the terminal before xframe sees it.
+A paste with several lines is read line by line, so each line is sent or run on its own.
+There is no waiting list or 20-message limit. Lines typed during a reply are read after it, in order.
+Ctrl+C during a reply drops lines typed ahead. A failed reply still lets those lines run.
+`/resume` continues the chat without printing its old turns. The full screen shows them.
 
 ## Benchmark
 

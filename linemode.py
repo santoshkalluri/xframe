@@ -36,7 +36,14 @@ HELP = """  /new               start a new chat
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
   /trust             what this folder would load and whether each agent trusts it
-  /exit              leave"""
+  /exit              leave
+
+Plain line mode
+  A typed line longer than about 4,000 bytes is cut by the terminal before xframe sees it.
+  A paste with several lines is read line by line, so each line is sent or run on its own.
+  There is no waiting list or 20-message limit. Lines typed during a reply are read after it, in order.
+  Ctrl+C during a reply drops lines typed ahead. A failed reply still lets those lines run.
+  /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
 LINE_COMMANDS = {"/new", "/help", "/sessions", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/resume",
@@ -235,11 +242,14 @@ def run(db):
     check_agents(ws)
     while True:
         try:
-            entry = input_line(draft).strip()
+            entry = input_line(draft)
             draft = ""
         except (EOFError, KeyboardInterrupt):
             out()
             return
+        if len(entry.encode(sys.stdin.encoding or "utf-8", sys.stdin.errors or "replace")) == 4095:
+            out("  Warning: this line may have been cut by the terminal.")
+        entry = entry.strip()
         command, _, argument = entry.partition(" ")
         argument = argument.strip()
         try:
@@ -301,7 +311,10 @@ def run(db):
                     if ws.thread.id != previous:
                         selected.clear()
                     name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
-                    out(f"  resumed {agents.name(row['agent'])}: {one_line(name, 60)}")
+                    count = len(history.conversation_turns(db, ws.thread.id))
+                    turns = "1 saved turn. The full screen shows it." if count == 1 else (
+                        f"{count} saved turns. The full screen shows them.")
+                    out(f"  resumed {agents.name(row['agent'])}: {one_line(name, 60)}. {turns}")
             elif command == "/evidence":
                 if not argument or argument.isdecimal() and len(argument) < 10:
                     number = int(argument or "1")

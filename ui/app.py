@@ -324,13 +324,13 @@ def evidence_from_database(path, turn_id, show_all):
         return evidence_sections(db, turn_id, show_all)
 
 
-def window_closed(name, model="", ran=None):
+def window_closed(name, model="", ran=None, grew=None):
     """The note after an agent's own window: "Claude Code (opus) window closed." and, when the
     program ended within 10 s, "... window closed after 5 s." """
     who = f"{name} ({model})" if model else name
-    if isinstance(ran, (int, float)) and ran < 10:
-        return f"{who} window closed after {max(0, round(ran))} s."
-    return f"{who} window closed."
+    elapsed = f" after {max(0, round(ran))} s" if isinstance(ran, (int, float)) and ran < 10 else ""
+    unsent = " Nothing was sent." if grew is False else ""
+    return f"{who} window closed{elapsed}.{unsent}"
 
 
 def jobs_here(db, folder):
@@ -401,7 +401,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
         model = visit.get("model") or one_line(row["model"] or "", 60).partition(" · ")[0]
         if model and agents.known(row["agent"]):
             model = agents.get(row["agent"]).display_model(model)
-        return [info_line(g, window_closed(name, model, visit.get("ran")))]
+        return [info_line(g, window_closed(name, model, visit.get("ran"), visit.get("grew")))]
     items, tools, done, end, reading = [], {}, None, None, None
     compaction_point = None
     evidence_line = ""
@@ -3434,7 +3434,8 @@ class XframeApp(Team, Jobs, Actions, App):
         """Every key xframe has, with what it does (/help and /shortcuts)."""
         g = self.glyphs
         return [
-            ("enter", "send; while a reply runs, the message waits its turn (up to 20)"),
+            ("enter", "send to the selected entry. It waits if its entry is busy (up to 20). "
+                      "Each entry can run its own reply at the same time."),
             ("ctrl+j", "new line (also alt+enter, or \\ then enter)"),
             (g.up_down, "previous and next input"),
             ("esc", "close a list; take back the last waiting message; stop the reply (or a task's try)"),
@@ -5247,11 +5248,11 @@ class XframeApp(Team, Jobs, Actions, App):
         finished = self.finish_window(key, code)
         if finished is None or self.leaving or self._closing or self._closed:
             return                               # /close or leaving already finished the visit
-        ran, error = finished
+        ran, grew, error = finished
         if reason:
             await self.add(warn_line(self.glyphs, f"{name}'s own window: {reason}"))
         else:
-            await self.note(window_closed(name, shown, ran))
+            await self.note(window_closed(name, shown, ran, grew))
         from agents.base import closed_line
         line = closed_line([str(n) for n in closed])          # what its keeper closed (agents/keeper.py)
         if line:
@@ -5278,7 +5279,8 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def finish_window(self, key, code=None):
         """The visit in an entry's own window is over: record it (once) and forget the window.
-        Returns (how long its program ran, history error), or None when already done."""
+        Returns (how long its program ran, whether a message was sent, history error),
+        or None when already done."""
         window = self.windows.pop(key, None)
         if window is None:
             return None
@@ -5286,12 +5288,12 @@ class XframeApp(Team, Jobs, Actions, App):
         ran = window.get("ran")                  # how long the program itself ran (its wrapper says)
         window["job"].unlink(missing_ok=True)
         window["status"].unlink(missing_ok=True)
-        _, error = window["ws"].finish_native(window["lock"], code, seconds, ran=ran, model=window["model"])
+        grew, error = window["ws"].finish_native(window["lock"], code, seconds, ran=ran, model=window["model"])
         try:
             self.show_queue()
         except NoMatches:
             pass
-        return ran, error
+        return ran, grew, error
 
     @staticmethod
     def window_program(window):

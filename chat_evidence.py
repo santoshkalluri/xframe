@@ -33,6 +33,7 @@ _CHECKS = {
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
 _TIMEOUT = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)[smhd]?")
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
+_PYTHON_OPTION = re.compile(r"-[bBdEiIOPqRsSuvx]*(?:([mWX])(.*))?", re.S)
 _RUNNER_MENTION = re.compile(r"\b(?:" + "|".join(
     sorted(r"\s+".join(check) for check in _CHECKS if check[0] != "python")) + r")\b", re.I)
 _TEST_NAME = re.compile(r"(?:^|[^a-z0-9])(?:tests?|specs?|checks?)(?:$|[^a-z0-9])", re.I)
@@ -191,6 +192,24 @@ def _command_positions(tokens, exit_code):
         previous, words = token, []
 
 
+def _python_module(args):
+    """Read interpreter options up to the module, script, or inline program."""
+    args = iter(args)
+    for word in args:
+        if word == "--check-hash-based-pycs":
+            next(args, None)
+            continue
+        option = _PYTHON_OPTION.fullmatch(word)
+        if option is None or word == "-":
+            return None
+        kind, value = option.groups()
+        if kind is not None:
+            argument = value or next(args, None)
+            if kind == "m":
+                return argument
+    return None
+
+
 def _read_checks(command, exit_code):
     """Recognize runner spellings and shell background operators without running anything."""
     uncertain = bool(_RUNNER_MENTION.search(command))
@@ -206,7 +225,7 @@ def _read_checks(command, exit_code):
                 continue
             name = words[0].rsplit("/", 1)[-1]
             python = _PYTHON.fullmatch(name)
-            prefix = ("python" if python else name, *words[1:3])
+            prefix = ("python", "-m", _python_module(words[1:])) if python else (name, *words[1:3])
             if any(prefix[:size] in _CHECKS for size in (1, 2, 3)):
                 if allowed and active:
                     seen = True
