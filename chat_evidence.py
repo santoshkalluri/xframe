@@ -31,6 +31,16 @@ _CHECKS = {
     ("make", "test"), ("make", "check"), ("tox",), ("nox",), ("ctest",), ("mvn", "test"),
     ("gradle", "test"), ("jest",), ("vitest",), ("phpunit",), ("rspec",),
 }
+# Structure also places linters, type checkers, and validation commands.
+_STRUCTURE_CHECKS = {
+    ("ruff", "check"), ("flake8",), ("mypy",), ("pyright",), ("tsc",), ("eslint",),
+    ("cargo", "check"), ("cargo", "clippy"), ("go", "vet"),
+    ("python", "-m", "flake8"), ("python", "-m", "mypy"),
+}
+_STRUCTURE_CHECK_OPTIONS = {
+    ("git", "diff"): "--check",
+    ("ruff", "format"): "--check",
+}
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
 _TIMEOUT = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)[smhd]?")
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
@@ -212,7 +222,7 @@ def _python_module(args):
     return None
 
 
-def _read_checks(command, exit_code):
+def _read_checks(command, exit_code, *, matches=None):
     """Recognize runner spellings and shell background operators without running anything."""
     uncertain = bool(_RUNNER_MENTION.search(command))
     seen, background = False, False
@@ -228,7 +238,8 @@ def _read_checks(command, exit_code):
             name = words[0].rsplit("/", 1)[-1]
             python = _PYTHON.fullmatch(name)
             prefix = ("python", "-m", _python_module(words[1:])) if python else (name, *words[1:3])
-            if any(prefix[:size] in _CHECKS for size in (1, 2, 3)):
+            if (matches(prefix, words[1:]) if matches is not None
+                    else any(prefix[:size] in _CHECKS for size in (1, 2, 3))):
                 if allowed and active:
                     seen = True
                 uncertain = True

@@ -3186,9 +3186,9 @@ class XframeApp(Team, Jobs, Actions, App):
         if structure and mode not in ("", "earlier"):
             await self.note("Use /evidence structure or /evidence structure earlier.")
             return
-        session = self.ws.session if structure else None
+        session = self.ws.session
         replies = (history.evidence_replies(self.ws.db, self.thread.id, limit=-1 if mode == "earlier" else 1,
-                                            native_id=session) if not structure or session else [])
+                                            native_id=session) if session else [])
         if not replies:
             await self.note("No finished replies in this entry." if structure else "No finished replies in this chat.")
         elif not mode:

@@ -903,7 +903,7 @@ def claude_turn(native_id, mode):
               "message": {"id": "msg_fake_text", "role": "assistant",
                           "content": [{"type": "text", "text": text}]}})
 
-    def tool(tool_id, name, data, output, is_error, wait=0.0):
+    def tool(tool_id, name, data, output, is_error, wait=0.0, work=None):
         emit({"type": "stream_event", "session_id": native_id,
               "event": {"type": "content_block_start", "index": 1,
                         "content_block": {"type": "tool_use", "id": tool_id, "name": name, "input": {}}}})
@@ -911,6 +911,9 @@ def claude_turn(native_id, mode):
               "message": {"id": "msg_fake_tool", "role": "assistant",
                           "content": [{"type": "tool_use", "id": tool_id, "name": name, "input": data}]}}, 0.4)
         time.sleep(wait)                         # the step is running meanwhile
+        if work is not None:
+            run = work()
+            output, is_error = run.stdout, bool(run.returncode)
         block = {"type": "tool_result", "tool_use_id": tool_id, "content": output}
         if is_error:
             block["is_error"] = True
@@ -946,6 +949,13 @@ def claude_turn(native_id, mode):
         sys.stdout.flush()
         os.kill(os.getpid(), signal.SIGKILL)
     emit(init)
+    if mode == "bookliteral":
+        for index, (command, cwd) in enumerate(json.loads(os.environ["FAKE_BOOK_LITERAL"])):
+            tool(str(index), "Bash", {"command": command}, "", False,
+                 work=lambda: subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True))
+        stream_text(BOOK_REPLY)
+        result(BOOK_REPLY)
+        return
     if mode == "review":
         text = review_answer(
             lambda command, run: tool("review-command", "Bash", {"command": command}, run.stdout, bool(run.returncode)),
@@ -1568,16 +1578,45 @@ def appserver_turn(out, stop, thread, turn, mode):
             path.write_bytes(content)
         item("fileChange", {**data, "status": "completed"})
 
-    if mode in ("structurebefore", "structureafter", "structureplacesbefore", "structureplacesafter",
+    if mode == "structurerename":
+        time.sleep(.18)
+        old, new = Path.cwd() / "core.py", Path.cwd() / "moved.py"
+        move = {"id": "move", "changes": [{"path": str(old), "kind": {"type": "update", "movePath": str(new)}}]}
+        item("fileChange", {**move, "status": "inProgress"}, started=True)
+        old.rename(new)
+        item("fileChange", {**move, "status": "completed"})
+        message(BOOK_REPLY)
+        return completed()
+
+    if mode == "structureparallel":
+        time.sleep(.18)
+        path = Path.cwd() / "core.py"
+        edit = {"id": "edit", "changes": [{"path": str(path), "kind": {"type": "update"}}]}
+        python = os.environ["P6_PYTHON"]
+        check = {"id": "check", "command": f"{shlex.quote(python)} -m unittest test_sample"}
+        item("fileChange", {**edit, "status": "inProgress"}, started=True)
+        item("commandExecution", {**check, "status": "inProgress"}, started=True)
+        with subprocess.Popen([python, "-m", "unittest", "test_sample"], stderr=subprocess.DEVNULL) as process:
+            path.write_text(path.read_text().replace("+ 1", "+ 2"))
+            item("fileChange", {**edit, "status": "completed"})
+            code = process.wait()
+        item("commandExecution", {**check, "status": "failed" if code else "completed", "exitCode": code})
+        message(BOOK_REPLY)
+        return completed()
+
+    if mode in ("structurebefore", "structureafter", "structureclock", "structureplacesbefore", "structureplacesafter",
                 "structureplacesquiet"):
         def command(text, argv, cwd=None):
-            data = {"id": "structure-check", "command": text, "startedAtMs": time.time_ns() // 1_000_000}
+            data = {"id": "structure-check", "command": text}
+            if mode != "structureclock":
+                data["startedAtMs"] = time.time_ns() // 1_000_000
             if cwd is not None:
                 data["cwd"] = str(cwd)
             item("commandExecution", {**data, "status": "inProgress"}, started=True)
             result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+            if mode != "structureclock":
+                data["completedAtMs"] = time.time_ns() // 1_000_000
             item("commandExecution", {**data, "status": "failed" if result.returncode else "completed",
-                                      "completedAtMs": time.time_ns() // 1_000_000,
                                       "exitCode": result.returncode, "aggregatedOutput": result.stderr})
 
         if mode.startswith("structureplaces"):

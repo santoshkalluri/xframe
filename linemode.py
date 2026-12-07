@@ -29,15 +29,17 @@ from textsafe import clean, one_line, out
 from version import VERSION
 from workspace import SessionStarted, Workspace, relative_time, tilde
 
-HELP = """  /new               start a new chat
-  /AGENT             switch agent: {agents}
+HELP = f"""  /new               start a new chat
+  /AGENT             switch agent: {{agents}}
   /sessions          list saved chats
   /compact-at        show limits, or set one (150k, claude 150k, codex off)
   /tool-cap          show or set the Codex tool-result cap (500 to 10,000 tokens, or off)
   /usage             show plan usage and credits
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /evidence structure [N]  show changed code and check timing for this entry's reply
-  /evidence structure earlier  list replies. Map leads give no proof that tests passed.
+  /evidence structure earlier  list finished replies in this entry
+                     {reply_structure.LEADS}
+                     {reply_structure.PROOF}
   /review AGENT     ask another agent to review the selected agent's last finished ordinary reply
   /review show      show the review request without sending it
   /catchup show     show turns xframe has not sent this agent
@@ -450,7 +452,8 @@ def run(db):
                     show_structure(ws, position.strip())
                 elif not argument or argument.isdecimal() and len(argument) < 10:
                     number = int(argument or "1")
-                    replies = history.evidence_replies(db, ws.thread.id, limit=number)
+                    replies = (history.evidence_replies(db, ws.thread.id, limit=number, native_id=ws.session)
+                               if ws.session else [])
                     if 1 <= number <= len(replies):
                         book = history.reply_evidence(db, replies[number - 1]["id"])
                         if book is None:
@@ -468,7 +471,9 @@ def run(db):
                 else:
                     out("  Use /evidence or /evidence N (1 = last reply).")
                     if argument == "earlier":
-                        for number, reply in enumerate(history.evidence_replies(db, ws.thread.id, limit=5), 1):
+                        replies = (history.evidence_replies(db, ws.thread.id, limit=5, native_id=ws.session)
+                                   if ws.session else [])
+                        for number, reply in enumerate(replies, 1):
                             out(f"  {number}  {one_line(redact.terminal(reply['prompt'] or ''), 80)}")
             elif command == "/review":
                 try:

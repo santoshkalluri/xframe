@@ -377,21 +377,25 @@ def exit_recorded(db, turn_id):
                       (turn_id,)).fetchone() is not None
 
 
-def evidence_replies(db, conversation, limit=-1, *, native_id=None):
-    """Reply identities and first owner message for the evidence picker."""
+def evidence_replies(db, conversation, limit=-1, *, native_id=None, finished_only=True):
+    """Reply identities and first owner message, including reviews attached to the entry."""
     return db.execute("""
-        SELECT t.id, t.agent, t.started,
+        SELECT t.id, t.agent, t.started, t.outcome,
                (SELECT json_extract(u.payload, '$.text') FROM turn_events u
                 WHERE u.turn_id=t.id AND u.kind='user' ORDER BY u.seq LIMIT 1) AS prompt
         FROM turns t
         WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
                (SELECT native_id FROM agent_sessions WHERE conversation=?)))
           AND t.task_id IS NULL AND t.outcome NOT IN ('running', 'native')
-          AND (? IS NULL OR t.native_id=?)
+          AND (NOT ? OR t.outcome='completed')
+          AND (? IS NULL OR t.native_id=? OR EXISTS (
+               SELECT 1 FROM turn_events r
+               JOIN turns source ON source.id=json_extract(r.payload, '$.review_turn')
+               WHERE r.turn_id=t.id AND r.kind='user' AND source.native_id=?))
           AND NOT EXISTS (SELECT 1 FROM turn_events u WHERE u.turn_id=t.id AND u.kind='user'
                AND (json_extract(u.payload, '$.plan') OR json_extract(u.payload, '$.advice')))
         ORDER BY COALESCE(t.finished, t.started) DESC, t.id DESC LIMIT ?
-        """, (conversation, conversation, native_id, native_id, limit)).fetchall()
+        """, (conversation, conversation, finished_only, native_id, native_id, native_id, limit)).fetchall()
 
 
 def reply_evidence(db, turn_id):
