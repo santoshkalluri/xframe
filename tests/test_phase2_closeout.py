@@ -349,7 +349,7 @@ def recovery_window(mode, db, folder, conversation="", native_id=""):
                 await asyncio.Event().wait()
 
     if mode == "legacy advice":
-        with mock.patch("ui.team.hold_try_lock", return_value=nullcontext()):
+        with mock.patch("ui.team.hold_record_lock", return_value=nullcontext()):   # an older window: no advice lock
             asyncio.run(open_window())
     else:
         asyncio.run(open_window())
@@ -451,7 +451,7 @@ class WindowRecovery(unittest.TestCase):
             print(next(line.strip() for line in screen.splitlines() if line.strip().startswith("jobs ")))
             self.assertEqual(turn[2], "interrupted")
             self.assertIsNotNone(turn[3])
-            self.assertEqual(advice, {"none": "xframe was closed before it came"})
+            self.assertEqual(advice, {"none": "xframe was closed before it came", "tokens": None})
             self.assertIn("1 needs you", screen)
             self.assertIn("waits for you", screen)
 
