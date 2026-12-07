@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 from urllib.parse import urlsplit
 import uuid
 
@@ -24,6 +25,9 @@ import trust
 from sessions import ProtocolError
 
 SPENDING_GATE = "Live requests are disabled because XFrame cannot enforce a spending limit yet."
+KEY_CHANGED = "the key changed: make a new revision in F2"
+KEY_BINDING_ERROR = "cannot check this provider's key binding. Check its state directory."
+INVALID_PROFILE = "this provider's saved settings are invalid. Edit the profile in F2."
 FIELDS = ("runtime", "endpoint", "model", "key_env")
 _local_fixture = None  # Owned HTTPServer in the isolated compatibility-check process.
 
@@ -124,9 +128,52 @@ def spending_block(endpoint, live_enabled=False):
     return SPENDING_GATE
 
 
-def provider_block(endpoint, live_enabled, key_env):
-    return (spending_block(endpoint, live_enabled)
-            or ("" if os.environ.get(key_env) else f"Set {key_env} before opening XFrame."))
+def profile_problem(row):
+    try:
+        _validate(row["name"], row)
+    except (AttributeError, TypeError, ValueError):
+        return INVALID_PROFILE
+    return ""
+
+
+def credential_problem(directory, key_env, *, bind=False):
+    """Check a saved binding. Only a launch can create the first binding."""
+    secret = os.environ.get(key_env)
+    if not secret:
+        return f"Set {key_env} before opening XFrame."
+    path = directory / "credential.binding"
+    try:
+        if bind:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT if bind else os.O_RDONLY
+        try:
+            fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except FileNotFoundError:
+            if not bind:
+                return ""
+            raise
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return KEY_BINDING_ERROR
+        with os.fdopen(fd, "a+b" if bind else "rb") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX if bind else fcntl.LOCK_SH)
+            handle.seek(0)
+            saved = handle.read(65)
+            if len(saved) not in (0, 64):
+                return KEY_BINDING_ERROR
+            if saved:
+                fingerprint = hmac.digest(saved[:32], os.fsencode(secret), hashlib.sha256)
+                if not hmac.compare_digest(saved[32:], fingerprint):
+                    return KEY_CHANGED
+            elif bind:
+                salt = os.urandom(32)
+                fingerprint = hmac.digest(salt, os.fsencode(secret), hashlib.sha256)
+                handle.write(salt + fingerprint)
+                handle.flush()
+                os.fsync(handle.fileno())
+    except (OSError, ValueError):
+        return KEY_BINDING_ERROR
+    return ""
 
 
 def read_silk_balance(secret):
@@ -169,27 +216,28 @@ class Provider:
         self.id = row["id"]
         if not is_profile_id(self.id):
             raise ValueError("Invalid stored provider identity.")
-        self.name = row["name"]
+        self.profile_problem = profile_problem(row)
+        self.name = row["name"] if isinstance(row["name"], str) else "Invalid provider"
         self.command_name = "provider-" + self.name
-        self.endpoint = row["endpoint"].rstrip("/")
-        self.profile_model = row["model"]
-        self.key_env = row["key_env"]
+        self.endpoint = row["endpoint"].rstrip("/") if not self.profile_problem else ""
+        self.profile_model = row["model"] if not self.profile_problem else ""
+        self.key_env = row["key_env"] if isinstance(row["key_env"], str) else ""
         self.runtime = row["runtime"]
         self.live_enabled = "live_enabled" in row.keys() and bool(row["live_enabled"])
         self.directory = sessions.state_dir() / "providers" / self.id
+        self.colour_place = 0
 
-    def block_reason(self):
-        return provider_block(self.endpoint, self.live_enabled, self.key_env)
+    def block_reason(self, *, bind=False):
+        return (self.profile_problem or spending_block(self.endpoint, self.live_enabled)
+                or credential_problem(self.directory, self.key_env, bind=bind))
 
     def process_env(self):
-        reason = self.block_reason()
+        reason = self.block_reason(bind=True)
         if reason:
             raise ProtocolError(reason)
         secret = os.environ.get(self.key_env)
         if not secret:
             raise ProtocolError(f"Set the credential in {self.key_env} before using {self.name}.")
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._bind_credential(secret)
         # The native runtime gets one selected credential and its own persistent home.
         env = {k: v for k, v in os.environ.items() if k in {
             "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR", "XDG_RUNTIME_DIR",
@@ -199,23 +247,14 @@ class Provider:
         env.update(self.native_env(secret))
         return env
 
-    def _bind_credential(self, secret):
-        # Serialize the first binding, including when two windows start together.
-        path = self.directory / "credential.binding"
-        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "a+b") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            handle.seek(0)
-            saved = handle.read(65)
-            salt = saved[:32] if saved else os.urandom(32)
-            fingerprint = hmac.digest(salt, secret.encode(), hashlib.sha256)
-            if saved:
-                if len(saved) != 64 or not hmac.compare_digest(saved[32:], fingerprint):
-                    raise ProtocolError("Provider credential changed. Create a new profile revision.")
-            else:
-                handle.write(salt + fingerprint)
-                handle.flush()
-                os.fsync(handle.fileno())
+    def clean_output(self, value):
+        return redact.provider_key(value, os.environ.get(self.key_env))
+
+    def probe_now(self, path=None, near=None):
+        try:
+            return super().probe_now(path, near)
+        except ProtocolError as exc:
+            return {"error": self.clean_output(str(exc))}
 
     def capabilities(self, db=None, probe=True):
         if self.retired:
@@ -236,7 +275,8 @@ class Provider:
                           reason="Select an active provider.", model=self.profile_model)
         reason = self.block_reason()
         if reason:
-            state = "spending blocked" if reason == SPENDING_GATE else "API key required"
+            state = ("spending blocked" if reason == SPENDING_GATE else
+                     "API key required" if reason.startswith("Set ") else "provider blocked")
             return Status(self.id, self.name, True, "", [], [], state=state,
                           reason=reason, model=self.profile_model, model_source="provider profile")
         return super().get_status(db, workspace, probe, view)
@@ -244,7 +284,13 @@ class Provider:
     def check(self, workspace=None):
         if self.block_reason():
             return {}
-        return super().check(workspace)
+        try:
+            return super().check(workspace)
+        except (AttributeError, IndexError, KeyError, OSError, ProtocolError, TypeError, ValueError):
+            facts = {"error": "cannot start: the provider's runtime check failed"}
+            self._facts[self.detect()] = facts
+            self._checked = True
+            return facts
 
     def current_model(self, db, *, use_choices=True):
         return self.profile_model, "", "provider profile"
@@ -504,10 +550,16 @@ def load(db, keep=()):
     rows = manage(db, "list")
     unload()
     AgentAdapter.profile_key_names = frozenset(key for key, in db.execute(
-        "SELECT DISTINCT key_env FROM provider_profiles"))
+        "SELECT DISTINCT key_env FROM provider_profiles") if isinstance(key, str))
+    places = {name: place for place, (name,) in enumerate(db.execute(
+        "SELECT name FROM provider_profiles GROUP BY name ORDER BY MIN(rowid)"))}
     for row in rows:
+        if not is_profile_id(row["id"]):
+            continue
         adapter = ClaudeProfile if row["runtime"] == "claude" else CodexProfile
-        agents.register(adapter(row))
+        entry = adapter(row)
+        entry.colour_place = places[row["name"]]
+        agents.register(entry)
     # Keep the last selection visible if another window retired it. The next message
     # must require an explicit switch, even when a subscription CLI is installed.
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():
@@ -518,6 +570,7 @@ def load(db, keep=()):
             old = db.execute("SELECT * FROM provider_profiles WHERE id=? AND active=0", (key,)).fetchone()
             if old:
                 adapter = (ClaudeProfile if old["runtime"] == "claude" else CodexProfile)(old)
+                adapter.colour_place = places[old["name"]]
                 adapter.name += " (retired)"
                 adapter.retired = True
                 adapter.command_name = "retired-" + key[-8:]
@@ -525,15 +578,19 @@ def load(db, keep=()):
 
 
 def active_record(db, key):
-    return db.execute("""SELECT endpoint,key_env,profile_id IS NOT NULL AS live_enabled
+    return db.execute("""SELECT provider_profiles.*,profile_id IS NOT NULL AS live_enabled
         FROM provider_profiles LEFT JOIN live_provider_approvals ON profile_id=id
         WHERE id=? AND active=1""", (key,)).fetchone()
 
 
 def launch_reason(db, key):
+    if not is_profile_id(key):
+        return INVALID_PROFILE
     row = active_record(db, key)
-    return (provider_block(row[0].rstrip("/"), row[2], row[1]) if row else
-            "This provider revision has been retired. Choose an active provider for new work.")
+    if not row:
+        return "This provider revision has been retired. Choose an active provider for new work."
+    return (profile_problem(row) or spending_block(row["endpoint"].rstrip("/"), row["live_enabled"])
+            or credential_problem(sessions.state_dir() / "providers" / key, row["key_env"]))
 
 
 def usage_records(db, name):

@@ -8,7 +8,7 @@ from textual import work
 
 from agents import profiles
 from ui.chooser import Choice, Picker
-from ui.theme import PLAIN, DIM
+from ui.theme import PLAIN, DIM, agent_style
 from textsafe import one_line
 from usage import when_text
 
@@ -23,12 +23,20 @@ def choice(value, label, detail=""):
     return Choice(value, [(label, PLAIN), (detail, DIM)])
 
 
-def provider_choice(action, row, label):
+def provider_choice(db, action, row, label):
     detail = row["model"]
-    if profiles.spending_block(row["endpoint"], row.get("live_enabled", False)):
+    key = row.get("id")
+    reason = profiles.launch_reason(db, key) if key else profiles.SPENDING_GATE
+    if reason == profiles.SPENDING_GATE:
         detail += " · live requests disabled"
-    elif not os.environ.get(row["key_env"]):
+    elif reason.startswith("Set "):
         detail += f" · needs {row['key_env']}"
+    elif reason == profiles.INVALID_PROFILE:
+        detail = reason
+    elif reason:
+        detail = f"{detail} · {reason}" if isinstance(detail, str) else reason
+    if key:
+        return Choice((action, row), [(label, agent_style(key)), (detail, DIM)], keep_name_style=True)
     return choice((action, row), label, detail)
 
 
@@ -70,15 +78,16 @@ class ProviderMenu:
             return
         row = next((row for row in rows
                     if row["name"] == SILK["name"] and row["live_enabled"]
+                    and isinstance(row["endpoint"], str)
                     and row["endpoint"].rstrip("/").removesuffix("/v1") == SILK["endpoint"]), None)
-        if not row or not (secret := os.environ.get(row["key_env"])):
+        if not row or profiles.launch_reason(self.ws.db, row["id"]):
             self.silk_balance = None
             return
         key = row["id"]
         old = getattr(self, "silk_balance", None)
         try:
-            reading = await asyncio.to_thread(profiles.read_silk_balance, secret)
-        except (OSError, ValueError, OverflowError, http.client.HTTPException):
+            reading = await asyncio.to_thread(profiles.read_silk_balance, os.environ[row["key_env"]])
+        except (KeyError, OSError, ValueError, OverflowError, http.client.HTTPException):
             reading = old[1] if old and old[0] == key else None
             failed = True
         else:
@@ -119,13 +128,13 @@ class ProviderMenu:
         options = []
         for row in rows:
             silk = row["name"] == SILK["name"] and row["endpoint"] == SILK["endpoint"]
-            options.append(provider_choice("use", row, "Silk Compute" if silk else row["name"]))
+            options.append(provider_choice(self.ws.db, "use", row, "Silk Compute" if silk else row["name"]))
         if not any(row["name"] == "silk" for row in rows):
-            options.insert(0, provider_choice("preset", SILK, "Silk Compute"))
+            options.insert(0, provider_choice(self.ws.db, "preset", SILK, "Silk Compute"))
         options.append(choice(("add", None), "Add custom provider"))
         if rows:
             options.extend((choice(("edit", None), "Edit provider"), choice(("remove", None), "Remove provider")))
-        self.open_chooser(Picker("providers", "API providers", options, keeps_input=True))
+        self.open_chooser(Picker("providers", "API providers", options, separate_filter=True))
 
     def refresh_providers(self):
         profiles.load(self.ws.db, keep={pane.agent for pane in self.panes.values()})
@@ -139,8 +148,9 @@ class ProviderMenu:
             return
         action, row = value
         if action in ("edit", "remove") and row is None:
-            options = [choice((action, p), p["name"], p["model"]) for p in profiles.manage(self.ws.db, "list")]
-            self.open_chooser(Picker("providers", f"{action.capitalize()} provider", options, keeps_input=True))
+            options = [provider_choice(self.ws.db, action, p, p["name"])
+                       for p in profiles.manage(self.ws.db, "list")]
+            self.open_chooser(Picker("providers", f"{action.capitalize()} provider", options, separate_filter=True))
             return
         if action == "remove":
             options = [choice(("cancel", None), "Keep profile"), choice(("confirm-remove", row), "Remove profile")]
@@ -167,6 +177,9 @@ class ProviderMenu:
             if action == "preset":
                 row, = profiles.manage(self.ws.db, "add", **row)
             self.refresh_providers()
+            if not profiles.is_profile_id(row["id"]):
+                await self.note(profiles.INVALID_PROFILE)
+                return
             if not profiles.active_record(self.ws.db, row["id"]):
                 await self.note("This provider changed. Press F2 to select its current profile.")
                 return
@@ -194,8 +207,11 @@ class ProviderMenu:
             self.provider_question(context)
             return
         fields = context["fields"]
+        old = fields.get("id")
+        changed_key = old is not None and profiles.launch_reason(self.ws.db, old) == profiles.KEY_CHANGED
         try:
-            row, = profiles.manage(self.ws.db, context["action"], fields["name"], expected_id=fields.get("id"),
+            row, = profiles.manage(self.ws.db, context["action"], fields["name"], expected_id=old,
+                                   new_revision=changed_key,
                                    **{key: fields[key] for key in profiles.FIELDS})
         except (ValueError, sqlite3.Error) as exc:
             self.composer.restore(context["draft"])

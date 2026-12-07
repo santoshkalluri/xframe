@@ -29,8 +29,15 @@ top of the chat and scrolls away with it; `/new` shows it again.
 
 Press **F2** in XFrame to open **API providers**. Choose **Silk Compute** and press
 **Enter** to select it. XFrame remembers the selection when you reopen the workspace.
-The same menu lets you add, edit and remove custom profiles. For credentials, enter the
-name of an environment variable in the form. Keep the key itself out of the form.
+The same menu lets you add, edit and remove custom profiles. Type to filter the list and
+press **Enter** to choose the highlighted row. For credentials, enter the name of an
+environment variable in the form. Keep the key itself out of the form.
+
+Provider names use their own colours in F2 and in chat. XFrame assigns colours from a
+12-colour palette in saved creation order, including after a restart. Visible retired
+revisions use spare colours. Once the palette is full, colours repeat. Removing a
+profile can free a colour for a later entry.
+These colours are distinct on a dark 256-colour or truecolour terminal.
 
 Profiles belong to the selected XFrame database. The optional command-line equivalents
 and local compatibility check are shown below.
@@ -63,7 +70,9 @@ selected runtime. Send messages from XFrame when using an external profile.
 
 Edits to the endpoint, model, credential reference or runtime create a new revision. Historical
 usage stays with the previous revision. Removed revisions cannot start another turn. A changed
-credential value on a bound revision requires a new revision. Each revision uses its own native
+key blocks its revision. Use **Edit provider** in F2 and save to create a new revision,
+even if the fields stay the same. The new revision needs its own live approval.
+Each revision uses its own native
 configuration and session directory under XFrame's state directory in `providers/<profile-id>/`.
 Native project instructions, tools and approvals follow the selected CLI. Global subscription
 settings, plugins and MCP credentials are not copied into the profile. RAG availability depends

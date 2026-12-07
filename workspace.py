@@ -994,7 +994,8 @@ class Workspace:
         turn = self.turn
         if turn is None:
             return False, "no reply runs"
-        if await turn.steer(text):
+        style = simple_line(self.db)
+        if await turn.steer(events.StyledSteer(text, style) if style else text):
             return True, ""
         return False, getattr(turn, "steer_refusal", "") or ""
 
@@ -1318,7 +1319,7 @@ class Recorder:
         elif isinstance(event, events.Steered) and event.state == "read":
             self.dropped = "".join(self.buffer).strip() or None
             self.flush()                     # what it had written so far comes before it
-            log.event("user", text=event.text, mid=True)         # his message, read mid-run: in this turn
+            log.event("user", text=event.text, mid=True, **({"style": event.style} if event.style else {}))
         elif isinstance(event, events.Notice):
             if event.compaction is not None:
                 if not event.compaction.get("warning"):

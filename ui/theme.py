@@ -273,26 +273,32 @@ class Glyphs:
 
 _AGENT_COLOURS = {}
 # API providers run on the Claude Code or the Codex program, but each is its own entry on screen:
-# it gets its own colour, never the program's. Hues between Codex's cyan and red, away from the
-# status colours (green, yellow, red); the second value is the ANSI slot when the terminal's
-# colours are not known.
-PROVIDER_COLOURS = (("#748ffc", 4), ("#da77f2", 5), ("#f783ac", 13), ("#b197fc", 12), ("#c0eb75", 10), ("#63e6be", 14))
-_PROVIDER_PLACES = {}
+# The extended ANSI slots keep these distinct on a 256-colour terminal too.
+PROVIDER_COLOURS = (
+    ("#5fafff", 75), ("#af87ff", 141), ("#ff87ff", 213), ("#ff5f87", 204),
+    ("#ff8700", 208), ("#87d787", 114), ("#afff5f", 155), ("#00d7af", 43),
+    ("#8787af", 103), ("#d75f5f", 167), ("#ffd7ff", 225), ("#d0d0d0", 252),
+)
 
 
 def provider_place(key):
-    """Which provider colour this profile has: its place among the saved profiles, so it is the
-    same every start; a place still held by another loaded profile is skipped."""
+    """Use saved creation order. Assign unused colours to collisions and retired entries."""
     import agents
-    from agents.profiles import is_profile_id
-    if key not in _PROVIDER_PLACES:
-        profiles = [other for other in agents.ids() if is_profile_id(other)]
-        taken = {place for other, place in _PROVIDER_PLACES.items() if other in profiles}
-        place = profiles.index(key) if key in profiles else len(profiles)
-        while place % len(PROVIDER_COLOURS) in taken and len(taken) < len(PROVIDER_COLOURS):
-            place += 1
-        _PROVIDER_PLACES[key] = place % len(PROVIDER_COLOURS)
-    return _PROVIDER_PLACES[key]
+    from agents.profiles import Provider
+    palette_size = len(PROVIDER_COLOURS)
+    entry = agents.get(key)
+    if not entry.retired and entry.colour_place < palette_size:
+        return entry.colour_place
+    entries = sorted((adapter for adapter in map(agents.get, agents.ids()) if isinstance(adapter, Provider)),
+                     key=lambda adapter: (adapter.retired, adapter.colour_place, adapter.id))
+    taken = set()
+    for adapter in entries:
+        place = adapter.colour_place % palette_size
+        if place in taken and len(taken) < palette_size:
+            place = next(free for free in range(palette_size) if free not in taken)
+        if adapter is entry:
+            return place
+        taken.add(place)
 
 
 def agent_colour(key):
@@ -302,14 +308,16 @@ def agent_colour(key):
     own cyan or yellow)."""
     if "NO_COLOR" in os.environ:
         return None
+    import agents
+    from rich.color import Color
+    from agents.profiles import Provider
+    adapter = agents.get(key) if agents.known(key) else None
+    if isinstance(adapter, Provider):
+        start, slot = PROVIDER_COLOURS[provider_place(key)]
+        return (Color.parse(readable(start, REPORTED["fg"], REPORTED["bg"])) if KNOWN
+                else Color.from_ansi(slot))
     if key not in _AGENT_COLOURS:
-        import agents
-        from rich.color import Color
-        from agents.profiles import is_profile_id
-        adapter = agents.get(key) if agents.known(key) else None
         start, slot = (adapter.colour, adapter.colour_slot) if adapter else ("#a0a0a0", 7)
-        if adapter and is_profile_id(key):
-            start, slot = PROVIDER_COLOURS[provider_place(key)]
         if KNOWN:
             _AGENT_COLOURS[key] = Color.parse(readable(start, REPORTED["fg"], REPORTED["bg"]))
         else:
@@ -329,6 +337,8 @@ def agent_css(key):
         return "ansi_default"
     if colour.triplet is not None:
         return colour.triplet.hex
+    if colour.number >= 16:
+        return colour.get_truecolor().hex
     return f"ansi_{['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'][colour.number % 8]}"
 
 

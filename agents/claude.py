@@ -454,8 +454,9 @@ class Claude(AgentAdapter):
 
     def probe(self, path, cwd):
         def output(*args):
-            return subprocess.check_output([path, *args], stderr=subprocess.STDOUT, cwd=cwd, env=self.process_env(),
-                                           stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout)
+            return self.clean_output(subprocess.check_output(
+                [path, *args], stderr=subprocess.STDOUT, cwd=cwd, env=self.process_env(),
+                stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout))
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
         return {"version": version.removesuffix(" (Claude Code)").strip(),
