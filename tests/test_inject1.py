@@ -60,12 +60,12 @@ def evaluate(box):
          ("see /home/user/(web-recipe)/file", ("quiet", "")),
          (r"see ./web-recipe, ../motion or C:\skills\panel-tools", ("quiet", "")),
          ("pls /web-recipe.", ("named", "web-recipe")), ("try panel tools", ("named", "panel-tools")),
-         ("hey the skill for motion maybe", ("named", "motion")), ("anatomy skills", ("named", "anatomy"))),
+         ("hey the skill for motion maybe", ("quiet", "")), ("anatomy skills", ("quiet", ""))),
         (("yeh use web-recipe skill", ("named", "web-recipe")),
          ("use the panel-tools skill", ("named", "panel-tools")),
          ("with the motion skill", ("named", "motion")), ("could we do this with some motion", ("quiet", ""))),
         (("hmm please use the panel tools skill to compare deeply nested panels with mouse focus", ("named", "panel-tools")),
-         ("the web-recipe could help", ("named", "web-recipe")),
+         ("the web-recipe could help", ("quiet", "")),
          ("do a passive scan of that site including headers redirects and public pages pls", ("cue", "")),
          ("run it", ("quiet", "")), ("just continue", ("quiet", "")),
          ("please check reported connection failures across multiple terminals and record exact steps", ("quiet", ""))),
@@ -233,7 +233,7 @@ class SkillHints(unittest.TestCase):
                     for path in (self.skill, portable, local)]
         with patch.dict(os.environ, {"FAKE_BOOK_LITERAL": json.dumps(commands)}):
             turn_id = talk(codex, TASK + " [fake:bookliteral]")
-            self.assertEqual(self.saved(turn_id).get("skill_used"), ["orchard", "portable", "web-recipe"])
+            self.assertEqual(self.saved(turn_id).get("skill_used"), ["orchard", "web-recipe"])
             talk(codex, "Again. [fake:bookliteral]")
         self.assertEqual(block_types(last_prompt(self.box, "codex")), [])
         self.assertNotIn("skill_hint", self.saved(codex.turn_id))
@@ -376,7 +376,8 @@ class SkillHints(unittest.TestCase):
         codex = add_entry(self.box, self.ws, "codex")
         talk(codex, TASK)
         self.assertEqual(block_types(last_prompt(self.box, "codex")), [])
-        self.assertIn("nothing: no skills", self.saved(codex.turn_id)["skill_why"])
+        self.assertEqual(self.saved(codex.turn_id)["skill_why"],
+                         "nothing: no skill, pin or instruction file for this agent")
 
     def test_cue_and_reminder_rows_use_saved_shapes(self):
         from skills import saved_row
@@ -404,10 +405,11 @@ class SkillHints(unittest.TestCase):
         self.assertIn(f"read “{local}” first", last_prompt(self.box))
         self.assertIn("The owner named the skill", last_prompt(self.box))
 
-    def test_relay_never_gets_a_skill_hint(self):
+    def test_automatic_relay_never_gets_a_skill_hint(self):
         from ui.app import Outgoing
 
         relay = Outgoing(TASK + "\n\nAttached reply.", TASK, "Codex", {})
+        relay.automatic = True
         talk(self.ws, relay)
         self.assertNotIn("skill_why", self.saved())
         self.assertNotIn(HEADER, last_prompt(self.box))

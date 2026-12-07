@@ -734,9 +734,12 @@ class Workspace:
             addition = aware.prepare(self.db, self.thread.id, native_id, self.name) if ordinary else None
             folder = self._session_workspace()
             hint, hint_why = (None, "")
-            skill_ordinary = ordinary and not getattr(prompt, "relay", None)
-            if skill_ordinary:
-                hint, hint_why = await skills.prepare(self.db, folder, native_id, self.agent, str(prompt))
+            catalog = (await asyncio.to_thread(skills.INDEX.load, folder)
+                       if self.observe_replies and self.task is None else None)
+            if ordinary:
+                hint, hint_why = await skills.prepare(
+                    self.db, folder, native_id, self.agent, getattr(prompt, "shown", str(prompt)),
+                    catalog=catalog)
             config = None
             config_notice = ""
             if self.task is None and not plan and self.thread.id and not self.thread.id.startswith(sessions.JOB_THREAD):
@@ -806,7 +809,7 @@ class Workspace:
                     **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
                     **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
                     **({"style": style} if style else {}))
-        if self.observe_replies and not skill_ordinary:
+        if self.observe_replies and not ordinary:
             user["skill_ordinary"] = False
         if hint_why:
             user["skill_why"] = f"delivery was not confirmed · {hint_why}" if hint else hint_why
@@ -835,7 +838,7 @@ class Workspace:
             recorder.aware_cue = addition.cue
         if hint:
             recorder.echoes.add_block(hint.block)
-        accesses = skills.Accesses(folder) if self.observe_replies and self.task is None else None
+        accesses = skills.Accesses(folder, catalog.entries) if catalog is not None else None
         hint_delivered = False
         awareness_fields = {}
         observation = None
@@ -923,6 +926,9 @@ class Workspace:
                 if isinstance(event, events.Tool):
                     if accesses is not None and (keys := accesses.tool(event)):
                         log.event("skill_access", keys=keys)
+                        if not hint_delivered and (names := accesses.names()):
+                            user["skill_used"] = list(names)
+                            log.event("user", replace_seq=user_seq, **user, **awareness_fields)
                     # Shell summaries are already masked by the adapter before folding or clipping.
                     def masked(value):
                         return redact.terminal(value) if value else value     # None and "" stay as they are
@@ -1023,13 +1029,14 @@ class Workspace:
                     done = event
                 if isinstance(event, events.Exit):
                     code, interrupted = event.code, event.interrupted
-                    if hint_delivered and hint.kind != "reminder":
-                        hint = hint.finished(accesses, history.outcome(code, interrupted, done) == "completed")
+                    result = history.outcome(code, interrupted, done)
+                    if hint_delivered:
+                        hint = hint.finished(accesses, result == "completed")
                         log.event("user", replace_seq=user_seq, **user, **awareness_fields, **hint.saved())
-                        if hint.used is not None or hint.used_names:
+                        if hint.kind != "reminder" and (hint.used is not None or hint.used_names):
                             yield hint
                     if not fresh_from:
-                        log.finish(code, history.outcome(code, interrupted, done))
+                        log.finish(code, result)
                         finished = True
                 while notices:
                     yield notices.pop(0)

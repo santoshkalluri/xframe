@@ -49,31 +49,40 @@ check the setting. Use `/aware off` or `/aware on` to change it.
 XFrame can add one short block after your words and the chat awareness record.
 The feature is on by default. XFrame uses the first eligible addition in this order.
 
-- **Named skill.** Write `/skill-name`, “use the NAME skill”, “use NAME skill”,
-  or “with the NAME skill”. A full multiword name also works. A one-word name
-  needs “skill” or “skills” somewhere in the message. XFrame names each skill
-  once per agent session and skips skills the agent already used.
+- **Named skill.** Ask to use the skill now, for example “use the NAME skill”
+  or `/skill-name`. A one-word name in prose needs “skill” in the same
+  sentence. Negated, questioned, or postponed mentions get no hint.
+  XFrame prefers the receiving agent's copy and names each skill once per
+  agent session. It skips skills the agent already used.
 - **Skill decision cue.** The agent checks its skill list on the first task
   message with at least five distinct meaningful words. The cue can return
   after five intervening ordinary turns, a compaction, or a fresh hand-over.
-  It includes any pins for the folder.
+  It includes pins for the folder and prefers the receiving agent's copies.
+  If space is tight, XFrame drops paths first and shows `+N more pinned`
+  if any names still cannot fit.
 - **Instruction reminder.** After eight ordinary turns from the start or the
   last reminder, or after compaction, a task message can carry the paths and
-  top two levels of headings from that agent's instruction files. A named
+  quoted headings from the top two levels of that agent's instruction files. A named
   skill or a due cue takes priority.
 
 Short follow-ups can name a skill. They do not receive a cue or reminder.
-Relays, reviews, catch-ups, hand-over prompts, and team jobs skip these
-additions. A dim row identifies what was sent. Named hints and cues show
-observed skill use after the reply. Saved chats and search show the same row.
+A message you send with an attached reply still qualifies. Automatic relays,
+reviews, catch-ups, hand-over prompts, and team jobs skip additions.
+Only completed turns spend an addition or advance its schedule. A dim row
+identifies what was sent. Named hints and cues show observed skill use after
+the reply. For file reads, XFrame matches the resolved path to the indexed
+skill file. Saved chats and search show the same row.
 
 - `/skills` lists skills and their named and used counts. It also shows how
   many cues were sent and how many were followed by skill use.
 - `/skills why` explains the last decision. `/skills off` and `/skills on`
-  turn all three additions off or on.
+  turn all three additions off or on. XFrame records observed skill use
+  even with additions off.
 - `/skills block NAME` and `/skills unblock NAME` manage skills for this folder.
+  Blocking removes an existing pin and frees its slot.
 - `/skills pin NAME` adds a skill to cues for this folder, up to three.
-  `/skills unpin NAME` removes it.
+  `/skills unpin NAME` removes it. A blocked skill or a skill with a name
+  longer than 64 characters cannot be pinned. Long names also get no named hint.
 
 ## External provider profiles
 
