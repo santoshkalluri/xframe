@@ -56,6 +56,25 @@ class AutoSendNow(unittest.TestCase):
 
             run(box, scenario)
 
+    def test_on_and_off_words_set_the_state_they_name(self):
+        with Sandbox() as box:
+            async def scenario(pilot, app):
+                await send(pilot, app, "/autosend off")
+                self.assertFalse(app.auto_send_now, "off must never switch it on")
+                await send(pilot, app, "/autosend on")
+                self.assertTrue(app.auto_send_now)
+                await send(pilot, app, "/autosend on")
+                self.assertTrue(app.auto_send_now, "on twice stays on")
+                await send(pilot, app, "/autosend maybe")
+                self.assertTrue(app.auto_send_now, "an unknown word changes nothing")
+                self.assertIn("Use /autosend, /autosend on or /autosend off.", plain_screen(app))
+                await send(pilot, app, "/autosend off")
+                self.assertFalse(app.auto_send_now)
+                await send(pilot, app, "/autosend")
+                self.assertTrue(app.auto_send_now, "alone it still flips")
+
+            run(box, scenario)
+
     def test_first_waits_second_sends_both_in_order_and_clears_the_strip(self):
         with Sandbox() as box:
             gate = gate_for(box)

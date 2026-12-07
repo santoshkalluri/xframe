@@ -3265,7 +3265,11 @@ class XframeApp(Team, Jobs, Actions, App):
         elif name == "/simple":
             await self.simple_command(argument)
         elif name == "/autosend":
-            state = "off" if self.auto_send_now else "on"
+            word = argument.strip().lower()
+            if word not in ("", "on", "off"):
+                await self.note("Use /autosend, /autosend on or /autosend off.")
+                return
+            state = word or ("off" if self.auto_send_now else "on")   # alone it flips; a word sets what it names
             if sessions.set_setting(self.ws.db, "autosend", state):
                 self.auto_send_now = state == "on"
                 await self.note(f"send now {state}")
