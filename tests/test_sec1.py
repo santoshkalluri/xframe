@@ -187,7 +187,12 @@ class Sec1(unittest.TestCase):
                     payload = "paste first\n\x1b[31mpaste second\n paste third"
                     staged = "\x1b[200~" + payload + "\x1b[201~" if bracketed else payload
                     term.type(staged, enter=False)
-                    self.assertFalse(box.turn_calls(), "paste submitted a message")
+                    if bracketed:
+                        self.assertFalse(box.turn_calls(), "paste submitted a message")
+                    else:
+                        self.assertTrue(term.wait_for("paste third"))
+                        self.assertEqual([call["argv"][-1] for call in box.turn_calls()],
+                                         ["paste first", "paste second"])
                     self.assertIn(b"\x1b[?2004h", before)
                     term.type("")
                     self.assertTrue(term.wait_for("paste third"))
@@ -197,7 +202,9 @@ class Sec1(unittest.TestCase):
                     term.close()
                 prompts = [json.loads(row[0])["text"] for row in box.db.execute(
                     "SELECT payload FROM turn_events WHERE kind='user'")]
-                self.assertEqual(prompts, ["paste first\npaste second\n paste third"])
+                expected = (["paste first\npaste second\n paste third"] if bracketed else
+                            ["paste first", "paste second", " paste third"])
+                self.assertEqual(prompts, expected)
 
     def test_review_records_files_and_displays_later_changes(self):
         with Sandbox(FAKE_REVIEW_FIRST="verdict: accepted") as box:

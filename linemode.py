@@ -1,12 +1,12 @@
 """Plain line mode for TERM=dumb or when Textual is not installed.
 
-One input() loop. Commands take their argument on the same line, so there
+One input loop. Commands take their argument on the same line, so there
 are no menus: /claude or /codex (one command per agent), /resume 3f2a9c1e.
 """
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing, contextmanager, nullcontext
 from hashlib import sha256
 import json
 import os
@@ -67,10 +67,13 @@ HELP = f"""  /new               start a new chat
 Plain line mode
   /evidence earlier lists recent replies by number. Open one with /evidence N.
   /evidence all prints the usage for /evidence N. Use /evidence N for the full list.
-  A typed line longer than about 4,000 bytes is cut by the terminal before xframe sees it.
-  A paste with several lines is read line by line, so each line is sent or run on its own.
-  There is no waiting list or 20-message limit. Lines typed during a reply are read after it, in order.
-  Ctrl+C during a reply drops lines typed ahead. A failed reply still lets those lines run.
+  The terminal editor supports long lines.
+  With redirected output, the terminal can limit typed lines.
+  With bracketed paste, pasted lines form one draft. Press Enter to send it.
+  Without bracketed paste, each Enter or pasted line break sends or runs one line.
+  There is no waiting list or 20-message limit.
+  Lines typed during a reply run in order when it ends.
+  In the terminal editor, Ctrl+C stops a reply and keeps entered lines.
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
@@ -170,7 +173,7 @@ def fresh_escape(ws):
             pass
 
 
-async def fresh_command(ws, argument):
+async def fresh_command(ws, argument, reader=None):
     if catchup.team_active(ws.db, ws.thread.id):
         out(fresh.TEAM_ONLY)
     elif ws.task is not None:
@@ -185,17 +188,21 @@ async def fresh_command(ws, argument):
             out(pack.text, tab=None)
     else:
         try:
-            with fresh_escape(ws):
-                await turn(ws, fresh.Send(argument, ws.name))
+            handover = fresh.Send(argument, ws.name)
+            if reader:
+                await reader.collect(turn(ws, handover), escape=ws.interrupt)
+            else:
+                with fresh_escape(ws):
+                    await turn(ws, handover)
         except ProtocolError as exc:
             out(str(exc))
             if str(exc) != fresh.TEAM_ONLY:
                 out(fresh.previous(ws.name))
 
 
-def send(ws, prompt):
+def send(ws, prompt, run_async=asyncio.run):
     try:
-        return asyncio.run(turn(ws, prompt))
+        return run_async(turn(ws, prompt))
     except KeyboardInterrupt:
         ws.interrupt()
         out("\n  interrupted")
@@ -584,12 +591,20 @@ def save_find_attachment(ws, slot, draft, item):
 
 
 def run(db):
+    from line_input import TerminalInput
+    reader = TerminalInput() if sys.stdin.isatty() and sys.stdout.isatty() else None
+    with reader.mode() if reader else nullcontext():
+        _run_lines(db, reader)
+
+
+def _run_lines(db, reader):
+    def run_async(operation):
+        return asyncio.run(reader.collect(operation) if reader else operation)
+
     ws = Workspace(db)
     selected = {}
     hits = []
     draft = ""
-    from line_input import TerminalInput
-    reader = TerminalInput() if sys.stdin.isatty() and sys.stdout.isatty() else None
     out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)", flush=True)
     recover_turns(db)
     check_agents(ws)
@@ -600,7 +615,8 @@ def run(db):
         except (EOFError, KeyboardInterrupt):
             out()
             return
-        if len(entry.encode(sys.stdin.encoding or "utf-8", sys.stdin.errors or "replace")) == 4095:
+        if not reader and sys.stdin.isatty() and len(entry.encode(
+                sys.stdin.encoding or "utf-8", sys.stdin.errors or "replace")) == 4095:
             out("  Warning: this line may have been cut by the terminal.")
         typed = entry
         entry = entry.strip()
@@ -659,11 +675,11 @@ def run(db):
                 if ws.thread.id != previous:
                     selected.clear()
             elif command == "/compact-at":
-                out(asyncio.run(ws.compact_at(argument)))
+                out(run_async(ws.compact_at(argument)))
             elif command == "/tool-cap":
                 out(ws.tool_cap(argument))
             elif command == "/usage":
-                asyncio.run(show_usage(ws))
+                run_async(show_usage(ws))
             elif command == "/resume":
                 matches = [r for r in ws.all_sessions() if argument and r["native_id"].startswith(argument)]
                 if len(matches) != 1:
@@ -715,7 +731,7 @@ def run(db):
                             out(f"  {number}  {one_line(redact.terminal(reply['prompt'] or ''), 80)}")
             elif command == "/review":
                 try:
-                    asyncio.run(review_command(ws, argument))
+                    run_async(review_command(ws, argument))
                 except KeyboardInterrupt:
                     out("\n  interrupted")
             elif command == "/aware":
@@ -729,7 +745,7 @@ def run(db):
                         draft = return_catchup_words(ws, words, None)
                     out(catchup.CHAT_ONLY)
                 elif words is not None:
-                    result = (send(ws, catchup.Send(words, ws.name)) if ws.thread.id else
+                    result = (send(ws, catchup.Send(words, ws.name), run_async) if ws.thread.id else
                               catchup.NothingToSend(f"No chat is open for {redact.terminal(ws.name)}."))
                     if isinstance(result, catchup.NothingToSend):
                         if result.text == catchup.CHAT_ONLY:
@@ -747,16 +763,17 @@ def run(db):
                     out(review.catchup_display(preview), tab=None)
             elif command == "/fresh":
                 try:
-                    asyncio.run(fresh_command(ws, argument))
+                    asyncio.run(fresh_command(ws, argument, reader))
                 except KeyboardInterrupt:
                     out("\n" + fresh.previous(ws.name))
             elif command == "/trust":
                 trust(ws)
             elif command == "/native":
-                argv, cwd, lock = asyncio.run(ws.prepare_native())
+                argv, cwd, lock = run_async(ws.prepare_native())
                 started = time.monotonic()
-                code, tail = sessions.run_native(argv, cwd, tuple(h.fileno() for h in lock.handles),
-                                                 echo_stderr=False)
+                with reader.mode(False) if reader else nullcontext():
+                    code, tail = sessions.run_native(argv, cwd, tuple(h.fileno() for h in lock.handles),
+                                                     echo_stderr=False)
                 seconds = time.monotonic() - started
                 grew, _ = ws.finish_native(lock, code, seconds)
                 if code and (detail := sessions.native_error_tail(tail)):
@@ -772,16 +789,14 @@ def run(db):
             else:
                 slot, saved = find_draft(ws)
                 item = saved.get("attachment")
+                sent = typed.lstrip()[1:] if entry.startswith("//") else typed
                 if item and item.get("quote"):
-                    sent = typed.lstrip()[1:] if entry.startswith("//") else typed
                     quote = saved_find.Quote(sent, typed, item)
-                    send(ws, quote)
+                    send(ws, quote, run_async)
                     save_find_attachment(ws, slot, saved, None)
                     continue
-                if entry.startswith("//"):
-                    entry = entry[1:]
                 if entry:
-                    send(ws, entry)
+                    send(ws, sent, run_async)
         except ProtocolError as exc:
             from workspace import NeedsTrust
             if isinstance(exc, NeedsTrust) and exc.state == "ask":
