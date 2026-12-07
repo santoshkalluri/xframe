@@ -5,7 +5,10 @@ are no menus: /claude or /codex (one command per agent), /resume 3f2a9c1e.
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, contextmanager
+import json
+import re
 import signal
 import sqlite3
 import sys
@@ -22,6 +25,7 @@ import history
 import redact
 import reply_structure
 import review
+import saved_find
 import sessions
 import usage
 from sessions import ProtocolError
@@ -32,6 +36,10 @@ from workspace import SessionStarted, Workspace, relative_time, tilde
 HELP = """  /new               start a new chat
   /AGENT             switch agent: {agents}
   /sessions          list saved chats
+  /find WORDS        search saved turns. Quote a phrase to match its punctuation.
+  /find "Q317: pane is busy"
+  /find file:ui/app.py by:codex
+  /find open N       open a numbered result. Use since:YYYY-MM-DD or chat:here to filter.
   /compact-at        show limits, or set one (150k, claude 150k, codex off)
   /tool-cap          show or set the Codex tool-result cap (500 to 10,000 tokens, or off)
   /usage             show plan usage and credits
@@ -59,7 +67,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/resume",
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -180,14 +188,21 @@ def send(ws, prompt):
 
 
 def input_line(draft):
-    if not draft:
-        return input("> ")
-    import readline
-    readline.set_startup_hook(lambda: readline.insert_text(clean(draft)))
+    readline = sys.modules.get("readline")
+    if draft:
+        import readline
+        readline.set_startup_hook(lambda: readline.insert_text(clean(draft)))
+    length = readline.get_current_history_length() if readline is not None else 0
     try:
-        return input("> ")
+        line = input("> ")
     finally:
-        readline.set_startup_hook()
+        if draft:
+            readline.set_startup_hook()
+    if readline is not None and saved_find.command(line) is not None:
+        end = readline.get_current_history_length()
+        if end > length and readline.get_history_item(end) == line:
+            readline.remove_history_item(end - 1)
+    return line
 
 
 def return_catchup_words(ws, words, reason):
@@ -359,9 +374,73 @@ def recover_turns(db, conversation=None):
         out("  " + history.TURN_NEVER_FINISHED)
 
 
+def find_command(ws, argument, hits):
+    if match := re.fullmatch(r"open(?:\s+(\d{1,3}))?", argument):
+        number = int(match[1]) if match[1] else 0
+        if not 1 <= number <= len(hits):
+            out("  Give a number from the last /find list.")
+            return hits
+        hit = hits[number - 1]
+        chat, row = saved_find.saved_turn(ws.db, hit)
+        if row is None:
+            out("  " + saved_find.UNAVAILABLE)
+            return hits
+        open_ids = [entry["session"] for entry in saved_find.chat_entries(ws.db, chat)]
+        aliases = sessions.fresh_sessions(ws.db, hit.conversation)
+        target = sessions.setting(ws.db, f"chat.target:{hit.conversation}")
+        if target:
+            try:
+                saved_target = json.loads(target)
+            except ValueError:
+                pass  # Older chats store a bare session id.
+            else:
+                if (isinstance(saved_target, list) and len(saved_target) == 5
+                        and isinstance(saved_target[0], str)):
+                    target = saved_target[0]
+        sid = next(sid for sid in (aliases.get(hit.native_id, hit.native_id),
+                                   aliases.get(target, target), chat["last_session"], *open_ids)
+                   if sid in open_ids)
+        ws.resume(sid, remember=False)
+        out(f"  Opened {hit.chat_name} · {hit.date}")
+        out(f"  Find match · {hit.speaker} · {hit.snippet}")
+        label = saved_find.entry_labels(ws.db, chat, {hit.native_id: (row["agent"], row["model"])})
+        for source in saved_find.sources(ws.db, hit.turn_id, label[hit.native_id]):
+            out(f"  {source.speaker}")
+            out(source.text)
+        return hits
+    try:
+        query = saved_find.parse(argument)
+    except ValueError as exc:
+        out(f"  {exc}")
+        return []
+    if not query.terms:
+        for line in saved_find.HELP:
+            out("  " + line)
+        return []
+    cancelled = threading.Event()
+    try:
+        database = saved_find.source_database(ws.db)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="find") as worker:
+            scan = worker.submit(saved_find.scan, database, query, ws.thread.id, cancelled)
+            try:
+                results = scan.result()
+            except KeyboardInterrupt:
+                cancelled.set()
+                out("\n  Search cancelled.")
+                return []
+    except sqlite3.Error:
+        out("  Could not read the saved turns. Try /find again.")
+        return []
+    out("  " + results.heading)
+    for number, hit in enumerate(results.hits, 1):
+        out(f"  {number}. {hit.label}\n     {hit.snippet}")
+    return results.hits
+
+
 def run(db):
     ws = Workspace(db)
     selected = {}
+    hits = []
     draft = ""
     out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)")
     recover_turns(db)
@@ -376,8 +455,11 @@ def run(db):
         if len(entry.encode(sys.stdin.encoding or "utf-8", sys.stdin.errors or "replace")) == 4095:
             out("  Warning: this line may have been cut by the terminal.")
         entry = entry.strip()
-        command, _, argument = entry.partition(" ")
-        argument = argument.strip()
+        if search := saved_find.command(entry):
+            command, argument = "/find", search[0]
+        else:
+            command, _, argument = entry.partition(" ")
+            argument = argument.strip()
         try:
             if command in ("/exit", "/quit"):
                 return
@@ -421,6 +503,11 @@ def run(db):
                     name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
                     out(f"  {row['native_id'][:8]}  {agents.name(row['agent']):<12} "
                           f"{one_line(name, 50):<50}  {relative_time(row['updated'])}")
+            elif command == "/find":
+                previous = ws.thread.id
+                hits = find_command(ws, argument, hits)
+                if ws.thread.id != previous:
+                    selected.clear()
             elif command == "/compact-at":
                 out(asyncio.run(ws.compact_at(argument)))
             elif command == "/tool-cap":

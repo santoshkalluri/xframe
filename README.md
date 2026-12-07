@@ -241,6 +241,10 @@ they are sent: a crash loses them.
                         first message, its age. Opening one shows its whole stream in time
                         order, each agent continues its own session of it, and the agent that
                         spoke last is selected. A list with nothing in it does not open
+    /find WORDS         search saved turns across chats. Quote a phrase to match its punctuation.
+                        /find "Q317: pane is busy"
+                        /find file:ui/app.py by:codex
+                        Use since:YYYY-MM-DD or chat:here. Enter opens a result. In plain mode, use /find open N.
     /claude, /codex     select that agent: one command per registered agent, built from the
                         adapter registry; the palette shows each with its state ("switch to Codex ·
                         ready"); an agent that is not installed, not logged in or cannot start is

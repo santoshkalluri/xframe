@@ -1901,6 +1901,7 @@ class Transcript(WindowColumn, VerticalScroll):
         super().__init__(*args, **kwargs)
         self.window_pending = False
         self.initial_end = False
+        self.initial_row = None
         self.paint_range = None
         self.paint_y = None
         self.thumb_fraction = None
@@ -2004,6 +2005,8 @@ class Transcript(WindowColumn, VerticalScroll):
             previous = max(0, min(maximum, self.anchor_position(anchor, old_y)))
         if self.pinned:
             y = maximum
+        elif self.initial_row in self.rows.positions:
+            y = self.rows.positions[self.initial_row]
         elif self.thumb_fraction is not None:
             y = round(self.thumb_fraction * maximum)
         elif distant:
@@ -2017,6 +2020,7 @@ class Transcript(WindowColumn, VerticalScroll):
         if self.rows.ready(y, y + height):
             self.paint_y = y
             self.thumb_fraction = None
+            self.initial_row = None
             if old_y != y and self.screen._auto_select_scroll_timer is not None:
                 self.call_after_refresh(self.refresh_drag_end)
         else:
@@ -2236,9 +2240,18 @@ class Transcript(WindowColumn, VerticalScroll):
         self.scroll_end(animate=False, immediate=True)
         self.follow(True)
 
+    def reveal_on_layout(self, row):
+        self.initial_end = False
+        self.initial_row = row
+        # Keep follow enabled, as after PageUp, with its anchor released.
+        # Disabling the anchor would make the next resize pin us to the end.
+        self._anchored = True
+        self.release_anchor()
+
     def _scroll_to(self, x=None, y=None, **kwargs):
         self.thumb_fraction = None
         self.keyboard_paging = False
+        self.initial_row = None
         if self.initial_end and y is not None and y < self.max_scroll_y:
             # Reopening requests the end once. Input can arrive while the
             # first nearby widgets are still mounting.
@@ -2300,6 +2313,8 @@ class Transcript(WindowColumn, VerticalScroll):
             return
         if self.styles.overflow_y == "hidden":
             self.styles.overflow_y = "auto"
+        if self.initial_row is not None:
+            return
         tall = self.virtual_size.height > self.scrollable_content_region.height
         if not tall:
             if self.is_anchored and self._anchor_released:
