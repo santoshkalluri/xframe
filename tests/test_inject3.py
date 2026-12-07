@@ -451,6 +451,49 @@ class OwnerPhrasing(unittest.TestCase):
                "i didnt use the web-recipe skill", "cant use the motion skill here", "please dont run web-recipe",
                "i use the motion skill every day", "we use web-recipe at work", "you use the motion skill too much")
 
+    # Cold round 7: take-backs, postponements, questions and statements the first rule let through.
+    ROUND7_ASKS = ("dont use the motion skill, use the web-recipe skill",
+                   "use the web-recipe skill. actually no, use the motion skill",
+                   "dont use the motion skill. use the web-recipe skill",
+                   "use the motion skill but not for the footer")
+    ROUND7_REFUSES = ("use the motion skill. actually no", "use the motion skill, wait no dont use it",
+                      "use the web-recipe skill, wait scratch that", "/motion actually no",
+                      "use the motion skill. on second thought never mind",
+                      "go ahead and use the motion skill but only once i approve",
+                      "could you explain how to use the web-recipe skill?",
+                      "you always use the motion skill first", "i usually use the web-recipe skill for this",
+                      'the string "/motion" is in the example',
+                      "do not, under any circumstances, use the motion skill",
+                      "use the motion skill for the header.\n\nactually, no. do not use the motion skill",
+                      "use the motion skill but actually dont use it", "use the web-recipe skill for this. actually, dont",
+                      "use the motion skill tomorrow", "use the web-recipe skill, but later",
+                      "i saw /motion in the docs", "we have a command called /web-recipe",
+                      "write /motion in the example text", 'copy this literally: "use the motion skill"',
+                      "explain what `use the web-recipe skill` means", "i used to use the motion skill",
+                      "i might use the web-recipe skill myself", "wait for me to use the motion skill")
+
+    def test_round7_last_word_wins(self):
+        import skills
+        from pathlib import Path
+        with Sandbox() as box:
+            for name in ("motion", "web-recipe"):
+                folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "skills" / name
+                folder.mkdir(parents=True)
+                (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Generated {name} skill.\n---\n")
+            catalog = skills.Index().load(box.workspace)
+            for expected, group in ((True, self.ROUND7_ASKS), (False, self.ROUND7_REFUSES)):
+                for message in group:
+                    with self.subTest(message=message):
+                        addition, _ = skills.select(catalog, message, "claude", skills.Session(), set())
+                        self.assertEqual(getattr(addition, "kind", None) == "named", expected)
+            wanted = {"dont use the motion skill, use the web-recipe skill": "web-recipe",
+                      "use the web-recipe skill. actually no, use the motion skill": "motion",
+                      "dont use the motion skill. use the web-recipe skill": "web-recipe"}
+            for message, name in wanted.items():
+                with self.subTest(message=message):
+                    addition, _ = skills.select(catalog, message, "claude", skills.Session(), set())
+                    self.assertEqual(addition.item.name, name)
+
     def test_casual_requests_hint_and_casual_refusals_do_not(self):
         import skills
         from pathlib import Path

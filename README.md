@@ -51,7 +51,11 @@ The feature is on by default. XFrame uses the first eligible addition in this or
 
 - **Named skill.** Ask to use the skill now, for example “use the NAME skill”
   or `/skill-name`. A one-word name in prose needs “skill” in the same
-  sentence. Negated, questioned, or postponed mentions get no hint.
+  sentence. Negated, questioned, or postponed mentions get no hint, and the
+  last word wins: “use the X skill. actually no” sends nothing, “dont use
+  the X skill, use the Y skill” names Y. A slash name counts at the start of
+  a sentence or after a request word (“run /name on this”); words inside
+  quotes are text, not a request. When in doubt XFrame stays silent.
   XFrame prefers the receiving agent's copy and names each skill once per
   agent session. It skips skills the agent already used.
 - **Skill decision cue.** The agent checks its skill list on the first task

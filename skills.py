@@ -52,9 +52,24 @@ WITH_START = re.compile(rf"^\s*{LEAD_IN}(?:with|check|compare|build|design|revie
 # "could you use ..." is how the owner asks for things: a request, not a question.
 POLITE = re.compile(rf"^\s*{LEAD_IN}(?:can|could|would|will)\s+(?:you|u|we)\b")
 # After the name only a postponement takes the request back, and only inside the same clause.
-DEFER = re.compile(r"\b(?:later|after|once|when\s+i|if\s+i)\b")
-STATEMENT = re.compile(r"\b(?:i|we|he|she|they|you|u)\s+$")
-CLAUSE_END = re.compile(r"[,;:]|\s(?:and|but|then)\s")
+DEFER = re.compile(r"\b(?:later|after|once|when\s+i|if\s+i|tomorrow|tonight|eventually|"
+                   r"next\s+(?:time|chat|session|week)|in\s+the\s+next)\b")
+STATEMENT = re.compile(r"\b(?:i|we|he|she|they|you|u)(?:\s+(?:always|usually|often|sometimes|already|still|"
+                       r"also|normally|mostly))?\s+$")
+HOW_TO = re.compile(r"\b(?:how|when|whether|why|where)\s+to\s+$|"
+                    r"\b(?:i|we)\s+(?:might|may|used\s+to|like\s+to|love\s+to|told\s+\w+\s+to)\s+$|"
+                    r"\bfor\s+(?:me|us)\s+to\s+$")
+CLAUSE_END = re.compile(r"[,;:]|\s(?:and|then)\s")
+# "dont use the X skill, use the Y skill": the refusal ends where a new clause starts.
+CLAUSE_START = re.compile(r"[,;:]|\s(?:but|then|instead)\s")
+QUOTES = "\"'“”‘’`"
+TAKEN_BACK = re.compile(r"\b(?:actually,?\s+no(?:t|pe)?|wait,?\s+no|no,?\s+wait|scratch\s+that|never\s*mind|nvm|"
+                        r"forget\s+(?:it|that)|ignore\s+that|on\s+second\s+thou?ght|cancel\s+that|nope|"
+                        r"actually,?\s+(?:don['’]?t|do\s+not|wait)|(?:don['’]?t|do\s+not)\s+use\s+(?:it|that))\b")
+# A slash name is a request at the start of a sentence or right after a request verb ("run /name on
+# this"); "i saw /name in the docs" only talks about it.
+SLASH_LEAD = re.compile(rf"^\s*{LEAD_IN}(?:(?:can|could|would|will)\s+(?:you|u|we)\s+)?(?:please\s+)?"
+                        rf"(?:{REQUEST}\s+)?$")
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$")
 UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)\s*$")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -331,9 +346,24 @@ def prose(message):
     return PROSE_TOKEN.sub(replace_link, message.casefold())
 
 
+def own_clause(before):
+    """The part of the sentence the request itself stands in. An earlier clause is left out only
+    when it is a whole refusal of its own ("dont use the X skill, use the Y skill"); in "do not,
+    under any circumstances, use the X skill" the refusal reaches the request."""
+    before = TAKEN_BACK.sub(" ", before)        # "actually no, use the Y skill": the "no" is about X
+    pieces = CLAUSE_START.split(before)
+    for index in range(len(pieces) - 1, 0, -1):
+        if re.search(rf"\b{REQUEST}\b", " ".join(pieces[:index])):
+            return " ".join(pieces[index:])
+    return before
+
+
 def not_now_after(after):
-    """A postponement right after the name ("... later", "... after I approve")."""
-    return bool(DEFER.search(CLAUSE_END.split(after, maxsplit=1)[0]))
+    """A postponement right after the name ("... later", "... after I approve", "..., but later")."""
+    first, *rest = CLAUSE_END.split(after, maxsplit=1)
+    if rest and rest[0].lstrip().startswith("but"):
+        first += " " + CLAUSE_END.split(rest[0], maxsplit=1)[0]
+    return bool(DEFER.search(first))
 
 
 @dataclass
@@ -358,9 +388,12 @@ class Catalog:
         return min(self.names[name], key=lambda item: item.agent != agent)
 
     def requests(self, message, agent):
-        """Look for affirmative requests in each sentence of the owner's words."""
-        matches, declined = [], []
-        for number, sentence in enumerate(SENTENCE_END.split(prose(message))):
+        """Look for affirmative requests in each sentence of the owner's words.
+        For each skill the last thing said about using it counts ("use X. actually no")."""
+        asks, others = [], []
+        sentences = SENTENCE_END.split(prose(message))
+        for number, sentence in enumerate(sentences):
+            later = " ".join(sentences[number + 1:])
             question = ("?" in sentence or QUESTION.match(sentence)) and not POLITE.match(sentence)
             for match in SLASH.finditer(sentence):
                 name = match[1]
@@ -368,8 +401,11 @@ class Catalog:
                     continue
                 before, after = sentence[:match.start()], sentence[match.end():]
                 standalone = not before.strip() and not after.strip(" .!?")
-                forbidden = not standalone and (question or NOT_NOW.search(before) or not_now_after(after))
-                (declined if forbidden else matches).append((0, number, match.start(), -len(name), name))
+                quoted = bool(before) and before[-1] in QUOTES     # the string "/name" is talked about
+                asked = bool(SLASH_LEAD.match(before))
+                forbidden = quoted or not asked or TAKEN_BACK.search(after + " " + later) or not standalone and (
+                    question or NOT_NOW.search(own_clause(before)) or not_now_after(after))
+                (others if forbidden else asks).append((0, number, match.start(), -len(name), name, bool(forbidden)))
             has_skill_word = SKILL_WORD.search(sentence)
             for name, (multiword, pattern) in self.name_patterns.items():
                 if not multiword and not has_skill_word:
@@ -380,15 +416,28 @@ class Catalog:
                     # The request verb stands right before the name, wherever the sentence began
                     # ("i said use the X skill", "go ahead and use X").
                     direct = bool(verb and (verb[1] != "with" or WITH_START.match(before)))
-                    # "since I use the X skill every day" states a habit; "could you use ..." asks.
-                    if direct and STATEMENT.search(before[:verb.start(1)]) and not POLITE.match(sentence):
-                        direct = False
-                    affirmative = direct and not (question or NOT_NOW.search(before) or not_now_after(after))
-                    (matches if affirmative else declined).append((0 if direct else 1, number,
-                                                                   match.start(), -len(match[0]), name))
-        if matches:
-            return self.for_agent(min(matches)[-1], agent), None
-        return None, self.for_agent(min(declined)[-1], agent) if declined else None
+                    if direct and before[:verb.start(1)].rstrip(" ")[-1:] in tuple(QUOTES):
+                        direct = False          # the words "use the X skill" are quoted, not said
+                    if direct:
+                        lead = before[:verb.start(1)]
+                        # "since I always use the X skill" states a habit, "explain how to use the X
+                        # skill" asks about it; "could you use ..." asks for it.
+                        if HOW_TO.search(lead) or STATEMENT.search(lead) and not POLITE.match(sentence):
+                            direct = False
+                    refused = bool(question or NOT_NOW.search(own_clause(before)) or not_now_after(after)
+                                   or TAKEN_BACK.search(after + " " + later))
+                    affirmative = direct and not refused
+                    (asks if affirmative else others).append((0 if direct else 1, number, match.start(),
+                                                              -len(match[0]), name, direct and refused))
+        # A refusal of the same skill later in the message takes an earlier request back.
+        last_refusal = {}
+        for _, number, start, _, name, refusal in others:
+            if refusal:
+                last_refusal[name] = max(last_refusal.get(name, (-1, -1)), (number, start))
+        asks = [item for item in asks if (item[1], item[2]) > last_refusal.get(item[4], (-1, -1))]
+        if asks:
+            return self.for_agent(min(asks)[4], agent), None
+        return None, self.for_agent(min(others)[4], agent) if others else None
 
 
 class Index:
