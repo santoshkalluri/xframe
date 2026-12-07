@@ -272,6 +272,27 @@ class Glyphs:
 
 
 _AGENT_COLOURS = {}
+# API providers run on the Claude Code or the Codex program, but each is its own entry on screen:
+# it gets its own colour, never the program's. Hues between Codex's cyan and red, away from the
+# status colours (green, yellow, red); the second value is the ANSI slot when the terminal's
+# colours are not known.
+PROVIDER_COLOURS = (("#748ffc", 4), ("#da77f2", 5), ("#f783ac", 13), ("#b197fc", 12), ("#c0eb75", 10), ("#63e6be", 14))
+_PROVIDER_PLACES = {}
+
+
+def provider_place(key):
+    """Which provider colour this profile has: its place among the saved profiles, so it is the
+    same every start; a place still held by another loaded profile is skipped."""
+    import agents
+    from agents.profiles import is_profile_id
+    if key not in _PROVIDER_PLACES:
+        profiles = [other for other in agents.ids() if is_profile_id(other)]
+        taken = {place for other, place in _PROVIDER_PLACES.items() if other in profiles}
+        place = profiles.index(key) if key in profiles else len(profiles)
+        while place % len(PROVIDER_COLOURS) in taken and len(taken) < len(PROVIDER_COLOURS):
+            place += 1
+        _PROVIDER_PLACES[key] = place % len(PROVIDER_COLOURS)
+    return _PROVIDER_PLACES[key]
 
 
 def agent_colour(key):
@@ -284,12 +305,15 @@ def agent_colour(key):
     if key not in _AGENT_COLOURS:
         import agents
         from rich.color import Color
+        from agents.profiles import is_profile_id
         adapter = agents.get(key) if agents.known(key) else None
-        start = adapter.colour if adapter else "#a0a0a0"
+        start, slot = (adapter.colour, adapter.colour_slot) if adapter else ("#a0a0a0", 7)
+        if adapter and is_profile_id(key):
+            start, slot = PROVIDER_COLOURS[provider_place(key)]
         if KNOWN:
             _AGENT_COLOURS[key] = Color.parse(readable(start, REPORTED["fg"], REPORTED["bg"]))
         else:
-            _AGENT_COLOURS[key] = Color.from_ansi(adapter.colour_slot if adapter else 7)
+            _AGENT_COLOURS[key] = Color.from_ansi(slot)
     return _AGENT_COLOURS[key]
 
 
