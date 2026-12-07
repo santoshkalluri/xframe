@@ -1415,11 +1415,7 @@ def recover(store):
                 history.interrupt_running_turn(store.db, turn_id, store.attempt(attempt["id"])["finished"])
             found.append(attempt["id"])
     with store._tx():
-        finished = time.time()
-        for turn in store._rows("SELECT id, native_id FROM turns WHERE outcome='running'"):
-            # Workspace holds this lock from before recording the turn until after finishing it.
-            if sessions.database_lock_held(store.db, turn["native_id"]) is False:
-                history.interrupt_running_turn(store.db, turn["id"], finished)
+        history.recover_running_turns(store.db)
         for attempt in store._rows(
                 "SELECT a.id, a.workspace, a.finished, a.number, t.position FROM attempts a "
                 "JOIN job_tasks t ON a.task_id=t.id "

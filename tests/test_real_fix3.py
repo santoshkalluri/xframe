@@ -102,6 +102,8 @@ class ChatChoices(unittest.TestCase):
                 pending = app.panes["claude~2"].ws
                 self.assertIsNone(pending.session)
                 self.assertEqual((pending.entry_model, pending.entry_effort), ("opus", "low"))
+                self.assertEqual(app.agent_of(app.current), "codex")    # the entry he left selected, not the last speaker
+                await send(pilot, app, "/claude")
                 await send(pilot, app, "/model opus")
                 await say(pilot, app, "second Claude entry")
                 self.assertTrue(pending.session)

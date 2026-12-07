@@ -52,12 +52,19 @@ class Composer(TextArea):
     """
 
     def __init__(self, **kwargs):
+        self.revision = 0
         super().__init__(compact=True, highlight_cursor_line=False, soft_wrap=True,
                          show_line_numbers=False, tab_behavior="focus", **kwargs)
         self.entries = []
         self.position = None      # index into entries while browsing history
         self.draft = ""
         self.pastes = {}          # token shown in the input -> the text it stands for
+
+    def post_message(self, message):
+        # Record edits before the queued Changed event can arrive after a Tab key.
+        if isinstance(message, self.Changed):
+            self.revision += 1
+        return super().post_message(message)
 
     def get_content_height(self, container, viewport, width):
         if self.soft_wrap and width != self.content_size.width:

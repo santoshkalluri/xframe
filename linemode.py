@@ -7,6 +7,7 @@ are no menus: /claude or /codex (one command per agent), /resume 3f2a9c1e.
 import asyncio
 from contextlib import aclosing, contextmanager
 import signal
+import sqlite3
 import sys
 import termios
 import threading
@@ -346,11 +347,22 @@ def show_structure(ws, argument):
             out(f"    {label + '  ' if label else ''}{value}")
 
 
+def recover_turns(db, conversation=None):
+    try:
+        with db:
+            count = history.recover_running_turns(db, conversation)
+    except sqlite3.Error:
+        return  # A later resume can retry a recovery the database did not accept.
+    for _ in range(count):
+        out("  " + history.TURN_NEVER_FINISHED)
+
+
 def run(db):
     ws = Workspace(db)
     selected = {}
     draft = ""
     out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)")
+    recover_turns(db)
     check_agents(ws)
     while True:
         try:
@@ -420,6 +432,7 @@ def run(db):
                 else:
                     previous = ws.thread.id
                     row = ws.resume(matches[0]["native_id"])
+                    recover_turns(db, ws.thread.id)
                     if ws.thread.id != previous:
                         selected.clear()
                     name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
