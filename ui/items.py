@@ -1897,6 +1897,8 @@ class TranscriptScrollBar(ScrollBar):
 class Transcript(WindowColumn, VerticalScroll):
     """Scroll the complete transcript while mounting a small window around the view."""
 
+    FOCUS_ON_CLICK = False  # Keep the composer handling keys while the mouse reads the chat.
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.window_pending = False
@@ -2226,10 +2228,11 @@ class Transcript(WindowColumn, VerticalScroll):
         if state is None or state.end is None or not screen._selecting:
             return
         pointer = state.screen_offset
-        if pointer not in self.scrollable_content_region:
-            return
         start = state.start.content_widget or state.start.container
         if self not in start.ancestors:
+            return
+        if pointer not in self.scrollable_content_region:
+            screen._update_select()
             return
         widget, offset = screen.get_widget_and_offset_at(*pointer)
         if widget is not None:
