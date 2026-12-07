@@ -30,6 +30,7 @@ import reply_structure
 import review
 import saved_find
 import sessions
+import skills
 import usage
 from sessions import ProtocolError
 from textsafe import clean, one_line, out, stored
@@ -55,6 +56,11 @@ HELP = f"""  /new               start a new chat
   /review AGENT     ask another agent to review the selected agent's last finished ordinary reply
   /review show      show the review request without sending it
   /aware [on|off]   show or set automatic chat awareness
+  /skills           list skills, named and used counts, and cue totals
+  /skills on|off|why  set additions or explain the last decision
+  /skills block|unblock|pin|unpin NAME  manage skills for this folder (up to three pins)
+                    Name a skill with /skill-name or “use the NAME skill”.
+                    Task messages can get a skill cue or an instruction reminder.
   /catchup show     show turns xframe has not sent this agent
   /catchup send     send those turns, with your message if given
   /fresh show       preview the selected agent's hand-over
@@ -77,7 +83,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/resume",
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -109,6 +115,7 @@ async def turn(ws, prompt):
     request = prompt if isinstance(prompt, review.Request) else None
     quote_line = getattr(prompt, "earlier_turn", "")
     empty = None
+    pending_hint = None
     ws.observe_replies = True
     async with aclosing(ws.send(prompt)) as stream:
         async for event in stream:
@@ -123,6 +130,13 @@ async def turn(ws, prompt):
                 continue
             if isinstance(event, aware.Added):
                 out("  " + event.shown)
+                continue
+            if isinstance(event, skills.Added):
+                if event.used is None:
+                    pending_hint = event
+                else:
+                    out("\n  " + event.shown)
+                    pending_hint = None
                 continue
             if isinstance(event, catchup.Delivery):
                 out(event.line)
@@ -144,6 +158,8 @@ async def turn(ws, prompt):
                     out(event.text, end="")
                 streamed = False
             show(event)
+    if pending_hint:
+        out("\n  " + pending_hint.shown)
     return empty
 
 
@@ -736,6 +752,8 @@ def _run_lines(db, reader):
                     out("\n  interrupted")
             elif command == "/aware":
                 out(aware.command(db, argument))
+            elif command == "/skills":
+                out(run_async(skills.command(db, ws.run_folder(), argument)))
             elif command == "/catchup":
                 words = catchup.send_words(argument)
                 if argument != "show" and words is None:
@@ -784,7 +802,8 @@ def _run_lines(db, reader):
                 from agents.base import closed_line
                 if closed_line(sessions.last_closed):
                     out("  " + closed_line(sessions.last_closed))
-            elif command.startswith("/") and not ("/" in command[1:] or "." in command or "~" in command):
+            elif (command.startswith("/") and not ("/" in command[1:] or "." in command or "~" in command)
+                  and not run_async(skills.known_slash(ws.run_folder(), command))):
                 out(f"  {command} is not a command (/help lists them); start with // to send it as a message")
             else:
                 slot, saved = find_draft(ws)

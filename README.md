@@ -44,6 +44,37 @@ matching saved turns from that folder. Run `xframe find --turn 42` to read the
 saved message, reply, commands, changed files and verdict. Use `/aware` to
 check the setting. Use `/aware off` or `/aware on` to change it.
 
+## Skill hints
+
+XFrame can add one short block after your words and the chat awareness record.
+The feature is on by default. XFrame uses the first eligible addition in this order.
+
+- **Named skill.** Write `/skill-name`, “use the NAME skill”, “use NAME skill”,
+  or “with the NAME skill”. A full multiword name also works. A one-word name
+  needs “skill” or “skills” somewhere in the message. XFrame names each skill
+  once per agent session and skips skills the agent already used.
+- **Skill decision cue.** The agent checks its skill list on the first task
+  message with at least five distinct meaningful words. The cue can return
+  after five intervening ordinary turns, a compaction, or a fresh hand-over.
+  It includes any pins for the folder.
+- **Instruction reminder.** After eight ordinary turns from the start or the
+  last reminder, or after compaction, a task message can carry the paths and
+  top two levels of headings from that agent's instruction files. A named
+  skill or a due cue takes priority.
+
+Short follow-ups can name a skill. They do not receive a cue or reminder.
+Relays, reviews, catch-ups, hand-over prompts, and team jobs skip these
+additions. A dim row identifies what was sent. Named hints and cues show
+observed skill use after the reply. Saved chats and search show the same row.
+
+- `/skills` lists skills and their named and used counts. It also shows how
+  many cues were sent and how many were followed by skill use.
+- `/skills why` explains the last decision. `/skills off` and `/skills on`
+  turn all three additions off or on.
+- `/skills block NAME` and `/skills unblock NAME` manage skills for this folder.
+- `/skills pin NAME` adds a skill to cues for this folder, up to three.
+  `/skills unpin NAME` removes it.
+
 ## External provider profiles
 
 Press **F2** in XFrame to open **API providers**. Choose **Silk Compute** and press

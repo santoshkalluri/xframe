@@ -31,7 +31,7 @@ from pathlib import Path
 from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Compacted, Compacting, Done, Error, Exit, Model, Notice,
                          ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, Context, die_with_parent,
                          closed_names, first_error_line, kept, model_options, neutral_folder, no, short_path,
-                         token_counts, token_total, tool_path, valid_token_count, yes)
+                         token_counts, token_total, tool_path, tool_reads, valid_token_count, yes)
 from textsafe import clean, one_line
 import redact
 import trust
@@ -247,7 +247,7 @@ class Parser:
         if kind not in self.TOOL_TYPES:
             return []
         status = item.get("status")
-        code, command, cwd, paths = None, None, None, ()
+        code, command, cwd, paths, reads = None, None, None, (), ()
         if kind == "command_execution":
             command = unwrap_command(item.get("command"))
             summary = one_line(redact.command(command), 400)
@@ -263,6 +263,7 @@ class Parser:
         elif kind == "mcp_tool_call":
             summary = one_line(f"{item.get('server', '')}.{item.get('tool', '')}".strip("."), 200)
             failed = status == "failed" or bool(item.get("error"))
+            reads = tool_reads(item.get("tool"), item.get("arguments"), self.workspace)
         elif kind == "web_search":
             summary = one_line(item.get("query", ""), 400)
             failed = status == "failed"
@@ -279,7 +280,8 @@ class Parser:
             error = item["error"]
             output = error.get("message", "") if isinstance(error, dict) else str(error)
         return [Tool(item.get("id", ""), self.TOOL_TYPES[kind], summary, state, clean(output),
-                     exit_code=code if type(code) is int else None, cwd=cwd, command=command, file_paths=paths)]
+                     exit_code=code if type(code) is int else None, cwd=cwd, command=command,
+                     file_paths=paths, read_paths=reads)]
 
 
 def _seconds(milliseconds):
@@ -291,7 +293,7 @@ def tool_from_item(item, workspace, completed):
     kind = item.get("type")
     status = item.get("status")
     timing = {}
-    command, cwd, paths = None, None, ()
+    command, cwd, paths, reads = None, None, (), ()
     if kind == "commandExecution":
         command = unwrap_command(item.get("command"))
         name, summary = "Shell", one_line(redact.command(command), 400)
@@ -314,6 +316,7 @@ def tool_from_item(item, workspace, completed):
         summary = one_line(f"{item.get('server', '')}.{item.get('tool', '')}".strip("."), 200)
         error = item.get("error")
         failed = status == "failed" or bool(error)
+        reads = tool_reads(item.get("tool"), item.get("arguments"), workspace)
         output = (error.get("message", "") if isinstance(error, dict) else str(error or ""))
     elif kind == "webSearch":
         name, summary, failed, output = "Search", one_line(item.get("query", ""), 400), False, ""
@@ -326,7 +329,7 @@ def tool_from_item(item, workspace, completed):
     else:
         state = "error" if failed else "ok"
     return Tool(item.get("id", ""), name, summary, state, clean(output),
-                cwd=cwd, command=command, file_paths=paths, **timing)
+                cwd=cwd, command=command, file_paths=paths, read_paths=reads, **timing)
 
 
 class AppServerTurn(Turn):
@@ -996,7 +999,7 @@ class Codex(AgentAdapter):
         return self._count_lines(native_id, b'"type":"turn_context"')
 
     def _home(self):
-        return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        return trust.agent_home("codex")
 
     def _config(self):
         import tomllib
@@ -1070,14 +1073,13 @@ class Codex(AgentAdapter):
         home = trust.real(self._home())
         items = []
         for level in reversed(trust.levels(folder)):
-            for name in ("AGENTS.override.md", "AGENTS.md"):
-                candidate = level / name
+            for candidate in trust.project_instructions(level, "codex"):
                 if candidate.is_file():
                     items.append(trust.Item(str(candidate), "instructions", [("info", _line_count(candidate))],
                                             trust.TEXT, str(level)))
                     break               # Codex reads the override instead of AGENTS.md
-            for container in (".codex", ".agents"):
-                box = level / container
+            for box in trust.config_boxes(level, "codex"):
+                container = box.name
                 listed = trust.list_container(box)
                 if listed is None or trust.real(box) == home:
                     continue

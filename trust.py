@@ -165,6 +165,34 @@ def levels(folder):
     return out
 
 
+def agent_home(agent):
+    variable, default = ("CLAUDE_CONFIG_DIR", ".claude") if agent == "claude" else ("CODEX_HOME", ".codex")
+    return Path(os.environ.get(variable) or Path.home() / default).expanduser()
+
+
+def config_boxes(level, agent):
+    names = CONTAINERS[:1] if agent == "claude" else CONTAINERS[1:]
+    return tuple(level / name for name in names)
+
+
+def project_instructions(level, agent, *, in_config=True):
+    if agent == "claude":
+        root = (level / "CLAUDE.md", level / "CLAUDE.local.md")
+        return (*root, config_boxes(level, agent)[0] / "CLAUDE.md") if in_config else root
+    return (level / "AGENTS.override.md", level / "AGENTS.md")
+
+
+def guidance_levels(folder, agent):
+    return levels(folder) if agent == "claude" else project_chain(folder)
+
+
+def global_instructions(agent):
+    home = agent_home(agent)
+    if agent == "codex":
+        return project_instructions(home, agent)
+    return (home / "CLAUDE.md",)
+
+
 def codex_trust_key(folder):
     """The folder Codex writes as trusted when a conversation starts in `folder`. Measured with
     codex 0.167.0 (tools/reality_check.py --codex-trust): the checkout root holding the

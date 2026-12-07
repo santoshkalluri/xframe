@@ -9,6 +9,7 @@ from itertools import groupby
 
 import history
 import aware
+import skills
 import agents
 import catchup
 import fresh
@@ -59,6 +60,8 @@ def render(db, native_ids, since, colour=True):
                     if data.get("earlier_turn"):
                         say("  " + reply_pack.attachment_note(data), "2")
                     if row_text := aware.saved_row(data):
+                        say("  " + row_text, "2")
+                    if row_text := skills.saved_row(data):
                         say("  " + row_text, "2")
                 elif kind == "text":
                     say(data.get("text", ""))

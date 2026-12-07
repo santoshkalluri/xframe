@@ -70,8 +70,11 @@ class EchoFilter:
 
     def add(self, addition):
         for part in (addition.block, CUE if addition.cue else ""):
-            if part and part not in self.parts:
-                self.parts.extend(("\n\n" + part, part))
+            self.add_block(part)
+
+    def add_block(self, part):
+        if part and part not in self.parts:
+            self.parts.extend(("\n\n" + part, part))
 
     def strip(self, text):
         for part in self.parts:
