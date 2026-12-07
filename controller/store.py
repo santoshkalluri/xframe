@@ -16,7 +16,7 @@ import sqlite3
 import stat
 import struct
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import agents
@@ -795,7 +795,7 @@ class Store:
                                      (task_id,)).fetchone()[0]
             running = self.db.execute("SELECT COUNT(*) FROM attempts WHERE outcome='running'").fetchone()[0]
             if running >= limit(self.db, "running"):
-                raise Refused(f"{running} task(s) already running (the limit is {limit(self.db, 'running')}).")
+                raise AlreadyRunning(f"{running} task(s) already running (the limit is {limit(self.db, 'running')}).")
             try:
                 attempt_id = self.db.execute(
                     "INSERT INTO attempts(task_id, number, workspace, agent, native_id, started, outcome) "
@@ -862,7 +862,8 @@ class Store:
 
     def worker_limit_notice(self, job_id, attempt_id):
         row = self.db.execute("SELECT payload FROM job_events WHERE job_id=? AND attempt_id=? "
-                              "AND kind='worker.limit.notice'", (job_id, attempt_id)).fetchone()
+                              "AND kind='worker.limit.notice' ORDER BY id DESC LIMIT 1",
+                              (job_id, attempt_id)).fetchone()
         return json.loads(row[0]) if row else None
 
     def session_started(self, attempt_id, native_id):
@@ -900,7 +901,11 @@ class Store:
                 advice = json.loads(advice) if advice else {}
             except ValueError:
                 advice = {}
-            if "verdict" in advice or "tokens" in advice:       # an advice turn ran
+            if not isinstance(advice, dict):
+                continue
+            reason = str(advice.get("none") or "")
+            if ("verdict" in advice or "tokens" in advice or reason == "xframe was closed before it came"
+                    or reason.startswith("none came in ")):   # includes interrupted advice in older records
                 if valid_token_count(advice.get("tokens")):
                     total += advice["tokens"]
                 else:
@@ -919,6 +924,15 @@ class Store:
             if "asking" not in advice:
                 self._event("advice.given" if "verdict" in advice else "advice.none", "agent", row[0], row[1],
                             attempt_id, **{k: v for k, v in advice.items() if k in ("verdict", "none")})
+                if valid_token_count(advice.get("tokens")):
+                    cap = self.worker_limit(row[0])
+                    if cap is not None:
+                        total, _ = self.job_tokens(row[0])
+                        notice = self.worker_limit_notice(row[0], attempt_id)
+                        if total >= cap and (notice is None or (notice["cap"], notice["total"]) != (cap, total)):
+                            attempt = self.attempt(attempt_id)
+                            self._record_worker_limit_notice(self.task(row[1]), attempt_id,
+                                                             attempt["outcome"], attempt["tokens"])
 
     def end_try(self, attempt_id, outcome, turn_id=None, model=None, tokens=None, cost=None, why="", needs="",
                 report=None, tampered=None, machines=None, disk=None):
@@ -1042,16 +1056,16 @@ class Store:
                 with self._tx():
                     self._event("check.stopped", "xframe", job_id, task["id"], attempt_id)
 
-    def _recorded_verification(self, task, attempt):
+    def _recorded_verification(self, task, attempt, *, require_test_record=True):
         """What the latest check establishes from the records alone."""
         if attempt is None or attempt["task_id"] != task["id"] or attempt["outcome"] != "ended":
             return "unverified", "there is no normally finished try for this task"
         if not self.check_is_approved(task):
             return "unverified", ("the check command was not approved" if task["check_command"]
                                   else "there is no check command")
-        if not attempt["tampered"]:
+        if require_test_record and not attempt["tampered"]:
             return "unverified", "the try has no test integrity record"
-        tampered = json.loads(attempt["tampered"])
+        tampered = json.loads(attempt["tampered"] or "[]")
         if tampered:
             changed_tests = [one_line(item["file"]) for item in tampered if is_test_file(item["file"])]
             changed_checks = [one_line(item["file"]) for item in tampered if not is_test_file(item["file"])]
@@ -1100,8 +1114,8 @@ class Store:
         from controller.run import check_folder, workspace_fingerprint
         return await asyncio.to_thread(workspace_fingerprint, *check_folder(self, path_from_key(workspace)))
 
-    def team_verification(self, task, attempt, current=...):
-        status, reason = self._recorded_verification(task, attempt)
+    def team_verification(self, task, attempt, current=..., *, require_test_record=True):
+        status, reason = self._recorded_verification(task, attempt, require_test_record=require_test_record)
         if status != "passed":
             return status, reason
         if task["state"] == "completed":
@@ -1153,21 +1167,29 @@ class Store:
                        if check and check["checked_workspace"] else None)
             self._accept_owner(task_id, attempt_id, by, note, current)
 
-    async def accept_async(self, task_id, attempt_id, by, note=""):
+    async def accept_async(self, task_id, attempt_id, by, note="", *, review_lock=None):
         from controller.run import check_folder, recheck, workspace_fingerprint
         task, attempt = self._review_target(task_id, attempt_id)
         check = self.newest_check(attempt_id)
-        if by not in self.REVIEWERS:
+        owner = by not in self.REVIEWERS
+        team = bool(self.job(task["job_id"])["team"])
+        if owner:
             current = (await self.look_at_workspace(attempt["workspace"])
                        if check and check["checked_workspace"] else None)
-            self._accept_owner(task_id, attempt_id, by, note, current)
-            return
-
-        status, reason = self.supervisor_gate(task, attempt, recorded=True)
-        if status != "passed":
-            raise VerificationRefused(task_id, status, reason)
+            status, reason = self._recorded_verification(task, attempt, require_test_record=team)
+            rerun = (status in ("passed", "failed") and
+                     self.check_freshness(attempt, check, current)[0] == "stale")
+            if not rerun:
+                if check and check["recheck"] and status != "passed":
+                    raise VerificationRefused(task_id, status, reason)
+                self._accept_owner(task_id, attempt_id, by, note, current, require_test_record=team)
+                return
+        else:
+            status, reason = self.supervisor_gate(task, attempt, recorded=True)
+            if status != "passed":
+                raise VerificationRefused(task_id, status, reason)
         if self.db.in_transaction:
-            raise Refused("Automatic review needs to run outside a database transaction.")
+            raise Refused("Review with a check must run outside a database transaction.")
         folder, ignored = check_folder(self, path_from_key(attempt["workspace"]))
         with hold_folder_lock(folder):
             current = await asyncio.to_thread(workspace_fingerprint, folder, ignored)
@@ -1176,7 +1198,7 @@ class Store:
             if freshness != "passed":
                 with hold_try_lock(self.db, attempt_id):
                     rechecked = await recheck(self, task, attempt_id, folder, ignored, current)
-            with self._tx():
+            with (review_lock() if review_lock else nullcontext()), self._tx():
                 latest_task, attempt = self._review_target(task_id, attempt_id)
                 if latest_task != task or self.newest_check(attempt_id) != check:
                     raise Refused(f"Task {task_id} changed while xframe checked it. Review it again.")
@@ -1186,16 +1208,19 @@ class Store:
                     self.add_evidence(attempt_id, "check", "xframe_saw", summary, location=task["check_command"],
                                       checked_workspace=current, recheck=True,
                                       ran=not summary.startswith(("not run: ", "could not run the re-check")))
-                status, reason = self.supervisor_gate(task, self.attempt(attempt_id), recorded=True)
+                attempt = self.attempt(attempt_id)
+                status, reason = (self._recorded_verification(task, attempt, require_test_record=team) if owner else
+                                  self.supervisor_gate(task, attempt, recorded=True))
                 if status == "passed":
                     self._accept_review(task_id, attempt_id, by, note, ("passed", "when it was accepted"))
             if status != "passed":
                 raise VerificationRefused(task_id, status, reason)
 
-    def _accept_owner(self, task_id, attempt_id, by, note, current):
+    def _accept_owner(self, task_id, attempt_id, by, note, current, *, require_test_record=True):
         with self._tx():
             task, attempt = self._review_target(task_id, attempt_id)
-            self._accept_review(task_id, attempt_id, by, note, self.team_verification(task, attempt, current))
+            verification = self.team_verification(task, attempt, current, require_test_record=require_test_record)
+            self._accept_review(task_id, attempt_id, by, note, verification)
 
     def _accept_review(self, task_id, attempt_id, by, note, verification):
         status, reason = verification
@@ -1304,6 +1329,14 @@ def hold_try_lock(db, attempt_id):
     return hold_record_lock(try_lock_path(db, attempt_id))
 
 
+def hold_review_lock(db, attempt_id):
+    return hold_record_lock(sessions.database_lock_dir(db) / f"review-{attempt_id}")
+
+
+def advice_lock_path(db, attempt_id):
+    return sessions.database_lock_dir(db) / f"advice-{attempt_id}"
+
+
 def hold_summary_lock(db, job_id):
     return hold_record_lock(sessions.database_lock_dir(db) / f"summary-{job_id}")
 
@@ -1346,8 +1379,12 @@ def recovered_worker_usage(db, attempt_id):
 
 
 def try_lock_held(db, attempt_id):
+    return record_lock_held(try_lock_path(db, attempt_id))
+
+
+def record_lock_held(path):
     try:
-        handle = open(try_lock_path(db, attempt_id), "r")
+        handle = path.open("r")
     except OSError:
         return False
     with handle:
@@ -1420,7 +1457,8 @@ def recover(store):
                 "SELECT a.id, a.workspace, a.finished, a.number, t.position FROM attempts a "
                 "JOIN job_tasks t ON a.task_id=t.id "
                 "WHERE CASE WHEN json_valid(a.advice) THEN json_extract(a.advice, '$.asking') END"):
-            if try_lock_held(store.db, attempt["id"]):
+            if (record_lock_held(advice_lock_path(store.db, attempt["id"]))
+                    or try_lock_held(store.db, attempt["id"])):
                 continue
             # Older windows didn't hold a try lock for advice. Any matching turn still running
             # after the session lock check might belong to a live window.
@@ -1433,7 +1471,7 @@ def recover(store):
                 "AND json_extract(e.payload, '$.text')=? END",
                 (attempt["workspace"], attempt["finished"], shown)).fetchone()
             if live is None:
-                store.set_advice(attempt["id"], {"none": "xframe was closed before it came"})
+                store.set_advice(attempt["id"], {"none": "xframe was closed before it came", "tokens": None})
     return found
 
 

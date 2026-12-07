@@ -14,8 +14,8 @@ from rich.text import Text
 import agents
 import sessions
 from controller import plan as planning
-from controller.store import (Refused, VerificationRefused, evidence_integrity, hold_job_activity,
-                              hold_summary_lock, hold_try_lock, is_test_file)
+from controller.store import (Refused, VerificationRefused, advice_lock_path, evidence_integrity, hold_job_activity,
+                              hold_record_lock, hold_review_lock, hold_summary_lock, is_test_file)
 from textsafe import one_line, path_from_key
 from ui.chooser import Choice, Picker
 from ui.items import STOPPING, Line
@@ -342,9 +342,7 @@ class Team:
         team = self.job_team(job)
         if not team or not team.get("opened"):
             return None                              # it was his entry before the job: it stays
-        agent, model = team["supervisor"]
-        key = next((k for k, p in self.panes.items()
-                    if p.agent == agent and (p.ws.entry_model or "") == (model or "")), None)
+        key = self.supervisor_key(team, create=False)
         if key is None or len(self.panes) <= 1 or self.panes[key].he_chatted:
             return None                              # he chatted with it: his entry now, it stays
         return key
@@ -361,12 +359,49 @@ class Team:
             return
         await self.close_entry(key, why="the team job is done, so its supervisor is closed")
 
-    def supervisor_key(self, team):
+    def supervisor_key(self, team, *, create=True):
+        if team.get("conversation") and team["conversation"] != self.thread.id:
+            return None
         agent, model = team["supervisor"]
         for key, pane in self.panes.items():
-            if pane.agent == agent and (pane.ws.entry_model or "") == (model or ""):
+            if (pane.agent == agent and (pane.ws.entry_model or "") == (model or "")
+                    and (not team.get("session") or pane.ws.session == team["session"])):
                 return key
-        return self.entry_with(agent, model)
+        if create and not team.get("conversation"):
+            return self.entry_with(agent, model)
+        return None
+
+    def saved_supervisor(self, job, team):
+        """Open the planner's saved session without changing the chat in this window."""
+        from ui.app import Pane
+        from workspace import Workspace
+
+        agent, model = team["supervisor"]
+        if not agents.known(agent):
+            return None
+        db = self.jobs.db
+        native_id = team.get("session")
+        if not native_id and team.get("conversation"):
+            # Older jobs saved the conversation. Prefer the entry that actually made the plan.
+            row = db.execute(
+                "SELECT s.native_id FROM agent_sessions s WHERE s.conversation=? AND s.workspace=? "
+                "AND s.agent=? AND COALESCE(s.model, '')=? ORDER BY EXISTS (SELECT 1 FROM turns t "
+                "JOIN turn_events e ON e.turn_id=t.id WHERE t.native_id=s.native_id AND e.kind='user' "
+                "AND CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.plan')=1 END) "
+                "DESC, s.rowid LIMIT 1",
+                (team["conversation"], job["workspace"], agent, model or "")).fetchone()
+            native_id = row[0] if row else None
+        ws = Workspace(db, path_from_key(job["workspace"]))
+        ws.agent, ws.entry_model, ws.entry_effort = agent, model or "", ""
+        ws.thread.id = team.get("conversation")
+        if native_id:
+            row = sessions.get_session(db, native_id)
+            if row is None or row["agent"] != agent or row["workspace"] != job["workspace"]:
+                return None
+            ws.session = ws.adapter.resume_session(native_id)
+            ws.entry_effort = row["effort"] or ""
+            ws.thread.id = row["conversation"] or native_id
+        return Pane(agent, ws)
 
     def owner_asked(self, task, attempt):
         """[(the try it was sent with, his words)]: every note the owner gave when he rejected an
@@ -399,18 +434,31 @@ class Team:
     async def supervisor_free(self, key, job_id):
         """A supervisor turn waits until its entry is free: he may be chatting with it. The job's
         line says so meanwhile. Returns the entry's pane (None when it was closed)."""
-        if self.supervisor_busy(key):
+        job = self.jobs.job(job_id)
+        local = self.panes.get(key)
+        if local is not None and local.ws.run_folder() != path_from_key(job["workspace"]):
+            local = None
+        pane = local or self.saved_supervisor(job, self.job_team(job))
+
+        def busy():
+            return pane is not None and ((local is not None and self.supervisor_busy(key))
+                                         or (pane.ws.session and sessions.database_lock_held(
+                                             self.jobs.db, pane.ws.session)))
+
+        if busy():
             self.supervisor_waits.add(job_id)
             self.job_lines_update()
             self.refresh_panel()
             try:
-                while self.supervisor_busy(key) and self.job_can_work(job_id):
+                while busy() and self.job_can_work(job_id):
                     await asyncio.sleep(0.3)
             finally:
                 self.supervisor_waits.discard(job_id)
                 self.job_lines_update()
                 self.refresh_panel()
-        return self.panes.get(key) if self.job_can_work(job_id) else None
+        if local is not None and self.panes.get(key) is not local:
+            return None
+        return pane if self.job_can_work(job_id) else None
 
     def job_can_work(self, job_id):
         return (not self.leaving and job_id not in self.closing_jobs and self.jobs.job(job_id)["state"] == "active"
@@ -455,7 +503,8 @@ class Team:
         return (answer or stream).strip(), done, clean
 
     def advice_stopping(self, attempt_id):
-        pane = self.panes.get(self.advice_waiting.get(attempt_id))
+        entry = self.advice_waiting.get(attempt_id)
+        pane = self.panes.get(entry) if isinstance(entry, str) else entry
         return pane is not None and pane.stopping
 
     @staticmethod
@@ -478,7 +527,7 @@ class Team:
             return
         # Keep ownership of the advice record even before and after the send's session lock.
         try:
-            lock = hold_try_lock(self.jobs.db, attempt_id)
+            lock = hold_record_lock(advice_lock_path(self.jobs.db, attempt_id))
         except BlockingIOError:
             self.advice_pending.pop(attempt_id, None)
             return
@@ -488,7 +537,7 @@ class Team:
                 return
             # No await between the wait above and the send: his next message cannot slip in between.
             self.jobs.set_advice(attempt_id, {"asking": True})
-            self.advice_waiting[attempt_id] = key
+            self.advice_waiting[attempt_id] = key if self.panes.get(key) is pane else pane
             outgoing.plan["job_id"] = job_id
             pane.pending = False
             self.set_timer(self.advice_seconds, functools.partial(self.advice_late, attempt_id))
@@ -507,11 +556,11 @@ class Team:
         await self.send_next()                        # messages that waited for the supervisor go now
 
     def advice_late(self, attempt_id):
-        key = self.advice_waiting.pop(attempt_id, None)
-        if key is None:
+        entry = self.advice_waiting.pop(attempt_id, None)
+        if entry is None:
             return
-        self.jobs.set_advice(attempt_id, {"none": f"none came in {int(self.advice_seconds)} s"})
-        pane = self.panes.get(key)
+        self.jobs.set_advice(attempt_id, {"none": f"none came in {int(self.advice_seconds)} s", "tokens": None})
+        pane = self.panes.get(entry) if isinstance(entry, str) else entry
         if pane is not None and pane.ws.busy:
             pane.ws.interrupt()                       # its turn stops; a late answer is not used
         self.run_worker(self.advice_done(attempt_id))
@@ -525,6 +574,15 @@ class Team:
         if task["state"] != "awaiting_review":
             return                                    # he decided meanwhile: nothing to say any more
         await self.act_on_advice(task, attempt)
+
+    async def wait_for_owner_review(self, task, attempt):
+        while self.job_can_work(task["job_id"]):
+            self.jobs._review_target(task["id"], attempt["id"])
+            try:
+                return hold_review_lock(self.jobs.db, attempt["id"])
+            except BlockingIOError:
+                await asyncio.sleep(0.1)
+        raise Refused("The job is closing.")
 
     async def act_on_advice(self, task, attempt, after=None):
         """The supervisor accepts or rejects the try itself; xframe's facts are the hard limit.
@@ -540,7 +598,17 @@ class Team:
         verdict = advice.get("verdict")
         if verdict == "accept":
             try:
-                await store.accept_async(task["id"], attempt["id"], by="supervisor")
+                while True:
+                    # Wait without the folder lock. Check again just before saving the verdict.
+                    (await self.wait_for_owner_review(task, attempt)).close()
+                    try:
+                        await store.accept_async(
+                            task["id"], attempt["id"], by="supervisor",
+                            review_lock=functools.partial(hold_review_lock, store.db, attempt["id"]))
+                    except BlockingIOError:
+                        await asyncio.sleep(0.1)
+                    else:
+                        break
             except VerificationRefused as exc:
                 why = exc.reason
                 if exc.status == "unverified":
@@ -558,7 +626,6 @@ class Team:
             else:
                 await self.job_next(task["job_id"])
                 return
-            store.block_accept(task["id"], attempt["id"], why)
             note, by = f"xframe blocked the accept: {why}", "xframe"
         elif verdict == "reject":
             note, by = advice.get("note") or one_line(advice.get("reason") or "", 300) or "the supervisor sent it back", \
@@ -567,12 +634,21 @@ class Team:
             await self.needs_owner(task, attempt, f"the supervisor's advice on task {n} could not be read "
                                                   f"({advice.get('none') or 'no answer'}).", after, by_xframe=True)
             return
-        if store.tries_used(task["id"]) < task["max_tries"]:
-            store.reject(task["id"], attempt["id"], by=by, note=note)   # the panel and details say it
-            store.again(task["id"], by=by)
+        try:
+            lock = await self.wait_for_owner_review(task, attempt)
+        except Refused:
+            return
+        with lock, store._tx():
+            store._review_target(task["id"], attempt["id"])
+            if by == "xframe":
+                store.block_accept(task["id"], attempt["id"], why)
+            tries = store.tries_used(task["id"])
+            if tries < task["max_tries"]:
+                store.reject(task["id"], attempt["id"], by=by, note=note)
+                store.again(task["id"], by=by)
+        if tries < task["max_tries"]:
             await self.job_next(task["job_id"])
             return
-        tries = store.tries_used(task["id"])
         words = (f"Boss, one thing needs you. xframe blocked my accept of task {n} ({why}) and its {tries} tries are "
                  f"used up." if by == "xframe" else
                  f"Boss, one thing needs you. Task {n} is still not right after {tries} tries: {one_line(note, 200)}")
@@ -1018,6 +1094,14 @@ class Team:
         tasks = self.jobs.tasks(job["id"])
         if tasks and (len(tasks) == 1 or reviewing):
             widgets.append(self.end_worker_answer(tasks))
+        # Keep the warning beside the approval even when the worker's answer fills the chat.
+        cap = self.jobs.worker_limit(job["id"])
+        if cap is not None:
+            total, _ = self.jobs.job_tokens(job["id"])
+            if total >= cap:
+                opening = "over" if total > cap else "at"
+                widgets.append(self.xframe_said(f"This job is {opening} its worker token limit: "
+                                               f"{total:,} used · limit {cap:,}.", style=WARN))
         widgets.append(Line("", Text("Alt+T: accept or reject", style=DIM), tight=True))
         await self.put(widgets, after)
         self.remember_waits(("end", job["id"]), widgets)
@@ -1037,6 +1121,8 @@ class Team:
 
     async def show_end(self, job_id):
         """/tasks or alt+t on a job whose tasks are all accepted: its end message and menu."""
+        self.panel_job = job_id
+        self.refresh_panel()
         if not self.still_last(("end", job_id)):
             await self.job_end(self.jobs.job(job_id), by_itself=False)
             return
@@ -1094,7 +1180,8 @@ class Team:
             return
         pending.text = Text("the supervisor is adding tasks for your words …", style=DIM)
         self.refresh_line(pending)
-        outgoing = Outgoing(planning.team_add_prompt(job["description"], said, done, allowed, self.ws.path),
+        outgoing = Outgoing(planning.team_add_prompt(job["description"], said, done, allowed,
+                                                     path_from_key(job["workspace"])),
                             f"/team {said}", None, None)
         outgoing.plan = {"text": "", "answer": "", "stream": "", "job_id": job_id}
         text, _, clean = await self.quiet_turn(pane, outgoing)

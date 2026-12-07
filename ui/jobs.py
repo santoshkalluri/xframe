@@ -20,8 +20,8 @@ from controller import machines, memory
 from controller import plan as planning
 from controller import schedule
 from controller.run import TryRun
-from controller.store import (FolderOccupied, Refused, evidence_integrity, hold_job_activity, is_test_file,
-                              open_store, recover)
+from controller.store import (AlreadyRunning, FolderOccupied, Refused, evidence_integrity, hold_folder_lock,
+                              hold_job_activity, hold_review_lock, is_test_file, open_store, recover)
 from textsafe import one_line, path_from_key
 from ui.chooser import Choice, Picker, cell_pad
 from ui.items import STOPPING, Line, OutsideSelection, Reply, ReplyBlock, ReplyText, ToolState, item_row, agent_error, error_line, info_line, warn_line
@@ -131,7 +131,8 @@ class Jobs:
         """At start: the store (a try left running by an xframe that is gone is cut off now),
         then this folder's open job: its panel and the card that waits, if any."""
         self.jobs = open_store(self.ws.db)
-        self.home_job_id = None                 # Alt+T stays with the job this window opened
+        self.home_job_id = None                 # the fallback when no active job is selected
+        self.queued_retries = {}
         self.open_job_here()
         self.token_stops_shown = set()
         self.worker_limit_notes_shown = set()
@@ -312,6 +313,9 @@ class Jobs:
             return "·", DIMMER, f"locked until {', '.join(map(str, waiting))} {word} accepted", DIMMER
         if task["id"] == next_id:
             return "·", DIMMER, "next", DIMMER
+        if task["id"] in self.queued_retries:
+            why = schedule.worker_wait(self.ws.db, task["job_id"])
+            return "·", DIMMER, f"retry waits: {why}" if why else "retry queued", DIMMER
         return "·", DIMMER, "waits its turn (one job per folder)", DIMMER
 
     def panel_text(self, width):
@@ -425,7 +429,9 @@ class Jobs:
             self.transcript.archive(reply, item_row(reply))
             return
         self.plan_wait = {"text": plan["text"], "tasks": tasks, "answer": answer, "agent": pane.agent,
-                          "team": team["team"] if team else None, "workers": team["workers"] if team else None}
+                          "team": dict(team["team"], session=pane.ws.session,
+                                       conversation=pane.ws.thread.id) if team else None,
+                          "workers": team["workers"] if team else None}
         if team:
             self.plan_wait.update(await self.plan_looked(pane, plan))
             wait = self.plan_wait
@@ -563,7 +569,45 @@ class Jobs:
         if task_id is not None:
             self.run_worker(self.run_job_task(task_id), group="job-try")
 
+    def poll_queued_retries(self):
+        if self.leaving or self.job_run is not None:
+            return
+        for task_id in list(self.queued_retries):
+            task = self.jobs.task(task_id)
+            if task["state"] != "ready" or not self.job_can_work(task["job_id"]):
+                self.queued_retries.pop(task_id)
+            elif schedule.next_task(self.ws.db, task["job_id"], task_id=task_id) is not None:
+                # A review can still be re-checking this folder after the owner sent the retry.
+                try:
+                    hold_folder_lock(path_from_key(self.jobs.job(task["job_id"])["workspace"])).close()
+                except AlreadyRunning:
+                    continue
+                except Refused:
+                    pass                      # the runner reports a folder lock error in the chat
+                self.run_worker(self.run_job_task(task_id), group="job-try")
+                return
+
+    async def retry_started(self, task, runner):
+        if runner.attempt_id is None or task["id"] not in self.queued_retries:
+            return
+        receipt = self.queued_retries.pop(task["id"])
+        if receipt is None:
+            return
+        hit, label = receipt
+        if hit:
+            await self.note("Continuing the same session. The token stop left your tries available.")
+        else:
+            await self.note(f"Started again by you ({label}. The earlier try is kept.)")
+
+    async def try_refused(self, task_id, exc):
+        if isinstance(exc, AlreadyRunning) and task_id in self.queued_retries:
+            return                   # a different window took the slot before the try started
+        self.queued_retries.pop(task_id, None)
+        await self.add(error_line(self.glyphs, str(exc)))
+
     async def run_job_task(self, task_id):
+        if self.job_run is not None:
+            return
         store, g = self.jobs, self.glyphs
         task = store.task(task_id)
         job_id = task["job_id"]
@@ -588,6 +632,8 @@ class Jobs:
         stream = runner.events()
         try:
             async for event in stream:
+                if task_id in self.queued_retries:
+                    await self.retry_started(task, runner)
                 if isinstance(event, events.TextDelta):
                     if reply is None or not reply.streaming:
                         reply = ReplyText(streaming=True)
@@ -631,8 +677,9 @@ class Jobs:
                 self.transcript.call_after_refresh(self.transcript.follow)
                 self.refresh_status()
         except Refused as exc:
-            await self.add(error_line(g, str(exc)))
+            await self.try_refused(task_id, exc)
         except Exception as exc:          # keep the app alive; the try is ended by the runner
+            self.queued_retries.pop(task_id, None)
             if not self.leaving:
                 await self.add(error_line(g, f"The try failed inside XFRAME: {exc.__class__.__name__}",
                                           one_line(exc, 300)))
@@ -665,6 +712,8 @@ class Jobs:
         stream = runner.events()
         try:
             async for event in stream:
+                if task_id in self.queued_retries:
+                    await self.retry_started(task, runner)
                 if isinstance(event, events.Tool):
                     self.try_step(event)
                 if isinstance(event, events.Notice) and "leftover program" in event.text:
@@ -673,8 +722,9 @@ class Jobs:
                     self.job_lines_update()          # its try, its state, its seconds
                 self.refresh_status()
         except Refused as exc:
-            await self.add(error_line(g, str(exc)))
+            await self.try_refused(task_id, exc)
         except Exception as exc:          # keep the app alive; the try is ended by the runner
+            self.queued_retries.pop(task_id, None)
             if not self.leaving:
                 await self.add(error_line(g, f"The try failed inside XFRAME: {exc.__class__.__name__}",
                                           one_line(exc, 300)))
@@ -788,6 +838,9 @@ class Jobs:
         report (and xframe's red line when the facts disagree). Its menu never opens by itself; when
         he asks, it opens."""
         task = self.jobs.task(task_id)
+        if not by_itself:
+            self.panel_job = task["job_id"]
+            self.refresh_panel()
         attempt = self.jobs.newest_attempt(task_id)
         key = ("task", task_id)
         if not by_itself and self.still_last(key):
@@ -850,9 +903,11 @@ class Jobs:
             state = "unverified"
         else:
             state = "passed" if check["summary"].partition("\n")[0] == "exit 0" else "failed"
-        if state == "passed" and task["state"] == "awaiting_review":
-            state, _ = self.jobs.check_freshness(attempt, check, current)
-            if state == "unverified":
+        if state in ("passed", "failed") and task["state"] == "awaiting_review":
+            freshness, _ = self.jobs.check_freshness(attempt, check, current)
+            if freshness == "stale":
+                state = freshness
+            elif freshness == "unverified" and state == "passed":
                 state = "unknown workspace"
         red = []
         if self.job_team(self.jobs.job(task["job_id"])):
@@ -945,7 +1000,7 @@ class Jobs:
 
     async def review_workspace(self, attempt):
         check = self.jobs.newest_check(attempt["id"])
-        if check and check["checked_workspace"] and check["summary"].partition("\n")[0] == "exit 0":
+        if check and check["checked_workspace"]:
             return await self.jobs.look_at_workspace(attempt["workspace"])
         return None
 
@@ -960,13 +1015,16 @@ class Jobs:
             return
         state, red = self.try_verdict(task, attempt, current)
         advice = (self.advice_of(attempt) or {}) if team else {}
-        anyway = (state in ("failed", "stale", "unknown workspace") or bool(red) or advice.get("verdict") == "reject"
+        anyway = (state in ("failed", "unknown workspace") or bool(red) or advice.get("verdict") == "reject"
                   or (team and self.jobs.supervisor_gate(task, attempt, recorded=True)[0] != "passed"))
+        check = self.jobs.newest_check(attempt["id"])
+        recheck = state == "stale" or (check and check["recheck"] and state != "passed")
         who = "the supervisor" if team else "it"
         reject = ([(f"reject: tell {who} what to fix", PLAIN), ("r", DIMMER), (self.try_label(task, allowance=True), DIM)]
                   if used < most else [("reject: no tries left, it is marked failed", PLAIN), ("r", DIMMER), ("", DIM)])
-        rows = [Choice(("accept", task["id"], attempt["id"]), [("accept anyway" if anyway else "accept", PLAIN),
-                                                               ("a", DIMMER), ("", DIM)]),
+        rows = [Choice(("accept", task["id"], attempt["id"]),
+                       [("accept anyway" if anyway and not recheck else "accept", PLAIN),
+                        ("a", DIMMER), ("the re-check must pass" if recheck else "", DIM)]),
                 Choice(("reject", task["id"], attempt["id"]), reject),
                 Choice(("view", task["id"], attempt["id"]), [("details (check it yourself)", PLAIN), ("v", DIMMER),
                                                              ("", DIM)])]
@@ -1102,8 +1160,7 @@ class Jobs:
             self.open_stopped_chooser(task)
 
     def open_stopped_chooser(self, task):
-        """start it again (s) · details (v) · close this job: it will not ask again (c). Esc only
-        closes the menu: it changes nothing."""
+        """Start again (s), view details (v), leave (l or Esc), or close the job (c)."""
         used, most = self.jobs.tries_used(task["id"]), task["max_tries"]
         rows, keys = [], {}
         attempt = self.jobs.newest_attempt(task["id"])
@@ -1119,6 +1176,8 @@ class Jobs:
             rows.append(Choice(("view", task["id"], attempt["id"]), [("details", PLAIN), ("v", DIMMER), ("", DIM)]))
             keys["v"] = rows[-1].value
             rows += self.machine_choices(task, attempt)
+        rows.append(Choice(("leave", task["id"]), [("leave the card", PLAIN), ("l", DIMMER)]))
+        keys["l"] = rows[-1].value
         rows.append(Choice(("close", task["id"]), [("close this job: it will not ask again", PLAIN), ("c", DIMMER),
                                                     ("nothing is deleted", DIM)]))
         keys["c"] = rows[-1].value
@@ -1325,7 +1384,17 @@ class Jobs:
                     else:
                         ask = ("What is wrong? One line; the worker continues with your words in its next try. "
                                "esc brings the menu back")
-                    self.start_ask("job-reject", ask, value[1:])
+                    try:
+                        lock = hold_review_lock(store.db, value[2])
+                    except BlockingIOError:
+                        raise Refused("This try is already being reviewed.") from None
+                    try:
+                        store._review_target(*value[1:])
+                        self.start_ask("job-reject", ask, value[1:])
+                    except BaseException:
+                        lock.close()
+                        raise
+                    self.ask.review_lock = lock
                     if advice.get("note"):                   # team mode: the supervisor's note, his to change
                         self.composer.set_value(advice["note"])
                 elif action == "view":
@@ -1343,16 +1412,19 @@ class Jobs:
                 task = store.task(task_id)
                 if action == "close":
                     await self.close_job_now(task["job_id"])
+                elif action == "leave":
+                    self.job_card = None
+                    await self.note("It keeps waiting for you; the panel shows it; /tasks brings the card back.")
                 elif action == "again":
                     hit = self.token_stop(task) if task["state"] == "interrupted" else None
                     store.again(task_id, by=BY)
                     self.job_card = None
-                    if hit:
-                        await self.note("Continuing the same session. The token stop left your tries available.")
-                    else:
-                        await self.note(f"Started again by you ({self.try_label(task, allowance=True)}. "
-                                        "The earlier try is kept.)")
-                    await self.job_next(task["job_id"])
+                    self.queued_retries[task_id] = (hit, self.try_label(task, allowance=True))
+                    why = schedule.worker_wait(self.ws.db, task["job_id"])
+                    if why or self.job_run is not None:
+                        await self.note(f"Retry waits: {why or 'this window is already running a task'}. "
+                                        "It will start when a worker slot frees.")
+                    self.poll_queued_retries()
             elif kind == "jobs":
                 await self.door_picked(value)
             elif kind == "job-actions":
@@ -1398,12 +1470,9 @@ class Jobs:
                 self.job_lines.pop(job_id, None)
             else:
                 try:
-                    team = wait.get("team")
-                    if team:
-                        team = dict(team, conversation=self.thread.id)
                     with self.jobs._tx():
                         job_id = self.jobs.create_job(wait["text"], self.ws.path, wait["tasks"],
-                                                      by=BY, team=team)
+                                                      by=BY, team=wait.get("team"))
                         self.jobs.approve_job(job_id, by=BY)
                 except FolderOccupied as exc:
                     await self.add(Line("", Text(str(exc), style=PLAIN)))
@@ -1479,7 +1548,8 @@ class Jobs:
                 line.append(f"sent to the worker: \"{one_line(value, 200)}\" · {tries}" if value
                             else f"sent back to the worker · {tries}")
                 await self.add(Line("", line))
-                await self.job_next(task["job_id"])
+                self.queued_retries[task_id] = None
+                self.poll_queued_retries()
             elif ask.kind in ("job-text", "job-check"):
                 if not value:
                     await self.note("Nothing entered; nothing changed.")
@@ -1509,7 +1579,9 @@ class Jobs:
         if self.plan_wait is not None:
             await self.open_waiting()                         # the plan that waits for him
             return
-        job = self.open_job_here()
+        job = self.jobs.job(self.panel_job) if self.panel_job is not None else None
+        if job is None or job["state"] != "active":
+            job = self.open_job_here()
         if job is not None and self.job_run is None and any(
                 t["state"] in ("awaiting_review", "interrupted", "failed") for t in self.jobs.tasks(job["id"])):
             self.panel_job = job["id"]
