@@ -155,7 +155,7 @@ class Actions(ProviderMenu):
             return
         if self.terminal_mode or self.ws.task is not None or catchup.team_active(self.ws.db, self.thread.id):
             if words:
-                self.return_catchup_words(words)
+                self.return_to_input(words)
             await self.note(catchup.CHAT_ONLY)
             return
         writer = self.pane
@@ -177,7 +177,7 @@ class Actions(ProviderMenu):
         names, pending = self.catchup_context()
         return names, pending, tuple(fresh.waiting_lines(self.queue, self.entry_name))
 
-    async def fresh_command(self, argument, key):
+    async def fresh_command(self, argument, key, *, typed=None):
         pane = self.panes.get(key)
         if pane is None:
             return
@@ -211,7 +211,7 @@ class Actions(ProviderMenu):
         pane.he_chatted = True
         pane.pending = False
         pane.last_used = time.monotonic()
-        await self.start_turn(fresh.Send(argument, name, self.fresh_context), key)
+        await self.start_turn(fresh.Send(argument, name, self.fresh_context, typed=typed), key)
 
     def start_review(self, argument, *, choice=None, expected=None):
         self.cancel_review()
@@ -469,11 +469,11 @@ class Actions(ProviderMenu):
         already has that model, that entry is selected instead: two entries never share a model."""
         value = one_line(value, 120)
         if value and not all(c.isalnum() or c in "-_.:/[]@" for c in value):
-            await self.add(error_line(self.glyphs, f"Not a model name: {value!r}"))
+            await self.add(error_line(self.glyphs, f"Not a model name: {value!r}"), local=True)
             return
         pane = self.pane
         if (pane.ws.entry_model or "") == value:
-            await self.note(f"{self.entry_name(self.current)} already uses {value or 'its default model'}.")
+            await self.note(f"{self.entry_name(self.current)} already uses {value or 'its default model'}.", local=True)
             return
         existing = self.entry_for(pane.agent, value)
         if existing is not None and existing != self.current:
@@ -481,10 +481,10 @@ class Actions(ProviderMenu):
             name = self.entry_name(existing)
             if self.ws.session:
                 await self.note(f"{name} already runs that model here: selected it (it has its own session). "
-                                "Close it first (/close) to give this chat that model instead.")
+                                "Close it first (/close) to give this chat that model instead.", local=True)
             else:
                 await self.note(f"{name} is already open here: selected it. "
-                                "Close it first (/close) to give this entry that model instead.")
+                                "Close it first (/close) to give this entry that model instead.", local=True)
             return
         pane.ws.set_model(value)                     # the same entry and session, another model
         self.remember_entries()
@@ -493,18 +493,19 @@ class Actions(ProviderMenu):
         self.refresh_status()
         await self.note(f"Model for this chat with {agents.name(pane.agent)}: "
                         f"{self.ws.adapter.model_label(value) if value else 'default'}, from your next message "
-                        f"(same session: it remembers the chat).")
+                        f"(same session: it remembers the chat).", local=True)
 
     async def set_effort(self, value):
         # The levels the chosen model supports (Codex says so per model), not every level.
         levels = self.ws.adapter.effort_levels_for(self.next_model()[0] or None, self.ws.agent_info())
         if value and value not in levels:
-            await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"))
+            await self.add(error_line(self.glyphs, f"{value!r} is not one of {', '.join(levels)}"), local=True)
             return
         self.ws.set_effort(value)
         self.remember_entries()
         self.refresh_status()
-        await self.note(f"Effort for {self.entry_name(self.current)}: {value or 'default'}, from your next message.")
+        await self.note(f"Effort for {self.entry_name(self.current)}: {value or 'default'}, from your next message.",
+                        local=True)
 
     # -- benchmark ------------------------------------------------------------
     def bench_picker(self):

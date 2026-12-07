@@ -416,6 +416,7 @@ def native_run(job_path):
     a key is pressed."""
     import signal
     import time
+    import redact
 
     def hold(prompt="\nPress Enter to close this window."):
         try:
@@ -450,6 +451,7 @@ def native_run(job_path):
     write_status(status, state="running", pid=os.getpid())
     started = time.monotonic()
     code = ran = None
+    error_tail = ""
 
     class Closed(Exception):
         """XFRAME closed this window (/close, or XFRAME is leaving): TERM or HUP."""
@@ -462,6 +464,9 @@ def native_run(job_path):
         code, tail = sessions.run_native(job["argv"], job["cwd"], tuple(h.fileno() for h in lock.handles))
         ran = time.monotonic() - started
         if ran < SHORT_RUN_SECONDS:
+            if code:
+                lines = [line for line in redact.terminal(tail).splitlines() if line.strip()]
+                error_tail = "\n".join(lines[-3:])
             write_status(status, state="ended", code=code, seconds=ran, pid=os.getpid())   # still closable by XFRAME
             # It ended soon after it started, whatever its exit code: keep its own words on
             # screen and say why, instead of the window just vanishing.
@@ -469,14 +474,17 @@ def native_run(job_path):
                   flush=True)
             hold(prompt="")
     except OSError as exc:
-        print(f"xframe: could not start {name}: {exc.strerror or exc}")
+        code, ran = 1, time.monotonic() - started
+        error_tail = redact.terminal(f"Could not start {name}: {exc.strerror or exc}")
+        print(f"xframe: {error_tail}")
         hold()
     except Closed:
         code = None                          # the program got the same signal (its own group)
     finally:
         for number in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, signal.SIG_IGN)      # the bookkeeping below is not cut short
-        write_status(status, state="done", code=code, seconds=ran, closed=sessions.last_closed)
+        write_status(status, state="done", code=code, seconds=ran, closed=sessions.last_closed,
+                     error_tail=error_tail)
         lock.release()
     return code or 0
 

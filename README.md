@@ -148,6 +148,7 @@ hint and stay in the input. XFRAME never clears text it did not act on.
     up / down      previous / next input (kept per workspace)
     /              command list: type to filter, up/down, enter runs, tab completes
     esc            close a list; take back the newest waiting message; else interrupt the reply
+    alt+x          stop the selected entry's reply and send its waiting message
     tab            select the other agent (a tap; it acts a quarter second later). Nothing else moves
     tab + left     open Codex's own program in its own terminal window, on this chat's Codex
                    session (a new one if it has none); this window stays as it is
@@ -193,7 +194,8 @@ of starting, whatever its exit code, its window stays open with "Claude Code end
 here says "window closed after N s.". Opening it again while it is
 open only says so. When no window can be opened (no display, plain SSH, an unknown
 terminal, the terminal failed), one line says why and how to set `XFRAME_TERMINAL`;
-ctrl+t and `/native` do the same as Tab+arrow for the chosen agent. `/close` closes the
+ctrl+t and `/native` do the same as Tab+arrow for the chosen entry. It can open while
+another entry is replying. Its own reply must stop before its window opens. `/close` closes the
 selected entry and its window. Leaving XFRAME (/exit, ctrl+c twice, ctrl+d, closing its window,
 SIGTERM or SIGHUP) closes every window it opened, records those visits as finished, and stops
 its running replies, a running terminal-mode command and the hidden voice session; nothing it
@@ -203,7 +205,7 @@ Each entry can run its own reply at the same time. Selecting another entry while
 reply runs chooses where the next message goes. `/exit`, ctrl+c and ctrl+d say once
 whether a reply runs and how many messages wait; the same key again within a few
 seconds stops them and leaves. `/model` and `/effort` work during a reply (for the
-next message). `/new`, `/sessions`, `/native`, `/trust`, opening a program and
+next message). `/new`, `/sessions`, `/trust`, opening a program and
 opening a task are refused with one line while a reply runs; `/new` and `/sessions`
 also while messages wait.
 

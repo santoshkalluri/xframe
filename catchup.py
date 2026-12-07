@@ -94,8 +94,8 @@ def send_words(argument):
 
 class Send(str):
     """A waiting message whose pack is built when its turn starts."""
-    def __new__(cls, words, name, context=None):
-        request = super().__new__(cls, f"/catchup send {words}".rstrip())
+    def __new__(cls, words, name, context=None, *, typed=None):
+        request = super().__new__(cls, typed if typed is not None else f"/catchup send {words}".rstrip())
         request.typed = str(request)
         request.words, request.name, request.context = words, name, context
         request.shown = _short(f"catch-up to {name}", words)

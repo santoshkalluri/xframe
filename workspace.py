@@ -705,12 +705,17 @@ class Workspace:
         self._stopped_before_start()
         lock = sessions.SessionLock(self.db, native_id)
         lock.acquire()
+        adapter = self.adapter
         try:
             self._refuse_outside_writer(native_id)
-            starting = self.adapter.fresh(native_id, starting)
+            starting = adapter.fresh(native_id, starting)
             if not fresh_from:
                 self.fresh = starting
             await self._require_trust()  # again, as late as possible before the agent starts
+            self._stopped_before_start()
+            # After Esc, the agent's own record tells whether it received the message.
+            before = (await asyncio.to_thread(adapter.record_size, native_id)
+                      if adapter.session_record_supported else None)
             self._stopped_before_start()
         except BaseException:
             lock.release()
@@ -786,7 +791,6 @@ class Workspace:
         context_seen = False
         reported_model = ""
         try:
-            adapter = self.adapter
             self.turn_agent = self.agent
             folder = self._session_workspace()
             if observe:
@@ -796,10 +800,6 @@ class Workspace:
                     reviewing=reviewing)
             # The lock handles are not passed down: the agent dies with XFRAME (parent-death
             # signal), and anything it leaves running in the background must not hold the lock.
-            # How far the agent's own record had got: after an Esc, it tells whether the
-            # agent kept the message (the protocol alone cannot: the bytes may be in its pipe).
-            before = (await asyncio.to_thread(adapter.record_size, native_id)
-                      if adapter.session_record_supported else None)
             answered = False
             self.last_event_at = time.monotonic()
             self.turn = adapter.send_message(native_id, starting, sent, folder, (),
@@ -834,8 +834,9 @@ class Workspace:
                         not_sent = True
                         text = ("The hand-over stopped before it was sent." if fresh_from else
                                 "Review stopped before it was sent." if reviewing else
-                                f"Stopped before {self.name} had your message: nothing was sent. "
-                                "Your message is back in the input.")
+                                f"Stopped before {self.name} had your message: nothing was sent.")
+                        if not (pack_request or reviewing):
+                            text += " Your message is back in the input."
                         notice = events.Notice(text, "xframe")
                     elif not answered:
                         notice = events.Notice(f"It reached {self.name} before the stop: {self.name} has your "
@@ -879,7 +880,7 @@ class Workspace:
                     if reading:
                         sessions.store_context(self.db, native_id, self.agent, *reading)
                         context = FinishedContext(*reading)
-                        if fresh_from:
+                        if fresh_from or event.interrupted:
                             recorder.add(context)
                         yield context
                 if isinstance(event, events.Usage):
