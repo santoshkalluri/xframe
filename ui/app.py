@@ -256,6 +256,7 @@ class Ask:
     kind: str
     placeholder: str
     context: object = None
+    review_lock: object = None
 
 
 def closest_command(word):
@@ -1886,6 +1887,8 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def _tick(self):
         self.frame += 1
+        if self.queued_retries and self.frame % 4 == 0:
+            self.poll_queued_retries()
         if self.job_run is not None or self.supervisor_turns or self.jobs.check_processes:
             self.poll_job_stops()
         if self.job_run is not None and self.frame % 12 == 0:
@@ -2350,7 +2353,7 @@ class XframeApp(Team, Jobs, Actions, App):
             chooser.move(1)
             return True
         if key in ("pageup", "pagedown"):
-            chooser.move(-5 if key == "pageup" else 5)
+            self.action_page(-1 if key == "pageup" else 1)
             return True
         if key == "tab":
             choice = chooser.current()
@@ -2469,6 +2472,8 @@ class XframeApp(Team, Jobs, Actions, App):
         if ask is not None and ask.kind == "provider-field":
             self.composer.restore(ask.context["draft"])
         elif ask is not None and ask.kind == "job-reject":
+            if ask.review_lock is not None:
+                ask.review_lock.close()
             self.review_again(ask.context[0])       # Esc on "Why?": the card's choices are back
         elif ask is not None and ask.kind == "job-edit" and self.plan_wait is not None:
             self.open_plan_chooser()                # Esc on "What should change?": the plan's menu, plan kept
@@ -2639,10 +2644,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def action_page(self, step):
         self.finish_intro()
-        if self.chooser.is_open:
-            self.chooser.move(5 * step)
-        else:
-            self.transcript.keyboard_page(step)
+        self.transcript.keyboard_page(step)
 
     def action_to_bottom(self):
         self.finish_intro()
@@ -3625,7 +3627,11 @@ class XframeApp(Team, Jobs, Actions, App):
 
     @guarded
     async def submit_answer(self, ask, text):
-        await self.ask_answered(ask, text)
+        try:
+            await self.ask_answered(ask, text)
+        finally:
+            if ask.review_lock is not None:
+                ask.review_lock.close()
         self.refresh_status()
         if self.auto_send_now:
             self.call_later(self.resume_auto_send)
@@ -4295,6 +4301,8 @@ class XframeApp(Team, Jobs, Actions, App):
         self.set_timer(self.COPIED_SECONDS + 0.05, self.refresh_status)
 
     def on_unmount(self):
+        if self.ask is not None and self.ask.review_lock is not None:
+            self.ask.review_lock.close()
         self.job_stop_now()                          # a task's try is cut off, not left running
         self.stop_terminal()                         # also when XFRAME ends some other way
         self.stop_voice()

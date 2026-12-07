@@ -240,11 +240,11 @@ they are sent: a crash loses them.
     /model              which model the agent uses (also /models): "Default · fable", then the
                         models the agent offers; "current" marks the one in use
     /effort             how much effort the agent puts in; "Default" first
-    /tasks              job cards: a named job, the chat for it, notes, done or not. The list
-                        starts with "+ new task" (one line); a task opens its card: open in the
-                        agent (a new chat that sends the task text as the first message, or back
-                        to its chat), add a note, finish with a review line, assign. "/task some
-                        text" still creates one directly but is not listed
+    /tasks              opens the plan or review that waits, or lists jobs. "+ new job" asks for
+                        a one-line goal. The selected agent proposes tasks and checks for approval.
+                        Older job cards appear below the jobs. "/task some text" makes a one-line
+                        card directly. Open it in the agent, add a note, finish with a review line,
+                        or assign it to another agent.
     /benchmark          start or reopen a benchmark trial
     /native             open the agent's own terminal (also /open)
     /compact-at         show each agent’s compact limit. Off lets the agent decide.
@@ -283,7 +283,7 @@ Lists open directly above the input. The input is the filter; arrows or the
 mouse wheel move, Enter or a click picks, Esc closes. With any list open, typing
 a command ("/" first) turns it into the command list with that text, and Enter
 runs what the input says, also when the keys arrive all at once (over SSH). In
-the two one-line prompts ("+ new task", a task's review line) a leading "/" is
+the one-line prompts (a new job's goal, a task's review line) a leading "/" is
 plain text, and their hint says so.
 
 ## Plan usage
