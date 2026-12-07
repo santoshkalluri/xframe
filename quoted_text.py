@@ -7,7 +7,7 @@ from reply_pack import bounded_owner
 from textsafe import clean
 
 
-def quote(text, *, inline=False, command=False, limit=None):
+def quote(text, *, inline=False, command=False, filename=False, limit=None):
     """Keep saved text inside a quoted field, even if it contains its own markers."""
     if limit is not None and limit < 2:
         return ""
@@ -16,7 +16,8 @@ def quote(text, *, inline=False, command=False, limit=None):
         text = "".join(c for c in text if category(c) != "Cf" and c not in
                        "\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0"
                        and not ("\ufe00" <= c <= "\ufe0f" or "\U000e0100" <= c <= "\U000e01ef"))
-    text = redact.command(text) if command else redact.text(text)
+    mask = redact.path if filename else redact.command if command else redact.text
+    text = mask(text)
     if inline:
         text = " ".join(text.split()).replace("“", "‘").replace("”", "’")
         if limit is not None and len(text) > limit - 2:

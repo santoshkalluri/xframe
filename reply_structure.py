@@ -57,7 +57,7 @@ def _source_file(row):
 def _relative(name):
     path = Path(name)
     return bool(name and not path.is_absolute() and all(part not in ("", ".", "..") for part in name.split("/"))
-                and redact.text(name) == name)
+                and redact.path(name) == name)
 
 
 def _inside(folder, name):

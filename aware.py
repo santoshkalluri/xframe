@@ -165,7 +165,7 @@ def verdict_text(verdict):
 def path_list(files, extra):
     if not files:
         return ""
-    names = [quote(path, inline=True) for path in files]
+    names = [quote(path, inline=True, filename=True) for path in files]
     paths = []
     left = len(files)
     # The item already reserved room for the omitted-name count.

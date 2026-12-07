@@ -296,6 +296,8 @@ def masked_event(kind, value, *, key=""):
     if isinstance(value, str):
         if key.lower() in ("authorization", "proxy-authorization", "x-api-key"):
             return redact.MARK.format("credentials")
+        if key in ("path", "renamed_from", "project"):
+            return redact.path(clean(value, tab=None))
         return masked_text(value, command=key in ("shell", "command") or (
             kind in ("tool_start", "tool_end") and key == "summary"))
     if isinstance(value, dict):

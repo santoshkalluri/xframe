@@ -711,7 +711,7 @@ def _project_names(book, rows):
 
 def path_label(name):
     return "".join(ascii(char)[1:-1] if char == "\\" or unicodedata.category(char) in
-                   ("Cc", "Cf", "Cs", "Zl", "Zp") else char for char in redact.text(name))
+                   ("Cc", "Cf", "Cs", "Zl", "Zp") else char for char in redact.path(name))
 
 
 def file_label(row, path=None):

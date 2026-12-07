@@ -42,7 +42,45 @@ def scratch_parent(*folders):
     return parent
 
 
-def _index_copy(path):
+def _index_extensions(data, hash_size):
+    """Locate the extension headers after the entries in a Git index."""
+    version = int.from_bytes(data[4:8], "big")
+    if data[:4] != b"DIRC" or version not in (2, 3, 4) or not hash_size:
+        return None
+    end = len(data) - hash_size
+    offset = 12
+    for _ in range(int.from_bytes(data[8:12], "big")):
+        flags = offset + 40 + hash_size
+        if flags + 2 >= end:
+            return None
+        name = flags + (4 if data[flags] & 0x40 else 2)
+        if version == 4:
+            # The compressed filename starts with a variable-length prefix count.
+            while name < end and data[name] & 0x80:
+                name += 1
+            name += 1
+        stop = data.find(b"\0", name, end)
+        if stop < 0:
+            return None
+        offset = stop + 1 if version == 4 else offset + ((stop - offset + 8) & ~7)
+    return offset, end
+
+
+def _possible_split_index(data, hash_size):
+    if b"link" not in data:
+        return False
+    bounds = _index_extensions(data, hash_size)
+    if bounds is None:
+        return True
+    offset, end = bounds
+    while offset + 8 <= end:
+        if data[offset:offset + 4] == b"link":
+            return True
+        offset += 8 + int.from_bytes(data[offset + 4:offset + 8], "big")
+    return offset != end
+
+
+def _index_copy(path, hash_size):
     if not path.is_absolute():
         raise FolderLook("xframe could not locate the Git index")
     try:
@@ -54,14 +92,10 @@ def _index_copy(path):
         return None
     if len(data) > HASH_BYTES:
         raise FolderLook("xframe did not look at the Git index because it was too large")
-    # A split index has a 'link' extension with a four-byte size and at least one object ID.
-    # Reject any plausible header before Git reads a copy. Even a read touches the shared index.
-    offset = data.find(b"link", 12)
-    while offset >= 0:
-        start = offset + 8
-        if 20 <= int.from_bytes(data[offset + 4:start], "big") <= len(data) - start - 20:
-            raise FolderLook("xframe did not read a possible split Git index")
-        offset = data.find(b"link", offset + 4)
+    # Reading a split index touches the shared index. Only inspect extension headers:
+    # the same four letters can appear in a regular entry's filename or object ID.
+    if _possible_split_index(data, hash_size):
+        raise FolderLook("xframe did not read a possible split Git index")
     return data
 
 
@@ -87,11 +121,12 @@ def git_result(folder, *args, deadline=None, snapshot_seconds=SNAPSHOT_SECONDS, 
 
     try:
         if not isolated and args[0] in ("ls-files", "check-ignore", "diff"):
-            index = run("rev-parse", "--path-format=absolute", "--git-path", "index")
+            index = run("rev-parse", "--path-format=absolute", "--git-path", "index", "--show-object-format")
             if index.returncode:
                 raise FolderLook("xframe could not locate the Git index")
-            original = Path(os.fsdecode(index.stdout.removesuffix(b"\n")))
-            data = _index_copy(original)
+            name, _, object_format = index.stdout.removesuffix(b"\n").rpartition(b"\n")
+            original = Path(os.fsdecode(name))
+            data = _index_copy(original, {b"sha1": 20, b"sha256": 32}.get(object_format))
             top = run("rev-parse", "--show-toplevel")
             if top.returncode:
                 raise FolderLook("xframe could not locate the Git worktree")

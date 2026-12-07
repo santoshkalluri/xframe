@@ -122,7 +122,11 @@ class Keys2(unittest.IsolatedAsyncioTestCase):
                         await asyncio.wait_for(app._exception_event.wait(), 3)
                 self.assertEqual(app.return_code, 1)
                 panic.assert_called_once()
-                self.assertEqual(panic.call_args.args[0].plain, "XFrame stopped after an unexpected error.")
+                record = box.dir / "state" / "last-crash.txt"
+                self.assertEqual(panic.call_args.args[0].plain,
+                                 f"XFrame stopped after an unexpected error. Details: {record}")
+                self.assertIn("RuntimeError: broken paint", record.read_text())
+                self.assertEqual(record.stat().st_mode & 0o777, 0o600)
 
     async def test_paste_numbers_survive_delete_and_the_fake_gets_b_then_c(self):
         with Sandbox() as box:

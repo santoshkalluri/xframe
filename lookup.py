@@ -112,7 +112,7 @@ def read_turn(db, turn_id):
             elif kind == "text" and data["text"].strip():
                 answers.append(reply_pack.answer_text(data))
             elif kind == "chat_evidence" and commands is None:
-                names = [quote(path, inline=True) for path in aware.file_names(data)]
+                names = [quote(path, inline=True, filename=True) for path in aware.file_names(data)]
                 saved_commands = data.get("commands")
                 commands = command_lines(saved_commands) if saved_commands is not None else None
                 files = names

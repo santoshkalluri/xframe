@@ -106,6 +106,12 @@ def _mask_shell_secrets(value):
         end = _value_end(value, start, match["wrap"])
         if _already_masked(value, start, end):
             continue
+        if value[start:start + 1] in ("$", '"') and _shell_reference(value[start:end]):
+            continue
+        if quote := _ESCAPED_VALUE.match(value, start):
+            closing = _closing_quote(value, quote.end(), quote["quote"], quote["escape"])
+            if _already_masked(value, quote.end(), closing):
+                continue
         if (kept := _KEPT_QUOTED.match(value, start)) and (
                 kept.end() == end or value[kept.end():kept.end() + 1] in ("\r", "\n")):
             continue
@@ -126,6 +132,10 @@ _QUOTED_ASSIGNMENT = re.compile(
 _TRIPLE_PASSWORD = re.compile(
     r"""(?i)(?P<key>(?:password|passwd)["']?[ \t]*[:=][ \t]*)"""
     r"""(?P<quote>"{3}|'{3})(?P<body>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)""", re.S)
+_ESCAPED_QUOTE = r"""(?P<escape>\\{1,3})(?P<quote>["'])"""
+_ESCAPED_ASSIGNMENT = re.compile(
+    rf"""(?i){_ASSIGNMENT_KEY}(?:\\{{1,3}}["'])?[ \t]*[:=][ \t]*{_ESCAPED_QUOTE}""")
+_ESCAPED_VALUE = re.compile(_ESCAPED_QUOTE)
 _SPLIT_JSON = re.compile(
     rf"""(?i)("{_ASSIGNMENT_KEY}"[ \t]*:[ \t]*\r?\n[ \t]*")(?:\\[^\r\n]|[^"\\\r\n])*(")""")
 _JOINED_BARE = re.compile(rf"""=[^\s="'\\{_BACKTICK},;&|<>()]{{1,256}}(?=["']|\\[ \t])""")
@@ -164,9 +174,20 @@ def _mask_quoted_assignment(match):
             and value[end:end + 1] and value[end] not in "\r\n \t,;&|<>()]}"
             and not _WRAPPED_KEY.search(value, max(0, match.start() - 64), match.start())):
         end = _value_end(value, end, stop_at_line=True)
-    if end == match.end() and _already_masked(value, match.end("quote"), end - len(closing)):
-        return None
+    if end == match.end():
+        start, stop = match.end("quote"), end - len(closing)
+        if _already_masked(value, start, stop) or (
+                closing == '"' and key.rstrip().endswith("=") and _HEADER_REF.fullmatch(value, start, stop)):
+            return None
     return end, key + quote + MARK.format("secret") + closing
+
+
+def _mask_escaped_assignment(match):
+    value, start = match.string, match.end()
+    end = _closing_quote(value, start, match["quote"], match["escape"])
+    if not _already_masked(value, start, end):
+        return end, match[0] + MARK.format("secret")
+    return None
 
 
 def _mask_joined_bare(match):
@@ -179,6 +200,8 @@ def _mask_joined_bare(match):
 
 
 def _mask_assignments(value):
+    if '\\"' in value or "\\'" in value:
+        value = _replace_spans(value, _ESCAPED_ASSIGNMENT, _mask_escaped_assignment)
     if "\n" in value:
         value = _SPLIT_JSON.sub(lambda m: m[1] + MARK.format("secret") + m[2], value)
     value = _replace_spans(value, _QUOTED_ASSIGNMENT, _mask_quoted_assignment)
@@ -191,7 +214,7 @@ def _mask_assignments(value):
 # Keep assignment-shaped source references while still masking bare shell assignments.
 _CODE_CALL = re.compile(r"[A-Za-z_][\w.]*[(\[]")
 _CODE_NAME = re.compile(r"[A-Za-z_]+(?:\.[A-Za-z_]+)+[)\]}:]*\Z")
-_SPACED_ASSIGNMENT = re.compile(r"[a-z_]+[ \t]+=[ \t]+\Z")
+_SPACED_ASSIGNMENT = re.compile(r"[a-z_]+[ \t⇥]+=[ \t⇥]+\Z")
 _CODE_REFERENCE = re.compile(r"\w+(?:\.\w+)*[)\]}:]*\Z")
 _DIGIT_INSIDE_WORD = re.compile(r"\d[^\W\d_]")
 _LONG_DIGIT_SUFFIX = re.compile(r"[A-Za-z_]+_[0-9]{12,}[)\]}:]*")
@@ -201,11 +224,18 @@ _HEADER_REF = re.compile(_SHELL_REF, re.A)
 _COOKIE_REF = re.compile(rf"(?:[A-Za-z0-9!#$%&*+.^_~|-]+=)?{_SHELL_REF}", re.A)
 
 
+def _shell_reference(value):
+    if value.startswith('"') and value.endswith('"'):
+        value = value[1:-1]
+    return _HEADER_REF.fullmatch(value)
+
+
 def _code_value(match):
     value = match.group(2)
     if _CODE_CALL.match(value) or _CODE_NAME.match(value):
         return True
-    if _HEADER_REF.fullmatch(value) and re.fullmatch(r"(?i)api-key[ \t]*:[ \t]*", match[1]):
+    if _HEADER_REF.fullmatch(value) and (
+            "=" in match[1] or re.fullmatch(r"(?i)api-key[ \t⇥]*:[ \t⇥]*", match[1])):
         return True
     if (_SPACED_ASSIGNMENT.fullmatch(match.group(1)) and _CODE_REFERENCE.fullmatch(value)
             and (value[0].isalpha() or "_" in value or "." in value)
@@ -221,7 +251,7 @@ _HEADER_QUOTED = (r"""(?P<quote>\\?["'])(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n])
 _COOKIE_HEADER = re.compile(
     r"""(?i)(?P<outer>["'](?=(?:set-)?cookie[ \t]*:))?"""
     r"""(?<![A-Za-z0-9_-])(?P<head>(?:set-)?cookie[ \t]*:[ \t]*)"""
-    r"""(?(outer)(?:(?!(?P=outer))(?:\\[^\r\n]|[^\\\r\n]))*|[^\r\n]*)""")
+    r"""(?(outer)(?:(?!(?P=outer))(?:\\[^\r\n]|[^\\\r\n]))*|[^\r\n↵]*)""")
 
 
 def _mask_header_value(match, kind):
@@ -365,6 +395,7 @@ _JWT = re.compile(rf"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]+{_JWT_TAIL})"
                   rf"([A-Za-z0-9_-]*?)eyJ(?<![A-Za-z0-9]eyJ)[A-Za-z0-9_-]{{8,}}{_JWT_TAIL}")
 
 
+# Expanded command labels use ↵ and ⇥ for line breaks and tabs.
 PATTERNS = [
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S),
      lambda m: MARK.format("private key")),
@@ -396,13 +427,13 @@ PATTERNS = [
      lambda m: _mask_header_value(m, "cookie")),
     (_COOKIE_HEADER, _mask_cookie),
     (re.compile(r"""(?i)(\b(?:(?:x-)?api-key|x-(?:auth|access|api)-token)["']?[ \t]*:[ \t]*)"""
-                rf"""(?:{_HEADER_QUOTED}|(?!\[redacted:)[^\s"',;]+)"""),
+                rf"""(?:{_HEADER_QUOTED}|(?!\[redacted:)[^\s"',;↵⇥]+)"""),
      lambda m: _mask_header_value(m, "secret")),
     # curl -u user:password, -uuser:password, --user user:password, --user=user:password
     (re.compile(r"(?<![^\s\"'])(-u\s*|--user[=\s]\s*)([\"']?)([^\s:\"']{1,200}):(?!\[redacted:)[^\s\"']{1,200}"),
      lambda m: m.group(1) + m.group(2) + m.group(3) + ":" + MARK.format("password")),
     (re.compile(r"(?i)((?:password|passwd|secret|api[_-]?key|auth[_-]?token|access[_-]?key|token)"
-                r"[\"']?\s*[:=]\s*)((?!\x60)[^\s\"',;]{6,})"),
+                r"[\"']?[\s⇥]*[:=][\s⇥]*)((?!\x60)[^\s\"',;↵⇥]{6,})"),
      lambda m: m.group(1) + (m.group(2) if m.group(2).startswith("[redacted") or _code_value(m)
                              else MARK.format("secret"))),
 ]
@@ -467,6 +498,20 @@ def command(value):
     return masked if cleaned == masked else mask(cleaned)
 
 
+_PATH_ASSIGNMENT = re.compile(rf"(?i){_ASSIGNMENT_KEY}=")
+
+
+def path(value):
+    """Mask each component of a file name while preserving its directory separators."""
+    parts = value.split("/")
+    for index, part in enumerate(parts):
+        if "=" in part and (match := _PATH_ASSIGNMENT.search(part)) and match.end() < len(part):
+            parts[index] = text(part[:match.end()]) + MARK.format("secret")
+        else:
+            parts[index] = text(part)
+    return "/".join(parts)
+
+
 def deep(value):
     """Redact every string inside lists and dicts."""
     if isinstance(value, str):
@@ -512,7 +557,7 @@ def _may_mask(value):
     return any(prefix in value for prefix in _MASK_CUES)
 
 
-_STREAM_ASSIGNMENT = re.compile(rf"(?i){_ASSIGNMENT_KEY}[\"'`]?\s*[:=]\s*")
+_STREAM_ASSIGNMENT = re.compile(rf"""(?i){_ASSIGNMENT_KEY}(?:\\{{1,3}}["']|["'`])?\s*[:=]\s*""")
 _STREAM_HEADER = re.compile(
     rf"(?i)(?:(?P<escape>\\{{0,3}})[\"'])?(?P<name>{_HEADER_NAME}|token)"
     r"""[\\"']*[ 	]*[:=][ 	]*(?:
@@ -602,7 +647,12 @@ class Stream:
                 cut = min(cut, match.start())
         if ":" in source or "=" in source:
             for match in _STREAM_ASSIGNMENT.finditer(source, boundary):
-                if _value_end(source, match.end(), stop_at_line=True) == len(source):
+                start = match.end()
+                if quote := _ESCAPED_VALUE.match(source, start):
+                    end = _closing_quote(source, quote.end(), quote["quote"], quote["escape"])
+                else:
+                    end = _value_end(source, start, stop_at_line=True)
+                if end == len(source):
                     cut = min(cut, match.start())
             for match in _STREAM_HEADER.finditer(source, boundary):
                 if _open_header(source, match):

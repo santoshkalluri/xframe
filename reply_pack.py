@@ -358,7 +358,7 @@ def _file_stat(path):
 
 def _change(root, name, row, book, repos, deadline, on_cut, current_fingerprint):
     if (any(part in ("", ".", "..") for part in name.split("/")) or "[redacted:" in name
-            or redact.text(name) != name):
+            or redact.path(name) != name):
         return "File details unavailable.", False, None
     path = root / name
     lines = []

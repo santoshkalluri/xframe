@@ -18,6 +18,7 @@ import signal
 import sqlite3
 import threading
 import time
+import traceback
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -1658,7 +1659,21 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.stop_turn_group()
         except Exception:
             logging.getLogger(__name__).debug("Error stopping the active turns", exc_info=True)
-        self.panic(Text("XFrame stopped after an unexpected error."))
+        self.panic(Text("XFrame stopped after an unexpected error." + self.crash_record(cause)))
+
+    @staticmethod
+    def crash_record(cause):
+        """The traceback goes to one private file, without local values and with secrets masked.
+        Returns the sentence that names the file, or nothing when it could not be written."""
+        try:
+            folder = sessions.state_dir()
+            private_files.directory(folder)
+            lines = traceback.format_exception(type(cause), cause, cause.__traceback__)
+            private_files.write_text(folder / "last-crash.txt",
+                                     time.strftime("%Y-%m-%d %H:%M:%S\n") + redact.text("".join(lines)))
+            return f" Details: {folder / 'last-crash.txt'}"
+        except Exception:
+            return ""
 
     # -- disk space on the usage line ---------------------------------------------------
     DISK_SECONDS = 10
