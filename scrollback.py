@@ -5,6 +5,8 @@ turns of this run are printed once, plainly, from the event log (secrets already
 redacted there), followed by how to get back to them.
 """
 
+from itertools import groupby
+
 import history
 import agents
 import catchup
@@ -22,17 +24,22 @@ def render(db, native_ids, since, colour=True):
         for line in clean(text).splitlines() or [""]:
             out.append(f"\x1b[{code}m{line}\x1b[0m" if colour and code else line)
 
+    turns = []
     for native_id in native_ids:
-        turns, _ = history.load(db, native_id, max_turns=10_000)
-        turns = [(row, logged) for row, logged in turns if row["started"] >= since]
-        if not turns:
-            continue
-        name = agents.name(turns[0][0]["agent"])
-        say(f"── {name} · {native_id[:8]} " + "─" * 20, "2")
-        for row, logged in turns:
+        turns.extend(db.execute("SELECT id, native_id, agent, started, outcome FROM turns "
+                                "WHERE native_id=? AND started>=? ORDER BY id DESC LIMIT 10000",
+                                (native_id, since)))
+    turns.sort(key=lambda row: (row["started"], row["id"]))
+    for native_id, group in groupby(turns, key=lambda row: row["native_id"]):
+        for index, row in enumerate(group):
+            logged = history.turn_events(db, row["id"])
+            name = agents.name(row["agent"])
+            if index == 0:
+                say(f"── {name} · {native_id[:8]} " + "─" * 20, "2")
             if row["outcome"] == "native":
                 grew = next((d.get("grew") for k, d in logged if k == "native"), None)
-                say(f"  ({'continued' if grew else 'opened'} in {name}'s terminal)", "2")
+                unsent = ", nothing was sent" if grew is False else ""
+                say(f"  ({'continued' if grew else 'opened'} in {name}'s terminal{unsent})", "2")
                 continue
             tools = {}
             evidence, refreshing = "", False
