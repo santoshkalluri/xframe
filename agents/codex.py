@@ -486,8 +486,7 @@ class AppServerTurn(Turn):
                     timeout = deadline - time.monotonic()
                     if timeout <= 0:
                         break        # even a busy stream cannot extend this wait
-                message = await rpc.next(None if interrupt_sent else self._stop, timeout,
-                                         closed_is_end=self.token_stop_requested)
+                message = await rpc.next(None if interrupt_sent else self._stop, timeout)
                 if message is None:
                     if interrupt_sent:
                         break        # no turn/completed in time: the group kill below finishes it
@@ -635,6 +634,8 @@ class AppServerTurn(Turn):
                     break
         except _Stopped:
             pass                             # Esc before the message was handed over
+        except _RpcError:
+            pass                             # EOF without a result, or the keeper stopped the server
         finally:
             self._rpc = None                 # no steer once the turn is over
             rpc.close()
@@ -776,17 +777,11 @@ class _Rpc:
                 self.pending.append(message)
         raise _RpcError(f"no answer to {method}")
 
-    async def next(self, stop, timeout=None, *, closed_is_end=False):
+    async def next(self, stop, timeout=None):
         """The next server message, or None when stop is set or the timeout passes."""
         if self.pending:
             return self.pending.pop(0)
-        try:
-            return await self._read(timeout, stop)
-        except _RpcError:
-            if closed_is_end:
-                return None
-            return {"method": "turn/completed", "params": {"turn": {"status": "failed",
-                    "error": {"message": "the app server closed before the turn finished"}}}}
+        return await self._read(timeout, stop)
 
     def close(self):
         if self._reader is not None and not self._reader.done():

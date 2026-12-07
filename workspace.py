@@ -815,6 +815,8 @@ class Workspace:
             async for event in adapter.stream_events(self.turn):
                 self.last_event_at = time.monotonic()
                 point = None
+                if isinstance(event, events.Tool) and event.output:
+                    event = dataclasses.replace(event, output=redact.terminal(event.output))
                 if observation is not None:
                     if isinstance(event, events.Tool):
                         observation.saw_tool(event)

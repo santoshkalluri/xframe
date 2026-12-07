@@ -45,6 +45,8 @@ HELP = """  /new               start a new chat
   /exit              leave
 
 Plain line mode
+  /evidence earlier lists recent replies by number. Open one with /evidence N.
+  /evidence all prints the usage for /evidence N. Use /evidence N for the full list.
   A typed line longer than about 4,000 bytes is cut by the terminal before xframe sees it.
   A paste with several lines is read line by line, so each line is sent or run on its own.
   There is no waiting list or 20-message limit. Lines typed during a reply are read after it, in order.

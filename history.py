@@ -195,7 +195,11 @@ class TurnLog:
                     item[key] = redact.text(textsafe.clean(redacted, tab=None))
                 elif (encoded := textsafe.path_key(path)) != path:
                     item[key + "_key"] = encoded
-        data = json.dumps(textsafe.stored(redact.deep(payload)))   # no secrets, no control bytes stored
+        saved = redact.deep(payload)
+        if kind in ("tool_start", "tool_end") and saved.get("summary") and (shell := saved.get("shell")):
+            # The whole command still has the line breaks that delimit headers.
+            saved["summary"] = textsafe.one_line(redact.command(shell), 400)
+        data = json.dumps(textsafe.stored(saved))   # no secrets, no control bytes stored
         return self._event(kind, data, replace_seq, for_turn)
 
     def text_event(self, data, replace_seq):

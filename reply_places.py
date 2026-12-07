@@ -17,8 +17,9 @@ TOOL_LIMIT = folders.FOLDER_FILES
 
 # Accept a single literal shell word. No substitutions, globbing, or shell evaluation.
 _CD = re.compile(r"""^[ \t]*cd[ \t]+(?:--[ \t]+)?((?:~/)?(?:'[^'\n]*'|"(?:\\.|[^"\\\n$`])*"|\\[^\n]|[^\s'"\\$`~*?\[\]{}<>|;&()#!])+|~/?)[ \t]*&&""")
-_SHELL_TOKENS = re.compile(r"""#[^\n]*|(?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|`[^`\n]*`|\\[^\n]|[^\s'"`\\<>|;&()])+|[^\s]""")
+_SHELL_TOKENS = re.compile(r"""#[^\n]*|(?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|`[^`\n]*`|\\[^\n]|[^\s'"`\\<>|;&()])+|>\||&?>>?|[^\s]""")
 _LITERAL_PATH = re.compile(r"""(?:'[^'\n]*'|"(?:\\.|[^"\\\n$`])*"|\\[^\n]|[^\s'"\\$`*?\[\]{}<>|;&()])+""")
+_OUTPUT_REDIRECTS = {">", ">>", ">|", "&>", "&>>"}
 
 
 def label(project):
@@ -39,8 +40,9 @@ def _leading_cd(command):
     return None, command
 
 
-def _literal_paths(command):
+def _literal_paths(command, *, redirects_only=False):
     depth, expansion_at = 0, -1
+    redirect = False
     for match in _SHELL_TOKENS.finditer(command):
         raw = match[0]
         if raw == "(" and (depth or match.start() == expansion_at):
@@ -53,9 +55,10 @@ def _literal_paths(command):
             if not raw.startswith("#") and _LITERAL_PATH.fullmatch(raw):
                 # shlex only removes shell quoting. No expansion or word splitting.
                 word, = shlex.split(raw)
-                if word:
+                if word and (not redirects_only or redirect):
                     yield word
         expansion_at = match.end() if raw.endswith(("$", "@", "?", "*", "+", "!", "<", ">")) else -1
+        redirect = raw in _OUTPUT_REDIRECTS and not depth
 
 
 def _from_working_folder(directory, path):
@@ -66,6 +69,34 @@ def _from_working_folder(directory, path):
     if Path(path).is_absolute():
         return Path(path)
     return directory / path if directory is not None and not path.startswith("~") else None
+
+
+def outside_link_output(root, tools, deadline):
+    """Find a literal redirect whose parent resolves through a link outside the chat."""
+    for _, cwd, command, state in tools:
+        if time.monotonic() >= deadline:
+            break
+        if not command or state not in ("ok", "error"):
+            continue
+        directory = root / cwd if cwd else root
+        leading, rest = _leading_cd(command)
+        if leading:
+            directory = _from_working_folder(directory, leading)
+        for word in _literal_paths(rest, redirects_only=True):
+            if time.monotonic() >= deadline:
+                return None
+            target = _from_working_folder(directory, word)
+            if target is None:
+                continue
+            named = Path(os.path.normpath(target))
+            if not named.is_relative_to(root):
+                continue
+            try:
+                if not target.parent.resolve().is_relative_to(root):
+                    return str(named.relative_to(root))
+            except (OSError, ValueError, RuntimeError):
+                continue
+    return None
 
 
 def _directory(root, path):
