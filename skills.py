@@ -239,7 +239,25 @@ def fingerprint(info):
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev
 
 
-def skill_files(base, directory, agent, source, system=False):
+def owner_home():
+    return Path(trust.real(Path.home()))
+
+
+def linked_skill(link):
+    """In the agent's own home the owner keeps skills as links to one shared folder (the agents
+    follow them). Such a link counts when it leads to a folder inside the owner's home."""
+    try:
+        if not link.is_symlink():
+            return None
+        target = Path(os.path.realpath(link))
+        if target.is_dir() and target.is_relative_to(owner_home()):
+            return target
+    except OSError:
+        pass
+    return None
+
+
+def skill_files(base, directory, agent, source, system=False, own=False):
     try:
         found = inside(base, directory)
         if found is None or not stat.S_ISDIR(found[1].st_mode):
@@ -251,7 +269,11 @@ def skill_files(base, directory, agent, source, system=False):
         with os.scandir(root) as listed:
             names = sorted(child.name for child in islice(listed, MAX_ENTRIES) if child.name != ".system")
         for name in names:
-            yield root, root / name / "SKILL.md", agent, source, "skill"
+            target = linked_skill(root / name) if own else None
+            if target is not None:
+                yield target, target / "SKILL.md", agent, source, "skill"
+            else:
+                yield root, root / name / "SKILL.md", agent, source, "skill"
     except OSError:
         return
 
@@ -279,7 +301,7 @@ def candidates(folder, agent):
         options = {"in_config": False} if agent == "claude" else {}
         yield from instruction_files(trust.project_instructions(level, agent, **options), agent, level)
     home = Path(trust.real(trust.agent_home(agent)))
-    yield from skill_files(home, home / "skills", agent, f"{agent} home", system=agent == "codex")
+    yield from skill_files(home, home / "skills", agent, f"{agent} home", system=agent == "codex", own=True)
     yield from instruction_files(trust.global_instructions(agent), agent)
 
 
