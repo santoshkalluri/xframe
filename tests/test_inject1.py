@@ -167,7 +167,7 @@ class SkillHints(unittest.TestCase):
         prompts = [call["argv"][-1] for call in self.box.turn_calls()]
         self.assertEqual([block_types(prompt) for prompt in prompts[-5:]],
                          [[], [], ["named"], [], ["cue"]])
-        self.assertIn("The owner pinned: web-recipe, panel-tools, motion:", prompts[-1])
+        self.assertIn("The owner pinned: web-recipe, panel-tools, motion. Use a pinned skill when this is its kind of task.", prompts[-1])
         self.assertIn(f"“{local}”", prompts[-1])
 
     def _session(self):
