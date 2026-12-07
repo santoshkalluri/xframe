@@ -483,7 +483,7 @@ class UserMessage(Widget):
     SHOWN_LINES = 6
 
     def __init__(self, text, glyphs, agent=None, terminal=False, relay=None, label=None, *,
-                 single=False, divider="", earlier_turn="", awareness=""):
+                 single=False, divider="", earlier_turn="", awareness="", skill_hint=""):
         super().__init__()
         masked = (redact.command if terminal else redact.terminal)(text)
         self.text = text if masked == text else masked  # keep a saved hand-over's width-aware label
@@ -491,6 +491,7 @@ class UserMessage(Widget):
         self.relay = relay              # "Codex": "↪ with Codex's reply" after the text, in yellow
         self.earlier_turn = earlier_turn
         self.awareness = awareness
+        self.skill_hint = skill_hint
         self.glyphs = glyphs
         self.single = single
         self.divider = divider
@@ -607,6 +608,8 @@ class UserMessage(Widget):
                             style=meta_style("yellow"), no_wrap=True))
         if self.awareness:
             out.append(Text("  " + cut(self.awareness, width - 2, g.ellipsis), style=DIM, no_wrap=True))
+        if self.skill_hint:
+            out.append(Text("  " + cut(self.skill_hint, width - 2, g.ellipsis), style=DIM, no_wrap=True))
         return out
 
     def render(self):
@@ -2456,7 +2459,7 @@ def item_row(widget):
     if isinstance(widget, UserMessage):
         make = partial(UserMessage, widget.text, widget.glyphs, widget.agent, widget.terminal,
                        widget.relay, widget.label, single=widget.single, divider=widget.divider,
-                       earlier_turn=widget.earlier_turn, awareness=widget.awareness)
+                       earlier_turn=widget.earlier_turn, awareness=widget.awareness, skill_hint=widget.skill_hint)
         return Row(make=make, top=top)
     from ui.terminal import CommandOutput
     if isinstance(widget, CommandOutput) and widget.stored_end is not None:

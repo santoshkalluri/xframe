@@ -26,7 +26,7 @@ import uuid
 
 from agents.base import (AgentAdapter, Capabilities, Compacted, Compacting, Context, ContextWindow, Done, Error, Model, Notice, ProtocolMismatch, Steered,
                          Text, TextDelta, Tool, Usage, first_error_line, model_options, neutral_folder, no, short_path,
-                         token_counts, token_total, tool_path, valid_token_count, yes)
+                         token_counts, token_total, tool_path, tool_reads, valid_token_count, yes)
 from textsafe import clean, one_line
 import redact
 import sessions
@@ -234,7 +234,7 @@ class Parser:
                 name = block.get("name", "tool")
                 self.tools[block["id"]] = name
                 data = block.get("input")
-                paths, command = (), None
+                paths, command, skill = (), None, None
                 if isinstance(data, dict):
                     if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
                         path = tool_path(data.get("file_path") or data.get("notebook_path")
@@ -243,10 +243,13 @@ class Parser:
                             paths = ((path, "written" if name == "Write" else "changed"),)
                     elif name == "Bash" and isinstance(data.get("command"), str):
                         command = data["command"]
+                    elif name == "Skill" and isinstance(data.get("skill"), str):
+                        skill = data["skill"]
                 summary = one_line(redact.command(command), 400) if command else summarize_input(
                     name, data, self.workspace)
                 out.append(Tool(block["id"], one_line(name, 60), summary,
-                                command=command, file_paths=paths))
+                                command=command, file_paths=paths,
+                                read_paths=tool_reads(name, data, self.workspace), skill=skill))
         return out + ([reading] if reading is not None else [])
 
     def _tool_results(self, event):
@@ -559,7 +562,7 @@ class Claude(AgentAdapter):
     turns_via = "claude -p stream-json"
 
     def _config_dir(self):
-        return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        return trust.agent_home("claude")
 
     def _state_file(self):
         directory = os.environ.get("CLAUDE_CONFIG_DIR")
@@ -639,7 +642,7 @@ class Claude(AgentAdapter):
                 items[item.path] = item
 
         for level in trust.levels(folder):
-            container = level / ".claude"
+            container, = trust.config_boxes(level, "claude")
             listed = trust.list_container(container)
             if listed is None:
                 continue
@@ -662,8 +665,7 @@ class Claude(AgentAdapter):
                              "plugins": "plugins"}.get(name, "other Claude config")
                     add(trust.Item(str(entry), label, _entry_details(entry), trust.RUNS, str(level)))
         for level in trust.levels(folder):
-            for name in ("CLAUDE.md", "CLAUDE.local.md"):
-                candidate = level / name
+            for candidate in trust.project_instructions(level, "claude", in_config=False):
                 if candidate.is_file():
                     add(trust.Item(str(candidate), "instructions", [("info", _line_count(candidate))],
                                    trust.TEXT, str(level)))

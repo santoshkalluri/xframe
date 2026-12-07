@@ -103,6 +103,8 @@ class Tool:
     cwd: str | None = None
     command: str | None = None
     file_paths: tuple[tuple[str, str], ...] = ()
+    read_paths: tuple[str, ...] = ()
+    skill: str | None = None
 
 
 @dataclass
@@ -367,6 +369,20 @@ def tool_path(value, workspace):
     """Keep the full path apart from the shortened tool label."""
     if isinstance(value, str) and value and "\0" not in value:
         return os.path.join(workspace, value) if workspace else value
+
+
+def tool_reads(name, arguments, workspace):
+    """Paths explicitly passed to a read tool. Keep them separate from edits and labels."""
+    if not isinstance(name, str) or not isinstance(arguments, dict):
+        return ()
+    name = name.rsplit("__", 1)[-1]
+    if name in ("Read", "read_file", "read_text_file"):
+        values = [arguments.get("file_path") or arguments.get("path")]
+    elif name == "read_multiple_files" and isinstance(arguments.get("paths"), list):
+        values = arguments["paths"]
+    else:
+        return ()
+    return tuple(path for value in values if (path := tool_path(value, workspace)))
 
 
 # -- the adapter base ----------------------------------------------------------

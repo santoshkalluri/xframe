@@ -28,6 +28,7 @@ import redact
 import review
 import saved_find
 import sessions
+import skills
 import trust
 import tasks
 import textsafe
@@ -729,10 +730,13 @@ class Workspace:
                         and not isinstance(prompt, (review.Request, catchup.Request, fresh.Request))
                         and getattr(prompt, "plan", None) is None
                         and not getattr(prompt, "automatic", False))
-            addition = (aware.prepare(self.db, self.thread.id, native_id, self.name)
-                        if ordinary and aware.enabled(self.db) and not catchup.team_active(self.db, self.thread.id)
-                        else None)
+            ordinary = ordinary and not catchup.team_active(self.db, self.thread.id)
+            addition = aware.prepare(self.db, self.thread.id, native_id, self.name) if ordinary else None
             folder = self._session_workspace()
+            hint, hint_why = (None, "")
+            skill_ordinary = ordinary and not getattr(prompt, "relay", None)
+            if skill_ordinary:
+                hint, hint_why = await skills.prepare(self.db, folder, native_id, self.agent, str(prompt))
             config = None
             config_notice = ""
             if self.task is None and not plan and self.thread.id and not self.thread.id.startswith(sessions.JOB_THREAD):
@@ -802,6 +806,10 @@ class Workspace:
                     **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
                     **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
                     **({"style": style} if style else {}))
+        if self.observe_replies and not skill_ordinary:
+            user["skill_ordinary"] = False
+        if hint_why:
+            user["skill_why"] = f"delivery was not confirmed · {hint_why}" if hint else hint_why
         user_seq = log.event("user", **user)
         config_seq = log.next_seq() if config is not None else None
 
@@ -817,12 +825,19 @@ class Workspace:
             sent = f"{sent}\n\n{style}"
         if addition:
             sent = addition.append(sent)
+        if hint:
+            sent = hint.append(sent)
         observe = self.observe_replies and not plan and self.task is None and log.turn_id is not None
         recorder = self._recorder = Recorder(log, command_details=observe)
         if addition:
             recorder.echoes.add(addition)
             recorder.aware_ids.update(addition.ids)
             recorder.aware_cue = addition.cue
+        if hint:
+            recorder.echoes.add_block(hint.block)
+        accesses = skills.Accesses(folder) if self.observe_replies and self.task is None else None
+        hint_delivered = False
+        awareness_fields = {}
         observation = None
         book = None
         code, interrupted, done = None, False, None
@@ -863,17 +878,26 @@ class Workspace:
                 yield notice
             async for event in adapter.stream_events(self.turn):
                 reached_on_stop = None
-                if addition:
+                if addition or hint and not hint_delivered:
                     if isinstance(event, events.Exit):
                         if event.interrupted:
                             reached_on_stop = await self._delivered(adapter, native_id, before)
                         reached = self.turn.sent if reached_on_stop is None else reached_on_stop
                     else:
                         reached = isinstance(event, (events.TextDelta, events.Text, events.Tool))
-                    if reached:
-                        log.event("user", replace_seq=user_seq, **user, **addition.saved())
+                    if addition and reached:
+                        awareness_fields = addition.saved()
+                        log.event("user", replace_seq=user_seq, **user, **awareness_fields)
                         yield addition
                         addition = None
+                    hint_reached = (isinstance(event, events.Exit) and reached_on_stop is True
+                                    or not isinstance(event, events.Exit) and reached
+                                    or isinstance(event, events.Done) and event.ok)
+                    if hint and not hint_delivered and hint_reached:
+                        hint_delivered = True
+                        user["skill_why"] = hint_why
+                        log.event("user", replace_seq=user_seq, **user, **awareness_fields, **hint.saved())
+                        yield hint
                 self.last_event_at = time.monotonic()
                 point = None
                 if not plan and isinstance(event, events.TextDelta):
@@ -897,6 +921,8 @@ class Workspace:
                     event = dataclasses.replace(event, text=redact.terminal(event.text),
                                                 detail=redact.terminal(event.detail))
                 if isinstance(event, events.Tool):
+                    if accesses is not None and (keys := accesses.tool(event)):
+                        log.event("skill_access", keys=keys)
                     # Shell summaries are already masked by the adapter before folding or clipping.
                     def masked(value):
                         return redact.terminal(value) if value else value     # None and "" stay as they are
@@ -997,6 +1023,11 @@ class Workspace:
                     done = event
                 if isinstance(event, events.Exit):
                     code, interrupted = event.code, event.interrupted
+                    if hint_delivered and hint.kind != "reminder":
+                        hint = hint.finished(accesses, history.outcome(code, interrupted, done) == "completed")
+                        log.event("user", replace_seq=user_seq, **user, **awareness_fields, **hint.saved())
+                        if hint.used is not None or hint.used_names:
+                            yield hint
                     if not fresh_from:
                         log.finish(code, history.outcome(code, interrupted, done))
                         finished = True

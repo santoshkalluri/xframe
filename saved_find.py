@@ -317,6 +317,7 @@ class Source:
 def sources(db, turn_id, entry, *, files_only=False, show_attachment=False):
     """The saved text fields that belong to a turn, in recorded order."""
     from trust import CONFIG_CHANGE_PREFIX
+    from skills import saved_row as skill_row
 
     for kind, raw in db.execute("""
         SELECT kind, payload FROM turn_events WHERE turn_id=?
@@ -350,6 +351,8 @@ def sources(db, turn_id, entry, *, files_only=False, show_attachment=False):
                 yield Source("", reply_pack.attachment_note(data))
             if show_attachment and data.get("aware_row"):
                 yield Source("", data["aware_row"])
+            if show_attachment and (row := skill_row(data)):
+                yield Source("", row)
             continue
         if kind == "chat_evidence":
             for file in data.get("files", ()):

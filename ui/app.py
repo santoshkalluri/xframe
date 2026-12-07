@@ -35,6 +35,7 @@ import agents
 from agents import base as events
 from agents.profiles import Provider
 import aware
+import skills
 import catchup
 import fresh
 import chat_evidence
@@ -80,6 +81,7 @@ COMMANDS = [
     ("/review", "Ask another agent to review the selected entry's last completed ordinary reply. "
                 "/review show previews the request.", "verdict second opinion"),
     ("/aware", "Show or set automatic chat awareness (on/off)", "history automatic lookup"),
+    ("/skills", "List skills, named and used counts, and cue totals", "guidance instructions"),
     ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
      "missed turns preview"),
     ("/fresh", "Start a fresh session with /fresh [message]. Preview its hand-over with /fresh show.", "fresh session"),
@@ -454,7 +456,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
                                      g, row["agent"] if not compact and agents.known(row["agent"]) else None,
                                      relay=data.get("relay"), label=label, single=single, divider=divider,
                                      earlier_turn=reply_pack.attachment_note(data) if data.get("earlier_turn") else "",
-                                     awareness=aware.saved_row(data)))
+                                     awareness=aware.saved_row(data), skill_hint=skills.saved_row(data)))
         elif kind == "text":
             has_reply = True
             source = redact.terminal(data.get("text", ""))
@@ -3613,6 +3615,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.evidence_command(argument)
         elif name == "/aware":
             await self.note(aware.command(self.ws.db, argument))
+        elif name == "/skills":
+            await self.note(await skills.command(self.ws.db, self.ws.run_folder(), argument))
         elif name == "/fresh":
             await self.fresh_command(argument, recipient or self.current, typed=typed)
         elif switch:
@@ -3873,6 +3877,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if name == "/evidence structure":
                 rows.append(("", Text("Use /evidence structure earlier to pick an earlier reply in this entry.",
                                       style=DIM)))
+            if name == "/skills":
+                rows.append(("", Text("Use on, off or why. Use block, unblock, pin or unpin with a skill name. "
+                                      "Each folder can have three pins.", style=DIM)))
+                rows.append(("", Text("Name a skill with /skill-name or “use the NAME skill”. "
+                                      "Task messages can get a skill cue or an instruction reminder.", style=DIM)))
             if name == "/find":
                 rows.extend(("", Text(line, style=DIM)) for line in saved_find.HELP[1:])
             if name == "/sessions":
@@ -3992,26 +4001,38 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 else:
                     self.run_input_action(self.command, word, argument.strip(), allows_typing=word in agent_commands())
                 return
-            near = None if self.looks_like_path(word) else closest_command(word)
-            if near:
-                # A near-miss of a real command: the easy choice is the command, never a
-                # silent send of the typo to the agent.
-                self.close_chooser()
-                self.open_chooser(Picker("didyoumean", f"{word} is not a command. Did you mean {near}?",
-                                         keeps_input=True, choices=[
-                    Choice(("run", near, argument.strip()), [(f"run {near}", PLAIN), ("enter", DIMMER)]),
-                    Choice(("send", None, None), [("send it as a message", PLAIN), (word, DIMMER)]),
-                    Choice(("edit", None, None), [("keep editing", PLAIN), ("esc", DIMMER)])]))
-                return
-            if not self.looks_like_path(word) and self.unknown_once != (self.current, stripped):
-                # Not a command and not clearly a path: keep it, say so; Enter again sends it.
-                self.unknown_once = self.current, stripped
-                self.close_chooser()
-                self.call_later(self.note, f"{word} is not a command. Enter again sends it as a message; "
-                                "/ lists the commands.")
+            if not self.looks_like_path(word):
+                self.run_input_action(self.submit_unknown_slash, text, word, argument)
                 return
         self.unknown_once = None
         self.send_composed(text, escape_slash=stripped.startswith("//"))
+
+    async def submit_unknown_slash(self, text, word, argument):
+        target = self.current
+        if not self.terminal_mode and await skills.known_slash(self.ws.run_folder(), word):
+            if self.current == target and self.composer.text == text:
+                self.unknown_once = None
+                self.send_composed(text)
+            return
+        if self.current != target or self.composer.text != text:
+            return
+        near = closest_command(word)
+        if near:
+            # A near-miss of a real command defaults to the command.
+            self.close_chooser()
+            self.open_chooser(Picker("didyoumean", f"{word} is not a command. Did you mean {near}?",
+                                     keeps_input=True, choices=[
+                Choice(("run", near, argument.strip()), [(f"run {near}", PLAIN), ("enter", DIMMER)]),
+                Choice(("send", None, None), [("send it as a message", PLAIN), (word, DIMMER)]),
+                Choice(("edit", None, None), [("keep editing", PLAIN), ("esc", DIMMER)])]))
+            return
+        if self.unknown_once != (target, text.strip()):
+            self.unknown_once = target, text.strip()
+            self.close_chooser()
+            await self.note(f"{word} is not a command. Enter again sends it as a message; / lists the commands.")
+            return
+        self.unknown_once = None
+        self.send_composed(text)
 
     @guarded
     async def submit_answer(self, ask, text):
@@ -4212,6 +4233,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     continue
                 if isinstance(event, aware.Added):
                     pane.turn_user.awareness = event.shown
+                    pane.turn_user.refresh(layout=True)
+                    continue
+                if isinstance(event, skills.Added):
+                    pane.turn_user.skill_hint = event.shown
                     pane.turn_user.refresh(layout=True)
                     continue
                 if isinstance(event, catchup.Delivery):

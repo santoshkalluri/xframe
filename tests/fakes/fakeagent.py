@@ -837,6 +837,8 @@ def claude(argv):
                   "total_cost_usd": 0, "usage": {}}, 0)
             sys.exit(1)
         record = claude_record(native_id)
+        if "[fake:skillreject]" in prompt:
+            fail("generated turn rejected before delivery", 1)
         if flag == "--session-id" and record.exists():
             fail(f"Error: Session ID {native_id} is already in use.", 1)
         if flag == "--resume" and not record.exists():
@@ -849,7 +851,7 @@ def claude(argv):
             handle.write(json.dumps({"type": "user", "message": {"content": prompt}}, separators=(",", ":")) + "\n")
         if StreamIn.on:
             StreamIn.echo(prompt, native_id)                   # its own first message, shown again
-        claude_turn(native_id, mode_for(prompt))
+        claude_turn(native_id, mode_for(prompt), prompt)
         StreamIn.end()
         return
     if "--settings" in argv:
@@ -869,7 +871,7 @@ def claude(argv):
     interactive("claude", rest[1], record)
 
 
-def claude_turn(native_id, mode):
+def claude_turn(native_id, mode, prompt=""):
     recorded = fixture_lines("claude_turn.jsonl", {CLAUDE_RECORDED_ID: native_id,
                                                    RECORDED_WORKSPACE: os.getcwd(),
                                                    '"utilization":0.01': '"utilization":'
@@ -952,6 +954,17 @@ def claude_turn(native_id, mode):
         sys.stdout.flush()
         os.kill(os.getpid(), signal.SIGKILL)
     emit(init)
+    if mode == "skilluse":
+        tool("generated-skill", "Skill", {"skill": os.environ["FAKE_SKILL_NAME"]}, "Opened the skill.", False)
+        stream_text("Generated answer after opening the skill.")
+        result("Generated answer after opening the skill.")
+        return
+    if mode == "skillecho":
+        block = re.search(r"\n\nxframe (?:hint|cue|reminder) \(.*", prompt, re.S)
+        response = "Generated echo." + (block[0] if block else "") + "\n\nGenerated answer after the echo."
+        stream_text(response, size=7)
+        result(response)
+        return
     if mode == "bookliteral":
         for index, (command, cwd) in enumerate(json.loads(os.environ["FAKE_BOOK_LITERAL"])):
             tool(str(index), "Bash", {"command": command}, "", False,
