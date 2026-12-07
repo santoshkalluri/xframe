@@ -24,6 +24,7 @@ import chat_evidence
 import folder_snapshot
 import fresh
 import history
+import knowledge
 import redact
 import review
 import saved_find
@@ -734,12 +735,16 @@ class Workspace:
             addition = aware.prepare(self.db, self.thread.id, native_id, self.name) if ordinary else None
             folder = self._session_workspace()
             hint, hint_why = (None, "")
+            runs = None
             catalog = (await asyncio.to_thread(skills.INDEX.load, folder)
                        if self.observe_replies and self.task is None else None)
             if ordinary:
+                items = knowledge.entries(self.db)
+                runs = knowledge.Runs(items)
+                commands = knowledge.active(self.db, folder, items, adapter.process_path)
                 hint, hint_why = await skills.prepare(
                     self.db, folder, native_id, self.agent, getattr(prompt, "shown", str(prompt)),
-                    catalog=catalog)
+                    catalog=catalog, commands=commands)
             config = None
             config_notice = ""
             if self.task is None and not plan and self.thread.id and not self.thread.id.startswith(sessions.JOB_THREAD):
@@ -811,6 +816,8 @@ class Workspace:
                     **({"style": style} if style else {}))
         if self.observe_replies and not ordinary:
             user["skill_ordinary"] = False
+        if runs is not None:
+            user["knowledge"] = runs.saved()
         if hint_why:
             user["skill_why"] = f"delivery was not confirmed · {hint_why}" if hint else hint_why
         user_seq = log.event("user", **user)
@@ -841,6 +848,13 @@ class Workspace:
         accesses = skills.Accesses(folder, catalog.entries) if catalog is not None else None
         hint_delivered = False
         awareness_fields = {}
+
+        def save_additions():
+            if runs is not None:
+                user["knowledge"] = runs.saved(hint.offered if hint_delivered else ())
+            log.event("user", replace_seq=user_seq, **user, **awareness_fields,
+                      **(hint.saved() if hint_delivered else {}))
+
         observation = None
         book = None
         code, interrupted, done = None, False, None
@@ -890,7 +904,7 @@ class Workspace:
                         reached = isinstance(event, (events.TextDelta, events.Text, events.Tool))
                     if addition and reached:
                         awareness_fields = addition.saved()
-                        log.event("user", replace_seq=user_seq, **user, **awareness_fields)
+                        save_additions()
                         yield addition
                         addition = None
                     hint_reached = (isinstance(event, events.Exit) and reached_on_stop is True
@@ -899,7 +913,9 @@ class Workspace:
                     if hint and not hint_delivered and hint_reached:
                         hint_delivered = True
                         user["skill_why"] = hint_why
-                        log.event("user", replace_seq=user_seq, **user, **awareness_fields, **hint.saved())
+                        if hint.offered:
+                            user["skill_why"] += " · knowledge: " + ", ".join(hint.offered)
+                        save_additions()
                         yield hint
                 self.last_event_at = time.monotonic()
                 point = None
@@ -1025,15 +1041,21 @@ class Workspace:
                     # The recorder may split this answer around a steered message.
                     verdict = review.verdict_for(event.text)
                 recorder.add(event, point)
+                if isinstance(event, events.Tool) and runs is not None and runs.tool(event):
+                    save_additions()
                 if isinstance(event, events.Done):
                     done = event
                 if isinstance(event, events.Exit):
                     code, interrupted = event.code, event.interrupted
                     result = history.outcome(code, interrupted, done)
+                    if runs is not None and runs.settle() and not hint_delivered:
+                        save_additions()
                     if hint_delivered:
                         hint = hint.finished(accesses, result == "completed")
-                        log.event("user", replace_seq=user_seq, **user, **awareness_fields, **hint.saved())
-                        if hint.kind != "reminder" and (hint.used is not None or hint.used_names):
+                        if hint.offered:
+                            hint = dataclasses.replace(hint, knowledge_runs=dict(runs.counts))
+                        save_additions()
+                        if hint.kind != "reminder" and (hint.used is not None or hint.used_names or hint.knowledge_runs):
                             yield hint
                     if not fresh_from:
                         log.finish(code, result)

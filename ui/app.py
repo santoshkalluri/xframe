@@ -36,6 +36,7 @@ from agents import base as events
 from agents.profiles import Provider
 import aware
 import skills
+import knowledge
 import catchup
 import fresh
 import chat_evidence
@@ -82,6 +83,7 @@ COMMANDS = [
                 "/review show previews the request.", "verdict second opinion"),
     ("/aware", "Show or set automatic chat awareness (on/off)", "history automatic lookup"),
     ("/skills", "List skills, named and used counts, and cue totals", "guidance instructions"),
+    ("/knowledge", "List knowledge commands and how often they were offered and run", "retrieval rag"),
     ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
      "missed turns preview"),
     ("/fresh", "Start a fresh session with /fresh [message]. Preview its hand-over with /fresh show.", "fresh session"),
@@ -3617,6 +3619,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.note(aware.command(self.ws.db, argument))
         elif name == "/skills":
             await self.note(await skills.command(self.ws.db, self.ws.run_folder(), argument))
+        elif name == "/knowledge":
+            text, _ = knowledge.command(self.ws.db, self.ws.run_folder(), argument, self.ws.adapter.process_path)
+            await self.note(text)
         elif name == "/fresh":
             await self.fresh_command(argument, recipient or self.current, typed=typed)
         elif switch:
@@ -3882,6 +3887,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                                       "Each folder can have three pins.", style=DIM)))
                 rows.append(("", Text("Name a skill with /skill-name or “use the NAME skill”. "
                                       "Task messages can get a skill cue or an instruction reminder.", style=DIM)))
+            if name == "/knowledge":
+                rows.append(("", Text("Add with add NAME | COMMAND | WHEN. Put QUERY in the command. "
+                                      "Use remove NAME, or on and off with an optional name for this folder.",
+                                      style=DIM)))
             if name == "/find":
                 rows.extend(("", Text(line, style=DIM)) for line in saved_find.HELP[1:])
             if name == "/sessions":

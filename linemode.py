@@ -25,6 +25,7 @@ import catchup
 import chat_evidence
 import fresh
 import history
+import knowledge
 import redact
 import reply_structure
 import review
@@ -59,6 +60,10 @@ HELP = f"""  /new               start a new chat
   /skills           list skills, named and used counts, and cue totals
   /skills on|off|why  set additions or explain the last decision
   /skills block|unblock|pin|unpin NAME  manage skills for this folder (up to three pins)
+  /knowledge        list commands offered to the agent and their run counts
+  /knowledge add NAME | COMMAND | WHEN  register a command with QUERY for the query
+  /knowledge remove NAME  remove a command
+  /knowledge on|off [NAME]  switch cues globally or one command in this folder
                     Name a skill with /skill-name or “use the NAME skill”.
                     Task messages can get a skill cue or an instruction reminder.
   /catchup show     show turns xframe has not sent this agent
@@ -83,7 +88,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/resume",
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -132,7 +137,7 @@ async def turn(ws, prompt):
                 out("  " + event.shown)
                 continue
             if isinstance(event, skills.Added):
-                if event.used is None:
+                if event.used is None and not event.knowledge_runs:
                     pending_hint = event
                 else:
                     out("\n  " + event.shown)
@@ -754,6 +759,9 @@ def _run_lines(db, reader):
                 out(aware.command(db, argument))
             elif command == "/skills":
                 out(run_async(skills.command(db, ws.run_folder(), argument)))
+            elif command == "/knowledge":
+                text, _ = knowledge.command(db, ws.run_folder(), argument, ws.adapter.process_path)
+                out(text)
             elif command == "/catchup":
                 words = catchup.send_words(argument)
                 if argument != "show" and words is None:
