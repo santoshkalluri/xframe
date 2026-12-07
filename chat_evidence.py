@@ -452,10 +452,10 @@ def _failed_book(reason="could not look at the folder"):
             "source": {}, "files_note": reason}
 
 
-def _finish_safely(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limit):
+def _finish_safely(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limit, before_sources):
     try:
         linked_output = reply_places.outside_link_output(folder, tools, min(deadline, time.monotonic() + .02))
-        book = _finish(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limit)
+        book = _finish(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limit, before_sources)
         if linked_output:
             book["notes"].append("A command redirected output through a directory link outside the chat folder "
                                  f"({path_label(linked_output)}). Changes there were not checked.")
