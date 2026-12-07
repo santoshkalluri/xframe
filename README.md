@@ -245,7 +245,9 @@ they are sent: a crash loses them.
     /find WORDS         search saved turns across chats. Quote a phrase to match its punctuation.
                         /find "Q317: pane is busy"
                         /find file:ui/app.py by:codex
-                        Use since:YYYY-MM-DD or chat:here. Enter opens a result. In plain mode, use /find open N.
+                        Use since:YYYY-MM-DD or chat:here. Enter opens a result.
+                        Ctrl+R attaches the highlighted turn to your next message. Esc drops it.
+                        In plain mode, use /find open N, /find attach 1, or /find attach off.
     /claude, /codex     select that agent: one command per registered agent, built from the
                         adapter registry; the palette shows each with its state ("switch to Codex ·
                         ready"); an agent that is not installed, not logged in or cannot start is

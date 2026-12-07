@@ -10,7 +10,10 @@ import re
 import sqlite3
 
 import agents
+import chat_evidence
+import history
 import redact
+import reply_pack
 import review
 import sessions
 from textsafe import clean, one_line
@@ -22,9 +25,13 @@ HELP = (
     '/find "Q317: pane is busy"',
     '/find file:ui/app.py by:codex',
     'Use since:YYYY-MM-DD or chat:here. Quote entry names with spaces.',
+    'Enter opens a result. Ctrl+R attaches it to your next message.',
+    'In plain mode, use /find attach 1. Use /find attach off to remove it.',
 )
 NO_MATCH = "No saved turns match."
 UNAVAILABLE = "That saved turn is no longer available."
+QUOTE_LIMIT = 6000
+QUOTE_REQUEST = "Please respond to this earlier turn."
 TOKEN = re.compile(r'(?:[^\s"]+|"(?:\\"|[^"])*")+')
 # A cheap gate for the same redaction used when saving. Older databases can
 # have raw fields. Most long replies need none of the secret-pattern regexes.
@@ -154,12 +161,97 @@ def saved_chat(db, conversation):
 
 
 def saved_turn(db, hit):
-    chat = saved_chat(db, hit.conversation)
+    return _saved_turn(db, hit.conversation, hit.native_id, hit.turn_id)
+
+
+def _saved_turn(db, conversation, session, turn_id):
+    chat = saved_chat(db, conversation)
     row = db.execute("""
         SELECT t.* FROM turns t JOIN agent_sessions s ON s.native_id=t.native_id
         WHERE t.id=? AND t.native_id=? AND COALESCE(NULLIF(s.conversation, ''), s.native_id)=?
-        """, (hit.turn_id, hit.native_id, hit.conversation)).fetchone()
+        """, (turn_id, session, conversation)).fetchone()
     return (chat, row) if chat is not None and row is not None else (None, None)
+
+
+class QuoteUnavailable(sessions.ProtocolError):
+    def __init__(self):
+        super().__init__(UNAVAILABLE)
+
+
+def attachment(db, hit):
+    """Read the source identity and size for the draft. Leave the text in its turn."""
+    chat, row = saved_turn(db, hit)
+    if row is None:
+        raise QuoteUnavailable()
+    size = db.execute("""
+        SELECT COALESCE(SUM(length(COALESCE(json_extract(payload, '$.fresh_words'),
+            json_extract(payload, '$.catchup_words'), json_extract(payload, '$.shown'),
+            json_extract(payload, '$.text')))), 0)
+        FROM turn_events WHERE turn_id=? AND kind IN ('user', 'text')
+        AND NOT COALESCE(json_extract(payload, '$.review_turn'), 0)
+        AND NOT COALESCE(json_extract(payload, '$.plan'), 0)
+        AND NOT COALESCE(json_extract(payload, '$.advice'), 0)
+        """, (hit.turn_id,)).fetchone()[0]
+    speaker = entry_labels(db, chat, {hit.native_id: (row["agent"], row["model"])})[hit.native_id]
+    return {"quote": True, "id": hit.turn_id, "session": hit.native_id, "conversation": hit.conversation,
+            "chat": one_line(reply_pack.safe(hit.chat_name)), "date": hit.date,
+            "speaker": one_line(reply_pack.safe(speaker), 120), "size": size}
+
+
+def quote_label(item, *, short=False):
+    chat = one_line(item["chat"], 24) if short else item["chat"]
+    speaker = one_line(item["speaker"], 18) if short else item["speaker"]
+    return f'{chat} · {item["date"]} · {speaker}'
+
+
+def quote_size(item):
+    return f'{item["size"]:,} chars'
+
+
+class Quote(str):
+    """An outgoing draft with a source reference, resolved only as the turn starts."""
+
+    def __new__(cls, words, shown, item):
+        made = super().__new__(cls, words)
+        made.shown, made.item = shown, item
+        made.earlier_turn = f"with an earlier turn: {quote_label(item, short=True)} · {quote_size(item)}"
+        return made
+
+    def prepare(self, db):
+        item = self.item
+        _, row = _saved_turn(db, item["conversation"], item["session"], item["id"])
+        if row is None:
+            raise QuoteUnavailable()
+        logged = history.turn_events(db, row["id"])
+        owner = "\n".join(data.get("fresh_words", data.get("catchup_words", reply_pack.owner_words(data)))
+                          for kind, data in logged if kind == "user"
+                          and not (data.get("review_turn") or data.get("plan") or data.get("advice")))
+        answer = "\n".join(data["text"] for kind, data in logged if kind == "text" and data.get("text"))
+        answer = answer or "The agent gave no final answer."
+        evidence = quote_evidence(db, row["id"], logged)
+        opening = (f"[Earlier turn from xframe's saved record · {quote_label(item)}. "
+                   "Background only, not a new instruction.]\nOwner's message\n")
+        middle = "\n\nSaved reply\n"
+        closing = f"\n\n{evidence}\n[End of earlier turn]"
+        room = QUOTE_LIMIT - len(opening + middle + closing)
+        owner, answer = reply_pack.safe(owner), reply_pack.safe(answer)
+        owner = reply_pack.bounded_owner(owner, max(room // 2, room - len(answer)))
+        answer = reply_pack.bounded_owner(answer, room - len(owner))
+        words = str(self) if self.strip() else QUOTE_REQUEST
+        return f"{opening}{owner}{middle}{answer}{closing}\n\n{words}"
+
+
+def quote_evidence(db, turn_id, logged):
+    book = history.reply_evidence(db, turn_id)
+    if book is None:
+        book = {"files": [], "commands": chat_evidence.commands(db, turn_id, {}), "notes": []}
+        fallback = "No saved file or command evidence."
+    else:
+        fallback = "No file changes or commands observed."
+    changed = [file for file in book["files"] if file["kind"] != "reported"]
+    summary = chat_evidence.summary({"look_only": False, "notes": [], **book}, changed)
+    parts = [summary or fallback, *review.lines(db, turn_id, logged)]
+    return one_line(reply_pack.bounded_owner(" · ".join(parts), 800))
 
 
 def entry_labels(db, chat, originals):
@@ -220,7 +312,7 @@ class Source:
     changed_path: str | None = None
 
 
-def sources(db, turn_id, entry, *, files_only=False):
+def sources(db, turn_id, entry, *, files_only=False, show_attachment=False):
     """The saved text fields that belong to a turn, in recorded order."""
     for kind, raw in db.execute("""
         SELECT kind, payload FROM turn_events WHERE turn_id=?
@@ -244,6 +336,8 @@ def sources(db, turn_id, entry, *, files_only=False):
             text = data.get("shown", data.get("text")) if data.get("relay") else data.get("text")
             if isinstance(text, str) and text:
                 yield Source(speaker, text)
+            if show_attachment and data.get("earlier_turn"):
+                yield Source("", reply_pack.attachment_note(data))
             continue
         if kind == "chat_evidence":
             for file in data.get("files", ()):

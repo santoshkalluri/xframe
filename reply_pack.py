@@ -48,6 +48,8 @@ def owner_words(asked):
 
 
 def attachment_note(asked):
+    if earlier := asked.get("earlier_turn"):
+        return one_line(safe(earlier))
     if not owner_words(asked).strip() and "\n\n(xframe auto:" in asked.get("text", ""):
         return ""
     if who := one_line(safe(asked.get("relay") or "")):

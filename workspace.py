@@ -25,6 +25,7 @@ import fresh
 import history
 import redact
 import review
+import saved_find
 import sessions
 import trust
 import tasks
@@ -720,6 +721,7 @@ class Workspace:
             before = (await asyncio.to_thread(adapter.record_size, native_id)
                       if adapter.session_record_supported else None)
             self._stopped_before_start()
+            prepared_quote = prompt.prepare(self.db) if isinstance(prompt, saved_find.Quote) else None
         except BaseException:
             lock.release()
             raise
@@ -755,12 +757,15 @@ class Workspace:
         # The plan prompt asks for JSON only: no style line. The supervisor's advice is talk to the
         # owner (a short report): his style line goes with it.
         advice = plan and prompt.plan.get("advice") is not None
-        style = "" if reviewing or catching_up or fresh_from or (plan and not advice) else simple_line(self.db)
+        style = ("" if reviewing or catching_up or fresh_from or prepared_quote is not None or (plan and not advice)
+                 else simple_line(self.db))
         # What is stored as your message is your own words; the added style line is kept apart.
         item = getattr(prompt, "item", None)          # the attached reply: which turn it was (never sent twice)
         pack_request = catching_up or bool(fresh_from)
+        earlier_turn = getattr(prompt, "earlier_turn", None)
         delivery = None
-        user = dict(text=prompt.shown if pack_request or plan or reviewing else str(prompt),
+        user = dict(text=prompt.shown if pack_request or plan or reviewing or earlier_turn else str(prompt),
+                    **({"earlier_turn": earlier_turn} if earlier_turn else {}),
                     **({"review_turn": prompt.source_id} if reviewing else {}),
                     **({"pack_summary": prompt.summary} if pack_request else {}),
                     **({"catchup_turns": prompt.included, "catchup_left_out": prompt.left_out,
@@ -780,7 +785,9 @@ class Workspace:
             log.event("user", replace_seq=user_seq, **{**user, "text": line, "pack_delivered": delivered})
             return catchup.Delivery(line)
 
-        sent = f"{prompt}\n\n{style}" if style else prompt
+        sent = prompt if prepared_quote is None else prepared_quote
+        if style:
+            sent = f"{sent}\n\n{style}"
         observe = self.observe_replies and not plan and self.task is None and log.turn_id is not None
         recorder = self._recorder = Recorder(log, command_details=observe)
         observation = None
