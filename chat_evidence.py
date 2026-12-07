@@ -64,7 +64,8 @@ _NO_CHANGES = ("no edits", "no changes", "read only", "look only")
 _EXPLICIT_LOOK = ("what do you think", "is it ok", "is it okay", "take a look", "would you look")
 _OTHER_MEANINGS = ("check out", "check off", "check in", "report to", "tell it")
 _COMMON_SHORT_WORDS = {"ads", "aid", "and", "fax", "fib", "fig", "fin", "fir", "fit", "fox", "mix", "odd", "six"}
-_CLAUSES = re.compile(r"\b(?:and|then|but|also)\b|[,;.!?\r\n]+")
+# A period inside a path or before a dotfile is part of the filename.
+_CLAUSES = re.compile(r"\b(?:and|then|but|also)\b|[,;!?\r\n]+|\.(?![\w/-])")
 _OWNER_WORD = re.compile(r"[a-z]+(?:'[a-z]+)?|[^\s]", re.I)
 _RELAY_MARK = re.compile(r"\[reply from\b", re.I)
 _RELAY_HEADER = re.compile(r"\[Reply from [^\]\n]+:\][ \t]*(?:\r?\n|$)", re.I)
@@ -441,9 +442,14 @@ def _failed_book(reason="could not look at the folder"):
             "source": {}, "files_note": reason}
 
 
-def _finish_safely(*args):
+def _finish_safely(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limit):
     try:
-        return _finish(*args)
+        linked_output = reply_places.outside_link_output(folder, tools, min(deadline, time.monotonic() + .02))
+        book = _finish(folder, ignored, before, tools, sent_at_ns, end, deadline, tool_limit)
+        if linked_output:
+            book["notes"].append("A command redirected output through a directory link outside the chat folder "
+                                 f"({path_label(linked_output)}). Changes there were not checked.")
+        return book
     except (OSError, ValueError, RecursionError):
         return _failed_book()
 
@@ -625,7 +631,8 @@ def scope_note(reason, projects, *, commands_only=False):
     scope = (" xframe looked only where this reply's tools and commands worked and at the chat folder's "
              "top level when time allowed (" + ", ".join(named) + ")." if named else "")
     return (cutoff + scope + " A change elsewhere, and most removed files, are not seen."
-            " Files that Git ignores are listed only when a file tool named them.")
+            " Files that Git ignores can appear when a file tool names them or when xframe checks a folder"
+            " without using Git's ignore rules.")
 
 
 def command_label(command, *, on_cut=None):

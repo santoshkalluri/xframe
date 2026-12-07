@@ -264,8 +264,8 @@ they are sent: a crash loses them.
                         This can save tokens on long jobs. It does nothing for short jobs. The default, /tool-cap off, lets Codex decide.
     /usage              plan usage per agent, with reset times, where and when it was seen,
                         and Codex credits when reported
-    /evidence           what xframe saw in the last finished reply; /evidence earlier picks one,
-                        and /evidence all shows the full list
+    /evidence           what xframe saw in the last finished reply. In full-screen mode,
+                        /evidence earlier opens the reply picker and /evidence all opens the full list.
     /evidence structure changed code and check timing for the selected entry's last reply.
                         Use /evidence structure earlier to find another reply (plain mode uses a number).
                         Map leads can be incomplete or out of date. They give no proof that tests passed.
@@ -280,6 +280,10 @@ they are sent: a crash loses them.
     /close              close the selected entry here and its own window (its chat is kept)
     /help               keys, commands, each agent's state and how its turns run
     /exit               leave
+
+In plain mode, `/evidence` shows the last reply's full evidence list.
+`/evidence earlier` lists recent replies by number. Use `/evidence N` to open
+one, with 1 for the last reply. `/evidence all` prints the usage for `/evidence N`.
 
 Catch-up and hand-overs keep the newest turns that fit and say how many older turns
 they left out. A completed send or hand-over closes those older turns too. The
@@ -475,6 +479,8 @@ SQLite (`database/state.db`, or `--db PATH`):
   interrupted, or crashed (no result from the agent). Resuming a conversation
   in the full screen replays all its turns from this log. Turns typed in the native terminal
   are not captured; a dim line marks where they happened.
+- xframe saves growing reply text about once a second. A hard kill can lose the last second or two
+  of visible text. The reopened chat says the turn never finished. That reply has no evidence record.
 - `tasks` and `task_events`: objectives, agent, state, timeline.
 - `usage`: the latest reported usage per agent and window, with when it was
   seen (each observation is also in the turn's event log).
@@ -510,12 +516,13 @@ session titles), XFRAME replaces private key blocks, keys with known prefixes
 (`sk-ant-`, `sk-`/`sk-proj-`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
 `github_pat_`, `glpat-`, `xox?-`, `AKIA…`/`ASIA…`, `AIza…`, Stripe, npm, Hugging
 Face, PyPI, SendGrid keys, Slack webhooks, JSON web tokens), a password inside a
-URL (`scheme://user:password@host`), `Authorization: Bearer …` and
-`Authorization: Basic …`, `Cookie:` and `Set-Cookie:` header values, curl's
-`-u`/`--user user:password`, and `password`/`passwd`/`secret`/`token`/`api_key`/
-`auth_token`/`access_key` assignments of six or more characters, with markers
-like `[redacted: api key]`. The live screen shows what the agent printed; replay
-and the exit transcript show the redacted text. Not redacted: secrets without
+URL (`scheme://user:password@host`), quoted and bare values in
+`Authorization: Bearer …`, `Authorization: Basic …`, `Cookie:`, `Set-Cookie:`,
+and recognized API key and token headers, curl's `-u`/`--user user:password`,
+and `password`/`passwd`/`secret`/`token`/`api_key`/`auth_token`/`access_key`
+assignments of six or more characters, with markers like `[redacted: api key]`.
+Tool output and command labels use the same masking on the live screen and in
+replay. Reply text is masked in replay and in the exit transcript. Not redacted: secrets without
 one of these shapes (a bare random string, a password in a sentence), cookies
 passed another way (`curl -b`), credentials in a URL query string, and task
 objectives and notes. The agents' own session files

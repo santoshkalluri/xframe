@@ -10,7 +10,7 @@ and to command labels. The recognized forms are:
     webhook URLs, JSON web tokens (eyJ...)
   - a password inside a URL (scheme://user:password@host)
   - Authorization: Bearer <token>, Authorization: Basic <credentials>
-  - Cookie: and Set-Cookie: header values
+  - Cookie:, Set-Cookie:, API key and token header values, quoted or bare
   - curl's -u / --user user:password (the password)
   - assignments of password/passwd/secret/api_key/apikey/token/access_key/auth_token
     to a bare value of at least 6 characters, or to a quoted value of any length
@@ -114,10 +114,12 @@ def _mask_quoted_assignment(match):
 
 
 # In a reply, a file or a diff, `password = input()` and `token=self.token` are code, not secrets.
-# Left as written: a call or a subscript (name( or name[), a dotted name without digits, and a
-# value that is the key's own name (password=password). A literal after the key is still masked.
+# Keep assignment-shaped source references while still masking bare shell assignments.
 _CODE_CALL = re.compile(r"[A-Za-z_][\w.]*[(\[]")
 _CODE_NAME = re.compile(r"[A-Za-z_]+(?:\.[A-Za-z_]+)+[)\]}:]*\Z")
+_SPACED_ASSIGNMENT = re.compile(r"[a-z_]+[ \t]+=[ \t]+\Z")
+_CODE_REFERENCE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*[)\]}:]*\Z")
+_DIGIT_INSIDE_WORD = re.compile(r"\d[A-Za-z]")
 _KEY_WORD = re.compile(r"[A-Za-z][A-Za-z_-]*")
 
 
@@ -125,7 +127,25 @@ def _code_value(match):
     value = match.group(2)
     if _CODE_CALL.match(value) or _CODE_NAME.match(value):
         return True
+    if (_SPACED_ASSIGNMENT.fullmatch(match.group(1)) and _CODE_REFERENCE.fullmatch(value)
+            and ("_" in value or "." in value or not _DIGIT_INSIDE_WORD.search(value))
+            and sum(ch.isdigit() for ch in value) <= 2):    # a name has few digits; a generated secret has many
+        return True
     return value.rstrip(")]}:") == _KEY_WORD.match(match.group(1)).group()
+
+
+# A quoted credential can contain spaces or an escaped quote. Stay on this line.
+_HEADER_QUOTED = (r"""(?P<quote>\\?["'])(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))*"""
+                  r"""(?:(?P<closing>(?P=quote))|\\?(?=[\r\n]|\Z))""")
+# Keep a shell quote around the whole header so the next argument is left alone.
+_COOKIE_HEADER = re.compile(
+    r"""(?i)(?P<outer>["'](?=(?:set-)?cookie[ \t]*:))?"""
+    r"""\b(?P<head>(?:set-)?cookie[ \t]*:[ \t]*)"""
+    r"""(?(outer)(?:(?!(?P=outer))(?:\\[^\r\n]|[^\\\r\n]))*|[^\r\n]*)""")
+
+
+def _mask_header_value(match, kind):
+    return match[1] + (match["quote"] or "") + MARK.format(kind) + (match["closing"] or "")
 
 
 PATTERNS = [
@@ -152,13 +172,19 @@ PATTERNS = [
     (re.compile(r"(?<![a-zA-Z0-9+.\-])([a-zA-Z][a-zA-Z0-9+.\-]{0,30}://[^\s:/@]{1,200}:)([^\s@/]{1,200})(@)"),
      lambda m: m.group(1) + MARK.format("password") + m.group(3)),
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), lambda m: MARK.format("google api key")),
-    (re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?bearer\s+)[A-Za-z0-9._~+/=\-]+"),
-     lambda m: m.group(1) + MARK.format("token")),
-    (re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?basic\s+)[A-Za-z0-9+/=]+"),
-     lambda m: m.group(1) + MARK.format("credentials")),
+    (re.compile(r"""(?i)(\bauthorization["']?[ \t]*[:=][ \t]*(?:\\?["'])?bearer[ \t]+)"""
+                rf"(?:{_HEADER_QUOTED}|[A-Za-z0-9._~+/=\-]+)"),
+     lambda m: _mask_header_value(m, "token")),
+    (re.compile(r"""(?i)(\bauthorization["']?[ \t]*[:=][ \t]*(?:\\?["'])?basic[ \t]+)"""
+                rf"(?:{_HEADER_QUOTED}|[A-Za-z0-9+/=]+)"),
+     lambda m: _mask_header_value(m, "credentials")),
     # Cookie and Set-Cookie headers: the whole value (every cookie in it).
-    (re.compile(r"(?i)\b((?:set-)?cookie\s*:\s*)([^\r\n\"']{1,4000})"),
-     lambda m: m.group(1) + MARK.format("cookie")),
+    (re.compile(rf"""(?i)(["'](?:set-)?cookie["'][ \t]*:[ \t]*){_HEADER_QUOTED}"""),
+     lambda m: _mask_header_value(m, "cookie")),
+    (_COOKIE_HEADER, lambda m: (m["outer"] or "") + m["head"] + MARK.format("cookie")),
+    (re.compile(r"""(?i)(\b(?:(?:x-)?api-key|x-(?:auth|access|api)-token)["']?[ \t]*:[ \t]*)"""
+                rf"""(?:{_HEADER_QUOTED}|(?!\[redacted:)[^\s"',;]+)"""),
+     lambda m: _mask_header_value(m, "secret")),
     # curl -u user:password, -uuser:password, --user user:password, --user=user:password
     (re.compile(r"(?<![^\s\"'])(-u\s*|--user[=\s]\s*)([\"']?)([^\s:\"']{1,200}):([^\s\"']{1,200})"),
      lambda m: m.group(1) + m.group(2) + m.group(3) + ":" + MARK.format("password")),
@@ -222,7 +248,9 @@ def deep(value):
     if isinstance(value, dict):
         return {
             key: MARK.format("credentials")
-            if isinstance(key, str) and key.lower() in {"authorization", "proxy-authorization", "x-api-key"}
+            if isinstance(key, str) and key.lower() in {
+                "authorization", "proxy-authorization", "x-api-key", "api-key",
+                "x-auth-token", "x-access-token", "x-api-token", "cookie", "set-cookie"}
             else deep(item)
             for key, item in value.items()
         }

@@ -458,7 +458,8 @@ class WhereTheReplyWorked(unittest.TestCase):
         self.assertEqual(removed["path"], "remove.txt")
         self.assertNotIn("ctime_ns", removed)
         self.assertNotIn("mtime_ns", removed)
-        self.assertIn("Files that Git ignores are listed only when a file tool named them.", saved["notes"][0])
+        self.assertIn("when a file tool names them or when xframe checks a folder without using Git's ignore rules.",
+                      saved["notes"][0])
 
     def test_stream_paths_projects_hashes_and_reopen(self):
         with Sandbox() as box:
