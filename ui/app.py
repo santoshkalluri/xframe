@@ -66,7 +66,8 @@ COMMANDS = [
     ("/new", "Start a new chat", "clear fresh reset conversation"),
     ("/sessions", "Open a saved chat", "resume history conversation"),
     ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply.", "files commands observed"),
-    ("/review", "Ask another agent to review the last reply. /review show previews the request.", "verdict second opinion"),
+    ("/review", "Ask another agent to review the selected agent's last finished ordinary reply. "
+                "/review show previews the request.", "verdict second opinion"),
     ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
      "missed turns preview"),
     ("/fresh", "Start a fresh session with /fresh [message]. Preview its hand-over with /fresh show.", "fresh session"),
@@ -4695,7 +4696,7 @@ class XframeApp(Team, Jobs, Actions, App):
         ordered = automatic or (self.auto_send_now and pane.replying)
         entry = (str(text), text, line, automatic, ordered)
         pane.mid_sent.append(entry)      # the agent can echo the message before steer returns
-        ok, _ = await pane.ws.steer(str(text))
+        ok, _ = await pane.ws.steer(text)
         if not ok and entry in pane.mid_sent:
             pane.mid_sent.remove(entry)
             self.queue_first(pane.key, text)

@@ -184,7 +184,7 @@ class TurnLog:
         if kind == "chat_evidence":
             # Keep exact lookup names alongside the labels older readers use.
             payload["exact_paths"] = True
-            for group in ("files", "projects"):
+            for group in ("files", "projects", "start_commits"):
                 if group in payload:
                     payload[group] = [dict(row) for row in payload[group]]
             for item, key in _evidence_paths(payload):
@@ -278,6 +278,8 @@ def _evidence_paths(book):
             yield row, "project"
     for project in book.get("projects", ()):
         yield project, "path"
+    for repo in book.get("start_commits", ()):
+        yield repo, "path"
 
 
 def _event_payload(kind, payload):

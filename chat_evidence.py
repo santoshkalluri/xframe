@@ -325,18 +325,27 @@ def _has_git(folder):
 
 
 def _starting_look(folder, ignored, deadline):
-    commit = None
-    if _has_git(folder):
+    def head_at(path):
         try:
-            head = folders.git_result(folder, "rev-parse", "--verify", "-q", "HEAD",
+            head = folders.git_result(path, "rev-parse", "--verify", "-q", "HEAD",
                                       deadline=deadline, snapshot_seconds=LOOK_SECONDS)
             if head.returncode == 0:
-                commit = head.stdout.decode("ascii").strip()
+                return head.stdout.decode("ascii").strip()
         except folders.FolderLook:
             pass
+
+    commit = head_at(folder) if _has_git(folder) else None
     look = _look(folder, ignored, deadline)
     if commit:
         look["start_commit"] = commit
+    nested = []
+    for path in sorted(look.pop("repositories", ())):
+        if time.monotonic() >= deadline:
+            break
+        if commit := head_at(path):
+            nested.append({"path": path.relative_to(folder).as_posix(), "commit": commit})
+    if nested:
+        look["start_commits"] = nested
     return look
 
 
@@ -420,7 +429,7 @@ def _files(folder, before, after, deadline):
             else:
                 note = "xframe ran out of time to hash it"
         result.append({"path": path, "kind": kind, "hash": digest,
-                       **folders.change_times(info),
+                       **folders.change_metadata(info),
                        **({"note": note} if note and digest is None else {})})
     return result
 
@@ -498,6 +507,8 @@ class FolderObservation:
         book["commands"] = commands(log.db, log.turn_id, self.tools)
         if start_commit := (self.before_look or {}).get("start_commit"):
             book["start_commit"] = start_commit
+        if start_commits := (self.before_look or {}).get("start_commits"):
+            book["start_commits"] = start_commits
         book["look_only"] = self.reviewing or look_only(self.owner_message)
         if self.reviewing:
             book["reviewing"] = True

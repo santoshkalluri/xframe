@@ -778,6 +778,7 @@ class Workspace:
         observation = None
         book = None
         code, interrupted, done = None, False, None
+        verdict = None
         finished = False
         errors = 0
         error_texts = []
@@ -900,6 +901,9 @@ class Workspace:
                     if limit:
                         recorder.add(events.Error(limit))
                         yield events.Error(limit)
+                if reviewing and verdict is None and isinstance(event, events.Text) and event.text.strip():
+                    # The recorder may split this answer around a steered message.
+                    verdict = review.verdict_for(event.text)
                 recorder.add(event, point)
                 if isinstance(event, events.Done):
                     done = event
@@ -956,7 +960,7 @@ class Workspace:
         if reviewing and result == "completed" and log.turn_id is not None and not log.error:
             try:
                 model = (reported_model or settings.shown[0]).partition(" · ")[0]
-                verdict_line = review.record(log, prompt, self.agent, model, book)
+                verdict_line = review.record(log, prompt, self.agent, model, book, verdict or "none given")
             except sqlite3.Error as exc:
                 yield events.Notice(f"History is not being saved: {exc}")
         if book and book["text"] and not log.error:
@@ -994,8 +998,12 @@ class Workspace:
         turn = self.turn
         if turn is None:
             return False, "no reply runs"
-        if await turn.steer(text):
+        recorder = self._recorder
+        pending = recorder.sending_steer(text) if recorder is not None else None
+        if await turn.steer(str(text)):
             return True, ""
+        if pending is not None:
+            recorder.steers.pop(pending, None)
         return False, getattr(turn, "steer_refusal", "") or ""
 
     def interrupt(self):
@@ -1203,6 +1211,13 @@ class Recorder:
         self.saved_chunks = 0
         self.tools = {}
         self.dropped = None      # the answer it was writing when a mid-run message was read (kept once)
+        self.steers = {}
+        self.steer_order = 0
+
+    def sending_steer(self, text):
+        self.steer_order += 1
+        self.steers[self.steer_order] = text
+        return self.steer_order
 
     @staticmethod
     def text_payload(text, limit, partial=False):
@@ -1318,7 +1333,12 @@ class Recorder:
         elif isinstance(event, events.Steered) and event.state == "read":
             self.dropped = "".join(self.buffer).strip() or None
             self.flush()                     # what it had written so far comes before it
-            log.event("user", text=event.text, mid=True)         # his message, read mid-run: in this turn
+            order = next((key for key, text in self.steers.items() if text == event.text), None)
+            sent = self.steers.pop(order, event.text)
+            fields = {"mid_order": order} if order is not None else {}
+            if relay := getattr(sent, "relay", None):
+                fields.update(shown=sent.shown, relay=relay)
+            log.event("user", text=event.text, mid=True, **fields)
         elif isinstance(event, events.Notice):
             if event.compaction is not None:
                 if not event.compaction.get("warning"):

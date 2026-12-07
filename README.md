@@ -258,6 +258,8 @@ they are sent: a crash loses them.
                         and Codex credits when reported
     /evidence           what xframe saw in the last finished reply; /evidence earlier picks one,
                         and /evidence all shows the full list
+    /review [agent]     ask another agent to review the selected agent's last finished ordinary reply
+    /review show        preview the review request. Sending it reads the folder again.
     /catchup show       see finished turns xframe has not sent the selected agent
     /catchup send       send those turns to the selected agent in a new turn. Add a message
                         after /catchup send to tell the agent what to do now.
@@ -274,6 +276,8 @@ Catch-up and hand-overs keep the newest turns that fit and say how many older tu
 they left out. A completed send or hand-over closes those older turns too. The
 short line says `cut to fit` when content was trimmed and `not sent` if the agent
 never got the message. Both commands require a chat without a running team job.
+When a review, catch-up or hand-over cuts a long message, it keeps the beginning
+and the end.
 
 Local command output goes above any running replies. Ctrl+End brings you back to the
 live transcript. A reply's evidence line says when it saw commands and could not check

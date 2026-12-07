@@ -6,10 +6,11 @@ from pathlib import Path
 import time
 
 import agents
+import catchup
 import history
 import reply_pack
 import sessions
-from textsafe import path_from_key
+from textsafe import one_line, path_from_key
 
 PACK_LIMIT = 60_000
 OWNER_LIMIT = 8_000
@@ -68,6 +69,7 @@ class Source:
     failed_output: dict
     attachment_note: str = ""
     attached: str = ""
+    handover: str = ""
 
 
 class Request(str):
@@ -113,10 +115,30 @@ def latest(db, conversation, folder, native_id):
         """, (conversation, conversation, native_id))
     for turn_id, native_id, agent, raw in rows:
         asked = json.loads(raw)
-        owner = asked.get("fresh_words") or reply_pack.owner_words(asked)
+        refreshing = bool(asked.get("fresh_divider")) or "fresh_words" in asked
+        carried = refreshing or bool(asked.get("catchup_turns"))
+        short_line = ""
+        if carried:
+            owner = asked.get("fresh_words", "") if refreshing else catchup.sent_words(asked)
+            if owner.strip():
+                if summary := asked.get("pack_summary"):
+                    short_line = catchup.ShortLine(summary, "", refreshing=refreshing,
+                                                   delivered=asked.get("pack_delivered"))
+                else:
+                    suffix = " · " + one_line(reply_pack.safe(owner))
+                    if asked["text"].endswith(suffix):
+                        short_line = asked["text"].removesuffix(suffix)
+        else:
+            owner = reply_pack.owner_words(asked)
         if asked.get("relay") and not owner and "\n\n(xframe auto:" in asked.get("text", ""):
             continue
-        if owner.strip() or asked.get("relay"):
+        messages = [data for _, data in history.user_messages(db, turn_id) if data.get("mid")]
+        if owner.strip() or messages or asked.get("relay") or carried:
+            if messages:
+                messages.sort(key=lambda data: data.get("mid_order", 0))
+                steered = [f"(sent during the reply)\n{words}" for data in messages
+                           if (words := reply_pack.owner_words(data)).strip()]
+                owner = "\n\n".join(filter(None, (owner, *steered)))
             claim = history.final_answer(db, turn_id)
             session = sessions.get_session(db, native_id)
             book = history.reply_evidence(db, turn_id) or {}
@@ -125,25 +147,39 @@ def latest(db, conversation, folder, native_id):
             attached = (reply_pack.attached_text(asked) if note and type(attached_id) is int
                         and attached_id != turn_id else "")
             return Source(turn_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
-                          owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached)
+                          owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached, short_line)
     return None
 
 
-def _files(source):
+def _files(source, room):
     book = source.book
     if not book:
         return "No saved file evidence for this reply."
-    notes = [note for note in (reply_pack.look_only_note(book),
-                               history.OVERLAP_NOTE if history.OVERLAP_NOTE in book["notes"] else "") if note]
-    rows = book["files"]
-    listed, changes = reply_pack.file_lines((source.folder, row, book) for row in rows)
-    if note := reply_pack.folder_note(book):
-        listed.insert(0, note)
+    rows = sorted(book["files"], key=lambda row: row.get("ctime_ns", row.get("mtime_ns", 0)), reverse=True)
+    notes = [note for note in (reply_pack.look_only_note(book, quiet=True),
+                               history.OVERLAP_NOTE if history.OVERLAP_NOTE in book["notes"] else "",
+                               reply_pack.DIFF_NOTE + "\n" if any(row["kind"] != "reported" for row in rows) else "",
+                               reply_pack.folder_note(book)) if note]
+    preface = reply_pack.bounded("\n".join(notes), room // 4)
     if not rows:
-        listed.append("No file changes observed." if not book.get("files_note") else "No file list available.")
-    if changes:
-        listed = [reply_pack.DIFF_NOTE, "", *listed, "", *changes]
-    return "\n".join([*notes, *listed])
+        status = "No file changes observed." if not book.get("files_note") else "No file list available."
+        return "\n".join(filter(None, (preface, status)))
+
+    list_room = room // 3
+    entries = [(source.folder, row, book) for row in rows]
+    summaries, changes = reply_pack.file_summaries(entries, change_limit=room - len(preface) - list_room - 3)
+    listed = []
+    for index, summary in enumerate(summaries):
+        text = reply_pack.safe("\n".join(summary))
+        left = len(summaries) - index - 1
+        reserve = len(f"\ncut here: {left} more file names") if left else 0
+        if len(text) + reserve > list_room:
+            listed.append(f"cut here: {left + 1} more file names")
+            break
+        listed.append(text)
+        list_room -= len(text) + 1
+    files = "\n".join(filter(None, (preface, *listed)))
+    return files + ("\n\n" + "\n".join(changes) if changes else "")
 
 
 def _commands(source):
@@ -173,8 +209,10 @@ def _commands(source):
 def pack(source):
     claim = reply_pack.answer_text(source.claim)
     note = reply_pack.bounded(source.attachment_note, 400)
-    owner = reply_pack.bounded(source.owner, OWNER_LIMIT - (len(note) + 1 if note else 0))
+    owner = reply_pack.bounded_owner(source.owner, OWNER_LIMIT - (len(note) + 1 if note else 0))
     parts = ["Owner's message\n" + "\n".join(filter(None, (owner, note)))]
+    if source.handover:
+        parts.append("xframe's message\n" + reply_pack.bounded(source.handover, 400))
     if source.attached:
         parts.append("Attached to the owner's message (an agent's account, not evidence)\n"
                      + reply_pack.bounded(source.attached, ATTACHED_LIMIT, tail=True))
@@ -185,7 +223,7 @@ def pack(source):
     ))
     heading = "Files xframe saw\n"
     room = PACK_LIMIT - sum(map(len, parts)) - 2 * len(parts) - len(heading)
-    parts.insert(-2, heading + reply_pack.bounded(_files(source), min(FILES_LIMIT, room)))
+    parts.insert(-2, heading + _files(source, min(FILES_LIMIT, room)))
     return "\n\n".join(parts)
 
 
@@ -194,11 +232,11 @@ def verdict_for(answer):
     return next((verdict for verdict in VERDICTS if first == f"verdict: {verdict}"), "none given")
 
 
-def record(log, request, agent, model, book):
+def record(log, request, agent, model, book, verdict):
     result = {
         "reviewer_turn": log.turn_id, "agent": agent,
         "name": request.reviewer_name, "model": model,
-        "verdict": verdict_for(history.final_answer(log.db, log.turn_id).get("text", "")),
+        "verdict": verdict,
         "time": time.time(), "no_command": book is not None and not book["commands"],
     }
     log.event("chat_review", for_turn=request.source_id, **result)

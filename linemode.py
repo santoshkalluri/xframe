@@ -33,7 +33,7 @@ HELP = """  /new               start a new chat
   /tool-cap          show or set the Codex tool-result cap (500 to 10,000 tokens, or off)
   /usage             show plan usage and credits
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
-  /review AGENT     ask another agent to review the last reply
+  /review AGENT     ask another agent to review the selected agent's last finished ordinary reply
   /review show      show the review request without sending it
   /catchup show     show turns xframe has not sent this agent
   /catchup send     send those turns, with your message if given

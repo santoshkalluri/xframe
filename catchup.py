@@ -117,12 +117,23 @@ class Request(str):
     """The prepared prompt with the short line and the turn IDs it covers."""
     def __new__(cls, pack, words):
         words = reply_pack.safe(words)
-        ending = OWNER_ENDING + words if words else "\n\n" + ENDING
+        original_words = words
+        ending = "\n\n" + ENDING
+        if words:
+            words = words_to_send(pack, words)
+            ending = OWNER_ENDING + words
         request = super().__new__(cls, pack.text + ending)
         request.included, request.left_out, request.words = pack.included, pack.left_out, words
         request.summary = summary_fields(pack)
+        if words != original_words:
+            request.summary["cut"] = True
         request.shown = request_line(request, None)
         return request
+
+
+def words_to_send(pack, words):
+    room = min(OWNER_LIMIT, PACK_LIMIT - len(pack.text) - len(OWNER_ENDING))
+    return reply_pack.bounded_owner(words, room)
 
 
 @dataclass(frozen=True)
@@ -207,7 +218,7 @@ def saved_line(asked, logged):
     refreshing = bool(asked.get("fresh_divider"))
     if not refreshing and not asked.get("catchup_turns"):
         return shown
-    words = asked.get("fresh_words", "") if refreshing else _sent_words(asked)
+    words = asked.get("fresh_words", "") if refreshing else sent_words(asked)
     if fields := asked.get("pack_summary"):
         return ShortLine(fields, words, refreshing=refreshing, delivered=asked.get("pack_delivered"))
 
@@ -231,7 +242,7 @@ def saved_line(asked, logged):
     return ShortLine(fields, words, refreshing=refreshing, delivered=delivered)
 
 
-def _sent_words(asked):
+def sent_words(asked):
     if "catchup_words" in asked:
         return asked["catchup_words"]
     # Older sends saved the whole prompt and its one-line summary. Use the summary
@@ -424,7 +435,7 @@ def _messages(prompts, who):
         if asked.get("review_turn"):
             continue
         words = (asked.get("fresh_words", "") if asked.get("fresh_divider") else
-                 _sent_words(asked) if asked.get("catchup_turns") else reply_pack.owner_words(asked))
+                 sent_words(asked) if asked.get("catchup_turns") else reply_pack.owner_words(asked))
         attachment = reply_pack.attachment_note(asked)
         message = "\n".join(filter(None, (words if words.strip() else "", attachment)))
         if message:
@@ -466,8 +477,8 @@ def _owner_messages(messages, on_cut):
             if not kept:
                 label, words = entries[-1]
                 earlier = omitted - (block.count("\n") + 1)
-                return label + "\n" + reply_pack.bounded(words, OWNER_LIMIT - len(label) - 1,
-                                                          tail=True, omitted=earlier)
+                cut = f"cut here: {earlier} more lines\n" if earlier else ""
+                return cut + label + "\n" + reply_pack.bounded_owner(words, OWNER_LIMIT - len(cut + label) - 1)
             break
         omitted -= block.count("\n") + (2 if kept else 1)
         kept.append(block)
