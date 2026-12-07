@@ -172,6 +172,7 @@ class Composer(TextArea):
         from textsafe import clean
         from ui.paste import PLACEHOLDER
         self.app.finish_intro()
+        self.app.end_switch_mode()
         event.prevent_default()
         event.stop()
         text = clean(event.text.replace(PLACEHOLDER, "\x1b"), tab=None)
@@ -184,7 +185,7 @@ class Composer(TextArea):
 
     async def _on_key(self, event):
         key = event.key
-        if self.app.composer_key(key):
+        if self.app.composer_key(event):
             event.stop()
             event.prevent_default()
             return

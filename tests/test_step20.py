@@ -38,7 +38,7 @@ class TapThenType(unittest.TestCase):
             self.assertEqual(current, "claude")
             self.assertEqual([(a, p) for a, _, p in turns(box)], [("claude", "hi there")])
 
-    def test_an_arrow_counts_only_within_055_s_of_the_last_tab(self):
+    def test_an_arrow_after_two_seconds_returns_to_input_history(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "codex")
@@ -48,8 +48,8 @@ class TapThenType(unittest.TestCase):
                 await to(pilot, app, "codex")
                 seen = {}
                 await pilot.press("tab")                              # a tap ...
-                await pilot.pause(1.0)
-                await pilot.press("up")                               # ... and a second later: plain Up
+                await pilot.pause(2.1)
+                await pilot.press("up")                               # after the tap has settled: plain Up
                 await pilot.pause(0.2)
                 seen["late up"] = (app.current, app.panes["claude"].ws.model(), app.composer.text)
                 app.composer.set_value("")

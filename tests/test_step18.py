@@ -48,7 +48,7 @@ class TabAndArrow(unittest.TestCase):
             return run(box, scenario)
 
     def test_tab_wait_then_an_arrow_changes_the_first_agents_model_and_keeps_it_selected(self):
-        # (an arrow counts within 0.55 s of the last Tab; a held Tab repeats from 0.45 s here)
+        # The held Tab repeats from 0.45 s here.
         for first_wait, repeat_for, arrow in ((0.3, 0, "down"), (0.45, 0.5, "down"), (0.05, 0, "up"),
                                               (0.45, 2.5, "down")):     # held 3 s
             with self.subTest(wait=first_wait, repeat=repeat_for, arrow=arrow):
@@ -64,12 +64,12 @@ class TabAndArrow(unittest.TestCase):
             async def scenario(pilot, app):
                 await to(pilot, app, "codex")
                 await pilot.press("tab")
-                await pilot.pause(1.6)
+                await until(pilot, lambda: not app.switch_mode, timeout=3)
                 one = app.current
                 await pilot.press("tab")
                 await pilot.pause(0.5)
                 await pilot.press("tab")
-                await pilot.pause(1.6)
+                await until(pilot, lambda: not app.switch_mode, timeout=3)
                 return one, app.current, footer(app)
             one, two, shown = run(box, scenario)
             self.assertEqual(one, "claude")
@@ -84,7 +84,7 @@ class TabAndArrow(unittest.TestCase):
                 await pilot.press("tab")
                 await pilot.pause(0.5)
                 await pilot.press("tab")
-                await pilot.pause(1.6)
+                await until(pilot, lambda: not app.switch_mode, timeout=3)
                 return app.current
             self.assertEqual(run(box, scenario), "codex")
 

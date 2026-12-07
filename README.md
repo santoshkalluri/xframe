@@ -148,7 +148,7 @@ hint and stay in the input. XFRAME never clears text it did not act on.
     up / down      previous / next input (kept per workspace)
     /              command list: type to filter, up/down, enter runs, tab completes
     esc            close a list; take back the newest waiting message; else interrupt the reply
-    tab            select the other agent (a tap; it acts a quarter second later). Nothing else moves
+    tab            select the other agent. The next recipient shows immediately
     tab + left     open Codex's own program in its own terminal window, on this chat's Codex
                    session (a new one if it has none); this window stays as it is
     tab + right    the same for Claude Code
@@ -159,14 +159,13 @@ hint and stay in the input. XFRAME never clears text it did not act on.
     ctrl+c         interrupt, else clear the input, else twice to exit
     ctrl+d         exit when the input is empty
 
-A terminal cannot see a key held down or let go, so Tab works as a switch mode:
-Tab turns it on (the footer shows "← Codex window · → Claude Code window · ↑↓ model").
-Tab and an arrow always act on the agent that was selected before Tab went down, and
-leave it selected, however long Tab was held (a held Tab is its key repeat: Tabs less
-than 0.15 s apart). A lone tap selects the other agent a quarter second later; a second
-separate tap selects back. Up and Down go round the model list, and every press shows a
-different name in the footer at once. The mode stays on about a second after the last
-key; Esc, Enter or any other key ends it, and that key is handled as usual.
+A terminal receives the Tab press and its repeats. Tab immediately shows where the next
+message will go. An arrow within one second uses the shortcut without switching agents.
+The footer names the agent whose model Up or Down will change. While Tab
+repeats, the shortcuts stay available. Up and Down cycle through the model list, and
+the footer shows each change. Typing, Enter or a paste settles the tap before handling
+the input. Esc ends the Tab gesture. After a lone tap settles, Up and Down return to
+input history. A separate tap steps again through the agents line.
 
 ### An agent in its own window
 

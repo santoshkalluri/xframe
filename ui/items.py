@@ -2323,16 +2323,16 @@ class Transcript(WindowColumn, VerticalScroll):
             self.app.refresh_status()             # "↓ Codex replied" goes once the bottom is reached
 
     def _on_mouse_scroll_up(self, event):
-        if getattr(self.app, "switch_mode", False):      # Tab held: the wheel steps the model
+        if self.app.switch_active_at(event.time):        # Tab held: the wheel steps the model
             event.stop()
             event.prevent_default()
-            self.app.switch_step_model(-1)
+            self.app.switch_step_model(-1, event.time)
 
     def _on_mouse_scroll_down(self, event):
-        if getattr(self.app, "switch_mode", False):
+        if self.app.switch_active_at(event.time):
             event.stop()
             event.prevent_default()
-            self.app.switch_step_model(1)
+            self.app.switch_step_model(1, event.time)
 
 
 class Rule(OutsideSelection, Widget):

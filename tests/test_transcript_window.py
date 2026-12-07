@@ -186,6 +186,7 @@ class TranscriptWindowTests(unittest.TestCase):
     def test_tab_leaves_a_fixed_historical_band_layout_alone(self):
         from unittest.mock import patch
 
+        from test_app import until
         from ui.items import UserMessage
 
         async def scenario(pilot, app):
@@ -195,7 +196,10 @@ class TranscriptWindowTests(unittest.TestCase):
             current = app.current
             with patch.object(band, "refresh", wraps=band.refresh) as refresh:
                 await pilot.press("tab")
-                self.assertNotEqual(current, app.current)
+                target = app.input_target
+                self.assertNotEqual(current, target)
+                await until(pilot, lambda: not app.switch_mode, timeout=3)
+                self.assertEqual(app.current, target)
             self.assertFalse(any(call.kwargs.get("layout") for call in refresh.call_args_list))
 
         with Sandbox() as box:
