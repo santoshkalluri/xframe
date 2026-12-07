@@ -226,7 +226,7 @@ class TurnLog:
     def model(self, name):
         self._submit(lambda: self._update("model=?", name))
 
-    def finish(self, code, result):
+    def finish(self, code, result, *, immediate=False):
         if self.turn_id is not None:
             self._active.pop((self.db, self.turn_id), None)
         finished = time.time()
@@ -235,6 +235,10 @@ class TurnLog:
             self._active.pop((self.db, self.turn_id), None)
             self._update("finished=?, exit_code=?, outcome=?", finished, code, result)
 
+        if immediate:
+            self.retry(drain=True)
+            # A fresh session may switch only while this writer still holds its locks.
+            return not self.pending and self.turn_id is not None and self._try(write)
         if self.on_save is not None:
             self._submit(write)
         elif self.turn_id is not None:
@@ -252,16 +256,17 @@ def interrupt_running_turn(db, turn_id, finished):
                    (finished, turn_id))
 
 
-def overlapping_turn(db, turn_id, *, pending=()):
+def overlapping_turn(db, turn_id, *, pending=(), observed_end=None):
     """Check saved time ranges and unfinished turns known to be running in this window."""
     if not isinstance(turn_id, int):
         return False
     rows = db.execute("""
         SELECT other.id, other.finished FROM turns t JOIN turns other
           ON other.conversation = t.conversation AND other.native_id != t.native_id
-        WHERE t.id = ? AND t.started < t.finished AND other.task_id IS NULL AND other.started < t.finished
+        WHERE t.id = ? AND t.started < COALESCE(t.finished, ?)
+          AND other.task_id IS NULL AND other.started < COALESCE(t.finished, ?)
           AND (other.finished IS NULL OR (other.finished > t.started AND other.finished > other.started))
-        """, (turn_id,))
+        """, (turn_id, observed_end, observed_end))
     return any(finished is not None or other in pending for other, finished in rows)
 
 

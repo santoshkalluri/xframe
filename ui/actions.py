@@ -13,6 +13,7 @@ from rich.text import Text
 
 import bench
 import catchup
+import fresh
 import tasks
 import agents
 import review
@@ -166,6 +167,40 @@ class Actions(ProviderMenu):
                                   names=names, pending=pending)
         if self.thread.id == conversation and self.panes.get(writer.key) is writer:
             await self.add(Line("", Text(pack.text)))
+
+    def fresh_context(self):
+        names, pending = self.catchup_context()
+        return names, pending, tuple(fresh.waiting_lines(self.queue, self.entry_name))
+
+    async def fresh_command(self, argument, key):
+        pane = self.panes.get(key)
+        if pane is None:
+            return
+        ws = pane.ws
+        name = self.entry_name(key)
+        if self.terminal_mode or ws.task is not None or self.job_run is not None or (pane.replying and pane.job_turn):
+            await self.note(fresh.CHAT_ONLY)
+            return
+        if pane.replying or ws.busy or key in self.windows or pane.closing is not None \
+                or any(target == key for target, _ in self.queue):
+            await self.note(fresh.busy(name))
+            return
+        if not ws.session or not ws.thread.id:
+            await self.note(fresh.no_session(name))
+            return
+        if argument == "show":
+            conversation, session = ws.thread.id, ws.session
+            names, pending, waiting = self.fresh_context()
+            pack = await fresh.read(ws.db, conversation, session, name,
+                                    names=names, pending=pending, waiting=waiting)
+            if self.thread.id == conversation and self.panes.get(key) is pane:
+                await self.add(Line("", Text(pack.text)))
+            return
+        self.owner_sent_at = time.time()
+        pane.he_chatted = True
+        pane.pending = False
+        pane.last_used = time.monotonic()
+        await self.start_turn(fresh.Send(argument, name, self.fresh_context), key)
 
     def start_review(self, argument, *, choice=None, expected=None):
         self.cancel_review()

@@ -460,9 +460,11 @@ class FolderObservation:
             if self.before_look is None and self.before.done() and _cutoff(self.before.result()):
                 self.before_look = self.before.result()
             self.deadline = self.loop.time() + END_SECONDS
+            observed_end_ns = time.time_ns()
+            self.observed_end = observed_end_ns / 1_000_000_000
             self.after = self.loop.run_in_executor(
                 _LOOK_WORKERS, _finish_safely, self.folder, self.ignored, self.before_look, tuple(self.tools.values()),
-                self.sent_at_ns, time.time_ns(), time.monotonic() + END_SECONDS - .015, self.tool_limit)
+                self.sent_at_ns, observed_end_ns, time.monotonic() + END_SECONDS - .015, self.tool_limit)
 
     async def save(self, log):
         self.end()
@@ -483,7 +485,8 @@ class FolderObservation:
         if book["method"] == reply_places.METHOD:
             book["notes"].insert(0, scope_note(book["cutoff"], book["projects"],
                                                commands_only=not book["files"] and bool(book["commands"])))
-        if history.overlapping_turn(log.db, log.turn_id, pending=history.TurnLog.active_turns(log.db)):
+        if history.overlapping_turn(log.db, log.turn_id, pending=history.TurnLog.active_turns(log.db),
+                                    observed_end=self.observed_end):
             book["notes"].append(history.OVERLAP_NOTE)
         changed = [row for row in book["files"] if row["kind"] != "reported"]
         _mark_commands(book["commands"], changed)

@@ -7,6 +7,7 @@ redacted there), followed by how to get back to them.
 
 import history
 import agents
+import fresh
 import review
 from textsafe import clean
 
@@ -33,11 +34,14 @@ def render(db, native_ids, since, colour=True):
                 say(f"  ({'continued' if grew else 'opened'} in {name}'s terminal)", "2")
                 continue
             tools = {}
-            evidence = ""
+            evidence, refreshing = "", False
             for kind, data in logged:
                 if kind == "user" and data.get("mid"):
                     say("  > " + data.get("text", "") + "  (sent while it worked; read here)", "2")
                 elif kind == "user":
+                    if divider := data.get("fresh_divider"):
+                        say(divider, "2")
+                        refreshing = True
                     say("> " + data.get("text", ""), "1")
                 elif kind == "text":
                     say(data.get("text", ""))
@@ -54,6 +58,8 @@ def render(db, native_ids, since, colour=True):
             say(f"  ({name} · {row['outcome']})", "2")
             if evidence:
                 say("  " + evidence, "2")
+            if refreshing and row["outcome"] != "completed":
+                say(fresh.previous(name), "2")
             for line in review.lines(db, row["id"], logged):
                 say("  " + line, "2")
             out.append("")
