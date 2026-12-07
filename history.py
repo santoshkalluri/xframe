@@ -553,6 +553,23 @@ def conversation_turns(db, conversation, max_turns=None):
                       (conversation, conversation, max_turns)).fetchall()[::-1]
 
 
+def catchup_headers(db, conversation, native_id):
+    """Read turn headers newest first without loading the saved prompts or evidence."""
+    return db.execute("""
+        SELECT t.*,
+               (json_extract(e.payload, '$.plan') OR json_extract(e.payload, '$.advice')) AS job_prompt,
+               CASE WHEN t.native_id = ? AND t.outcome = 'completed' THEN
+                   json_extract(e.payload, '$.catchup_turns') END AS catchup_turns,
+               CASE WHEN t.native_id = ? AND t.outcome = 'completed' THEN
+                   json_extract(e.payload, '$.catchup_left_out') END AS catchup_left_out
+        FROM turns t LEFT JOIN turn_events e ON e.id = (
+            SELECT id FROM turn_events WHERE turn_id = t.id AND kind = 'user' ORDER BY seq LIMIT 1)
+        WHERE t.task_id IS NULL AND (t.conversation = ? OR (t.conversation IS NULL AND t.native_id IN
+            (SELECT native_id FROM agent_sessions WHERE conversation = ?)))
+        ORDER BY COALESCE(t.finished, t.started) DESC, t.id DESC
+        """, (native_id, native_id, conversation, conversation))
+
+
 def load_conversation(db, conversation, max_turns=40):
     """As load, for every session of a conversation, merged in time order."""
     rows = conversation_turns(db, conversation, max_turns)

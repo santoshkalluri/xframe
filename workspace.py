@@ -710,6 +710,7 @@ class Workspace:
                   **({"review_turn": prompt.source_id} if reviewing else {}),
                   **({"catchup_turns": prompt.included, "catchup_prompt": str(prompt),
                       "catchup_words": prompt.words} if catching_up else {}),
+                  **({"catchup_left_out": prompt.left_out} if catching_up and prompt.left_out else {}),
                   **({"shown": prompt.shown, "relay": relay} if relay else {}),
                   **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
                   **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),

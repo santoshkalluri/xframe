@@ -1398,9 +1398,12 @@ class Jobs:
                 self.job_lines.pop(job_id, None)
             else:
                 try:
+                    team = wait.get("team")
+                    if team:
+                        team = dict(team, conversation=self.thread.id)
                     with self.jobs._tx():
                         job_id = self.jobs.create_job(wait["text"], self.ws.path, wait["tasks"],
-                                                      by=BY, team=wait.get("team"))
+                                                      by=BY, team=team)
                         self.jobs.approve_job(job_id, by=BY)
                 except FolderOccupied as exc:
                     await self.add(Line("", Text(str(exc), style=PLAIN)))

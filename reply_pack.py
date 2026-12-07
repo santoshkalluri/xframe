@@ -101,12 +101,15 @@ def answer_text(claim):
     return "\n".join(filter(None, (text.rpartition("\n")[0], "The saved answer ended at xframe's history limit.")))
 
 
-def bounded(text, limit, *, tail=False, max_lines=None, omitted=0):
-    return _bounded(safe(text), limit, tail=tail, max_lines=max_lines, omitted=omitted)
+def bounded(text, limit, *, tail=False, max_lines=None, omitted=0, on_cut=None):
+    return _bounded(safe(text), limit, tail=tail, max_lines=max_lines, omitted=omitted, on_cut=on_cut)
 
 
-def _bounded(text, limit, *, tail=False, max_lines=None, omitted=0):
-    return _bound_text(text, limit, tail=tail, max_lines=max_lines, omitted=omitted)[0]
+def _bounded(text, limit, *, tail=False, max_lines=None, omitted=0, on_cut=None):
+    excerpt, kept = _bound_text(text, limit, tail=tail, max_lines=max_lines, omitted=omitted)
+    if on_cut and (omitted or kept < (text.count("\n") + 1 if text else 0)):
+        on_cut()
+    return excerpt
 
 
 def bounded_prefix(lines, limit):
@@ -142,13 +145,15 @@ def _git(folder, deadline, *args):
                                       deadline=deadline, snapshot_seconds=GIT_SECONDS)
 
 
-def _diff_excerpt(data):
+def _diff_excerpt(data, on_cut):
     if len(data) > FILE_READ_LIMIT and b"\n" not in data[:FILE_READ_LIMIT]:
+        if on_cut:
+            on_cut()
         return f"diff too large to include ({len(data)} bytes)"
-    return _bounded(safe(data.decode("utf-8", "replace")).rstrip("\n"), CHANGE_LIMIT)
+    return _bounded(safe(data.decode("utf-8", "replace")).rstrip("\n"), CHANGE_LIMIT, on_cut=on_cut)
 
 
-def _raw_diff(repo, name, info, deadline):
+def _raw_diff(repo, name, info, deadline, on_cut):
     missing = "Diff against the last commit unavailable."
     entry = _git(repo, deadline, "ls-tree", "-z", "-l", "HEAD", "--", f":(literal){name}")
     if entry.returncode:
@@ -205,7 +210,7 @@ def _raw_diff(repo, name, info, deadline):
             folder, "diff", "--no-index", *prefixes, "--no-ext-diff", "--no-textconv",
             "--no-renames", "--no-color", "--", previous, current,
             deadline=deadline, isolated=True, snapshot_seconds=GIT_SECONDS)
-    return _diff_excerpt(diff.stdout) if diff.returncode in (0, 1) else missing
+    return _diff_excerpt(diff.stdout, on_cut) if diff.returncode in (0, 1) else missing
 
 
 def _open_file(name, flags):
@@ -248,7 +253,7 @@ def _file_data(path, deadline, info):
     return data, ""
 
 
-def _untracked(data, issue, deadline):
+def _untracked(data, issue, deadline, on_cut):
     if issue:
         return "Untracked file content " + issue
     if b"\0" in data:
@@ -257,7 +262,7 @@ def _untracked(data, issue, deadline):
     text = safe(data.decode("utf-8", "replace")).removesuffix("\n")
     if time.monotonic() >= deadline:
         return "Untracked file content could not be read in time."
-    return heading + _bounded(text, CHANGE_LIMIT - len(heading))
+    return heading + _bounded(text, CHANGE_LIMIT - len(heading), on_cut=on_cut)
 
 
 def _committed_key(repo, commit, name, deadline):
@@ -288,7 +293,7 @@ def file_name(row):
     return f"{project}/{row['path']}" if project and project != "." else row["path"]
 
 
-def _change(root, name, row, start_commit, repos, deadline):
+def _change(root, name, row, start_commit, repos, deadline, on_cut):
     if (any(part in ("", ".", "..") for part in name.split("/")) or "[redacted:" in name
             or redact.text(name) != name):
         return "File details unavailable.", False
@@ -332,7 +337,7 @@ def _change(root, name, row, start_commit, repos, deadline):
             if folder_snapshot._stat(path, strict=True) != expected or parent.resolve() != parent:
                 return "File details unavailable.", False
             if info is not None:
-                lines.append(_untracked(data, issue, deadline))
+                lines.append(_untracked(data, issue, deadline, on_cut))
             return "\n".join(lines), row["kind"] == "changed"
         git_name = path.relative_to(repo).as_posix()
         paths = ("--", f":(literal){git_name}", f":(exclude,literal){git_name}/")
@@ -342,7 +347,7 @@ def _change(root, name, row, start_commit, repos, deadline):
             return PRIVATE_KEY, False
         if issue and not stat.S_ISLNK(info.st_mode):
             if row["kind"] == "new":
-                lines.append(_untracked(data, issue, deadline))
+                lines.append(_untracked(data, issue, deadline, on_cut))
             else:
                 lines.append("File details unavailable.")
             return "\n".join(lines), False
@@ -358,13 +363,13 @@ def _change(root, name, row, start_commit, repos, deadline):
                 tracked_entry = os.fsencode(git_name) in tracked.stdout.split(b"\0")
                 can_read_untracked = not tracked_entry
         # Raw bytes against the committed blob: no filter, external diff or text converter is ever run.
-        diff = _raw_diff(repo, git_name, info if tracked_entry else None, deadline)
+        diff = _raw_diff(repo, git_name, info if tracked_entry else None, deadline, on_cut)
         if can_read_untracked:
             project = row.get("project")
             if (row["kind"] == "changed" and project is not None and not diff
                     and not reply_places._git_marker(root / project)):
                 return "\n".join(filter(None, lines)), True
-            untracked = _untracked(data, issue, deadline)
+            untracked = _untracked(data, issue, deadline, on_cut)
         if folder_snapshot._stat(path, strict=True) != expected or parent.resolve() != parent:
             return "File details unavailable.", False
         if diff:
@@ -375,7 +380,7 @@ def _change(root, name, row, start_commit, repos, deadline):
                 if committed.returncode == 0 and committed.stdout:
                     if _committed_key(repo, start_commit, git_name, deadline):
                         return PRIVATE_KEY, False
-                    lines.extend((COMMITTED_DIFF, _diff_excerpt(committed.stdout)))
+                    lines.extend((COMMITTED_DIFF, _diff_excerpt(committed.stdout, on_cut)))
                     return "\n".join(filter(None, dict.fromkeys(lines))), False
             lines.append(NO_DIFF)
         if untracked is not None:
@@ -408,7 +413,7 @@ def file_lines(entries):
     return [line for summary in summaries for line in summary], changes
 
 
-def file_summaries(entries):
+def file_summaries(entries, *, on_cut=None):
     """Keep each file's heading and its optional note together."""
     listed, changes, repos = [], [], {}
     deadline = time.monotonic() + GIT_SECONDS
@@ -423,7 +428,7 @@ def file_summaries(entries):
             # Older books may have had control characters stripped from these labels.
             start = book.get("start_commit") or ""
             change, no_earlier_copy = (_change(root, name, row, start if _COMMIT.fullmatch(start) else None,
-                                               repos, deadline)
+                                               repos, deadline, on_cut)
                                        if root is not None and book.get("exact_paths")
                                        else ("File details unavailable.", False))
             if no_earlier_copy:
@@ -433,8 +438,8 @@ def file_summaries(entries):
     return listed, changes
 
 
-def command_lines(index, cmd, output="", output_cut=False):
-    label = chat_evidence.command_label(cmd)
+def command_lines(index, cmd, output="", output_cut=False, *, on_cut=None):
+    label = chat_evidence.command_label(cmd, on_cut=on_cut)
     if not label:
         return ""
     line = " · ".join([f"{index + 1}. {label}", chat_evidence.command_status(cmd),
@@ -442,7 +447,9 @@ def command_lines(index, cmd, output="", output_cut=False):
     output = safe(output).rstrip("\n")
     if output or output_cut:
         limit = OUTPUT_LIMIT - (len(OUTPUT_CUT) + 1 if output_cut else 0)
-        excerpt = _bounded(output, limit, tail=True, max_lines=OUTPUT_LINES)
+        excerpt = _bounded(output, limit, tail=True, max_lines=OUTPUT_LINES, on_cut=on_cut)
+        if output_cut and on_cut:
+            on_cut()
         parts = [line, "Saved failure output:", excerpt, OUTPUT_CUT if output_cut else ""]
         line = "\n".join(filter(None, parts))
     return line
