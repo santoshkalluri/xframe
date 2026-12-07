@@ -710,6 +710,7 @@ class Workspace:
         lock = sessions.SessionLock(self.db, native_id)
         lock.acquire()
         adapter = self.adapter
+        plan = getattr(prompt, "plan", None) is not None    # /tasks: the plan prompt (it must answer JSON only)
         try:
             self._refuse_outside_writer(native_id)
             starting = adapter.fresh(native_id, starting)
@@ -722,6 +723,23 @@ class Workspace:
                       if adapter.session_record_supported else None)
             self._stopped_before_start()
             prepared_quote = prompt.prepare(self.db) if isinstance(prompt, saved_find.Quote) else None
+            folder = self._session_workspace()
+            config = None
+            config_notice = ""
+            if self.task is None and not plan and self.thread.id and not self.thread.id.startswith(sessions.JOB_THREAD):
+                try:
+                    previous = self.db.execute("""
+                        SELECT e.payload FROM turn_events e JOIN turns t ON t.id=e.turn_id
+                        WHERE t.conversation=? AND t.agent=? AND e.kind='config_snapshot'
+                        ORDER BY t.started DESC, t.id DESC LIMIT 1
+                    """, (self.thread.id, self.agent)).fetchone()
+                    config = await asyncio.to_thread(trust.config_snapshot, adapter, folder)
+                    config_notice = trust.config_notice(self.name, json.loads(previous[0])["files"] if previous else None,
+                                                        config)
+                except (OSError, sqlite3.Error, ValueError):
+                    pass
+
+            self._stopped_before_start()
         except BaseException:
             lock.release()
             raise
@@ -753,7 +771,6 @@ class Workspace:
         relay = getattr(prompt, "relay", None)        # a message with another agent's reply attached
         reviewing = isinstance(prompt, review.Request)
         catching_up = isinstance(prompt, catchup.Request)
-        plan = getattr(prompt, "plan", None) is not None    # /tasks: the plan prompt (it must answer JSON only)
         # The plan prompt asks for JSON only: no style line. The supervisor's advice is talk to the
         # owner (a short report): his style line goes with it.
         advice = plan and prompt.plan.get("advice") is not None
@@ -778,6 +795,7 @@ class Workspace:
                     **({"style": style} if style else {}))
         user_seq = log.event("user", **user)
 
+
         def record_delivery(delivered):
             nonlocal delivery
             delivery = delivered
@@ -796,6 +814,7 @@ class Workspace:
         verdict = None
         finished = False
         errors = 0
+        stream = redact.Stream(adapter.output_secret(), already_clean=True)
         error_texts = []
         limited_now = False
         not_sent = False
@@ -803,7 +822,6 @@ class Workspace:
         reported_model = ""
         try:
             self.turn_agent = self.agent
-            folder = self._session_workspace()
             if observe:
                 observation = chat_evidence.FolderObservation(
                     Path(folder).resolve(), folder_snapshot.ignored_paths(self.db, sessions.state_dir()),
@@ -823,9 +841,31 @@ class Workspace:
                 self.turn.permission_handler = permission_handler
             if catching_up or fresh_from:
                 yield prompt
+            if config_notice:
+                notice = events.Notice(config_notice, "xframe")
+                recorder.add(notice)
+                yield notice
             async for event in adapter.stream_events(self.turn):
                 self.last_event_at = time.monotonic()
                 point = None
+                if not plan and isinstance(event, events.TextDelta):
+                    if not (safe := stream.feed(event.text)):
+                        continue
+                    if safe is not event.text:
+                        event = events.TextDelta(safe)
+                elif not plan and isinstance(event, (events.Text, events.Tool, events.Steered,
+                                                       events.Error, events.Exit)):
+                    if rest := stream.end():
+                        delta = events.TextDelta(rest)
+                        recorder.add(delta)
+                        yield delta
+                    if isinstance(event, events.Text):
+                        event = events.Text(redact.terminal(redact.provider_key(event.text, stream.secret)))
+                if isinstance(event, events.Notice):
+                    event = dataclasses.replace(event, text=redact.terminal(event.text))
+                if isinstance(event, events.Error):
+                    event = dataclasses.replace(event, text=redact.terminal(event.text),
+                                                detail=redact.terminal(event.detail))
                 if isinstance(event, events.Tool):
                     # Shell summaries are already masked by the adapter before folding or clipping.
                     def masked(value):
@@ -937,6 +977,9 @@ class Workspace:
             raise
         finally:
             recorder.flush()
+            # Saving this after the stream keeps the receive times of tool events intact.
+            if config is not None and self.turn is not None and self.turn.sent:
+                log.event("config_snapshot", files=config)
             if not finished and not fresh_from:
                 log.finish(code, history.outcome(code, interrupted, done))
             if observation is not None and not log.error:
@@ -973,17 +1016,17 @@ class Workspace:
                 pass
         while notices:
             yield notices.pop(0)
-        verdict_line = ""
+        verdict_result = None
         if reviewing and result == "completed" and log.turn_id is not None and not log.error:
             try:
                 model = (reported_model or settings.shown[0]).partition(" · ")[0]
-                verdict_line = review.record(log, prompt, self.agent, model, book, verdict or "none given")
+                verdict_result = review.record(log, prompt, self.agent, model, book, verdict or "none given")
             except sqlite3.Error as exc:
                 yield events.Notice(f"History is not being saved: {exc}")
         if book and book["text"] and not log.error:
             yield chat_evidence.Recorded(book["text"])
-        if verdict_line and not log.error:
-            yield review.Recorded(prompt.source_id, verdict_line)
+        if verdict_result and not log.error:
+            yield review.Recorded(prompt.source_id, verdict_result)
         if fresh_from:
             yield fresh.Finished(self.session == native_id)
 

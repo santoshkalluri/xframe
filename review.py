@@ -1,6 +1,7 @@
 """Build a manual review from the ordinary chat's saved observations."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from itertools import islice
 import json
 from pathlib import Path
@@ -10,9 +11,10 @@ import time
 import agents
 import catchup
 import history
+import folder_snapshot
 import reply_pack
 import sessions
-from textsafe import one_line, path_from_key
+from textsafe import one_line, path_key, path_from_key
 
 PACK_LIMIT = 60_000
 OWNER_LIMIT = 8_000
@@ -86,6 +88,11 @@ class Request(str):
         request.source_id = source.id
         request.folder = source.folder
         request.reviewer_name = reply_pack.safe(reviewer_name)
+        request.reviewed_files = [
+            [path_key(source.folder / reply_pack.file_name(row)), row["hash"]]
+            for row in source.book.get("files", ())
+            if row["kind"] != "reported" and row.get("hash")
+        ]
         files = sum(row["kind"] != "reported" for row in source.book.get("files", ()))
         commands = len(source.book.get("commands", ()))
         request.shown = (f"/review → {request.reviewer_name}: {reply_pack.safe(source_name)}'s reply · "
@@ -96,7 +103,11 @@ class Request(str):
 @dataclass
 class Recorded:
     source_id: int
-    text: str
+    result: dict
+
+    @property
+    def text(self):
+        return display_line(self.result)
 
 
 def named(argument, agent, *labels):
@@ -274,15 +285,53 @@ def record(log, request, agent, model, book, verdict):
         "verdict": verdict,
         "time": time.time(), "no_command": book is not None and not book["commands"],
     }
+    if files := getattr(request, "reviewed_files", None):
+        result["reviewed_files"] = files
     log.event("chat_review", for_turn=request.source_id, **result)
-    return line(result)
+    return result
 
 
 def line(result):
-    verdict = verdict_label(result)
+    verdict = reply_pack.safe(verdict_label(result))
     name = reply_pack.safe(result.get("name") or agents.name(result["agent"]))
     suffix = " · the reviewer ran no command" if result.get("no_command") else ""
+    if result.get("show_file_change"):
+        suffix += CHANGED
     return f"reviewed by {name}: {verdict}{suffix}"
+
+
+CHANGED = " · files changed since this review"
+
+
+@lru_cache(maxsize=4096)
+def _digest(path, info):
+    return folder_snapshot.describe(path, expected=info)[1]
+
+
+def files_changed(result):
+    for encoded, saved in result.get("reviewed_files", ()):
+        path = path_from_key(encoded)
+        info = folder_snapshot._stat(path, strict=True)
+        if info is None or _digest(path, info) != saved:
+            return True
+    return False
+
+
+def display_line(result):
+    return line(result) + (CHANGED if files_changed(result) else "")
+
+
+def catchup_display(preview):
+    """The owner's preview of a catch-up, including the current state of its verdicts."""
+    import catchup
+    stale = {key for key, result in preview.reviews.items() if files_changed(result)}
+    if not stale:
+        return catchup.pack(preview)
+    shown = [(stamp, key, text + CHANGED if key in stale and "'s review: " in text else text)
+             for stamp, key, text in preview.turns]
+    reviews = {key: dict(result, show_file_change=True) if key in stale else result
+               for key, result in preview.reviews.items()}
+    return catchup.pack(replace(preview, turns=shown, reviews=reviews))
 
 
 def verdict_label(result):
@@ -294,9 +343,14 @@ def results_for(db, source_id, reviewer_id):
     return (result for result in history.chat_reviews(db, source_id) if result["reviewer_turn"] == reviewer_id)
 
 
-def lines(db, turn_id, logged):
+def results(db, turn_id, logged):
     for kind, data in logged:
         if kind == "chat_review":
-            yield line(data)
+            yield data
         elif kind == "user" and data.get("review_turn"):
-            yield from (line(result) for result in results_for(db, data["review_turn"], turn_id))
+            yield from results_for(db, data["review_turn"], turn_id)
+
+
+def lines(db, turn_id, logged):
+    for result in results(db, turn_id, logged):
+        yield display_line(result)

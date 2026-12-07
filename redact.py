@@ -28,7 +28,7 @@ query string, and anything in a format not listed.
 from base64 import b64decode
 import re
 
-from textsafe import clean
+from textsafe import StreamCleaner, clean
 
 MARK = "[redacted: {}]"
 _KEY_WORDS = r"(?:key|token|secret|password|passwd|auth)"
@@ -406,7 +406,9 @@ def _mask_text(value):
 
 
 def text(value):
-    return _mask_text(_mask_assignments(value)) if isinstance(value, str) and value else value
+    if not isinstance(value, str) or not value or not _may_mask(value):
+        return value
+    return _mask_text(_mask_assignments(value))
 
 
 def terminal(value):
@@ -447,3 +449,169 @@ def deep(value):
             for key, item in value.items()
         }
     return value
+
+
+# The possible unfinished forms. Match only a suffix that can still take on a
+# different meaning as more input arrives. terminal() makes every masking decision.
+_PROVIDER_PREFIXES = (
+    "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-",
+    "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "AKIA", "ASIA", "AIza",
+    "sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_", "npm_",
+    "hf_", "pypi-", "SG.", "https://hooks.slack.com/services/", "eyJ",
+)
+_ASSIGNMENT_WORDS = ("password", "passwd", "secret", "api_key", "api-key", "apikey",
+                     "auth_token", "auth-token", "authtoken", "access_key", "access-key",
+                     "accesskey", "token")
+_HEADER_WORDS = ("authorization", "proxy-authorization", "cookie", "set-cookie",
+                 "api-key", "x-api-key", "x-auth-token", "x-access-token", "x-api-token")
+_PROVIDER_HEAD = "|".join(map(re.escape, _PROVIDER_PREFIXES))
+_MASK_CUES = (*_PROVIDER_PREFIXES, "-----BEGIN ", "://", "--user", "-u")
+_LABEL_CUES = ("password", "passwd", "secret", "key", "token", "authorization", "cookie")
+
+
+def _may_mask(value):
+    lower = value.lower()
+    if "bearer" in lower or "basic" in lower:
+        return True
+    if (":" in value or "=" in value) and any(label in lower for label in _LABEL_CUES):
+        return True
+    return any(prefix in value for prefix in _MASK_CUES)
+
+
+_STREAM_ASSIGNMENT = re.compile(rf"(?i){_ASSIGNMENT_KEY}[\"'`]?\s*[:=]\s*")
+_STREAM_HEADER = re.compile(
+    rf"(?i)(?:(?P<escape>\\{{0,3}})[\"'])?(?P<name>{_HEADER_NAME}|token)"
+    r"""[\\"']*[ 	]*[:=][ 	]*(?:
+[ 	]*)?""")
+_STREAM_VALUE = re.compile(
+    rf"(?<![A-Za-z0-9])(?:{_PROVIDER_HEAD})[A-Za-z0-9_.~/=-]*\Z"
+    r"|(?im:^[ \t]{0,64}(?:bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]*[ \t]*)\Z"
+    r"|(?:^|(?<=[\s\"']))(?:-u[ \t]*|--user[=\s]+)[\"']?[^\s\"']*\Z"
+    r"|(?<![a-zA-Z0-9+.\-])[a-zA-Z][a-zA-Z0-9+.\-]{0,30}://[^\s/@]{0,402}\Z"
+)
+_PRIVATE_START = "-----BEGIN "
+_PRIVATE_OPEN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY-{1,4}|[A-Z0-9 ]*)\Z")
+_PRIVATE_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+_PREFIXES = {
+    word[:length]
+    for word in (*_PROVIDER_PREFIXES, _PRIVATE_START, "-u", "--user")
+    for length in range(1, len(word))
+} | {"-u", "--user"}
+_FOLDED_PREFIXES = {
+    word[:length]
+    for word in (*_ASSIGNMENT_WORDS, *_HEADER_WORDS, "bearer", "basic")
+    for length in range(1, len(word) + 1)
+}
+_STREAM_WORD = re.compile(r"""[\\"']*[A-Za-z0-9_.:/-]*(?:[\\"'`]*[ \t]*)\Z""")
+_ASCII_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+_URL_INTRO = re.compile(r"[a-zA-Z][a-zA-Z0-9+.\-]{0,30}:/{0,1}\Z")
+_SPACED_KEY = re.compile(r"(?i)api (?:k(?:e(?:y)?)?)?[\"'`]*[ \t]*\Z")
+
+
+def _open_header(value, match):
+    start = match.end()
+    if _LINE_END.search(value, start):
+        return False
+    quote_at = match.start() + len(match["escape"] or "")
+    if field := _JSON_HEADER.match(value, quote_at):
+        return _closing_quote(value, field.end(), field["quote"], field["escape"]) == len(value)
+    name = match["name"].lower()
+    if name == "token":
+        return False  # the usual assignment rule handles an unquoted Token field
+    if name.endswith("cookie") or "\n" in match[0]:
+        return True  # these consume the rest of a logical line
+    if not name.endswith("authorization"):
+        return _value_end(value, start, stop_at_line=True) == len(value)
+    if scheme := _AUTH_SCHEME.match(value, start):
+        return _value_end(value, scheme.end(), stop_at_line=True) == len(value)
+    return True  # a quoted or shell-escaped scheme may be split across chunks
+
+
+class Stream:
+    """Keep unfinished credentials out of the output until the regular masker can read them."""
+
+    def __init__(self, secret="", *, tab=None, already_clean=False):
+        self.cleaner = None if already_clean else StreamCleaner(tab=tab)
+        self.secret = secret
+        self.pending = ""
+        self.previous = ""
+
+    def _mask(self, value):
+        return terminal(provider_key(value, self.secret))
+
+    def feed(self, chunk):
+        chunk = self.cleaner.feed(chunk) if self.cleaner is not None else chunk
+        if not self.pending and not self.secret and chunk.endswith("\n") and not _may_mask(chunk):
+            # A complete ordinary line has no unfinished credential and needs no regex passes.
+            self.previous = "\n"
+            return chunk
+        value = self.pending + chunk
+        if not value:
+            return ""
+        # The preceding character retains word and line boundaries when a fragment
+        # that was already printed is immediately followed by a new piece of text.
+        source = self.previous + value
+        boundary = len(self.previous)
+        cut = len(source)
+        floor = boundary
+        if "-----" in source:
+            last_end = 0
+            for match in _PRIVATE_END.finditer(source):
+                last_end = match.end()
+            if match := _PRIVATE_OPEN.search(source, last_end):
+                cut = min(cut, match.start())
+            elif last_end:
+                floor = max(floor, last_end)
+        if not source.endswith("\n"):
+            if match := _STREAM_VALUE.search(source, floor):
+                cut = min(cut, match.start())
+        if ":" in source or "=" in source:
+            for match in _STREAM_ASSIGNMENT.finditer(source, boundary):
+                if _value_end(source, match.end(), stop_at_line=True) == len(source):
+                    cut = min(cut, match.start())
+            for match in _STREAM_HEADER.finditer(source, boundary):
+                if _open_header(source, match):
+                    cut = min(cut, match.start())
+        if self.secret:
+            # A complete configured key can be painted as a marker immediately.
+            # Only a proper prefix still needs to wait.
+            for length in range(min(len(self.secret) - 1, len(source)), 0, -1):
+                if source.endswith(self.secret[:length]):
+                    cut = min(cut, len(source) - length)
+                    break
+        if not source.endswith("\n"):
+            tail = _STREAM_WORD.search(source, max(floor, len(source) - 64))
+            if tail:
+                for pos in range(tail.start(), len(source)):
+                    suffix = source[pos:]
+                    word = suffix.strip(" \t\\\"'`").lower()
+                    if (word in _FOLDED_PREFIXES or (not word and suffix[0] in "\\\"'") or
+                            (suffix in _PREFIXES and (pos == 0 or source[pos - 1] not in _ASCII_ALNUM)) or
+                            _URL_INTRO.fullmatch(suffix)):
+                        cut = min(cut, pos)
+                        break
+            if match := _SPACED_KEY.search(source, max(floor, len(source) - 64)):
+                cut = min(cut, match.start())
+            # Private-key and option prefixes can end in spaces or punctuation.
+            for pos in range(max(floor, len(source) - len(_PRIVATE_START)), len(source)):
+                if source[pos:] in _PREFIXES and not source[pos].isalnum():
+                    cut = min(cut, pos)
+                    break
+        if cut < len(source):
+            start = source.rfind("\n", 0, cut) + 1
+            if _BARE_SCHEME.match(source, start):
+                cut = min(cut, start)
+        cut = max(boundary, cut)
+        self.pending = source[cut:]
+        if cut == boundary:
+            return ""
+        self.previous = source[cut - 1]
+        return self._mask(source[:cut])[boundary:]
+
+    def end(self):
+        rest = self.cleaner.end() if self.cleaner is not None else ""
+        value = self.previous + self.pending + rest
+        text = self._mask(value)[len(self.previous):]
+        self.pending = self.previous = ""
+        return text

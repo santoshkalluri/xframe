@@ -570,3 +570,56 @@ def report_lines(folder, report, state=None, unbindable=False):
         lines.append(("note", "A yes lets the first conversation start here, and the agent then writes the "
                               "trust record described above into your own config."))
     return lines
+
+
+def config_snapshot(adapter, folder):
+    """The files listed by /trust, including the content behind a symbolic link."""
+    from redact import terminal
+    from textsafe import one_line
+
+    root = real(folder)
+    snapshot = {}
+    bytes_read = 0
+    deadline = time.monotonic() + MAX_SECONDS
+    for item in adapter.project_files(root):
+        target = real(item.path)
+        entries = walk(target, MAX_FILES - len(snapshot)) if os.path.isdir(target) else [(target, "file")]
+        if entries is None:
+            return None
+        for path, kind in entries:
+            if kind != "file":
+                continue
+            if len(snapshot) >= MAX_FILES or time.monotonic() >= deadline:
+                return None
+            logical = os.path.join(item.path, os.path.relpath(path, target)) if path != target else item.path
+            logical = os.path.normpath(logical)
+            name = os.path.relpath(logical, root) if logical.startswith(root + os.sep) else logical
+            name = one_line(terminal(name))
+            try:
+                info = os.stat(path)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                bytes_read += info.st_size
+                if bytes_read > MAX_BYTES:
+                    return None
+                digest = _content_hash(path, info)
+            except OSError:
+                digest = ""
+            identity = hashlib.sha256(os.fsencode(logical)).hexdigest()
+            target_id = hashlib.sha256(os.fsencode(real(path))).hexdigest()
+            snapshot[identity] = [name, target_id, digest]
+    return snapshot
+
+
+def config_notice(name, previous, current):
+    if previous is None or current is None:
+        return ""
+    changed = {
+        (current.get(key) or previous[key])[0]
+        for key in current.keys() | previous.keys() if current.get(key) != previous.get(key)
+    }
+    if not changed:
+        return ""
+    prefix = f"changed since {name}'s last turn here: "
+    names = sorted(changed, key=lambda path: (path.startswith("."), path.casefold()))
+    return short(prefix + ", ".join(names), 130)

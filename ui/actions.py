@@ -166,12 +166,12 @@ class Actions(ProviderMenu):
         conversation = self.thread.id
         names, pending = self.catchup_context()
         pack = await catchup.read(writer.ws.db, conversation, writer.ws.session, self.entry_name(writer.key),
-                                  names=names, pending=pending)
+                                  names=names, pending=pending, build=review.catchup_display)
         if self.thread.id == conversation and self.panes.get(writer.key) is writer:
             if catchup.team_active(writer.ws.db, conversation):
                 await self.note(catchup.CHAT_ONLY)
             else:
-                await self.add(Line("", Text(pack.text)))
+                await self.add(Line("", Text(pack)))
 
     def fresh_context(self):
         names, pending = self.catchup_context()

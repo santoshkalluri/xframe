@@ -82,8 +82,9 @@ class StreamCleaner:
 
     _HOLD_LIMIT = 4096        # a "sequence" longer than this is not one: let the text go
 
-    def __init__(self):
+    def __init__(self, *, tab=4):
         self.pending = ""
+        self.tab = tab
 
     def feed(self, chunk):
         text = self.pending + str(chunk)
@@ -91,11 +92,11 @@ class StreamCleaner:
         cut = _incomplete_tail(text)
         if cut is not None and len(text) - cut <= self._HOLD_LIMIT:
             text, self.pending = text[:cut], text[cut:]
-        return clean(text)
+        return clean(text, tab=self.tab)
 
     def end(self):
         text, self.pending = self.pending, ""
-        return clean(text)
+        return clean(text, tab=self.tab)
 
 
 _INTRODUCERS = "\x1b\x9b\x90\x98\x9d\x9e\x9f"
@@ -129,9 +130,9 @@ def _complete(sequence):
     return len(sequence) >= 2 and "0" <= sequence[-1] <= "~"
 
 
-def out(text="", **kwargs):
-    """print() for line mode and the exit printout: the only way they write text."""
-    print(clean(text), **kwargs)
+def out(text="", *, tab=4, **kwargs):
+    """Print text after removing terminal controls."""
+    print(clean(text, tab=tab), **kwargs)
 
 
 _PATH_PREFIX = "xframe-path-b64:"

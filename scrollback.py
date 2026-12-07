@@ -14,6 +14,7 @@ import fresh
 import reply_pack
 import review
 from textsafe import clean
+from redact import terminal
 
 LIMIT = 400          # lines printed at most; older ones are summarised
 
@@ -22,7 +23,7 @@ def render(db, native_ids, since, colour=True):
     out = []
 
     def say(text, code=""):
-        for line in clean(text).splitlines() or [""]:
+        for line in clean(terminal(text)).splitlines() or [""]:
             out.append(f"\x1b[{code}m{line}\x1b[0m" if colour and code else line)
 
     turns = []

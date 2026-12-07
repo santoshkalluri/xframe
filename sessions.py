@@ -3,6 +3,7 @@
 Agent-neutral: everything specific to one agent CLI lives in its adapter (agents/).
 This module does no printing. Callers decide how to show results.
 """
+import private_files
 import fcntl
 import json
 import os
@@ -60,9 +61,9 @@ def backup(db, why):
     if not path:
         return None
     target = f"{path}.before-{why}-{time.strftime('%Y%m%d-%H%M%S')}"
-    copy = sqlite3.connect(target)
+    copy = private_files.connect(target)
     try:
-        os.chmod(target, 0o600)
+        make_private(target)
         db.backup(copy)
     finally:
         copy.close()
@@ -402,8 +403,8 @@ class SessionLock:
         try:
             for path in self.paths:
                 try:
-                    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    handle = path.open("a")
+                    private_files.directory(path.parent)
+                    handle = private_files.open_file(path, "a")
                 except OSError as exc:
                     raise ProtocolError(f"Cannot create the session lock in {path.parent}: "
                                         f"{exc.strerror or exc}") from exc

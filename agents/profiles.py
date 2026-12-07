@@ -1,6 +1,7 @@
 """Persistent external provider definitions and their immutable agent identities."""
 from contextlib import closing
 from datetime import datetime
+import private_files
 import asyncio
 import fcntl
 import hashlib
@@ -144,10 +145,11 @@ def credential_problem(directory, key_env, *, bind=False):
     path = directory / "credential.binding"
     try:
         if bind:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            private_files.directory(directory)
         flags = os.O_RDWR | os.O_APPEND | os.O_CREAT if bind else os.O_RDONLY
         try:
-            fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(path, flags, 0o600)
         except FileNotFoundError:
             if not bind:
                 return ""
@@ -156,6 +158,8 @@ def credential_problem(directory, key_env, *, bind=False):
             os.close(fd)
             return KEY_BINDING_ERROR
         with os.fdopen(fd, "a+b" if bind else "rb") as handle:
+            if bind:
+                os.fchmod(handle.fileno(), 0o600)
             fcntl.flock(handle, fcntl.LOCK_EX if bind else fcntl.LOCK_SH)
             handle.seek(0)
             saved = handle.read(65)
@@ -247,8 +251,11 @@ class Provider:
         env.update(self.native_env(secret))
         return env
 
+    def output_secret(self):
+        return os.environ.get(self.key_env, "")
+
     def clean_output(self, value):
-        return redact.provider_key(value, os.environ.get(self.key_env))
+        return redact.provider_key(value, self.output_secret())
 
     def probe_now(self, path=None, near=None):
         try:

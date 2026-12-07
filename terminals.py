@@ -14,11 +14,11 @@ The flags were read from each program's --help on the build machine where it was
 (Tilix 1.9, GNOME Terminal 3.x, kitty); the others follow their documentation.
 """
 
+import private_files
 import os
 import shlex
 import shutil
 import subprocess
-import tempfile
 import time
 
 
@@ -90,7 +90,7 @@ def launch(template, argv, cwd, env=None):
     to a running instance and return at once). A terminal that fails within a moment raises
     NoTerminal with its own first line of error."""
     command = fill(template, argv, cwd)
-    with tempfile.TemporaryFile() as errors:
+    with private_files.temporary_file() as errors:
         try:
             process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True)

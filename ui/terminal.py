@@ -19,7 +19,7 @@ from rich.text import Text
 from textual.containers import Vertical
 from textual.widgets import Static
 
-from textsafe import StreamCleaner
+import redact
 from ui.items import STOPPING
 
 MAX_LINES = 400
@@ -70,6 +70,7 @@ class CommandOutput(Vertical):
     """
 
     def __init__(self, glyphs, text="", end=None, cut=False):
+        text = redact.terminal(text)
         """end: (state, seconds, code) of a stored command; None while it runs."""
         super().__init__()
         self.glyphs = glyphs
@@ -191,10 +192,10 @@ class Run:
                 shell(), "-c", self.command, cwd=self.cwd, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
         except OSError as exc:
-            self.output.add(f"could not start the shell: {exc.strerror or exc}\n")
+            self.output.add(redact.terminal(f"could not start the shell: {exc.strerror or exc}\n"))
             self.output.finish_output()
             return "exit", 127
-        cleaner = StreamCleaner()
+        cleaner = redact.Stream(tab=4)
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         while True:
             chunk = await self.process.stdout.read(4096)

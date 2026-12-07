@@ -1,10 +1,10 @@
 """The worker-settings benchmark: data and rules shared by the CLI subcommands and the UI."""
 
+import private_files
 import hashlib
 import json
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -42,9 +42,9 @@ def start(db, args):
 
 
 def execute(sources):
-    with tempfile.TemporaryDirectory() as folder:
+    with private_files.temporary_directory() as folder:
         for name, source in sources.items():
-            (Path(folder) / name).write_text(source)
+            private_files.write_text(Path(folder) / name, source)
         # The working directory contains only the three bundled fixture files.
         command = [sys.executable, "-E", "-s", "-B", "scenario.py"]
         started = time.monotonic()

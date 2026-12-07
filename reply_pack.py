@@ -1,11 +1,11 @@
 """Saved reply facts formatted for review and catch-up packs."""
 
 from hashlib import sha256
+import private_files
 import os
 from pathlib import Path
 import re
 import stat
-import tempfile
 import time
 
 import chat_evidence
@@ -201,6 +201,24 @@ def _diff_excerpt(data, on_cut):
     return _bounded(safe(data.decode("utf-8", "replace")).rstrip("\n"), CHANGE_LIMIT, on_cut=on_cut)
 
 
+def _source_modes(diff, old, current):
+    """Restore Git's file modes after comparing private, non-executable scratch copies."""
+    if old == current == "100755":
+        return re.sub(rb"(?m)^(index [0-9a-f]+\.\.[0-9a-f]+) 100644$", rb"\1 100755", diff)
+    if {old, current} == {"100644", "100755"}:
+        modes = f"old mode {old}\nnew mode {current}\n".encode()
+        if not diff:
+            return modes
+        heading, _, rest = diff.partition(b"\n")
+        rest = re.sub(rb"(?m)^(index [0-9a-f]+\.\.[0-9a-f]+) 100644$", rb"\1", rest, count=1)
+        return heading + b"\n" + modes + rest
+    if old == "100755":
+        diff = diff.replace(b"\ndeleted file mode 100644\n", b"\ndeleted file mode 100755\n", 1)
+    if current == "100755":
+        diff = diff.replace(b"\nnew file mode 100644\n", b"\nnew file mode 100755\n", 1)
+    return diff
+
+
 def _raw_diff(repo, name, info, data, deadline, on_cut):
     missing = "Diff against the last commit unavailable."
     entry = _git(repo, deadline, "ls-tree", "-z", "-l", "HEAD", "--", f":(literal){name}")
@@ -223,34 +241,38 @@ def _raw_diff(repo, name, info, data, deadline, on_cut):
         return ""
     paired = old is not None and info is not None
     prefixes = ("--no-prefix",) if paired else ("--src-prefix=a/", "--dst-prefix=b/")
-    with tempfile.TemporaryDirectory(prefix="xframe-diff-", dir=folder_snapshot.scratch_parent(repo)) as tmp:
+    with private_files.temporary_directory(prefix="xframe-diff-", dir=folder_snapshot.scratch_parent(repo)) as tmp:
         folder = Path(tmp)
         previous, current = os.devnull, os.devnull
         if old is not None:
             previous = "a/" + name if paired else name
             copy = folder / previous
-            copy.parent.mkdir(parents=True, exist_ok=True)
+            private_files.directory(copy.parent)
             if mode == "120000":
                 copy.symlink_to(os.fsdecode(old))
             else:
-                copy.write_bytes(old)
-                copy.chmod(int(mode, 8) & 0o777)
+                private_files.write_bytes(copy, old)
         if info is not None:
             current = "b/" + name if paired else name
             copy = folder / current
-            copy.parent.mkdir(parents=True, exist_ok=True)
+            private_files.directory(copy.parent)
             if stat.S_ISLNK(info.st_mode):
                 copy.symlink_to(os.fsdecode(data))
             elif stat.S_ISREG(info.st_mode):
-                copy.write_bytes(data)
-                copy.chmod(stat.S_IMODE(info.st_mode) & 0o777)
+                private_files.write_bytes(copy, data)
             else:
                 return missing
         diff = folder_snapshot.git_result(
             folder, "diff", "--no-index", *prefixes, "--no-ext-diff", "--no-textconv",
             "--no-renames", "--no-color", "--", previous, current,
             deadline=deadline, isolated=True, snapshot_seconds=GIT_SECONDS)
-    return _diff_excerpt(diff.stdout, on_cut) if diff.returncode in (0, 1) else missing
+    if diff.returncode not in (0, 1):
+        return missing
+    current_mode = ""
+    if info is not None:
+        current_mode = ("120000" if stat.S_ISLNK(info.st_mode) else
+                        "100755" if info.st_mode & stat.S_IXUSR else "100644")
+    return _diff_excerpt(_source_modes(diff.stdout, mode, current_mode), on_cut)
 
 
 def _holds_private_key(data):
