@@ -20,6 +20,7 @@ class Choice:
     search: str = ""                 # extra words to match
     enabled: bool = True
     name_column: int = 0             # column that gets prefix priority
+    keep_name_style: bool = False
 
 
 @dataclass
@@ -32,6 +33,7 @@ class Picker:
                                      # or clears, what is typed in the input
     keys: dict = field(default_factory=dict)   # one-letter shortcuts {key: value} (an empty input only)
     on_escape: object = None         # Esc picks this value (a card's "leave it" or "drop")
+    separate_filter: bool = False    # hold the chat draft while this list uses the composer
 
 
 def score(query, choice, *, match_dashes=False):
@@ -221,7 +223,7 @@ class Chooser(Widget):
                     if not last:
                         out.append("  ")
                     continue
-                elif selected and column == choice.name_column:
+                elif selected and column == choice.name_column and not choice.keep_name_style:
                     style = ACCENT_BOLD
                 elif selected:
                     style = DIM if style == DIMMER else style

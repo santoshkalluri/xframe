@@ -240,7 +240,7 @@ def footer_disk(disk, g, level=0):
 
 
 def footer_usage(statuses, g, width, disk=None, simple=None):
-    """The second footer line: every installed agent's usage, each with its name, always, and
+    """The second footer line: installed agents' usage, each with its name, and
     the disk to the right of them when its reading is known; with `simple` (True/False) "simple
     on" (green) or "simple off" (dim) at the right end. Narrow: with the disk, first the reset
     clock times go, then the disk's change, then its bar, then "simple", then the disk item;
@@ -267,6 +267,8 @@ def footer_usage(statuses, g, width, disk=None, simple=None):
         gap = f" {g.dot} " if level == 3 else "   " if compact else "     "
         line = Text("  ")
         for index, part in enumerate(parts):
+            if step == len(ladder) - 1 and line.cell_len + (len(gap) if index else 0) + part.cell_len > width:
+                break                 # the compact line is still full: leave out the remaining items
             if index:
                 line.append(gap, style=DIMMER)
             line.append_text(part)
@@ -275,11 +277,9 @@ def footer_usage(statuses, g, width, disk=None, simple=None):
                 continue
             line.append(" " * (width - line.cell_len - tail.cell_len - 1))
             line.append_text(tail)
-        if line.cell_len <= width or step == len(ladder) - 1:
-            if line.cell_len > width:
-                line.truncate(width, overflow="ellipsis")
+        if line.cell_len <= width:
             return line
-    return line
+    return Text()
 
 
 def usage_text(rows, g, ages=True, limit=2):

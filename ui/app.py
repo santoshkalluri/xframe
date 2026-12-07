@@ -631,6 +631,8 @@ class StatusLine(OutsideSelection, Static):
             left.append(" " * max(4, width - left.cell_len - right.cell_len - 1))   # a clear gap
             left.append_text(right)
         statuses = [self.app.status_with_balance(self.app.ws.status(key)) for key in agents.ids()]
+        self.app.usage_reset_at = min((row["resets_at"] for status in statuses for row in status.usage or ()
+                                       if row["resets_at"] and not row.get("reset")), default=None)
         left.append("\n")
         left.append_text(footer_usage(statuses, g, width, getattr(self.app, "disk", None),
                                       simple=None if os.environ.get("XFRAME_NO_SIMPLE") else
@@ -1093,6 +1095,8 @@ class XframeApp(Team, Jobs, Actions, App):
         self.draft_slot = None
         self.draft_value = None
         self.draft_snapshot = None
+        self.chooser_draft = None
+        self.usage_reset_at = None
         self.auto_send_now = sessions.setting(db, "autosend") == "on"
         self.order = []                  # agents in the order they joined this conversation
         self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
@@ -1527,6 +1531,13 @@ class XframeApp(Team, Jobs, Actions, App):
         self.start_jobs()
         self.start_provider_balance()
 
+    def _fatal_error(self):
+        if events.AgentAdapter.profile_key_names:
+            # Textual's default traceback prints locals, including subprocess environments.
+            self.panic(Text("XFrame stopped after an unexpected error."))
+        else:
+            super()._fatal_error()
+
     # -- disk space on the usage line ---------------------------------------------------
     DISK_SECONDS = 10
 
@@ -1886,6 +1897,9 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def _tick(self):
         self.frame += 1
+        if self.usage_reset_at is not None and time.time() >= self.usage_reset_at:
+            self.usage_reset_at = None
+            self.refresh_status()
         if self.job_run is not None or self.supervisor_turns or self.jobs.check_processes:
             self.poll_job_stops()
         if self.job_run is not None and self.frame % 12 == 0:
@@ -2402,7 +2416,7 @@ class XframeApp(Team, Jobs, Actions, App):
                 self.composer.set_value("")
                 self.run_worker(self.command(command, argument))
             return
-        if not message.picker.keeps_input:
+        if not message.picker.keeps_input and not message.picker.separate_filter:
             self.composer.set_value("")
         self.run_worker(self.picked(message.picker.kind, message.choice.value, message.picker))
 
@@ -2418,6 +2432,10 @@ class XframeApp(Team, Jobs, Actions, App):
         text = self.composer.text
         chooser = self.chooser
         picker = chooser.picker if chooser.is_open else None
+        if picker is not None and picker.separate_filter:
+            if chooser.query != text:
+                chooser.filter(text)
+            return
         slash = self.is_command_text(text)
         if picker is not None and picker.kind != "palette" and slash and (
                 not picker.keeps_input or not self.opened_with.strip()):
@@ -2444,11 +2462,16 @@ class XframeApp(Team, Jobs, Actions, App):
         self.refresh_status()
 
     def open_chooser(self, picker):
+        if self.chooser_draft is not None:
+            self.close_chooser()
         self.opened_with = self.composer.text       # what the input held when this list opened
         if not picker.choices:
             # Nothing to pick: no list at all, one line saying what to do; the input stays free.
             self.run_worker(self.note(picker.empty))
             return
+        if picker.separate_filter:
+            self.chooser_draft = self.composer.snapshot()
+            self.composer.set_value("")
         self.chooser.open(picker)
         self.update_placeholder()
         self.refresh_status()
@@ -2456,6 +2479,9 @@ class XframeApp(Team, Jobs, Actions, App):
     def close_chooser(self):
         if self.chooser.is_open:
             self.chooser.close()
+            if self.chooser_draft is not None:
+                draft, self.chooser_draft = self.chooser_draft, None
+                self.composer.restore(draft)
             if self.auto_send_now:
                 self.call_later(self.resume_auto_send)
         self.update_placeholder()
@@ -2489,7 +2515,7 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         if self.chooser.is_open:
             kind = self.chooser.picker.kind
-            keeps = self.chooser.picker.keeps_input
+            keeps = self.chooser.picker.keeps_input or self.chooser.picker.separate_filter
             on_escape = self.chooser.picker.on_escape
             self.close_chooser()
             if on_escape is not None:
@@ -3572,7 +3598,10 @@ class XframeApp(Team, Jobs, Actions, App):
             self.cancel_review()
         if self.ask is not None:
             ask, self.ask = self.ask, None
-            self.composer.set_value("")
+            if ask.kind == "provider-field":
+                self.composer.restore(ask.context["draft"])
+            else:
+                self.composer.set_value("")
             self.update_placeholder()
             self.call_later(self.submit_answer, ask, stripped)
             return
@@ -4108,7 +4137,11 @@ class XframeApp(Team, Jobs, Actions, App):
         return f"draft:folder:{folder}"
 
     def current_draft(self):
-        return {"text": self.composer.text, "attachment": self.attachment,
+        saved = self.chooser_draft
+        if self.ask is not None and self.ask.kind == "provider-field":
+            saved = self.ask.context["draft"]
+        text = self.composer.text if saved is None else self.composer.snapshot_text(saved)
+        return {"text": text, "attachment": self.attachment,
                 "parked": [list(message) for message in self.unsent]}
 
     def load_draft(self):

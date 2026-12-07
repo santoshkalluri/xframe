@@ -119,10 +119,14 @@ class Composer(TextArea):
     @property
     def text(self):
         """The whole message: every held paste in full."""
-        shown = self.document.text
-        if not self.pastes:
+        return self.snapshot_text((self.document.text, self.pastes))
+
+    @staticmethod
+    def snapshot_text(draft):
+        shown, pastes = draft
+        if not pastes:
             return shown
-        return TOKEN.sub(lambda m: self.pastes.get(m.group(0), m.group(0)), shown)
+        return TOKEN.sub(lambda m: pastes.get(m.group(0), m.group(0)), shown)
 
     @text.setter
     def text(self, value):

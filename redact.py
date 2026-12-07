@@ -169,6 +169,19 @@ PATTERNS = [
 ]
 
 
+def provider_key(value, secret):
+    """Mask the configured value in provider output, including keys without a known prefix."""
+    if not secret:
+        return value
+    if isinstance(value, str):
+        return value.replace(secret, MARK.format("provider key"))
+    if isinstance(value, list):
+        return [provider_key(item, secret) for item in value]
+    if isinstance(value, dict):
+        return {key: provider_key(item, secret) for key, item in value.items()}
+    return value
+
+
 def text(value):
     if not isinstance(value, str) or not value:
         return value

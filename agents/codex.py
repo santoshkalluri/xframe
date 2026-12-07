@@ -28,7 +28,7 @@ import asyncio
 from decimal import Decimal
 from pathlib import Path
 
-from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Compacted, Compacting, Done, Error, Exit, Model, Notice, Steered,
+from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Compacted, Compacting, Done, Error, Exit, Model, Notice,
                          ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, Context, die_with_parent,
                          closed_names, first_error_line, kept, model_options, neutral_folder, no, short_path,
                          token_counts, token_total, tool_path, valid_token_count, yes)
@@ -165,7 +165,10 @@ class AppServer:
                 chunk = os.read(self.process.stdout.fileno(), 65536)
                 if not chunk:
                     self.errors.seek(0)
-                    detail = self.errors.read()[-800:].decode(errors="replace").strip()
+                    detail = self.errors.read().decode(errors="replace").strip()
+                    if self.adapter:
+                        detail = self.adapter.clean_output(detail)
+                    detail = detail[-800:]
                     raise ProtocolError(f"Codex closed during {method}. {detail}")
                 self.pending.extend(chunk)
             line, _, rest = self.pending.partition(b"\n")
@@ -175,6 +178,8 @@ class AppServer:
             except ValueError:
                 continue
             if isinstance(message, dict) and message.get("id") == number:
+                if self.adapter:
+                    message = self.adapter.clean_output(message)
                 if "error" in message:
                     raise ProtocolError((message["error"] or {}).get("message", "Codex request failed"))
                 return message.get("result")
@@ -416,11 +421,11 @@ class AppServerTurn(Turn):
                 *argv, cwd=self.workspace, env=self.adapter.process_env(),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, limit=LINE_LIMIT, preexec_fn=die_with_parent)
-        except OSError as exc:
-            raise _Fallback(f"cannot start the app server: {exc.strerror or exc}")
+        except (OSError, ProtocolError) as exc:
+            raise _Fallback(self.adapter.clean_output(f"cannot start the app server: {exc}")) from None
         stderr = bytearray()
         stderr_task = asyncio.create_task(self._drain(self.process.stderr, stderr))
-        rpc = _Rpc(self.process)
+        rpc = _Rpc(self.process, self.adapter)
         turn_id = None
         done = None
         tokens_in = tokens_out = None
@@ -555,9 +560,8 @@ class AppServerTurn(Turn):
                     if kind == "userMessage" and method == "item/completed":
                         said = "".join(part.get("text", "") for part in item.get("content") or []
                                        if isinstance(part, dict))
-                        if said in self.steered:                  # not the turn's first message
-                            self.steered.remove(said)
-                            yield Steered(said, "read")
+                        if (read := self._read_steered(said)) is not None:
+                            yield read
                     elif kind == "agentMessage" and method == "item/completed":
                         open_text.pop(item.get("id"), None)
                         yield Text(clean(item.get("text", "")))
@@ -653,7 +657,7 @@ class AppServerTurn(Turn):
             yield Exit(code, seconds, interrupted=True, tools=len(tools))
             return
         if done is None:
-            tail = clean(stderr.decode("utf-8", "replace")).strip()
+            tail = clean(self.adapter.clean_output(stderr.decode("utf-8", "replace"))).strip()
             yield Error(f"{name} stopped before finishing the turn",
                         detail=first_error_line(tail.splitlines()[-1] if tail else "", code))
         elif unreadable:
@@ -714,8 +718,9 @@ class _Stopped(Exception):
 class _Rpc:
     """JSON-RPC lines over an asyncio subprocess's stdin/stdout."""
 
-    def __init__(self, process):
+    def __init__(self, process, adapter):
         self.process = process
+        self.adapter = adapter
         self.number = 0
         self.pending = []      # notifications read while waiting for a response
         self._reader = None    # the read in progress, kept across calls
@@ -736,8 +741,10 @@ class _Rpc:
         try:
             message = json.loads(line)
         except ValueError:
-            return {"_unreadable": line[:300].decode("utf-8", "replace")}
-        return message if isinstance(message, dict) else {"_unreadable": str(message)[:300]}
+            return {"_unreadable": self.adapter.clean_output(line.decode("utf-8", "replace"))[:300]}
+        if isinstance(message, dict):
+            return self.adapter.clean_output(message)
+        return {"_unreadable": self.adapter.clean_output(str(message))[:300]}
 
     async def _read(self, timeout=None, stop=None):
         """The next line, or None when the timeout passes or stop is set. The read itself is
@@ -822,8 +829,9 @@ class Codex(AgentAdapter):
 
     def probe(self, path, cwd):
         def output(*args):
-            return subprocess.check_output([path, *args], stderr=subprocess.STDOUT, cwd=cwd, env=self.process_env(),
-                                           stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout)
+            return self.clean_output(subprocess.check_output(
+                [path, *args], stderr=subprocess.STDOUT, cwd=cwd, env=self.process_env(),
+                stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout))
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
         sessions = "resume" in help_text and "app-server" in help_text

@@ -110,6 +110,21 @@ class Steered:
     adapter's parser gives "echo" for every user message its stream shows again; Turn sorts them."""
     text: str
     state: str = "read"
+    style: str = ""
+
+    @classmethod
+    def from_sent(cls, sent, state):
+        return cls(getattr(sent, "words", sent), state, getattr(sent, "style", ""))
+
+
+class StyledSteer(str):
+    """The wire text, with the owner's words and style kept apart for the saved chat."""
+
+    def __new__(cls, words, style):
+        sent = super().__new__(cls, f"{words}\n\n{style}")
+        sent.words = words
+        sent.style = style
+        return sent
 
 
 @dataclass
@@ -378,6 +393,9 @@ class AgentAdapter:
             return {k: v for k, v in os.environ.items() if k not in self.profile_key_names}
         return None
 
+    def clean_output(self, value):
+        return value
+
     def detect(self):
         """The executable's path when it is on PATH, else None."""
         return shutil.which(self.executable)
@@ -436,7 +454,7 @@ class AgentAdapter:
         try:
             facts = {**self.probe(path, neutral_folder(near)), "probe": PROBE_VERSION}
         except subprocess.CalledProcessError as exc:
-            facts = {"error": "cannot start: " + first_error_line(exc.output, exc.returncode),
+            facts = {"error": "cannot start: " + first_error_line(self.clean_output(exc.output), exc.returncode),
                      "probe": PROBE_VERSION}
         except subprocess.TimeoutExpired as exc:
             facts = {"error": f"did not answer `{' '.join(map(str, exc.cmd[1:])) or '--version'}` in "
@@ -882,16 +900,21 @@ class Turn:
     def _sorted_echo(self, item):
         """The agent showed a user message again: the first message once (dropped), or a steered
         one (now read). Anything else is dropped."""
-        if item.text in self.steered:
-            self.steered.remove(item.text)
-            return Steered(item.text, "read")
+        read = self._read_steered(item.text)
+        if read is not None:
+            return read
         self._echoed = True
+        return None
+
+    def _read_steered(self, text):
+        if text in self.steered:
+            return Steered.from_sent(self.steered.pop(self.steered.index(text)), "read")
         return None
 
     def _lost(self):
         """The steered messages the agent never read: they go after the reply."""
         lost, self.steered = self.steered, []
-        return [Steered(text, "lost") for text in lost]
+        return [Steered.from_sent(text, "lost") for text in lost]
 
     def argv(self):
         argv = self.adapter.turn_argv(self.session_id, self.fresh, self.prompt, self.model, self.effort)
@@ -974,9 +997,9 @@ class Turn:
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, pass_fds=self.lock_fds, limit=LINE_LIMIT,
                 preexec_fn=die_with_parent)
-        except OSError as exc:
+        except (OSError, ProtocolError) as exc:
             self.sent_at_ns = None
-            yield Error(f"Could not start {name}: {exc}")
+            yield Error(self.adapter.clean_output(f"Could not start {name}: {exc}"))
             yield Exit(None, time.monotonic() - started)
             return
         if not on_stdin:
@@ -1034,8 +1057,9 @@ class Turn:
                     if not isinstance(event, dict):
                         raise ValueError("not an object")
                 except ValueError:
-                    garbage.append(text[:300])
+                    garbage.append(self.adapter.clean_output(text)[:300])
                     continue
+                event = self.adapter.clean_output(event)
                 if event.get("type") == "control_request" and await self.receive_control(event):
                     continue
                 try:
@@ -1045,7 +1069,7 @@ class Turn:
                     self._signal(signal.SIGTERM)
                     break
                 except (KeyError, TypeError, AttributeError) as exc:
-                    garbage.append(f"{text[:200]} ({exc.__class__.__name__})")
+                    garbage.append(f"{self.adapter.clean_output(text)[:200]} ({exc.__class__.__name__})")
                     continue
                 if self.token_usage is not None and parsed and isinstance(parsed[-1], Done):
                     self.protocol_finished = True    # another event from this same line may be yielded first
@@ -1077,7 +1101,7 @@ class Turn:
             await stderr_task
         except asyncio.CancelledError:
             pass
-        tail = clean(stderr.decode("utf-8", "replace")).strip()
+        tail = clean(self.adapter.clean_output(stderr.decode("utf-8", "replace"))).strip()
 
         if not self.interrupted:
             fresh = self.adapter.retry(parser, code, tail, self.fresh)
