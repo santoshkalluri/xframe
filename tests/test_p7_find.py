@@ -309,18 +309,21 @@ class SavedFind(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(self.db.iterdump()), before)
         self.assertEqual(list(self.db.iterdump()), before)
 
-    async def test_worker_cancels_superseded_search_and_keeps_input_live(self):
+    async def test_worker_cancels_superseded_search_and_queues_picker_input(self):
         self.assertTrue(hasattr(XframeApp, "start_find"), "full-screen /find worker is missing")
         original_scan = saved_find.scan
         started = threading.Event()
         stopped = threading.Event()
+        release = threading.Event()
         threads = []
 
         def held(path, query, here, cancelled):
             threads.append(threading.get_ident())
             if not started.is_set():
                 started.set()
-                cancelled.wait(3)
+                deadline = time.monotonic() + 3
+                while not release.is_set() and time.monotonic() < deadline and not cancelled.wait(.02):
+                    pass
                 if cancelled.is_set():
                     stopped.set()
             return original_scan(path, query, here, cancelled)
@@ -329,19 +332,19 @@ class SavedFind(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(saved_find, "scan", held))
         async with app.run_test(size=(146, 32)) as pilot:
             await ready(pilot, app)
-            await self.type_line(app, pilot, "/find older")
+            await self.type_line(app, pilot, "/find Lapis-715")
             await until(pilot, started.is_set)
-            await pilot.press(*"my draft")
-            self.assertEqual(app.composer.text, "my draft")
-            await pilot.press("escape")
-            await until(pilot, stopped.is_set)
-            self.assertEqual(app.composer.text, "my draft")
+            await pilot.press(*"my draft", "escape")
+            self.assertEqual(app.composer.text, "")
+            release.set()
+            await until(pilot, lambda: app.find_scan is None and not app.chooser.is_open)
             self.assertFalse(app.chooser.is_open)
             started.clear()
             stopped.clear()
-            await self.type_line(app, pilot, "/find older")
+            release.clear()
+            app.run_worker(app.start_find("older"))
             await until(pilot, started.is_set)
-            await self.type_line(app, pilot, "/find Lapis-715")
+            app.run_worker(app.start_find("Lapis-715"))
             await self.wait_results(app, pilot)
             self.assertTrue(stopped.is_set())
             self.assertIn("Lapis-715", app.chooser.current().value.snippet)

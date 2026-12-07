@@ -10,16 +10,16 @@ piece: the input shows "[pasted text #1: 30,000 lines, 1.5 MB]", `text` gives th
 of it (what is sent), and Backspace or Delete next to the piece removes all of it.
 """
 
-import re
 import time
 
 from textual import events
+from textual.document._document import Selection
+from textual.document._edit import Edit
 from textual.document._wrapped_document import WrappedDocument
 from textual.widgets import TextArea
 
 LARGE_CHARS = 2000
 LARGE_LINES = 30
-TOKEN = re.compile(r"\[pasted text #\d+: [^\]]*\]")
 
 
 def size_words(text):
@@ -35,6 +35,33 @@ def is_large(text):
     return len(text) > LARGE_CHARS or text.count("\n") >= LARGE_LINES
 
 NEWLINE_KEYS = ("ctrl+j", "newline", "alt+enter", "shift+enter", "ctrl+enter")
+
+
+class PasteEdit(Edit):
+    """Move the stored paste spans with the text, including on undo and redo."""
+
+    def __init__(self, text, start, end, maintain_selection_offset, paste=None):
+        super().__init__(text, start, end, maintain_selection_offset)
+        self.paste = paste
+
+    def do(self, text_area, record_selection=True):
+        index = text_area.document.get_index_from_location
+        start, old_end = index(self.top), index(self.bottom)
+        self.previous_pastes = text_area.pastes
+        result = super().do(text_area, record_selection)
+        new_end = index(result.end_location)
+        delta = new_end - old_end
+        text_area.pastes = {
+            (left, right) if right <= start else (left + delta, right + delta): content
+            for (left, right), content in self.previous_pastes.items() if right <= start or left >= old_end
+        }
+        if self.paste is not None:
+            text_area.pastes[start, new_end] = self.paste
+        return result
+
+    def undo(self, text_area):
+        text_area.pastes = self.previous_pastes
+        return super().undo(text_area)
 
 
 class Composer(TextArea):
@@ -53,12 +80,13 @@ class Composer(TextArea):
 
     def __init__(self, **kwargs):
         self.revision = 0
+        self.pastes = {}          # document spans of the labels -> their original text
+        self.paste_number = 0
         super().__init__(compact=True, highlight_cursor_line=False, soft_wrap=True,
                          show_line_numbers=False, tab_behavior="focus", **kwargs)
         self.entries = []
         self.position = None      # index into entries while browsing history
         self.draft = ""
-        self.pastes = {}          # token shown in the input -> the text it stands for
 
     def post_message(self, message):
         # Record edits before the queued Changed event can arrive after a Tab key.
@@ -87,6 +115,10 @@ class Composer(TextArea):
         return resized
 
     def edit(self, edit):
+        if self.pastes and not isinstance(edit, PasteEdit):
+            start = self.paste_boundary(edit.top, left=edit.top != edit.bottom)
+            end = self.paste_boundary(edit.bottom, left=False)
+            edit = PasteEdit(edit.text, start, end, edit.maintain_selection_offset)
         old_height = self.virtual_size.height
         result = super().edit(edit)
         if self.has_focus and self.virtual_size.height != old_height:
@@ -95,6 +127,24 @@ class Composer(TextArea):
             self.scroll_cursor_visible()
             self.app.cursor_position = self.cursor_screen_offset
         return result
+
+    def paste_boundary(self, location, *, left):
+        if self.pastes:
+            index = self.document.get_index_from_location(location)
+            for start, end in self.pastes:
+                if start < index < end:
+                    return self.document.get_location_from_index(start if left else end)
+        return location
+
+    def _validate_selection(self, selection):
+        start, end = super()._validate_selection(selection)
+        if not self.pastes:
+            return Selection(start, end)
+        if start == end:
+            position = self.paste_boundary(end, left=end < self.selection.end)
+            return Selection.cursor(position)
+        return Selection(self.paste_boundary(start, left=start < end),
+                         self.paste_boundary(end, left=end < start))
 
     # -- a recognised slash command shows in its own colour while typed ------------------------
     def _set_theme(self, theme):
@@ -126,23 +176,28 @@ class Composer(TextArea):
     @property
     def text(self):
         """The whole message: every held paste in full."""
-        return self.snapshot_text((self.document.text, self.pastes))
+        return self.snapshot_text((self.document.text, self.pastes, self.paste_number))
 
     @staticmethod
     def snapshot_text(draft):
-        shown, pastes = draft
+        shown, pastes, _ = draft
         if not pastes:
             return shown
-        return TOKEN.sub(lambda m: pastes.get(m.group(0), m.group(0)), shown)
+        pieces = []
+        previous = 0
+        for start, end in sorted(pastes):
+            pieces.extend((shown[previous:start], pastes[start, end]))
+            previous = end
+        pieces.append(shown[previous:])
+        return "".join(pieces)
 
     @text.setter
     def text(self, value):
         self.set_value(value)
 
-    def _hold(self, text):
-        token = f"[pasted text #{len(self.pastes) + 1}: {size_words(text)}]"
-        self.pastes[token] = text
-        return token
+    def paste_label(self, text):
+        self.paste_number += 1
+        return f"[pasted text #{self.paste_number}: {size_words(text)}]"
 
     def set_history(self, entries):
         self.entries = list(entries)
@@ -155,10 +210,11 @@ class Composer(TextArea):
 
     def snapshot(self):
         """Keep the visible draft and its held pastes while a form uses the input."""
-        return self.document.text, dict(self.pastes)
+        return self.document.text, dict(self.pastes), self.paste_number
 
     def restore(self, draft):
-        shown, pastes = draft
+        shown, pastes, self.paste_number = draft
+        self.pastes = {}
         self.load_text(shown)
         self.pastes = dict(pastes)
         last = self.document.line_count - 1
@@ -168,9 +224,13 @@ class Composer(TextArea):
         """Replace the input. A large text (a message given back, one from history) is held
         as one piece again rather than filling the screen."""
         self.pastes = {}
+        self.paste_number = 0
         if is_large(text):
-            text = self._hold(text)
-        self.load_text(text)
+            shown = self.paste_label(text)
+            self.load_text(shown)
+            self.pastes[0, len(shown)] = text
+        else:
+            self.load_text(text)
         last = self.document.line_count - 1
         self.move_cursor((last, len(self.document.get_line(last))))
 
@@ -183,14 +243,19 @@ class Composer(TextArea):
         from textsafe import clean
         from ui.paste import PLACEHOLDER
         await self.app.wait_input_action(typing=True)
+        self.app.disarm_exit()
         self.app.finish_intro()
         self.app.end_switch_mode()
         event.prevent_default()
         event.stop()
+        if self.read_only:
+            return
         text = clean(event.text.replace(PLACEHOLDER, "\x1b"), tab=None)
         if is_large(text):
-            text = self._hold(text)              # one piece in the input; sent in full
-        if result := self._replace_via_keyboard(text, *self.selection):
+            result = self.edit(PasteEdit(self.paste_label(text), *self.selection, False, text))
+        else:
+            result = self._replace_via_keyboard(text, *self.selection)
+        if result is not None:
             self.move_cursor(result.end_location)
         self.app.refresh_status()                # the key hints follow the new input now
         self.app.update_placeholder()
@@ -198,6 +263,11 @@ class Composer(TextArea):
     async def _on_key(self, event):
         key = event.key
         await self.app.wait_input_action(typing=event.is_printable)
+        if key not in ("ctrl+c", "ctrl+d"):
+            self.app.disarm_exit()
+        # A key can arrive before the app sees the editor's Changed event.
+        if not event.is_printable:
+            self.app.follow_input()
         if await self.app._check_bindings(key, priority=True) or self.app.composer_key(event):
             event.stop()
             event.prevent_default()
@@ -212,17 +282,6 @@ class Composer(TextArea):
                 return
             self.app.submit_composer()
             return
-        if key in ("backspace", "delete") and self.pastes and self.selection.is_empty:
-            row, column = self.cursor_location
-            line = self.document.get_line(row)
-            for match in TOKEN.finditer(line):
-                if (key == "backspace" and match.start() < column <= match.end()) or \
-                        (key == "delete" and match.start() <= column < match.end()):
-                    event.stop()
-                    event.prevent_default()
-                    self.replace("", (row, match.start()), (row, match.end()))
-                    self.pastes.pop(match.group(0), None)
-                    return
         if key in NEWLINE_KEYS:
             event.stop()
             event.prevent_default()

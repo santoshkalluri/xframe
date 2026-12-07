@@ -18,22 +18,22 @@ class Find:
         self.action_to_bottom()
         await self.note(text)
 
-    def start_find(self, argument):
+    async def start_find(self, argument):
         self.cancel_find()
         if self.find_draft is not None:
             self.close_chooser()
         try:
             query = saved_find.parse(argument)
         except ValueError as exc:
-            self.run_worker(self.find_note(str(exc)))
+            await self.find_note(str(exc))
             return
         if not query.terms:
-            self.run_worker(self.find_note("  ".join(saved_find.HELP)))
+            await self.find_note("  ".join(saved_find.HELP))
             return
 
-        self.find_scan = threading.Event()
-        self.run_worker(self.show_find(query, self.thread.id, self.find_scan), group="find")
+        self.find_scan = cancelled = threading.Event()
         self.refresh_status()
+        await self.show_find(query, self.thread.id, cancelled)
 
     def cancel_find(self):
         if self.find_scan is None:
@@ -68,8 +68,7 @@ class Find:
             if not results.hits:
                 await self.find_note(results.heading)
                 return
-            # Keys typed during the scan are still an ordinary draft. Swap in
-            # a temporary editor filter only while the picker is on screen.
+            # The input action keeps later keys queued until this filter is ready.
             if self.chooser_draft is not None:
                 self.close_chooser()
             if (not self.chooser.is_open and self.ask is None

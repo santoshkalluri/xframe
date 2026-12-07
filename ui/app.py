@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import closing
 from contextvars import ContextVar
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -27,7 +28,7 @@ from textual.css.query import NoMatches
 from textual.containers import Horizontal
 from textual.widget import Widget
 from textual.widgets import Static
-from textual.worker import get_current_worker
+from textual.worker import WorkerFailed, get_current_worker
 
 import agents
 from agents import base as events
@@ -1190,6 +1191,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.glyphs = Glyphs(unicode_ok())
         self.frame = 0
         self.exit_armed = 0.0
+        self.exit_armed_key = ""
         self._phase_shown = False
         self.opened_with = ""
         self.hung_up = False
@@ -1643,12 +1645,20 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.start_jobs()
         self.start_provider_balance()
 
-    def _fatal_error(self):
-        if events.AgentAdapter.profile_key_names:
-            # Textual's default traceback prints locals, including subprocess environments.
-            self.panic(Text("XFrame stopped after an unexpected error."))
-        else:
-            super()._fatal_error()
+    def _handle_exception(self, error):
+        cause = error.error if isinstance(error, WorkerFailed) else error
+        logging.getLogger(__name__).debug("Unhandled full-screen error", exc_info=cause)
+        if self._exception is not None:
+            return
+        self._return_code = 1
+        self._exception = error
+        self._exception_event.set()
+        self.leaving = True
+        try:
+            self.stop_turn_group()
+        except Exception:
+            logging.getLogger(__name__).debug("Error stopping the active turns", exc_info=True)
+        self.panic(Text("XFrame stopped after an unexpected error."))
 
     # -- disk space on the usage line ---------------------------------------------------
     DISK_SECONDS = 10
@@ -1796,7 +1806,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 composer = self.composer
                 composer.focus()
             if isinstance(composer, Composer):
-                # Keep bindings and text in the same input queue during a saved-chat open.
+                # Keep bindings and text in the same queue while a list or chat opens.
                 if isinstance(event, tevents.Key):
                     self.app_focus = True
                     self.screen._clear_tooltip()
@@ -2110,7 +2120,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         else:                            # with the automatic relay on, its own label says "esc stops"
             esc = "esc interrupt" if self.auto is None and self.escape_target() is not None else None
         if self.exit_armed and not self.switch_mode:
-            return ["ctrl+c again to exit"]
+            return [f"{self.exit_armed_key} again to exit"]
         if self.terminal_mode and not self.chooser.is_open and self.ask is None and not self.switch_mode:
             # The input is a shell prompt here: Esc never puts a waiting message into it.
             return [f"{g.enter} run", "esc stop a running command", "/terminal back to messages"]
@@ -2464,7 +2474,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         while self.input_action_done is not None and not (typing and self.input_action_allows_typing):
             await self.input_action_done.wait()
 
-    def run_input_action(self, action, *args, allows_typing=False):
+    def run_input_action(self, action, *args, allows_typing=False, **kwargs):
         """Leave later keys and pastes in the composer queue until this action settles."""
         previous = self.input_action_done
         done = self.input_action_done = asyncio.Event()
@@ -2474,7 +2484,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             try:
                 if previous is not None:
                     await previous.wait()
-                await action(*args)
+                await action(*args, **kwargs)
             finally:
                 if self.input_action_done is done:
                     self.input_action_done = None
@@ -2547,23 +2557,17 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 self.composer.set_value(choice.value)
             return True
         if key == "enter":
-            # Act on what the input says NOW, not on what the list last filtered by: keys that
-            # arrive in one read ("/help" + Enter over SSH) are all in the input before the
-            # list has caught up with them.
-            self.follow_input()
-            chooser = self.chooser
-            if not chooser.is_open:
-                return False
             picker = chooser.picker
             typed = self.composer.text.strip()
             if picker.kind == "find" and (search := saved_find.command(typed)) is not None:
-                self.start_find(search[0])
+                self.run_input_action(self.start_find, search[0])
                 return True
             if picker.kind == "palette" and self.chooser_draft is not None:
                 word, _, argument = typed.partition(" ")
                 if self.is_command(word):
                     self.close_chooser(resume_auto=word != "/find")
-                    self.run_worker(self.command(word, argument.strip(), recipient=self.current, typed=typed))
+                    self.run_input_action(self.command, word, argument.strip(),
+                                          recipient=self.current, typed=typed)
                     return True
                 if " " in typed or self.looks_like_path(word) or chooser.current() is None:
                     return True                       # the command filter cannot replace the held draft
@@ -2606,7 +2610,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if not message.picker.keeps_input and not held_draft:
             self.composer.set_value("")
         kind, value = message.picker.kind, message.choice.value
-        if kind in ("sessions", "palette", "agents", "model", "effort"):
+        if (kind in ("sessions", "find", "palette", "agents", "model", "effort", "newconv")
+                or kind.startswith("provider")):
             self.run_input_action(self.picked, kind, value, message.picker,
                                   allows_typing=kind == "palette" and value in agent_commands())
         else:
@@ -2633,7 +2638,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.chooser_draft = draft
             picker = chooser.picker
         if (picker is not None and picker.separate_filter and self.is_command_text(text)
-                and not chooser.query and not Composer.snapshot_text(self.chooser_draft or ("", {})).strip()):
+                and not chooser.query and (self.chooser_draft is None
+                                           or not Composer.snapshot_text(self.chooser_draft).strip())):
             # "/" on this list's empty filter is the command list, as on every other list. Only
             # with no chat draft held: the commands use the input, and a held draft is never lost.
             self.close_chooser(restore_draft=False)
@@ -2679,8 +2685,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 self.stamp_draft()
                 self.remember_target()
         self.save_draft_later()
-        if self.exit_armed:
-            self.exit_armed = 0.0
         self.refresh_status()
 
     def open_chooser(self, picker):
@@ -2876,39 +2880,35 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 and not self.queue)
 
     def action_ctrl_c(self):
-        self.finish_intro()
-        if self.chooser.is_open or self.ask is not None or self.find_scan is not None:
-            self.action_escape()
-        elif self.terminal_run is not None:
-            self.terminal_run.stop()
-        elif self.turn_ws is not None:
-            # First press stops the turn and arms leaving; a second press leaves.
-            if self.exit_armed and time.monotonic() - self.exit_armed <= 2:
-                self.run_worker(self.leave_now())
-                return
-            for pane in self.replying_panes:              # the first press stops everything running
-                pane.ws.interrupt()
-            self.exit_armed = time.monotonic()
-            self.refresh_status()
-        elif self.composer.text:
-            self.composer.set_value("")
-        elif self.exit_armed and time.monotonic() - self.exit_armed <= 2:
-            if self.leaving_needs_asking():
-                self.run_worker(self.leave_now())         # waiting messages: dropped, then out
-            else:
-                self.exit()
-        else:
-            self.exit_armed = time.monotonic()
-            self.refresh_status()
+        self.exit_key("ctrl+c")
 
     def action_ctrl_d(self):
+        self.exit_key("ctrl+d")
+
+    def disarm_exit(self):
+        """Another key or a paste disarms exit. A reply can return a draft on its own."""
+        if self.exit_armed:
+            self.exit_armed = 0.0
+            self.refresh_status()
+
+    def exit_key(self, key):
         self.finish_intro()
-        if self.composer.text:
-            self.composer.action_delete_right()
-        elif self.leaving_needs_asking():
-            self.run_worker(self.leave_during_turn("ctrl+d"))
-        elif not self.chooser.is_open and self.ask is None:
-            self.exit()
+        self.end_switch_mode()
+        now = time.monotonic()
+        if key == self.exit_armed_key and now - self.exit_armed <= 2:
+            self.run_input_action(self.leave_now)
+            return
+        if key == "ctrl+c":
+            if self.terminal_run is not None:
+                self.terminal_run.stop()
+            elif self.turn_ws is not None:
+                for pane in self.replying_panes:
+                    pane.ws.interrupt()
+            elif not self.chooser.is_open and self.ask is None and self.composer.text:
+                self.composer.set_value("")
+        self.exit_armed = now
+        self.exit_armed_key = key
+        self.refresh_status()
 
     def action_page(self, step):
         self.finish_intro()
@@ -3086,7 +3086,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if remember and not self.switch_mode:
             self.drop_unused(keep=key)       # a model browse can still return to an unused entry
         self.transcript.refresh_band_labels()
-        self.exit_armed = 0.0
         if remember and not self.switch_mode:
             self.update_attachment_target()
         elif self.attachment is not None:
@@ -3562,7 +3561,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             name, argument = "/evidence", "structure"
         name = ALIASES.get(name, name)
         if name == "/find":
-            self.start_find(argument)
+            await self.start_find(argument)
             return
         self.cancel_find()
         if name != "/evidence":
@@ -3811,7 +3810,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             ("space", "hold to talk; your words land in the input (/voice turns it off)"),
             ("pgup pgdn", "scroll the chat or move a page in /sessions and /find"),
             ("ctrl+c", "interrupt, clear the input, twice to exit"),
-            ("ctrl+d", "exit when the input is empty (twice while a turn runs)"),
+            ("ctrl+d", "press twice to exit"),
             ("//text", "send a message that starts with /"),
             ("alt+t", "open the task card (or plan) that waits for you, as /tasks does; a card that arrives "
                       "while you type never takes your keys"),
@@ -3930,7 +3929,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if search[1] or self.attachment is not None:
                 self.save_draft()
             self.close_chooser(resume_auto=False)
-            self.start_find(search[0])
+            self.run_input_action(self.start_find, search[0])
             return
         self.cancel_find()
         if stripped or self.attachment is not None or (self.queue and self.paused):
