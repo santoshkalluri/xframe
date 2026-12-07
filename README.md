@@ -94,6 +94,31 @@ skill file. Saved chats and search show the same row.
   `/skills unpin NAME` removes it. A blocked skill or a skill with a name
   longer than 64 characters cannot be pinned. Long names also get no named hint.
 
+## Knowledge commands
+
+Register a retrieval command you already use with
+`/knowledge add rag | rag "QUERY" --limit 5 | when looking up archived terminal behavior`.
+Use the literal word `QUERY` where the agent should put its query. Names use
+letters, digits, and dashes, up to 24 characters. The description can be up
+to 160 characters. You can save up to four commands.
+
+XFrame offers available commands in the task-start cue. The agent decides when
+to run them and checks any hits it uses. XFrame records observed runs from the
+agent's shell tool events. `/knowledge` shows offers and runs in the current
+folder and marks programs that are missing from the agent's PATH.
+
+Use `/knowledge remove NAME` to delete an entry. Use `/knowledge off` and
+`/knowledge on` to switch knowledge cues for all folders. Add a name to
+switch just that entry in the current folder. Skill and knowledge switches
+work independently. `/skills why` names the knowledge entries offered.
+
+The same commands work from the shell. Quote the command and description
+fields together so the shell passes the pipes to XFrame.
+
+```sh
+xframe knowledge add 'rag | rag "QUERY" --limit 5 | when looking up archived terminal behavior'
+```
+
 ## External provider profiles
 
 Press **F2** in XFrame to open **API providers**. Choose **Silk Compute** and press

@@ -353,6 +353,17 @@ def load(db, native_id, max_turns=40):
     return result, max(0, total - len(rows))
 
 
+def folder_user_values(db, folder, field):
+    path = "$." + field
+    return db.execute("""
+        SELECT json_extract(e.payload, ?) FROM agent_sessions s
+          JOIN turns t ON t.native_id=s.native_id JOIN turn_events e ON e.turn_id=t.id
+         WHERE s.workspace=? AND e.kind='user' AND
+               json_type(CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END, ?) IS NOT NULL
+         ORDER BY t.id DESC, e.seq DESC
+    """, (path, textsafe.path_key(folder), path))
+
+
 def turn_events(db, turn_id):
     """Read chat events. Configuration snapshots are used to compare instructions."""
     logged = []

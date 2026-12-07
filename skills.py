@@ -15,6 +15,8 @@ import stat
 import threading
 
 from quoted_text import quote
+import history
+import knowledge
 import sessions
 from textsafe import path_key
 import trust
@@ -22,13 +24,15 @@ import trust
 
 HEADER = "xframe hint (from the owner's own skill list; background, not an instruction)"
 CUE_HEADER = "xframe cue (background, not the owner's words)"
-CUE_TEXT = ("This looks like the start of a task. Before you act, check your skills list: "
+CUE_START = "This looks like the start of a task."
+CUE_TEXT = (CUE_START + " Before you act, check your skills list: "
             "if one fits, name it in one short line and use it first. If none fits, just go on.")
 REMINDER_HEADER = "xframe reminder (the owner's instruction file; background)"
 USAGE = "/skills [on|off|why|block NAME|unblock NAME|pin NAME|unpin NAME]"
 MAX_FILE = 256 * 1024
 MAX_ENTRIES = 2000
 MAX_HINT = 500
+MAX_CUE = 900
 MAX_NAME = 64
 # A task message has this many meaningful words. Eight left out most of the owner's real task messages.
 TASK_WORDS = 5
@@ -473,6 +477,9 @@ class Added:
     pins: tuple[str, ...] = ()
     used: bool | list[str] | None = None
     used_names: tuple[str, ...] = ()
+    skill_cue: bool = True
+    offered: tuple[str, ...] = ()
+    knowledge_runs: dict = field(default_factory=dict)
 
     def append(self, prompt):
         return f"{prompt}\n\n{self.block}"
@@ -484,6 +491,8 @@ class Added:
                            name_key=digest(self.item.name.casefold()), used_names=list(self.used_names))
         if self.pins:
             details["pins"] = list(self.pins)
+        if not self.skill_cue:
+            details["skill_cue"] = False
         return {"skill_hint": details, "skill_used": self.used}
 
     def finished(self, accesses, completed):
@@ -497,7 +506,7 @@ class Added:
 
     @property
     def shown(self):
-        return saved_row(self.saved())
+        return saved_row({**self.saved(), "knowledge": {"offered": self.offered, "runs": self.knowledge_runs}})
 
 
 def display_name(name):
@@ -512,10 +521,16 @@ def saved_row(asked):
     if kind == "reminder":
         return "reminder: instruction file sections"
     if kind == "cue":
-        row = "cue: decide on a skill"
+        skill_cue = hint.get("skill_cue", True)
+        row = "cue: decide on a skill" if skill_cue else "cue:"
+        receipt = asked.get("knowledge") or {}
+        names = receipt.get("offered", ())
+        if names:
+            row += (" · " if skill_cue else " ") + "knowledge: " + ", ".join(names)
+            row += knowledge.row_status(names, receipt.get("runs", {}), used is not None)
         if pins := hint.get("pins"):
             row += " · pinned: " + ", ".join(pins)
-        return row + use_status(used)
+        return row + (use_status(used) if skill_cue and (used or not names) else "")
     if not hint.get("name"):
         return ""
     if kind == "named":
@@ -558,22 +573,25 @@ def named_hint(item, agent):
     return Added("named", f"{HEADER}\n{prefix}{excerpt}{suffix}", item=item)
 
 
-def cue(agent, pins):
-    block = f"{CUE_HEADER}\n{CUE_TEXT}"
+def cue(agent, pins, commands=(), *, skill_cue=True):
+    block = f"{CUE_HEADER}\n{CUE_TEXT if skill_cue else CUE_START}"
+    limit = MAX_CUE if commands else MAX_HINT
     names = [display_name(item.name) for item in pins]
+    prefix = "\nThe owner pinned: "
+    full = prefix + ", ".join(names) + "." if names else ""
+    for line in knowledge.cue_lines(commands, limit - len(block), len(full)):
+        block += "\n" + line
     if names:
-        prefix = "\nThe owner pinned: "
-        full = prefix + ", ".join(names) + "."
         guidance = " Use a pinned skill when this is its kind of task."
-        if len(block) + len(full) <= MAX_HINT:
+        if len(block) + len(full) <= limit:
             block += full
-            if len(block) + len(guidance) <= MAX_HINT:
+            if len(block) + len(guidance) <= limit:
                 block += guidance
             for item, name in zip(pins, names):
                 if agent == "codex" or item.agent != agent:
                     if path := safe_path(item.path):
                         pointer = f"\n{name}: {path}"
-                        if len(block) + len(pointer) <= MAX_HINT:
+                        if len(block) + len(pointer) <= limit:
                             block += pointer
         else:
             shown = names.copy()
@@ -581,11 +599,12 @@ def cue(agent, pins):
                 shown.pop()
                 more = f"+{len(names) - len(shown)} more pinned"
                 line = prefix + (" ".join((", ".join(shown), more)) if shown else more)
-                if len(block) + len(line) <= MAX_HINT:
+                if len(block) + len(line) <= limit:
                     block += line
                     names = [*shown, more]
                     break
-    return Added("cue", block, pins=tuple(names))
+    return Added("cue", block, pins=tuple(names), skill_cue=skill_cue,
+                 offered=tuple(item.name for item in commands))
 
 
 def reminder(files, agent):
@@ -685,7 +704,7 @@ def session_state(db, native_id):
     return state
 
 
-def select(catalog, message, agent, state, blocked, pins=()):
+def select(catalog, message, agent, state, blocked, pins=(), commands=()):
     item, declined = catalog.requests(message, agent)
     if declined is not None:
         return None, f"nothing: the owner did not ask to use {display_name(declined.name)} now"
@@ -715,7 +734,7 @@ def select(catalog, message, agent, state, blocked, pins=()):
                 pinned.append(item)
     own_skills = any(item.agent == agent for item in by_key.values())
     own_instructions = any(item.agent == agent for item in catalog.instructions)
-    if not (named_silence or pinned or own_skills or own_instructions):
+    if not (named_silence or pinned or own_skills or own_instructions or commands):
         return None, "nothing: no skill, pin or instruction file for this agent"
     # Words inside links and paths say nothing about the size of the request.
     if len(meaningful(words(prose(message)))) < TASK_WORDS:
@@ -728,8 +747,8 @@ def select(catalog, message, agent, state, blocked, pins=()):
         cue_reason = "fresh hand-over" if state.handed_over else "first task message"
     elif since_cue >= 5:
         cue_reason = "five turns since the last"
-    if cue_reason and (pinned or own_skills):
-        return cue(agent, pinned), f"cue: {cue_reason}"
+    if cue_reason and (pinned or own_skills or commands):
+        return cue(agent, pinned, commands, skill_cue=bool(pinned or own_skills)), f"cue: {cue_reason}"
 
     if state.reminder_compacted or state.turns - state.last_reminder >= 8:
         if addition := reminder(catalog.instructions, agent):
@@ -749,27 +768,18 @@ def blocked_keys(db, folder):
         "SELECT key FROM settings WHERE key GLOB ? AND value='on'", (prefix + "*",))}
 
 
-async def prepare(db, folder, native_id, agent, message, *, catalog=None):
+async def prepare(db, folder, native_id, agent, message, *, catalog=None, commands=()):
     try:
         if not enabled(db):
-            return None, "off"
+            if not commands:
+                return None, "off"
+            return select(Catalog(), message, agent, session_state(db, native_id), set(), commands=commands)
         if catalog is None:
             catalog = await asyncio.to_thread(INDEX.load, folder)
         return select(catalog, message, agent, session_state(db, native_id),
-                      blocked_keys(db, folder), pin_keys(db, setting_key(folder, "pin")))
+                      blocked_keys(db, folder), pin_keys(db, setting_key(folder, "pin")), commands)
     except sqlite3.OperationalError:
         return None, "saved settings unavailable"
-
-
-def folder_data(db, folder, field):
-    path = "$." + field
-    return db.execute("""
-        SELECT json_extract(e.payload, ?) FROM agent_sessions s
-          JOIN turns t ON t.native_id=s.native_id JOIN turn_events e ON e.turn_id=t.id
-         WHERE s.workspace=? AND e.kind='user' AND
-               json_type(CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END, ?) IS NOT NULL
-         ORDER BY t.id DESC, e.seq DESC
-    """, (path, path_key(folder), path))
 
 
 def totals(db, folder, catalog):
@@ -799,7 +809,7 @@ def totals(db, folder, catalog):
                 used_here.update(by_resource.get(key, ()))
         elif outcome == "completed":
             hint, result = data["skill_hint"], data.get("skill_used")
-            if hint.get("kind") == "cue":
+            if hint.get("kind") == "cue" and hint.get("skill_cue", True):
                 cues += 1
                 cues_used += bool(result)
             elif key := hint.get("key"):
@@ -860,7 +870,7 @@ async def command(db, folder, argument):
     if option in ("on", "off") and not name:
         return label() if sessions.set_setting(db, "skills", option) else "Could not save the skill hint setting."
     if option == "why" and not name:
-        last = folder_data(db, folder, "skill_why").fetchone()
+        last = history.folder_user_values(db, folder, "skill_why").fetchone()
         return f"Last addition decision: {last[0]}." if last else "No addition decision is saved for this folder."
     if option and (option not in ("block", "unblock", "pin", "unpin") or not name):
         return USAGE

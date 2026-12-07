@@ -413,6 +413,9 @@ class AgentAdapter:
             return {k: v for k, v in os.environ.items() if k not in self.profile_key_names}
         return None
 
+    def process_path(self):
+        return os.get_exec_path(self.process_env())
+
     def output_secret(self):
         return ""
 
