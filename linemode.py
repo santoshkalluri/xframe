@@ -352,7 +352,9 @@ def save_selection(ws):
 
 
 def resume_selected(ws, row):
-    """The id opens the chat. Its saved target chooses the entry within that chat."""
+    """The id names an entry, as its /sessions row shows: that entry opens and becomes the chat's
+    saved recipient, with its saved model when it was the recipient already. An id whose entry
+    is closed or was replaced opens the chat on its saved recipient."""
     db = ws.db
     conversation = row["conversation"] or row["native_id"]
     target = sessions.setting(db, f"chat.target:{conversation}") or ""
@@ -360,6 +362,15 @@ def resume_selected(ws, row):
         target = json.loads(target)
     except ValueError:
         pass  # Older versions saved a bare session id or choice key.
+    named = row["native_id"]
+    if (sessions.fresh_sessions(db, conversation).get(named, named) == named
+            and not sessions.setting(db, f"closed:{named}")):
+        ws.resume(named)
+        if (isinstance(target, list) and len(target) == 5 and target[0] == named
+                and all(isinstance(value, str) for value in target[3:])):
+            ws.entry_model, ws.entry_effort = target[3], target[4]
+        save_selection(ws)
+        return
     unused, options = None, None
     if isinstance(target, list) and len(target) == 5:
         sid, choice, agent, model, effort = target

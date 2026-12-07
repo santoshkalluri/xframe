@@ -229,7 +229,6 @@ class EarlierTurnQuote(unittest.IsolatedAsyncioTestCase):
             await pilot.press("enter")
             await until(pilot, lambda: "Find match" in plain_screen(app))
             self.assertIn(label, plain_screen(app))
-        # An id opens the chat on its saved recipient (Claude Code here); /codex picks Codex's view.
         saved = self.line(f"/resume {self.codex}", "/codex", "/catchup show")
         source = review.latest(self.db, "target", self.box.workspace, self.claude)
         for surface in (scrollback.render(self.db, [self.claude], 0, False), saved,

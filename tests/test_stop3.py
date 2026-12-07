@@ -225,7 +225,9 @@ class Stop3(unittest.TestCase):
             app.start()
             app.send(f"/resume {second_id[:8]}")
             app.wait_screen("resumed Codex")
+            # The id names the Sol entry, as its /sessions row shows: it opens and is saved.
             probe = send_and_finish(app, "plain selection probe")
+            resumed = saved_selection(box, conversation)
             capture(app, "plain-resume")
             switch_plain(app, "claude", "Claude Code")
             saved = saved_selection(box, conversation)
@@ -237,9 +239,10 @@ class Stop3(unittest.TestCase):
 
             app.start()
             app.send(f"/resume {second_id[:8]}")
-            app.wait_screen("resumed ")
+            app.wait_screen("resumed Codex")
             agent_probe = send_and_finish(app, "plain saved agent probe")
             capture(app, "plain-resume-agent")
+            switch_plain(app, "claude", "Claude Code")
             exit_app(app)
 
             app.plain = False
@@ -251,6 +254,6 @@ class Stop3(unittest.TestCase):
             capture(app, "plain-reopened-full")
             final = send_and_finish(app, "full screen after plain switch")
             capture_calls(box, "plain-calls")
-            self.assertEqual((probe["argv"][1:3], saved[2], switched_back[0],
-                              agent_probe["agent"], final["agent"]),
-                             ([first_id, "gpt-6.2-astra"], "claude", first_id, "claude", "claude"))
+            self.assertEqual((probe["argv"][1:3], resumed[0], saved[2], switched_back[0],
+                              agent_probe["argv"][1], final["agent"]),
+                             ([second_id, "gpt-6.2-sol"], second_id, "claude", second_id, second_id, "claude"))
