@@ -32,6 +32,7 @@ import agents
 from agents import base as events
 from agents.profiles import Provider
 import catchup
+import fresh
 import chat_evidence
 import history
 import redact
@@ -68,6 +69,7 @@ COMMANDS = [
     ("/review", "Ask another agent to review the last reply. /review show previews the request.", "verdict second opinion"),
     ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
      "missed turns preview"),
+    ("/fresh", "Start a fresh session with /fresh [message]. Preview its hand-over with /fresh show.", "fresh session"),
     ("/providers", "API providers (F2)", "endpoint key model silk"),
     ("/model", "Which model the agent uses", "models alias"),
     ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
@@ -405,7 +407,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
     items, tools, done, end, reading = [], {}, None, None, None
     compaction_point = None
     evidence_line = ""
-    plan, proposed = False, False
+    plan, proposed, refreshing = False, False, False
     for kind, data in logged:
         if kind == "text" and plan:
             if not proposed:                 # a /tasks list or team advice: a short line, never the raw answer
@@ -422,10 +424,14 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             continue
         if kind == "user":
             plan = "advice" if data.get("advice") else bool(data.get("plan"))
-            compact = data.get("review_turn") or data.get("catchup_turns")
-            items.append(UserMessage(data.get("shown", data.get("text", "")) if data.get("relay") else data.get("text", ""),
+            divider = data.get("fresh_divider", "")
+            refreshing = refreshing or bool(divider)
+            single = bool(divider or data.get("catchup_turns"))
+            compact = data.get("review_turn") or single
+            shown = catchup.saved_line(data, logged) if single else data.get("text", "")
+            items.append(UserMessage(data.get("shown", shown) if data.get("relay") else shown,
                                      g, row["agent"] if not compact and agents.known(row["agent"]) else None,
-                                     relay=data.get("relay"), label=label, single=bool(data.get("catchup_turns"))))
+                                     relay=data.get("relay"), label=label, single=single, divider=divider))
         elif kind == "text":
             source = data.get("text", "")
             body, separator, tail = source.rpartition("\n")
@@ -477,6 +483,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
         items.append(warn_line(g, "This turn never finished: XFRAME stopped while it ran."))
     if evidence_line:
         items.append(Line("", evidence_line, style=DIM, single=True, tight=True))
+    if refreshing and row["outcome"] != "completed":
+        items.append(info_line(g, fresh.previous(name)))
     return items
 
 
@@ -2540,6 +2548,10 @@ class XframeApp(Team, Jobs, Actions, App):
                 self.terminal_takeback_hinted = True
                 self.run_worker(self.note("Messages are waiting: leave /terminal first, then esc takes one back."))
             return
+        target = self.stop_target()
+        if target is not None and isinstance(target.turn_prompt, fresh.Send):
+            self.stop_reply(target)
+            return
         if self.queue and self.composer.document.text:
             # Text in the input: nothing is taken back (it would have nowhere to go); said once.
             if not self.takeback_hinted:
@@ -2568,7 +2580,6 @@ class XframeApp(Team, Jobs, Actions, App):
                                           "Esc again to stop the reply."))
                 return
             # Stop the chosen agent's reply; if it is not replying and exactly one other is, that one.
-            target = self.stop_target()
             if target is not None:
                 self.stop_reply(target)
             elif self.job_run is not None:
@@ -3100,6 +3111,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.attachment = None
         self.order = list(placed.values())
         target = sessions.setting(self.entry_db, f"chat.target:{conversation}")
+        target = sessions.fresh_sessions(self.entry_db, conversation).get(target, target)
         last = placed.get(target) or next((key for key, pane in self.panes.items()
                                           if target and pane.ws.entry_choice == target), None)
         if last is None and target and target.startswith("entry:") and target[6:] in self.panes:
@@ -3147,14 +3159,16 @@ class XframeApp(Team, Jobs, Actions, App):
                                             (conversation,)).fetchall()
         except sqlite3.Error:
             rows = []
-        chat_sessions = [(r[1], r[2]) for r in rows]
+        aliases = sessions.fresh_sessions(self.ws.db, conversation)
+        chat_sessions = [(r[1], r[2]) for r in rows if aliases.get(r[0], r[0]) == r[0]]
         sessions_models = {r[0]: r[2] for r in rows}
         for row in turns:
             logged = history.turn_events(self.ws.db, row["id"])
             if row["agent"] not in billed:
                 status = self.ws.status(row["agent"]) if agents.known(row["agent"]) else None
                 billed[row["agent"]] = bool(status and (status.account or {}).get("billed") is True)
-            entry = next((k for k, p in self.panes.items() if p.ws.session == row["native_id"]), None)
+            native_id = aliases.get(row["native_id"], row["native_id"])
+            entry = next((k for k, p in self.panes.items() if p.ws.session == native_id), None)
             label = (self.entry_name(entry) if entry is not None and len(self.entries_of(row["agent"])) > 1
                      else None)
             if entry is None and agents.known(row["agent"]):
@@ -3212,7 +3226,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     @local_output
     @guarded
-    async def command(self, name, argument):
+    async def command(self, name, argument, *, recipient=None):
         name = ALIASES.get(name, name)
         if name != "/evidence":
             self.action_to_bottom()
@@ -3239,6 +3253,8 @@ class XframeApp(Team, Jobs, Actions, App):
             self.open_chooser(self.sessions_picker())
         elif name == "/evidence":
             await self.evidence_command(argument)
+        elif name == "/fresh":
+            await self.fresh_command(argument, recipient or self.current)
         elif switch:
             await self.switch_agent(switch)
         elif name == "/native":
@@ -3580,6 +3596,8 @@ class XframeApp(Team, Jobs, Actions, App):
                 self.close_chooser()
                 if word == "/catchup":
                     self.run_worker(self.command(word, argument.strip()))
+                elif word == "/fresh":
+                    self.run_worker(self.command(word, argument.strip(), recipient=self.current))
                 else:
                     self.call_later(self.command, word, argument.strip())
                 return
@@ -3701,10 +3719,10 @@ class XframeApp(Team, Jobs, Actions, App):
         # A new exchange goes at the very bottom, under the ones still running.
         if pane.band_label is None:
             pane.band_label = EntryLabel(self, agent)
-        catching_up = isinstance(text, catchup.Send)
+        compact = isinstance(text, (catchup.Send, fresh.Send))
         pane.turn_user = UserMessage(getattr(text, "shown", text), self.glyphs,
-                                     None if catching_up or isinstance(text, review.Request) else pane.agent,
-                                     relay=getattr(text, "relay", None), label=pane.band_label, single=catching_up)
+                                     None if compact or isinstance(text, review.Request) else pane.agent,
+                                     relay=getattr(text, "relay", None), label=pane.band_label, single=compact)
         # Textual registers the widgets immediately. Keep the pane reserved
         # before yielding, including when a message just left the queue.
         self.transcript.mount(pane.turn_user)
@@ -3783,9 +3801,20 @@ class XframeApp(Team, Jobs, Actions, App):
             last_event = pane.busy_since
             async for event in ws.send(prompt, permission_handler=permission_handler, save_status=save_status,
                                        settings=settings):
-                if isinstance(event, catchup.Request):
+                if isinstance(event, (catchup.Request, fresh.Request)):
                     pane.turn_user.text = event.shown
+                    if isinstance(event, fresh.Request):
+                        pane.turn_user.divider = event.divider
                     pane.turn_user.refresh(layout=True)
+                    continue
+                if isinstance(event, catchup.Delivery):
+                    pane.turn_user.text = event.line
+                    pane.turn_user.refresh(layout=True)
+                    continue
+                if isinstance(event, fresh.Finished):
+                    clean_end = event.active
+                    if not clean_end:
+                        await self.note(fresh.previous(prompt.name), in_turn=pane)
                     continue
                 if isinstance(event, catchup.NothingToSend):
                     self.drop_user_band(pane)
@@ -3816,8 +3845,8 @@ class XframeApp(Team, Jobs, Actions, App):
                     pane.activity = "working"        # the agent has answered
                 if isinstance(event, SessionStarted):
                     self.save_draft()
-                    if ws.session not in self.closing_transcript:
-                        self.closing_transcript.append(ws.session)
+                    if event.native_id not in self.closing_transcript:
+                        self.closing_transcript.append(event.native_id)
                 elif isinstance(event, events.Model):
                     if event.name != pane.turn_reported_model:
                         pane.live_context = None
@@ -3948,9 +3977,10 @@ class XframeApp(Team, Jobs, Actions, App):
                     clean_end = (event.code == 0 and not event.interrupted
                                  and done is not None and done.ok)
                     stopped = bool(event.interrupted)
-                    if event.delivered is False:
+                    if event.delivered is False and not isinstance(prompt, fresh.Send):
                         self.give_back(prompt, pane.key)      # the agent never had it: it is yours again
-                        self.drop_user_band(pane)
+                        if not isinstance(prompt, catchup.Send):
+                            self.drop_user_band(pane)
                 if not isinstance(event, events.TextDelta):
                     self.refresh_status()        # (a delta changes nothing there: the tick redraws it)
         except ProtocolError as exc:
@@ -3959,7 +3989,12 @@ class XframeApp(Team, Jobs, Actions, App):
             self.drop_user_band(pane)
             from workspace import NeedsTrust, StoppedBeforeStart
             from sessions import StaleSession
-            if isinstance(prompt, review.Request):
+            if isinstance(prompt, fresh.Send):
+                if not isinstance(exc, StoppedBeforeStart):
+                    await self.note(str(exc), in_turn=pane)
+                if str(exc) != catchup.CHAT_ONLY:
+                    await self.note(fresh.previous(prompt.name), in_turn=pane)
+            elif isinstance(prompt, review.Request):
                 message = "Review stopped before it was sent." if isinstance(exc, StoppedBeforeStart) else str(exc)
                 await self.note(message, in_turn=pane)
             elif isinstance(exc, NeedsTrust):
@@ -3972,14 +4007,17 @@ class XframeApp(Team, Jobs, Actions, App):
                 await self.note(str(exc).removesuffix(" Your message is back in the input."), in_turn=pane)
             else:
                 await add(error_line(self.glyphs, str(exc)))
-            if not isinstance(exc, NeedsTrust):
+            if not isinstance(exc, NeedsTrust) and not isinstance(prompt, fresh.Send):
                 self.give_back(prompt, pane.key)
-            if isinstance(exc, StaleSession) and not isinstance(prompt, review.Request):
+            if isinstance(exc, StaleSession) and not isinstance(prompt, (review.Request, fresh.Send)):
                 self.ask_new_conversation()
         except Exception as exc:  # keep the app alive; show what broke
             await add(error_line(self.glyphs, f"Turn failed inside XFRAME: {exc.__class__.__name__}",
                                  one_line(exc, 300)))
-            if not pane.turn_over:
+            if isinstance(prompt, fresh.Send):
+                clean_end = False
+                await self.note(fresh.previous(prompt.name), in_turn=pane)
+            elif not pane.turn_over:
                 self.give_back(prompt, pane.key)   # it may never have reached the agent: keep the text
         finally:
             # The reply can end while a steer is waiting for an answer. Return any unread
@@ -4557,7 +4595,7 @@ class XframeApp(Team, Jobs, Actions, App):
     async def maybe_auto_send_now(self, pane):
         if not self.auto_send_now:
             return
-        if (not (pane.replying or pane.ws.busy) or pane.auto_send_refused
+        if (not (pane.replying or pane.ws.busy) or isinstance(pane.turn_prompt, fresh.Send) or pane.auto_send_refused
                 or pane.auto_send_worker is not None or pane.manual_send_workers):
             return
         waiting = [text for key, text in self.queue if key == pane.key]
@@ -4600,7 +4638,7 @@ class XframeApp(Team, Jobs, Actions, App):
         running chat reply; (pane, None, None) when nothing is there to send; None when no chat
         reply of the selected entry runs."""
         pane = self.panes.get(self.current)
-        if pane is None or not (pane.replying or pane.ws.busy):
+        if pane is None or not (pane.replying or pane.ws.busy) or isinstance(pane.turn_prompt, fresh.Send):
             return None
         index = next((i for i, (a, t) in enumerate(self.queue) if a == pane.key
                       and getattr(t, "plan", None) is None), None)

@@ -4,6 +4,7 @@ Shared by the full-screen app and the plain line mode. No printing here.
 """
 
 import asyncio
+from contextlib import aclosing
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from agents import base as events
 import catchup
 import chat_evidence
 import folder_snapshot
+import fresh
 import history
 import redact
 import review
@@ -337,6 +339,10 @@ class Workspace:
         row = sessions.get_session(self.db, native_id)
         if row is None:
             raise ProtocolError("Unknown XFRAME session.")
+        if conversation := row["conversation"]:
+            active = sessions.fresh_sessions(self.db, conversation).get(native_id, native_id)
+            if active != native_id:
+                native_id, row = active, sessions.get_session(self.db, active)
         from agents.profiles import active_record, is_profile_id
         if is_profile_id(row["agent"]):
             if not active_record(self.db, row["agent"]):
@@ -591,28 +597,31 @@ class Workspace:
         if holder:
             raise ProtocolError(f"This session is open in another program: {holder}. Close it first.")
 
-    async def _ensure_session(self, prompt):
-        if self.session is not None:
-            return None
+    async def _start_session(self, prompt, *, fresh_from=None):
         task = tasks.get(self.db, self.task) if self.task else None
-        title = sessions.title_for(task["objective"] if task else getattr(prompt, "shown", prompt), self.name)
-        workspace = textsafe.path_from_key(task["workspace"]) if task else self.path
+        if fresh_from:
+            title = self.session_row()["title"]
+        else:
+            title = sessions.title_for(task["objective"] if task else getattr(prompt, "shown", prompt), self.name)
+        workspace = self.run_folder()
         native_id = await asyncio.to_thread(self.adapter.start_session, workspace, title)
         self._stopped_before_start()     # Esc while the session was being created: keep nothing
+        if fresh_from and catchup.team_active(self.db, self.thread.id):
+            raise ProtocolError(catchup.CHAT_ONLY)
         if self.thread.id is None:
             self.thread.id = str(uuid.uuid4())
         model = self.entry_model if self.entry_model is not None else self.model()
         await sessions.save_session(self.db, self.agent, workspace, title, self.task, native_id,
                                     conversation=self.thread.id,
-                                    model=model, effort=self.effort(), entry_choice=self.entry_choice)
+                                    model=model, effort=self.effort(),
+                                    entry_choice=self.entry_choice if not fresh_from else None, fresh_from=fresh_from)
         if task:
             try:
                 with self.db:
                     tasks.record(self.db, self.task, f"Started {self.name} session {native_id[:8]}")
             except sqlite3.Error:
                 pass
-        self.session, self.fresh = native_id, True
-        return SessionStarted(native_id)
+        return native_id
 
     async def send(self, prompt, *, permission_handler=None, token_usage=None, save_status=None, settings=None):
         """Run one interactive turn, log it, and yield its events. Raises ProtocolError before it
@@ -625,8 +634,29 @@ class Workspace:
         if isinstance(prompt, review.Request) and self.session is None:
             self.path = str(prompt.folder)
         try:
-            async for event in self._send(prompt, permission_handler, token_usage, save_status, settings):
-                yield event
+            if isinstance(prompt, fresh.Send):
+                if catchup.team_active(self.db, self.thread.id):
+                    raise ProtocolError(catchup.CHAT_ONLY)
+                if self.task is not None:
+                    raise ProtocolError(fresh.CHAT_ONLY)
+                if self.session is None or not self.thread.id:
+                    raise ProtocolError(fresh.no_session(self.name))
+                old = self.session
+                lock = sessions.SessionLock(self.db, old)
+                lock.acquire()
+                try:
+                    if sessions.fresh_sessions(self.db, self.thread.id).get(old, old) != old:
+                        raise ProtocolError("This entry has moved to a fresh session in another window.")
+                    self._refuse_outside_writer(old)
+                    async with aclosing(self._send(prompt, permission_handler, token_usage, save_status, settings,
+                                                   fresh_from=old)) as stream:
+                        async for event in stream:
+                            yield event
+                finally:
+                    lock.release()
+            else:
+                async for event in self._send(prompt, permission_handler, token_usage, save_status, settings):
+                    yield event
         finally:
             self.path = path
             self.sending = False
@@ -636,7 +666,7 @@ class Workspace:
             raise StoppedBeforeStart("Stopped before it started: nothing was sent. Your message is back in "
                                      "the input.")
 
-    async def _send(self, prompt, permission_handler, token_usage, save_status, settings):
+    async def _send(self, prompt, permission_handler, token_usage, save_status, settings, *, fresh_from=None):
         self._check_provider()
         await asyncio.to_thread(self.adapter.check_once, self.run_folder())
         adapter = self.adapter
@@ -656,16 +686,30 @@ class Workspace:
             if isinstance(prompt, catchup.NothingToSend):
                 yield prompt
                 return
-        started = await self._ensure_session(prompt)
-        if started:
-            yield started
-        native_id = self.session
+        if fresh_from:
+            names, pending, waiting = prompt.context() if prompt.context else ({}, (), ())
+            pack = await fresh.read(self.db, self.thread.id, fresh_from, prompt.name,
+                                    names=names, pending=pending, waiting=waiting)
+            if catchup.team_active(self.db, self.thread.id):
+                raise ProtocolError(catchup.CHAT_ONLY)
+            prompt = fresh.Request(pack, prompt.words, sessions.context_of(self.db, fresh_from))
+            self._stopped_before_start()
+            native_id = await self._start_session(prompt, fresh_from=fresh_from)
+            yield SessionStarted(native_id)
+        else:
+            if self.session is None:
+                self.session, self.fresh = await self._start_session(prompt), True
+                yield SessionStarted(self.session)
+            native_id = self.session
+        starting = bool(fresh_from) or self.fresh
         self._stopped_before_start()
         lock = sessions.SessionLock(self.db, native_id)
         lock.acquire()
         try:
             self._refuse_outside_writer(native_id)
-            self.fresh = self.adapter.fresh(native_id, self.fresh)
+            starting = self.adapter.fresh(native_id, starting)
+            if not fresh_from:
+                self.fresh = starting
             await self._require_trust()  # again, as late as possible before the agent starts
             self._stopped_before_start()
         except BaseException:
@@ -703,18 +747,31 @@ class Workspace:
         # The plan prompt asks for JSON only: no style line. The supervisor's advice is talk to the
         # owner (a short report): his style line goes with it.
         advice = plan and prompt.plan.get("advice") is not None
-        style = "" if reviewing or catching_up or (plan and not advice) else simple_line(self.db)
+        style = "" if reviewing or catching_up or fresh_from or (plan and not advice) else simple_line(self.db)
         # What is stored as your message is your own words; the added style line is kept apart.
         item = getattr(prompt, "item", None)          # the attached reply: which turn it was (never sent twice)
-        log.event("user", text=prompt.shown if plan or reviewing or catching_up else str(prompt),
-                  **({"review_turn": prompt.source_id} if reviewing else {}),
-                  **({"catchup_turns": prompt.included, "catchup_prompt": str(prompt),
-                      "catchup_words": prompt.words} if catching_up else {}),
-                  **({"catchup_left_out": prompt.left_out} if catching_up and prompt.left_out else {}),
-                  **({"shown": prompt.shown, "relay": relay} if relay else {}),
-                  **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
-                  **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
-                  **({"style": style} if style else {}))
+        pack_request = catching_up or bool(fresh_from)
+        delivery = None
+        user = dict(text=prompt.shown if pack_request or plan or reviewing else str(prompt),
+                    **({"review_turn": prompt.source_id} if reviewing else {}),
+                    **({"pack_summary": prompt.summary} if pack_request else {}),
+                    **({"catchup_turns": prompt.included, "catchup_left_out": prompt.left_out,
+                        "catchup_prompt": str(prompt), "catchup_words": prompt.words} if catching_up else {}),
+                    **({"fresh_divider": prompt.divider, "fresh_prompt": str(prompt), "fresh_words": prompt.words,
+                        "fresh_turns": prompt.included, "fresh_left_out": prompt.left_out} if fresh_from else {}),
+                    **({"shown": prompt.shown, "relay": relay} if relay else {}),
+                    **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
+                    **({("advice" if prompt.plan.get("advice") is not None else "plan"): True} if plan else {}),
+                    **({"style": style} if style else {}))
+        user_seq = log.event("user", **user)
+
+        def record_delivery(delivered):
+            nonlocal delivery
+            delivery = delivered
+            line = catchup.request_line(prompt, delivered, refreshing=bool(fresh_from))
+            log.event("user", replace_seq=user_seq, **{**user, "text": line, "pack_delivered": delivered})
+            return catchup.Delivery(line)
+
         sent = f"{prompt}\n\n{style}" if style else prompt
         observe = self.observe_replies and not plan and self.task is None and log.turn_id is not None
         recorder = self._recorder = Recorder(log, command_details=observe)
@@ -735,7 +792,8 @@ class Workspace:
             if observe:
                 observation = chat_evidence.FolderObservation(
                     Path(folder).resolve(), folder_snapshot.ignored_paths(self.db, sessions.state_dir()),
-                    prompt.words if catching_up else getattr(prompt, "shown", str(prompt)), reviewing=reviewing)
+                    prompt.words if catching_up or fresh_from else getattr(prompt, "shown", str(prompt)),
+                    reviewing=reviewing)
             # The lock handles are not passed down: the agent dies with XFRAME (parent-death
             # signal), and anything it leaves running in the background must not hold the lock.
             # How far the agent's own record had got: after an Esc, it tells whether the
@@ -744,7 +802,7 @@ class Workspace:
                       if adapter.session_record_supported else None)
             answered = False
             self.last_event_at = time.monotonic()
-            self.turn = adapter.send_message(native_id, self.fresh, sent, folder, (),
+            self.turn = adapter.send_message(native_id, starting, sent, folder, (),
                                              settings.model if caps.model else None,
                                              settings.effort if caps.effort else None)
             self.turn.launch_options = self.launch_options(adapter, caps)
@@ -752,7 +810,7 @@ class Workspace:
                 self.turn.token_usage = token_usage
             if hasattr(self.turn, "permission_handler"):
                 self.turn.permission_handler = permission_handler
-            if catching_up:
+            if catching_up or fresh_from:
                 yield prompt
             async for event in adapter.stream_events(self.turn):
                 self.last_event_at = time.monotonic()
@@ -765,12 +823,17 @@ class Workspace:
                         observation.end()
                 if isinstance(event, (events.TextDelta, events.Text, events.Tool)):
                     answered = True
+                    if pack_request and delivery is None:
+                        yield record_delivery(True)
                 if isinstance(event, events.Exit) and event.interrupted:
                     delivered = await self._delivered(adapter, native_id, before)
                     event = dataclasses.replace(event, delivered=delivered)
+                    if pack_request and delivery != delivered:
+                        yield record_delivery(delivered)
                     if not delivered:
                         not_sent = True
-                        text = ("Review stopped before it was sent." if reviewing else
+                        text = ("The hand-over stopped before it was sent." if fresh_from else
+                                "Review stopped before it was sent." if reviewing else
                                 f"Stopped before {self.name} had your message: nothing was sent. "
                                 "Your message is back in the input.")
                         notice = events.Notice(text, "xframe")
@@ -783,6 +846,8 @@ class Workspace:
                     if notice:
                         recorder.add(notice)
                         yield notice
+                elif isinstance(event, events.Exit) and pack_request and delivery is None:
+                    yield record_delivery(self.turn.sent)
                 if isinstance(event, events.Model):
                     reported_model = event.name
                 if isinstance(event, events.ContextWindow):
@@ -813,7 +878,10 @@ class Workspace:
                     reading = await asyncio.to_thread(adapter.read_context, native_id)
                     if reading:
                         sessions.store_context(self.db, native_id, self.agent, *reading)
-                        yield FinishedContext(*reading)
+                        context = FinishedContext(*reading)
+                        if fresh_from:
+                            recorder.add(context)
+                        yield context
                 if isinstance(event, events.Usage):
                     usage.store(self.db, self.agent, event.observations, "stream")
                     limited_now = limited_now or any(o["status"] in usage.LIMITED for o in event.observations)
@@ -837,8 +905,9 @@ class Workspace:
                     done = event
                 if isinstance(event, events.Exit):
                     code, interrupted = event.code, event.interrupted
-                    log.finish(code, history.outcome(code, interrupted, done))
-                    finished = True
+                    if not fresh_from:
+                        log.finish(code, history.outcome(code, interrupted, done))
+                        finished = True
                 while notices:
                     yield notices.pop(0)
                 yield event
@@ -847,21 +916,32 @@ class Workspace:
             raise
         finally:
             recorder.flush()
-            result = history.outcome(code, interrupted, done)
-            if not finished:
-                log.finish(code, result)
+            if not finished and not fresh_from:
+                log.finish(code, history.outcome(code, interrupted, done))
             if observation is not None and not log.error:
                 try:
                     observation.sent_at_ns = getattr(self.turn, "sent_at_ns", None)
                     book = await observation.save(log)
-                except (sqlite3.Error, asyncio.CancelledError):
-                    # Closing can cancel the look while the session still has to be released.
+                except asyncio.CancelledError:
+                    if fresh_from:
+                        interrupted = True
+                except sqlite3.Error:
                     pass
+            result = history.outcome(code, interrupted, done)
+            if fresh_from:
+                # Decide once the reply and its evidence are done. Never switch the pane to a
+                # candidate whose completed outcome was not saved.
+                if result == "completed" and log.finish(code, result, immediate=True):
+                    self.session, self.fresh = native_id, False
+                    sessions.set_entry(self.db, native_id, model=self.entry_model, effort=self.entry_effort)
+                else:
+                    log.finish(code, "failed" if result == "completed" else result)
             if not interrupted:
                 self.adapter.note_turn_result(error_texts, bool(done and done.ok and not error_texts))
             # From here on the id may exist. If it does not, an adapter that can tell
             # (adapter.retry) switches its session flag once on the next turn.
-            self.fresh = self.fresh and not_sent     # a session that never got a message stays new
+            if not fresh_from:
+                self.fresh = self.fresh and not_sent     # a session that never got a message stays new
             self.turn = None
             self.turn_agent = None
             self._recorder = None
@@ -883,6 +963,8 @@ class Workspace:
             yield chat_evidence.Recorded(book["text"])
         if verdict_line and not log.error:
             yield review.Recorded(prompt.source_id, verdict_line)
+        if fresh_from:
+            yield fresh.Finished(self.session == native_id)
 
     async def _delivered(self, adapter, native_id, before):
         """After an Esc: True when the agent has the message. Not handed over at all (Esc
@@ -962,7 +1044,7 @@ class Workspace:
             raise NeedsTrust(f"Not opened: {effect} Run {self.name} once in a terminal in this folder "
                              f"and answer it there; then it opens here.", folder, "effect")
         if self.session is None:
-            await self._ensure_session(f"{self.name} session")
+            self.session, self.fresh = await self._start_session(f"{self.name} session"), True
         lock = sessions.SessionLock(self.db, self.session)
         lock.acquire()
         try:

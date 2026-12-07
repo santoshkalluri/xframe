@@ -177,7 +177,7 @@ class TurnLog:
         self.seq += 1
         return self.seq
 
-    def event(self, kind, *, for_turn=None, **payload):
+    def event(self, kind, *, for_turn=None, replace_seq=None, **payload):
         if self.on_save is None and (self.turn_id is None or self.error):
             return
 
@@ -196,7 +196,7 @@ class TurnLog:
                 elif (encoded := textsafe.path_key(path)) != path:
                     item[key + "_key"] = encoded
         data = json.dumps(textsafe.stored(redact.deep(payload)))   # no secrets, no control bytes stored
-        self._event(kind, data, None, for_turn)
+        return self._event(kind, data, replace_seq, for_turn)
 
     def text_event(self, data, replace_seq):
         """Write a reply payload already cleaned and encoded by the recorder."""
@@ -222,11 +222,12 @@ class TurnLog:
                                     "SELECT ?, COALESCE(MAX(seq), 0)+1, ?, ?, ? FROM turn_events WHERE turn_id=?",
                                     (for_turn, stamp, kind, data, for_turn))
         self._submit(write, replace_seq)
+        return seq
 
     def model(self, name):
         self._submit(lambda: self._update("model=?", name))
 
-    def finish(self, code, result):
+    def finish(self, code, result, *, immediate=False):
         if self.turn_id is not None:
             self._active.pop((self.db, self.turn_id), None)
         finished = time.time()
@@ -235,6 +236,10 @@ class TurnLog:
             self._active.pop((self.db, self.turn_id), None)
             self._update("finished=?, exit_code=?, outcome=?", finished, code, result)
 
+        if immediate:
+            self.retry(drain=True)
+            # A fresh session may switch only while this writer still holds its locks.
+            return not self.pending and self.turn_id is not None and self._try(write)
         if self.on_save is not None:
             self._submit(write)
         elif self.turn_id is not None:
@@ -252,16 +257,17 @@ def interrupt_running_turn(db, turn_id, finished):
                    (finished, turn_id))
 
 
-def overlapping_turn(db, turn_id, *, pending=()):
+def overlapping_turn(db, turn_id, *, pending=(), observed_end=None):
     """Check saved time ranges and unfinished turns known to be running in this window."""
     if not isinstance(turn_id, int):
         return False
     rows = db.execute("""
         SELECT other.id, other.finished FROM turns t JOIN turns other
           ON other.conversation = t.conversation AND other.native_id != t.native_id
-        WHERE t.id = ? AND t.started < t.finished AND other.task_id IS NULL AND other.started < t.finished
+        WHERE t.id = ? AND t.started < COALESCE(t.finished, ?)
+          AND other.task_id IS NULL AND other.started < COALESCE(t.finished, ?)
           AND (other.finished IS NULL OR (other.finished > t.started AND other.finished > other.started))
-        """, (turn_id,))
+        """, (turn_id, observed_end, observed_end))
     return any(finished is not None or other in pending for other, finished in rows)
 
 
@@ -553,21 +559,24 @@ def conversation_turns(db, conversation, max_turns=None):
                       (conversation, conversation, max_turns)).fetchall()[::-1]
 
 
-def catchup_headers(db, conversation, native_id):
+def catchup_headers(db, conversation, native_ids):
     """Read turn headers newest first without loading the saved prompts or evidence."""
     return db.execute("""
+        WITH focus AS (SELECT value FROM json_each(?))
         SELECT t.*,
                (json_extract(e.payload, '$.plan') OR json_extract(e.payload, '$.advice')) AS job_prompt,
-               CASE WHEN t.native_id = ? AND t.outcome = 'completed' THEN
-                   json_extract(e.payload, '$.catchup_turns') END AS catchup_turns,
-               CASE WHEN t.native_id = ? AND t.outcome = 'completed' THEN
-                   json_extract(e.payload, '$.catchup_left_out') END AS catchup_left_out
+               CASE WHEN t.native_id IN focus AND t.outcome = 'completed' THEN
+                   COALESCE(json_extract(e.payload, '$.fresh_turns'),
+                            json_extract(e.payload, '$.catchup_turns')) END AS carried_turns,
+               CASE WHEN t.native_id IN focus AND t.outcome = 'completed' THEN
+                   COALESCE(json_extract(e.payload, '$.fresh_left_out'),
+                            json_extract(e.payload, '$.catchup_left_out')) END AS omitted_turns
         FROM turns t LEFT JOIN turn_events e ON e.id = (
             SELECT id FROM turn_events WHERE turn_id = t.id AND kind = 'user' ORDER BY seq LIMIT 1)
         WHERE t.task_id IS NULL AND (t.conversation = ? OR (t.conversation IS NULL AND t.native_id IN
             (SELECT native_id FROM agent_sessions WHERE conversation = ?)))
         ORDER BY COALESCE(t.finished, t.started) DESC, t.id DESC
-        """, (native_id, native_id, conversation, conversation))
+        """, (json.dumps(native_ids), conversation, conversation))
 
 
 def load_conversation(db, conversation, max_turns=40):

@@ -321,7 +321,7 @@ class CatchupSend(unittest.TestCase):
                 await until(pilot, lambda: bool(last_prompt(box)) or "Use /catchup show." in plain_screen(app))
                 self.assertIn("Codex is still replying; that turn is not included.", last_prompt(box))
                 self.assertNotIn("Still running Codex turn", last_prompt(box))
-                self.assertTrue(any("· Codex is still replying, that turn is not included" in text
+                self.assertTrue(any("· Codex still replying" in text
                                     for text in bands(app)))
                 source_gate.touch()
                 await until(pilot, lambda: app.turns_finished == 2)

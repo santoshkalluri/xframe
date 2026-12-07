@@ -158,6 +158,39 @@ def conversation_of(db, native_id):
 JOB_THREAD = "job:"        # the conversation of a job task's own session: not a chat, never listed
 
 
+def fresh_sessions(db, conversation=None):
+    """Map sessions in each fresh-session chain to the entry's active native ID."""
+    prefix = f"fresh.session:{conversation}:" if conversation else "fresh.session:"
+    rows = db.execute(
+        "SELECT substr(s.key, -36), s.value, EXISTS (SELECT 1 FROM turns t "
+        "JOIN turn_events e ON e.turn_id=t.id AND e.kind='user' "
+        "WHERE t.native_id=substr(s.key, -36) AND t.outcome='completed' "
+        "AND json_extract(e.payload, '$.fresh_divider') IS NOT NULL) "
+        "FROM settings s WHERE s.key >= ? AND s.key < ? ORDER BY s.rowid",
+        (prefix, prefix[:-1] + ";"))
+    roots, active = {}, {}
+    for candidate, previous, completed in rows:
+        root = roots.setdefault(previous, previous)
+        roots[candidate] = root
+        active.setdefault(root, previous)
+        if completed:
+            active[root] = candidate
+    return {sid: active[root] for sid, root in roots.items()}
+
+
+def fresh_was_cut(db, conversation, active):
+    """Whether reopening the active entry should mention a hand-over cut by an app exit."""
+    prefix = f"fresh.session:{conversation}:"
+    return db.execute("""
+        SELECT 1 FROM settings AS s JOIN turns AS t ON t.native_id=substr(s.key, -36)
+        WHERE s.key >= ? AND s.key < ? AND s.value=? AND t.outcome IN ('running', 'interrupted')
+          AND (t.outcome='running' OR NOT EXISTS (
+            SELECT 1 FROM turn_events WHERE turn_id=t.id AND kind='exit'))
+          AND NOT EXISTS (SELECT 1 FROM turns WHERE native_id=? AND started > t.started)
+        LIMIT 1
+        """, (prefix, prefix[:-1] + ";", active, active)).fetchone() is not None
+
+
 def list_conversations(db, workspace=None, limit=None):
     """Conversations, latest first: {"id", "title" (its first message), "agents" (each once, in
     the order they joined), "entries" [{"agent", "session", "title", "model", "effort"}] (every session,
@@ -172,6 +205,8 @@ def list_conversations(db, workspace=None, limit=None):
             if not (r["conversation"] or "").startswith(JOB_THREAD)]
     firsts = {r[0]: (r[1], r[2]) for r in db.execute(
         "SELECT native_id, MIN(started), MAX(started) FROM turns GROUP BY native_id")}
+    fresh = fresh_sessions(db)
+    by_id = {row["native_id"]: row for row in rows}
     groups = {}
     for row in rows:
         groups.setdefault(row["conversation"] or row["native_id"], []).append(row)
@@ -180,14 +215,16 @@ def list_conversations(db, workspace=None, limit=None):
         members.sort(key=lambda r: firsts.get(r["native_id"], (r["updated"], r["updated"]))[0] or r["updated"])
         last = max(members, key=lambda r: (firsts.get(r["native_id"], (0, 0))[1] or 0, r["updated"]))
         names = list(dict.fromkeys(r["agent"] for r in members))
+        entry_ids = dict.fromkeys(fresh.get(r["native_id"], r["native_id"]) for r in members)
+        entries = [by_id[sid] for sid in entry_ids if sid in by_id]
         first = {}
-        for r in members:
+        for r in entries:
             first.setdefault(r["agent"], r["native_id"])
         out.append({"id": key, "title": members[0]["title"], "agents": names,
                     "entries": [{"agent": r["agent"], "session": r["native_id"], "title": r["title"],
                                  "model": (r["model"] if "model" in r.keys() else "") or "",
-                                 "effort": (r["effort"] if "effort" in r.keys() else "") or ""} for r in members],
-                    "sessions": first, "last_session": last["native_id"],
+                                 "effort": (r["effort"] if "effort" in r.keys() else "") or ""} for r in entries],
+                    "sessions": first, "last_session": fresh.get(last["native_id"], last["native_id"]),
                     "updated": max(r["updated"] for r in members), "workspace": members[0]["workspace"],
                     "task_id": next((r["task_id"] for r in members if r["task_id"]), None),
                     "last_agent": last["agent"]})
@@ -383,7 +420,7 @@ def title_for(prompt, name):
 
 
 def create_session(db, agent, workspace, title, task_id=None, native_id=None, conversation=None,
-                   model=None, effort=None, entry_choice=None):
+                   model=None, effort=None, entry_choice=None, fresh_from=None):
     """Save a native ID the agent's adapter reserved (agents.get(agent).start_session), in a
     conversation (its own when none is named), with the model and effort of its entry."""
     if native_id is None:
@@ -396,11 +433,14 @@ def create_session(db, agent, workspace, title, task_id=None, native_id=None, co
                            conversation or native_id, model or "", effort or "")))
         if entry_choice:
             db.execute("DELETE FROM settings WHERE key=?", (entry_choice,))
+        if fresh_from:
+            db.execute("INSERT INTO settings(key, value) VALUES (?, ?)",
+                       (f"fresh.session:{conversation}:{native_id}", fresh_from))
     return native_id
 
 
 async def save_session(db, agent, workspace, title, task_id, native_id, attempts=20, conversation=None,
-                       model=None, effort=None, entry_choice=None):
+                       model=None, effort=None, entry_choice=None, fresh_from=None):
     """create_session, but patient with a database another process holds: short busy waits
     between pauses that let the screen keep working. Raises ProtocolError in plain words."""
     import asyncio
@@ -410,7 +450,7 @@ async def save_session(db, agent, workspace, title, task_id, native_id, attempts
         for attempt in range(attempts):
             try:
                 return create_session(db, agent, workspace, title, task_id, native_id, conversation,
-                                      model, effort, entry_choice)
+                                      model, effort, entry_choice, fresh_from)
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) and "busy" not in str(exc):
                     raise ProtocolError(f"The conversation could not be saved: {exc}.") from exc

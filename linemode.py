@@ -5,13 +5,17 @@ are no menus: /claude or /codex (one command per agent), /resume 3f2a9c1e.
 """
 
 import asyncio
+from contextlib import aclosing, contextmanager
+import signal
 import sys
+import termios
 import time
 
 import agents
 from agents import base as events
 import catchup
 import chat_evidence
+import fresh
 import history
 import redact
 import review
@@ -33,13 +37,15 @@ HELP = """  /new               start a new chat
   /review show      show the review request without sending it
   /catchup show     show turns xframe has not sent this agent
   /catchup send     send those turns, with your message if given
+  /fresh show       preview the selected agent's hand-over
+  /fresh [message]  start a fresh session in this chat and send the hand-over
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
   /trust             what this folder would load and whether each agent trusts it
   /exit              leave"""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/resume",
+LINE_COMMANDS = {"/new", "/help", "/sessions", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -71,26 +77,84 @@ async def turn(ws, prompt):
     request = prompt if isinstance(prompt, review.Request) else None
     empty = None
     ws.observe_replies = True
-    async for event in ws.send(prompt):
-        if isinstance(event, SessionStarted):
-            continue
-        if isinstance(event, catchup.Request):
-            out(event.shown)
-            continue
-        if isinstance(event, catchup.NothingToSend):
-            empty = event
-            continue
-        if request is not None:
-            out(request.shown)
-            request = None
-        if isinstance(event, events.TextDelta):
-            streamed = True
-        if isinstance(event, events.Text):
-            if not streamed:
-                out(event.text, end="")
-            streamed = False
-        show(event)
+    async with aclosing(ws.send(prompt)) as stream:
+        async for event in stream:
+            if isinstance(event, SessionStarted):
+                continue
+            if isinstance(event, (catchup.Request, fresh.Request)):
+                if isinstance(event, fresh.Request):
+                    out(event.divider)
+                continue
+            if isinstance(event, catchup.Delivery):
+                out(event.line)
+                continue
+            if isinstance(event, fresh.Finished):
+                if not event.active:
+                    out(fresh.previous(prompt.name))
+                continue
+            if isinstance(event, catchup.NothingToSend):
+                empty = event
+                continue
+            if request is not None:
+                out(request.shown)
+                request = None
+            if isinstance(event, events.TextDelta):
+                streamed = True
+            if isinstance(event, events.Text):
+                if not streamed:
+                    out(event.text, end="")
+                streamed = False
+            show(event)
     return empty
+
+
+@contextmanager
+def fresh_escape(ws):
+    """Let Esc stop a plain-mode hand-over while stdin is in canonical mode."""
+    if not sys.stdin.isatty():
+        yield
+        return
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    settings = termios.tcgetattr(fd)
+    settings[3] |= termios.NOFLSH
+    settings[6][termios.VQUIT] = b"\x1b"
+    loop = asyncio.get_running_loop()
+    previous = signal.getsignal(signal.SIGQUIT)
+    loop.add_signal_handler(signal.SIGQUIT, ws.interrupt)
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, settings)
+        yield
+    finally:
+        loop.remove_signal_handler(signal.SIGQUIT)
+        signal.signal(signal.SIGQUIT, previous)
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, original)
+        except termios.error:
+            pass
+
+
+async def fresh_command(ws, argument):
+    if catchup.team_active(ws.db, ws.thread.id):
+        out(catchup.CHAT_ONLY)
+    elif ws.task is not None:
+        out(fresh.CHAT_ONLY)
+    elif not ws.session or not ws.thread.id:
+        out(fresh.no_session(ws.name))
+    elif argument == "show":
+        pack = await fresh.read(ws.db, ws.thread.id, ws.session, ws.name)
+        if catchup.team_active(ws.db, ws.thread.id):
+            out(catchup.CHAT_ONLY)
+        else:
+            print(pack.text)
+    else:
+        try:
+            with fresh_escape(ws):
+                await turn(ws, fresh.Send(argument, ws.name))
+        except ProtocolError as exc:
+            out(str(exc))
+            if str(exc) != catchup.CHAT_ONLY:
+                out(fresh.previous(ws.name))
 
 
 def send(ws, prompt):
@@ -153,7 +217,7 @@ async def review_command(ws, argument):
         return
     rows = ws.db.execute("SELECT native_id FROM agent_sessions WHERE conversation=? AND agent=? "
                          "ORDER BY updated DESC", (ws.thread.id, agent))
-    session = next((sid for (sid,) in rows if not sessions.setting(ws.db, f"closed:{sid}")), None)
+    session = first_open_session(ws.db, ws.thread.id, rows)
     if session is None or not ws.status(agent).installed:
         out(f"  No open agent named {one_line(redact.terminal(argument), 60)}.")
         return
@@ -227,6 +291,12 @@ async def show_usage(ws):
         out(f"  tool cap    Codex {cap}")
 
 
+def first_open_session(db, conversation, rows):
+    aliases = sessions.fresh_sessions(db, conversation)
+    return next((sid for (sid,) in rows if aliases.get(sid, sid) == sid
+                 and not sessions.setting(db, f"closed:{sid}")), None)
+
+
 def run(db):
     ws = Workspace(db)
     selected = {}
@@ -271,7 +341,7 @@ def run(db):
                             rows = db.execute("SELECT native_id FROM agent_sessions WHERE conversation=? AND agent=? "
                                               "AND task_id IS NULL ORDER BY native_id=? DESC, updated DESC, rowid DESC",
                                               (conversation, key, selected.get(key)))
-                            session = next((sid for (sid,) in rows if not sessions.setting(db, f"closed:{sid}")), None)
+                            session = first_open_session(db, conversation, rows)
                             if session is not None:
                                 ws.resume(session)
                             else:
@@ -302,6 +372,8 @@ def run(db):
                         selected.clear()
                     name = sessions.conversation_name(ws.db, row["conversation"] or row["native_id"])
                     out(f"  resumed {agents.name(row['agent'])}: {one_line(name, 60)}")
+                    if sessions.fresh_was_cut(db, ws.thread.id, ws.session):
+                        out(fresh.previous(ws.name))
             elif command == "/evidence":
                 if not argument or argument.isdecimal() and len(argument) < 10:
                     number = int(argument or "1")
@@ -355,6 +427,11 @@ def run(db):
                 else:
                     preview = catchup.load(db, ws.thread.id, ws.session, ws.name)
                     print(catchup.pack(preview))  # pack already uses history's cleaning and redaction
+            elif command == "/fresh":
+                try:
+                    asyncio.run(fresh_command(ws, argument))
+                except KeyboardInterrupt:
+                    out("\n" + fresh.previous(ws.name))
             elif command == "/trust":
                 trust(ws)
             elif command == "/native":

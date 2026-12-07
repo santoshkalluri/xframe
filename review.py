@@ -113,7 +113,7 @@ def latest(db, conversation, folder, native_id):
         """, (conversation, conversation, native_id))
     for turn_id, native_id, agent, raw in rows:
         asked = json.loads(raw)
-        owner = reply_pack.owner_words(asked)
+        owner = asked.get("fresh_words") or reply_pack.owner_words(asked)
         if asked.get("relay") and not owner and "\n\n(xframe auto:" in asked.get("text", ""):
             continue
         if owner.strip() or asked.get("relay"):
