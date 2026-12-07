@@ -202,7 +202,8 @@ class SlashAlwaysWorks(unittest.TestCase):
             with self.subTest(with_tasks=with_tasks), Sandbox() as box:
                 names, ran, seen = self.walk(box, with_tasks)
                 self.assertTrue(all(seen), list(zip([*names, "/tasks", "/sessions", "/model", "/tasks"], seen)))
-                self.assertEqual(ran, [*names, "/tasks", "/sessions", "/model", "/tasks"])
+                # A row such as "/evidence structure" runs its command with the rest as the argument.
+                self.assertEqual(ran, [name.split()[0] for name in [*names, "/tasks", "/sessions", "/model", "/tasks"]])
 
     def test_a_list_with_nothing_to_pick_does_not_open(self):
         with Sandbox() as box:
@@ -335,8 +336,7 @@ class TabSwitchesAgent(unittest.TestCase):
                 await pilot.press("enter")
                 await until(pilot, lambda: app.ws.turn is not None, timeout=10)
                 await pilot.press("tab")
-                await until(pilot, lambda: app.current == "codex", timeout=10)
-                await pilot.press("escape")                    # ends the mode only
+                await until(pilot, lambda: app.current == "codex", timeout=10)    # the tap settles by itself
                 await pilot.pause(0.3)
                 running = app.panes["claude"].ws.busy
                 footer = plain_screen(app).splitlines()[-2]

@@ -836,7 +836,7 @@ class WatchTheWorker(unittest.TestCase):
                 self.assertIn("◐ team job · task 1 of", screen)           # and the chat's job line
 
 
-STOPPED_MENU = [["start it again", "s", "try 2 of 3"], ["details", "v", ""],
+STOPPED_MENU = [["start it again", "s", "try 2 of 3"], ["details", "v", ""], ["leave the card", "l"],
                 ["close this job: it will not ask again", "c", "nothing is deleted"]]
 
 

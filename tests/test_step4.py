@@ -514,7 +514,8 @@ class Storage(unittest.TestCase):
             ws.set_agent("claude")
             got = asyncio.run(drain(ws, "show my env [fake:secrets]"))
             shown = " ".join(e.output for e in got if isinstance(e, ev.Tool) and e.output)
-            self.assertIn("sk-ant-api03-", shown)                            # live: as printed
+            self.assertNotIn("sk-ant-api03-", shown)                         # live: masked on screen too
+            self.assertIn("[redacted: api key]", shown)
             stored = " ".join(p for p, in box.db.execute("SELECT payload FROM turn_events"))
             for secret in ("sk-ant-api03-", "ghp_", "AKIA", "hunter22", "BEGIN RSA PRIVATE KEY", "eyJhbGci"):
                 self.assertNotIn(secret, stored)

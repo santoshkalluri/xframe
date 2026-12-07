@@ -131,8 +131,7 @@ async def scenes(found):
             await until(pilot, lambda: app.turns_finished > finished, timeout=30)
             await pilot.pause(0.3)
             measure(app, palette, found)
-            app.start_switch_mode()
-            app.cancel_tap()
+            app.start_switch_mode(time.monotonic())     # a tap: the lit tab bar
             await pilot.pause(0.1)
             measure(app, palette, found)
             app.end_switch_mode()

@@ -60,7 +60,9 @@ class LiveTranscriptTests(unittest.TestCase):
             with self.subTest(with_tool=with_tool), Sandbox() as box:
                 run(box, scenario)
 
-    def test_a_tool_arriving_above_the_other_assistants_fold_keeps_it_visible(self):
+    def test_a_tool_arriving_below_the_other_assistants_fold_is_shown(self):
+        # The selected agent's running reply is the last thing in the chat; the other agent's
+        # running reply is one folded line above it.
         from agents.base import Text, Tool
 
         async def scenario(pilot, app):
@@ -90,22 +92,25 @@ class LiveTranscriptTests(unittest.TestCase):
             await pilot.press("ctrl+end")
             await to(pilot, app, "codex")
             await pilot.press("ctrl+end")
-            fold = "▸ ●  Claude Code working"
-            await until(pilot, lambda: fold in plain_screen(app))
+            await until(pilot, lambda: "qc-step-0049" in plain_screen(app))
+            folded = [ex for ex in app.exchanges if ex.agent == "claude" and ex.fold is not None]
+            self.assertEqual(len(folded), 1)
             transcript = app.transcript
-            # The next tool arrives after the fold has painted and before the
+            # The next tool arrives after the screen has painted and before the
             # viewport's asynchronous mount pass can bring in the new step.
             transcript.window_pending = True
             try:
                 next_step.set()
                 await pilot.pause(.25)
                 screen = plain_screen(app)
+                still_folded = folded[0].fold is not None and folded[0].fold.is_attached
             finally:
                 transcript.window_pending = False
                 stop.set()
                 await until(pilot, lambda: not app.running)
-            self.assertIn(fold, screen)
             self.assertIn("qc-step-0050", screen)
+            self.assertIn("Codex", screen.splitlines()[-7])     # its working line stays the last row of the chat
+            self.assertTrue(still_folded)
 
         with Sandbox() as box:
             run(box, scenario)

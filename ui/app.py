@@ -2535,6 +2535,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         text = self.composer.text
         chooser = self.chooser
         picker = chooser.picker if chooser.is_open else None
+        if (picker is not None and picker.separate_filter and self.is_command_text(text)
+                and not chooser.query and not Composer.snapshot_text(self.chooser_draft or ("", {})).strip()):
+            # "/" on this list's empty filter is the command list, as on every other list. Only
+            # with no chat draft held: the commands use the input, and a held draft is never lost.
+            self.close_chooser(restore_draft=False)
+            picker = None
         if picker is not None and (picker.separate_filter or picker.kind == "find"):
             if chooser.query != text:
                 chooser.filter(text)
@@ -3789,6 +3795,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     # -- sending --------------------------------------------------------------
     def submit_composer(self):
         """Decide what Enter took before the composer can handle another key."""
+        timer = getattr(self, "esc_timer", None)
+        if timer is not None:
+            # One Esc with text in the input acts after its double-tap window. An Enter inside that
+            # window ends it: that Esc was pressed before this message and never stops or takes it back.
+            timer.stop()
+            self.esc_timer = None
         text = self.composer.text
         stripped = text.strip()
         if self.ask is None and (search := saved_find.command(text)) is not None:

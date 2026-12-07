@@ -34,9 +34,10 @@ class ChatBasics(unittest.TestCase):
                 original = "  send to Claude  "
                 app.composer.set_value(original)
                 await keys_in_one_burst(app, "enter", "tab")
-                self.assertEqual(app.current, "codex")
+                self.assertEqual(app.input_target, "codex")       # the tap shows it at once
                 await settle(pilot, app, 1)
                 self.assertEqual(deliveries(box), [("claude", original)])
+                app.end_switch_mode()                # the tap settles now, as the next key would do
 
                 await to(pilot, app, "claude")
                 app.composer.set_value("before /codex")
