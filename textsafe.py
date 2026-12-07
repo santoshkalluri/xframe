@@ -25,22 +25,18 @@ _SEQUENCES = re.compile(
 _BIDI = dict.fromkeys(map(ord, "‪‫‬‭‮⁦⁧⁨⁩"), None)
 
 
+# Control characters (category Cc) except newline and tab, lone surrogates (Cs), and the
+# bidirectional overrides of _BIDI: one pattern, because a loop over every character made
+# opening a long saved chat take a second.
+_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\u202a-\u202e\u2066-\u2069]")
+
+
 def clean(text, *, tab=4):
     """Return text with escape sequences removed and only newlines kept as controls
     (tabs become `tab` spaces, or stay tabs with tab=None)."""
     text = str(text).replace("\r\n", "\n").replace("\r", "\n")
-    text = _SEQUENCES.sub("", text).translate(_BIDI)
-    out = []
-    for char in text:
-        if char == "\n":
-            out.append(char)
-        elif char == "\t":
-            out.append("\t" if tab is None else " " * tab)
-        elif unicodedata.category(char) in ("Cc", "Cs"):
-            continue
-        else:
-            out.append(char)
-    return "".join(out)
+    text = _CONTROLS.sub("", _SEQUENCES.sub("", text))
+    return text if tab is None else text.replace("\t", " " * tab)
 
 
 def one_line(text, limit=None):
