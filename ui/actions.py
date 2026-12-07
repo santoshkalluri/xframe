@@ -166,7 +166,7 @@ class Actions(ProviderMenu):
         conversation = self.thread.id
         names, pending = self.catchup_context()
         pack = await catchup.read(writer.ws.db, conversation, writer.ws.session, self.entry_name(writer.key),
-                                  names=names, pending=pending)
+                                  names=names, pending=pending, show_awareness=True)
         if self.thread.id == conversation and self.panes.get(writer.key) is writer:
             if catchup.team_active(writer.ws.db, conversation):
                 await self.note(catchup.CHAT_ONLY)

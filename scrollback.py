@@ -8,6 +8,7 @@ redacted there), followed by how to get back to them.
 from itertools import groupby
 
 import history
+import aware
 import agents
 import catchup
 import fresh
@@ -47,6 +48,8 @@ def render(db, native_ids, since, colour=True):
             for kind, data in logged:
                 if kind == "user" and data.get("mid"):
                     say("  > " + data.get("text", "") + "  (sent while it worked; read here)", "2")
+                    if row_text := aware.saved_row(data):
+                        say("  " + row_text, "2")
                 elif kind == "user":
                     if divider := data.get("fresh_divider"):
                         say(divider, "2")
@@ -54,6 +57,8 @@ def render(db, native_ids, since, colour=True):
                     say("> " + catchup.saved_line(data, logged), "1")
                     if data.get("earlier_turn"):
                         say("  " + reply_pack.attachment_note(data), "2")
+                    if row_text := aware.saved_row(data):
+                        say("  " + row_text, "2")
                 elif kind == "text":
                     say(data.get("text", ""))
                 elif kind == "tool_end":

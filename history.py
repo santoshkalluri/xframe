@@ -605,7 +605,12 @@ def catchup_headers(db, conversation, native_ids):
                             json_extract(e.payload, '$.catchup_turns')) END AS carried_turns,
                CASE WHEN t.native_id IN focus AND t.outcome = 'completed' THEN
                    COALESCE(json_extract(e.payload, '$.fresh_left_out'),
-                            json_extract(e.payload, '$.catchup_left_out')) END AS omitted_turns
+                            json_extract(e.payload, '$.catchup_left_out')) END AS omitted_turns,
+               CASE WHEN t.native_id IN focus AND t.outcome = 'completed' THEN (
+                   SELECT json_group_array(value)
+                   FROM turn_events u, json_each(u.payload, '$.aware_turns')
+                   WHERE u.turn_id=t.id AND u.kind='user'
+               ) END AS aware_turns
         FROM turns t LEFT JOIN turn_events e ON e.id = (
             SELECT id FROM turn_events WHERE turn_id = t.id AND kind = 'user' ORDER BY seq LIMIT 1)
         WHERE t.task_id IS NULL AND (t.conversation = ? OR (t.conversation IS NULL AND t.native_id IN

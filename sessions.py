@@ -429,7 +429,7 @@ def title_for(prompt, name):
 
 
 def create_session(db, agent, workspace, title, task_id=None, native_id=None, conversation=None,
-                   model=None, effort=None, entry_choice=None, fresh_from=None):
+                   model=None, effort=None, entry_choice=None, fresh_from=None, *, awareness=False):
     """Save a native ID the agent's adapter reserved (agents.get(agent).start_session), in a
     conversation (its own when none is named), with the model and effort of its entry."""
     if native_id is None:
@@ -445,11 +445,13 @@ def create_session(db, agent, workspace, title, task_id=None, native_id=None, co
         if fresh_from:
             db.execute("INSERT INTO settings(key, value) VALUES (?, ?)",
                        (f"fresh.session:{conversation}:{native_id}", fresh_from))
+        if awareness:
+            db.execute("INSERT INTO settings(key, value) VALUES (?, '1')", (f"aware.session:{native_id}",))
     return native_id
 
 
 async def save_session(db, agent, workspace, title, task_id, native_id, attempts=20, conversation=None,
-                       model=None, effort=None, entry_choice=None, fresh_from=None):
+                       model=None, effort=None, entry_choice=None, fresh_from=None, *, awareness=False):
     """create_session, but patient with a database another process holds: short busy waits
     between pauses that let the screen keep working. Raises ProtocolError in plain words."""
     import asyncio
@@ -459,7 +461,7 @@ async def save_session(db, agent, workspace, title, task_id, native_id, attempts
         for attempt in range(attempts):
             try:
                 return create_session(db, agent, workspace, title, task_id, native_id, conversation,
-                                      model, effort, entry_choice, fresh_from)
+                                      model, effort, entry_choice, fresh_from, awareness=awareness)
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) and "busy" not in str(exc):
                     raise ProtocolError(f"The conversation could not be saved: {exc}.") from exc
@@ -475,6 +477,7 @@ def forget_session(db, native_id):
     try:
         with db:
             db.execute("DELETE FROM agent_sessions WHERE native_id=?", (native_id,))
+            db.execute("DELETE FROM settings WHERE key=?", (f"aware.session:{native_id}",))
     except sqlite3.Error:
         pass
 

@@ -75,13 +75,17 @@ def _validate(name, values):
         raise ValueError("Use an HTTPS base URL without credentials, query or fragment, or HTTP on loopback.")
 
 
+def saved_profiles(db):
+    return [dict(row) for row in db.execute(
+        """SELECT id,name,runtime,endpoint,model,key_env, profile_id IS NOT NULL AS live_enabled
+        FROM provider_profiles LEFT JOIN live_provider_approvals ON profile_id=id
+        WHERE active=1 ORDER BY name""")]
+
+
 def manage(db, action, name=None, new_revision=False, expected_id=None, **fields):
     initialize(db)
     if action == "list":
-        return [dict(row) for row in db.execute(
-            """SELECT id,name,runtime,endpoint,model,key_env, profile_id IS NOT NULL AS live_enabled
-            FROM provider_profiles LEFT JOIN live_provider_approvals ON profile_id=id
-            WHERE active=1 ORDER BY name""")]
+        return saved_profiles(db)
     with db:
         db.execute("BEGIN IMMEDIATE")
         previous = db.execute("SELECT * FROM provider_profiles WHERE name=? AND active=1", (name,)).fetchone()
@@ -240,7 +244,7 @@ class Provider:
             raise ProtocolError(f"Set the credential in {self.key_env} before using {self.name}.")
         # The native runtime gets one selected credential and its own persistent home.
         env = {k: v for k, v in os.environ.items() if k in {
-            "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR", "XDG_RUNTIME_DIR",
+            "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR", "XDG_RUNTIME_DIR", "XFRAME_FIND_DB",
             "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
         }}
         env["HOME"] = str(self.directory)
@@ -546,8 +550,11 @@ def unload():
             agents.unregister(key)
 
 
-def load(db, keep=()):
-    rows = manage(db, "list")
+def load(db, keep=(), *, read_only=False):
+    if read_only and not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_profiles'").fetchone():
+        return
+    rows = saved_profiles(db) if read_only else manage(db, "list")
     unload()
     AgentAdapter.profile_key_names = frozenset(key for key, in db.execute(
         "SELECT DISTINCT key_env FROM provider_profiles") if isinstance(key, str))

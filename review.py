@@ -140,6 +140,8 @@ def _select(db, conversation, native_id):
                         short_line = asked["text"].removesuffix(suffix)
         else:
             owner = reply_pack.owner_words(asked)
+        if asked.get("aware_row"):
+            short_line = asked["aware_row"]
         if asked.get("relay") and not owner and "\n\n(xframe auto:" in asked.get("text", ""):
             continue
         messages = [data for _, data in history.user_messages(db, turn_id) if data.get("mid")]

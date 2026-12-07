@@ -477,12 +477,13 @@ class UserMessage(Widget):
     SHOWN_LINES = 6
 
     def __init__(self, text, glyphs, agent=None, terminal=False, relay=None, label=None, *,
-                 single=False, divider="", earlier_turn=""):
+                 single=False, divider="", earlier_turn="", awareness=""):
         super().__init__()
         self.text = text
         self.label = label              # the entry's name when it is not just the agent's ("Codex gpt-6.2-sol")
         self.relay = relay              # "Codex": "↪ with Codex's reply" after the text, in yellow
         self.earlier_turn = earlier_turn
+        self.awareness = awareness
         self.glyphs = glyphs
         self.single = single
         self.divider = divider
@@ -597,6 +598,8 @@ class UserMessage(Widget):
         if self.earlier_turn:
             out.append(Text("  " + cut(self.earlier_turn, width - 2, g.ellipsis),
                             style=meta_style("yellow"), no_wrap=True))
+        if self.awareness:
+            out.append(Text("  " + cut(self.awareness, width - 2, g.ellipsis), style=DIM, no_wrap=True))
         return out
 
     def render(self):
@@ -2446,7 +2449,7 @@ def item_row(widget):
     if isinstance(widget, UserMessage):
         make = partial(UserMessage, widget.text, widget.glyphs, widget.agent, widget.terminal,
                        widget.relay, widget.label, single=widget.single, divider=widget.divider,
-                       earlier_turn=widget.earlier_turn)
+                       earlier_turn=widget.earlier_turn, awareness=widget.awareness)
         return Row(make=make, top=top)
     from ui.terminal import CommandOutput
     if isinstance(widget, CommandOutput) and widget.stored_end is not None:
