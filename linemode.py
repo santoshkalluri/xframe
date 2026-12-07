@@ -471,23 +471,42 @@ def find_command(ws, argument, hits):
         if row is None:
             out("  " + saved_find.UNAVAILABLE)
             return hits
-        open_ids = [entry["session"] for entry in saved_find.chat_entries(ws.db, chat)]
+        entries = saved_find.chat_entries(ws.db, chat)
+        open_ids = [entry["session"] for entry in entries]
         aliases = sessions.fresh_sessions(ws.db, hit.conversation)
         target = sessions.setting(ws.db, f"chat.target:{hit.conversation}")
         if target:
             try:
-                saved_target = json.loads(target)
+                target = json.loads(target)
             except ValueError:
                 pass  # Older chats store a bare session id.
-            else:
-                if (isinstance(saved_target, list) and len(saved_target) == 5
-                        and isinstance(saved_target[0], str)):
-                    target = saved_target[0]
-        sid = next(sid for sid in (aliases.get(hit.native_id, hit.native_id),
-                                   aliases.get(target, target), chat["last_session"], *open_ids)
-                   if sid in open_ids)
-        ws.resume(sid, remember=False)
-        out(f"  Opened {hit.chat_name} · {hit.date}")
+        _, draft = find_draft(ws, conversation=hit.conversation)
+        for choice in (draft.get("recipient"), target, chat["last_session"], *open_ids):
+            if isinstance(choice, str):
+                sid = aliases.get(choice, choice)
+                if sid in open_ids:
+                    ws.resume(sid, remember=False)
+                    break
+            elif isinstance(choice, list) and len(choice) == 5:
+                sid, unused, agent, model, effort = choice
+                sid = aliases.get(sid, sid) if isinstance(sid, str) else None
+                if sid in open_ids:
+                    ws.resume(sid, remember=False)
+                    break
+                matching = next((entry["session"] for entry in entries
+                                 if entry["agent"] == agent and entry["model"] == model), None)
+                if matching:
+                    ws.resume(matching, remember=False)
+                    break
+                if not sid and isinstance(agent, str) and agents.known(agent) and not (
+                        getattr(agents.get(agent), "retired", False)
+                        or sessions.setting(ws.db, f"closed-unused:{hit.conversation}:{agent}")):
+                    ws.new_conversation()
+                    ws.thread.id = hit.conversation
+                    ws.agent, ws.entry_choice, ws.entry_model, ws.entry_effort = agent, unused, model, effort
+                    break
+        model = f" {ws.entry_model}" if ws.entry_model else ""
+        out(f"  Opened {hit.chat_name} · {hit.date} · agent: {ws.name}{model}")
         out(f"  Find match · {hit.speaker} · {hit.snippet}")
         label = saved_find.entry_labels(ws.db, chat, {hit.native_id: (row["agent"], row["model"])})
         for source in saved_find.sources(ws.db, hit.turn_id, label[hit.native_id], show_attachment=True):
@@ -524,9 +543,10 @@ def find_command(ws, argument, hits):
     return results.hits
 
 
-def find_draft(ws):
-    if ws.thread.id:
-        slot = f"draft:chat:{ws.thread.id}"
+def find_draft(ws, *, conversation=None):
+    conversation = conversation or ws.thread.id
+    if conversation:
+        slot = f"draft:chat:{conversation}"
     else:
         slot = "draft:folder:" + sha256(os.fsencode(ws.path)).hexdigest()
     value = sessions.setting(ws.db, slot)

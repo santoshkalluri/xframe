@@ -167,6 +167,7 @@ hint and stay in the input. XFRAME never clears text it did not act on.
                    next message, also while a reply runs
     ctrl+t         open the chosen agent's own program in its own window (as tab+left/right)
     pgup / pgdn    scroll; the transcript follows new output unless you scrolled up
+                   move one page through the /sessions and /find lists
     ctrl+c         interrupt, else clear the input, else twice to exit
     ctrl+d         exit when the input is empty
 

@@ -44,6 +44,8 @@ class Find:
 
     def attach_find_result(self):
         self.follow_input()
+        if not self.chooser.is_open or self.chooser.picker.kind != "find":
+            return
         choice = self.chooser.current()
         if choice is None:
             return

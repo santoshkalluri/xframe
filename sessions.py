@@ -325,16 +325,23 @@ def set_settings(db, pairs):
     """Save related choices together so another window sees the whole change."""
     try:
         with db:
-            db.executemany("INSERT INTO settings(key, value) VALUES (?, ?) "
-                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                           (stored(pair) for pair in pairs))
+            _put_settings(db, pairs)
         return True
     except sqlite3.Error:
         return False
 
 
-def write_draft(db, key, value, moved_from=None):
-    """Write or clear a draft, optionally clearing its old slot if nobody else saved there."""
+def _put_settings(db, pairs):
+    db.executemany("INSERT INTO settings(key, value) VALUES (?, ?) "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   (stored(pair) for pair in pairs))
+
+
+def write_draft(db, key, value, moved_from=None, *, settings=()):
+    """Write or clear a draft and its related settings in one transaction.
+
+    When a draft moves, clear the old slot if nobody else saved there.
+    """
     try:
         with db:
             if value is None:
@@ -344,6 +351,8 @@ def write_draft(db, key, value, moved_from=None):
                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
             if moved_from is not None:
                 db.execute("DELETE FROM settings WHERE key=? AND value=?", moved_from)
+            if settings:
+                _put_settings(db, settings)
         return True
     except sqlite3.Error:
         return False
