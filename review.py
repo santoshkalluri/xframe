@@ -1,14 +1,12 @@
 """Build a manual review from the ordinary chat's saved observations."""
 
 from dataclasses import dataclass
-from itertools import islice
 import json
 from pathlib import Path
 import re
 import time
 
 import agents
-import catchup
 import history
 import reply_pack
 import sessions
@@ -75,7 +73,6 @@ class Source:
     failed_output: dict
     attachment_note: str = ""
     attached: str = ""
-    handover: str = ""
     skipped: str = ""
 
 
@@ -107,8 +104,7 @@ def named(argument, agent, *labels):
 def _select(db, conversation, native_id):
     if not conversation or not native_id:
         return None
-    entry = [native_id, *(candidate for candidate, active in sessions.fresh_sessions(db, conversation).items()
-                          if candidate != native_id and active == native_id)]
+    entry = sessions.entry_sessions(db, conversation, native_id)
     rows = db.execute("""
         SELECT t.id, t.native_id, t.agent, t.outcome, u.payload
         FROM turns t JOIN turn_events u ON u.id=(
@@ -118,6 +114,10 @@ def _select(db, conversation, native_id):
           AND t.native_id IN (SELECT value FROM json_each(?)) AND t.task_id IS NULL AND t.finished IS NOT NULL
           AND t.outcome IN ('completed', 'interrupted', 'failed', 'crashed')
           AND json_extract(u.payload, '$.review_turn') IS NULL
+          AND (t.outcome <> 'completed' OR (
+               json_extract(u.payload, '$.catchup_turns') IS NULL
+               AND json_extract(u.payload, '$.fresh_divider') IS NULL
+               AND json_extract(u.payload, '$.fresh_words') IS NULL))
           AND json_extract(u.payload, '$.plan') IS NOT TRUE
           AND json_extract(u.payload, '$.advice') IS NOT TRUE
         ORDER BY t.finished DESC, t.id DESC
@@ -125,25 +125,11 @@ def _select(db, conversation, native_id):
     skipped = ""
     for turn_id, native_id, agent, outcome, raw in rows:
         asked = json.loads(raw)
-        refreshing = bool(asked.get("fresh_divider")) or "fresh_words" in asked
-        carried = refreshing or bool(asked.get("catchup_turns"))
-        short_line = ""
-        if carried:
-            owner = asked.get("fresh_words", "") if refreshing else catchup.sent_words(asked)
-            if owner.strip():
-                if summary := asked.get("pack_summary"):
-                    short_line = catchup.ShortLine(summary, "", refreshing=refreshing,
-                                                   delivered=asked.get("pack_delivered"))
-                else:
-                    suffix = " · " + one_line(reply_pack.safe(owner))
-                    if asked["text"].endswith(suffix):
-                        short_line = asked["text"].removesuffix(suffix)
-        else:
-            owner = reply_pack.owner_words(asked)
+        owner = reply_pack.owner_words(asked)
         if asked.get("relay") and not owner and "\n\n(xframe auto:" in asked.get("text", ""):
             continue
         messages = [data for _, data in history.user_messages(db, turn_id) if data.get("mid")]
-        if owner.strip() or messages or asked.get("relay") or asked.get("earlier_turn") or carried:
+        if owner.strip() or messages or asked.get("relay") or asked.get("earlier_turn"):
             if outcome != "completed":
                 if not skipped:
                     skipped = ("The newest turn was stopped; this reviews the reply before it."
@@ -155,7 +141,7 @@ def _select(db, conversation, native_id):
                 steered = [f"(sent during the reply)\n{words}" for data in messages
                            if (words := reply_pack.owner_words(data)).strip()]
                 owner = "\n\n".join(filter(None, (owner, *steered)))
-            return turn_id, native_id, agent, asked, owner, short_line, skipped
+            return turn_id, native_id, agent, asked, owner, bool(messages), skipped
     return None
 
 
@@ -168,8 +154,18 @@ def latest(db, conversation, folder, native_id):
     selected = _select(db, conversation, native_id)
     if selected is None:
         return None
-    turn_id, native_id, agent, asked, owner, short_line, skipped = selected
-    claim = history.final_answer(db, turn_id)
+    turn_id, native_id, agent, asked, owner, steered, skipped = selected
+    if steered:
+        # An acknowledgement can be saved as a separate completed message after the answer.
+        answers = [reply_pack.answer_text(answer) for answer in history.final_answers(db, turn_id)][::-1]
+        combined = "\n\n".join(answers)
+        if len(combined) > CLAIM_LIMIT and len(answers) > 1:
+            # Leave room for each segment even if one of them repeats a long owner message.
+            room = (CLAIM_LIMIT - 2 * (len(answers) - 1)) // len(answers)
+            combined = "\n\n".join(reply_pack.bounded(answer, room, tail=True) for answer in answers)
+        claim = {"text": combined} if combined else {}
+    else:
+        claim = history.final_answer(db, turn_id)
     session = sessions.get_session(db, native_id)
     book = history.reply_evidence(db, turn_id) or {}
     note = reply_pack.attachment_note(asked)
@@ -177,7 +173,7 @@ def latest(db, conversation, folder, native_id):
     attached = (reply_pack.attached_text(asked) if note and type(attached_id) is int
                 and attached_id != turn_id else "")
     return Source(turn_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
-                  owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached, short_line, skipped)
+                  owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached, skipped)
 
 
 def _files(source, room):
@@ -240,9 +236,8 @@ def pack(source):
     note = reply_pack.bounded(source.attachment_note, 400)
     owner = reply_pack.bounded_owner(source.owner, OWNER_LIMIT - (len(note) + 1 if note else 0))
     parts = ["Owner's message\n" + "\n".join(filter(None, (owner, note)))]
-    if source.skipped or source.handover:
-        parts.append("xframe's message\n" + "\n".join(filter(None, (
-            source.skipped, reply_pack.bounded(source.handover, 400)))))
+    if source.skipped:
+        parts.append("xframe's message\n" + source.skipped)
     if source.attached:
         parts.append("Attached to the owner's message (an agent's account, not evidence)\n"
                      + reply_pack.bounded(source.attached, ATTACHED_LIMIT, tail=True))
@@ -258,7 +253,7 @@ def pack(source):
 
 
 def verdict_for(answer):
-    for line in islice((line for line in answer.splitlines() if line.strip()), 5):
+    for line in answer.splitlines():
         if match := _VERDICT_PREFIX.match(line):
             words = line[match.end():].strip(_VERDICT_EDGES)
             normalized = " ".join(words.casefold().split())

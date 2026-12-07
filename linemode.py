@@ -668,12 +668,14 @@ def run(db):
                 if topic == "structure":
                     show_structure(ws, position.strip())
                 elif not argument or argument.isdecimal() and len(argument) < 10:
-                    number = int(argument or "1")
-                    replies = (history.evidence_replies(db, ws.thread.id, limit=number, native_id=ws.session)
-                               if ws.session else [])
-                    if 1 <= number <= len(replies):
-                        default_id = review.latest_id(db, ws.thread.id, ws.session) if not argument else None
-                        turn_id = default_id or replies[number - 1]["id"]
+                    if argument:
+                        number = int(argument)
+                        replies = (history.evidence_replies(db, ws.thread.id, limit=number, native_id=ws.session,
+                                                            entry_history=True) if ws.session else [])
+                        turn_id = replies[number - 1]["id"] if 1 <= number <= len(replies) else None
+                    else:
+                        turn_id = review.latest_id(db, ws.thread.id, ws.session)
+                    if turn_id is not None:
                         book = history.reply_evidence(db, turn_id)
                         if book is None:
                             out("  xframe has no saved evidence for this reply.")
@@ -689,8 +691,8 @@ def run(db):
                 else:
                     out("  Use /evidence or /evidence N (1 = last reply).")
                     if argument == "earlier":
-                        replies = (history.evidence_replies(db, ws.thread.id, limit=5, native_id=ws.session)
-                                   if ws.session else [])
+                        replies = (history.evidence_replies(db, ws.thread.id, limit=5, native_id=ws.session,
+                                                            entry_history=True) if ws.session else [])
                         for number, reply in enumerate(replies, 1):
                             out(f"  {number}  {one_line(redact.terminal(reply['prompt'] or ''), 80)}")
             elif command == "/review":

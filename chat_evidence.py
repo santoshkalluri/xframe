@@ -313,9 +313,13 @@ def look_only(message):
                 words[0] == "check" and any(word in ("box", "boxes", "checkbox", "checkboxes")
                                             for word in words[1:3])):
             return False
+        if (saw_request and words == ["nothing", "else"]
+                or saw_no_changes and words == ["even", "if", "a", "fix", "is", "obvious"]):
+            continue
         saw_request = True
         cue = [word for word in words[:3] if word != "-"]
-        if any(starts(cue, phrase, typos=True) for phrase in _NO_CHANGES) or any(
+        if words == ["leave", "every", "file", "untouched"] or any(
+                starts(cue, phrase, typos=True) for phrase in _NO_CHANGES) or any(
                 starts(words, f"{negation} {verb}", typos=True) for negation in _NEGATE for verb in _CHANGE):
             saw_no_changes = True
         elif any(starts(words, phrase) for phrase in _TELL) or any(

@@ -178,6 +178,12 @@ def fresh_sessions(db, conversation=None):
     return {sid: active[root] for sid, root in roots.items()}
 
 
+def entry_sessions(db, conversation, native_id):
+    """The selected session and its predecessors in the same entry."""
+    return [native_id, *(candidate for candidate, active in fresh_sessions(db, conversation).items()
+                         if candidate != native_id and active == native_id)]
+
+
 def fresh_was_cut(db, conversation, active):
     """Whether reopening the active entry should mention a hand-over cut by an app exit."""
     prefix = f"fresh.session:{conversation}:"

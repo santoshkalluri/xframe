@@ -15,7 +15,7 @@ from test_app import plain_screen, until
 from test_catchup import add_entry, talk
 from test_p5_send import bands
 from ui.items import Line, UserMessage
-from test_review import line_mode, plain_source
+from test_review import line_mode, pack_in, plain_source
 from test_step16 import run, send, settle, to, turns
 
 INTRO = "This is a fresh session continuing this chat, built by xframe from its own records."
@@ -341,16 +341,24 @@ class FreshSession(unittest.TestCase):
             self.assertNotEqual(new, codex.session)
             self.assertNotEqual(sessions.context_of(box.db, new), sessions.context_of(box.db, codex.session))
             self.assertIsNotNone(sessions.context_of(box.db, new))
-            own = line_mode(box, f"/resume {codex.session}", "/catchup show")
+            resume = f"/resume {codex.session}"
+            own = line_mode(box, resume, "/catchup show")
             self.assertIn("Nothing to catch up: xframe has sent Codex every finished turn of this chat.", own)
             other = line_mode(box, f"/resume {claude.session}", "/catchup show")
             for expected in ("fresh session for Codex: finished", WORDS, "fresh-note.txt", "exit 0"):
                 self.assertIn(expected, other)
             self.assertNotIn(INTRO, other)
-            output = line_mode(box, f"/resume {codex.session}", "/evidence", "/review show")
-            self.assertIn("fresh-note.txt", output)
-            self.assertIn(WORDS, output)
-            self.assertNotIn(INTRO, output)
+            evidence = line_mode(box, resume, "/evidence")
+            self.assertIn("exit 0  cat note.txt", evidence)
+            self.assertNotIn("fresh-note.txt", evidence)
+            earlier = line_mode(box, resume, "/evidence 1", "/evidence earlier")
+            self.assertIn("new  fresh-note.txt", earlier)
+            self.assertIn(WORDS, earlier)
+            shown = pack_in(line_mode(box, resume, "/review show"))
+            self.assertTrue(shown.startswith("Owner's message\nKeep the generated note.\n"))
+            self.assertNotIn("fresh-note.txt", shown)
+            self.assertNotIn(WORDS, shown)
+            self.assertNotIn(INTRO, evidence + earlier + shown)
 
             async def scenario(pilot, app):
                 await app.resume_conversation(codex.thread.id)

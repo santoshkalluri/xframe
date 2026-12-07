@@ -20,6 +20,7 @@ import time
 from weakref import WeakValueDictionary
 
 import redact
+import sessions
 import textsafe
 
 OVERLAP_NOTE = "Another agent was also working during this reply; some of these changes may be its."
@@ -379,25 +380,28 @@ def exit_recorded(db, turn_id):
                       (turn_id,)).fetchone() is not None
 
 
-def evidence_replies(db, conversation, limit=-1, *, native_id=None, finished_only=True):
+def evidence_replies(db, conversation, limit=-1, *, native_id=None, finished_only=True, entry_history=False):
     """Reply identities and first owner message, including reviews attached to the entry."""
+    entry = sessions.entry_sessions(db, conversation, native_id) if native_id and entry_history else [native_id]
     return db.execute("""
         SELECT t.id, t.agent, t.started, t.outcome,
                (SELECT json_extract(u.payload, '$.text') FROM turn_events u
                 WHERE u.turn_id=t.id AND u.kind='user' ORDER BY u.seq LIMIT 1) AS prompt
         FROM turns t
-        WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
-               (SELECT native_id FROM agent_sessions WHERE conversation=?)))
+        WHERE (t.conversation=:conversation OR (t.conversation IS NULL AND t.native_id IN
+               (SELECT native_id FROM agent_sessions WHERE conversation=:conversation)))
           AND t.task_id IS NULL AND t.outcome NOT IN ('running', 'native')
-          AND (NOT ? OR t.outcome='completed')
-          AND (? IS NULL OR t.native_id=? OR EXISTS (
+          AND (NOT :finished_only OR t.outcome='completed')
+          AND (:native_id IS NULL OR t.native_id IN (SELECT value FROM json_each(:entry)) OR EXISTS (
                SELECT 1 FROM turn_events r
                JOIN turns source ON source.id=json_extract(r.payload, '$.review_turn')
-               WHERE r.turn_id=t.id AND r.kind='user' AND source.native_id=?))
+               WHERE r.turn_id=t.id AND r.kind='user'
+                 AND source.native_id IN (SELECT value FROM json_each(:entry))))
           AND NOT EXISTS (SELECT 1 FROM turn_events u WHERE u.turn_id=t.id AND u.kind='user'
                AND (json_extract(u.payload, '$.plan') OR json_extract(u.payload, '$.advice')))
-        ORDER BY COALESCE(t.finished, t.started) DESC, t.id DESC LIMIT ?
-        """, (conversation, conversation, finished_only, native_id, native_id, native_id, limit)).fetchall()
+        ORDER BY COALESCE(t.finished, t.started) DESC, t.id DESC LIMIT :limit
+        """, dict(conversation=conversation, finished_only=finished_only, native_id=native_id,
+                  entry=json.dumps(entry), limit=limit)).fetchall()
 
 
 def reply_evidence(db, turn_id):
@@ -412,14 +416,18 @@ def evidence_review_events(db, turn_id):
         yield kind, _event_payload(kind, payload)
 
 
-def final_answer(db, turn_id):
-    """The last final answer, leaving out commentary saved as partial text."""
+def final_answers(db, turn_id):
+    """Completed text segments, newest first."""
     for (raw,) in db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='text' "
                              "AND json_extract(payload, '$.partial') IS NOT TRUE ORDER BY seq DESC", (turn_id,)):
         data = textsafe.stored(json.loads(raw))
         if data.get("text", "").strip():
-            return data
-    return {}
+            yield data
+
+
+def final_answer(db, turn_id):
+    """The last final answer, leaving out commentary saved as partial text."""
+    return next(final_answers(db, turn_id), {})
 
 
 def chat_reviews(db, turn_id):

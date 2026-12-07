@@ -918,7 +918,7 @@ class Workspace:
                     if limit:
                         recorder.add(events.Error(limit))
                         yield events.Error(limit)
-                if reviewing and verdict is None and isinstance(event, events.Text) and event.text.strip():
+                if reviewing and verdict in (None, "none given") and isinstance(event, events.Text):
                     # The recorder may split this answer around a steered message.
                     verdict = review.verdict_for(event.text)
                 recorder.add(event, point)

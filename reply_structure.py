@@ -406,12 +406,14 @@ def _lookup(folder, scratch, map_files, queries, past_end, deadline, cancelled):
         return results, "", None, f"The code map could not be read. {BUILD}"
 
 
-def _file_sections(files, commands, steps, write_steps, parts, results, built, late):
+def _file_sections(files, commands, steps, write_steps, removals, parts, results, built, late):
     for row, name, path in files:
         symbols, notes = parts[id(row)]
         info = folder_snapshot._stat(path, strict=True) if path is not None else None
-        changed = max(row.get("ctime_ns") or 0, info[2] if info else 0) or None
-        items = [("", structure_timing.line(path, changed, commands, steps, write_steps))]
+        removed = row["kind"] == "removed"
+        changed = None if removed else max(row.get("ctime_ns") or 0, info[2] if info else 0) or None
+        items = [("", structure_timing.line(path, changed, commands, steps, write_steps,
+                                            removals.get(path) if removed else None))]
         if built is not None:
             mtime = max(row.get("mtime_ns") or 0, info[1] if info else 0)
             if mtime > int(built * 10**9):
@@ -459,6 +461,9 @@ def details(book, folder, *, started=None, steps=None, stopped=False, cancelled=
     commands = tuple(structure_timing.checks(book["commands"]))
     write_steps = tuple(structure_timing.write_steps(steps)) if commands else ()
     groups = _groups(_rename_rows(book["files"], folder, steps, book, deadline), folder)
+    removals = (structure_timing.removals(steps, folder)
+                if folder is not None and commands and any(row["kind"] == "removed" for row in book["files"])
+                else {})
     plans = _map_plan(groups, folder)
 
     commits, parts, past_end = {}, {}, set()
@@ -499,7 +504,7 @@ def details(book, folder, *, started=None, steps=None, stopped=False, cancelled=
                 sections.append((f"Map in {label}", []))
             if note and not (late and stamp and queries):
                 sections.append((note, []))
-        sections.extend(_file_sections(files, commands, steps, write_steps, parts, results, built, late))
+        sections.extend(_file_sections(files, commands, steps, write_steps, removals, parts, results, built, late))
     if not groups:
         sections.append(("No changed source files were recorded for this reply.", []))
     sections.extend((redact.terminal(line), []) for line in book.get("notes", ())

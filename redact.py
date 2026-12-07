@@ -94,6 +94,7 @@ def _value_end(value, start, wrap=None, *, stop_at_line=False):
 
 # The mark inside its quotes, or after an opening quote that was never closed on that line.
 _KEPT_QUOTED = re.compile(r"""(["'\x60])\[redacted: [^\]\r\n]+\](?:\1|\\?(?=[\r\n]|\Z))""")
+_KEPT_TRIPLE = re.compile(r"""("{3}|'{3})\s*\[redacted: secret\]\s*\1""")
 
 
 def _mask_shell_secrets(value):
@@ -108,6 +109,8 @@ def _mask_shell_secrets(value):
         if (kept := _KEPT_QUOTED.match(value, start)) and (
                 kept.end() == end or value[kept.end():kept.end() + 1] in ("\r", "\n")):
             continue
+        if (kept := _KEPT_TRIPLE.match(value, start)) and kept.end() == end:
+            continue
         if end > start:
             pieces.extend((value[cursor:start], MARK.format("secret")))
             cursor = end
@@ -120,6 +123,11 @@ _QUOTED_ASSIGNMENT = re.compile(
     r"""["'\x60]?[^\S\r\n]*[:=][^\S\r\n]*)(?P<quote>["'\x60])"""
     r"""(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*(?:(?P<closing>(?P=quote))|\\?(?=[\r\n]|\Z))"""
 )
+_TRIPLE_PASSWORD = re.compile(
+    r"""(?i)(?P<key>(?:password|passwd)["']?[ \t]*[:=][ \t]*)"""
+    r"""(?P<quote>"{3}|'{3})(?P<body>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)""", re.S)
+_SPLIT_JSON = re.compile(
+    rf"""(?i)("{_ASSIGNMENT_KEY}"[ \t]*:[ \t]*\r?\n[ \t]*")(?:\\[^\r\n]|[^"\\\r\n])*(")""")
 _JOINED_BARE = re.compile(rf"""=[^\s="'\\{_BACKTICK},;&|<>()]{{1,256}}(?=["']|\\[ \t])""")
 _COMPACT_KEY = re.compile(rf"{_ASSIGNMENT_KEY}\Z", re.I)
 _WRAPPED_KEY = re.compile(r"""["'][\w.-]*\Z""")
@@ -144,6 +152,13 @@ def _replace_spans(value, pattern, replacement):
 
 def _mask_quoted_assignment(match):
     value, end = match.string, match.end()
+    if triple := _TRIPLE_PASSWORD.match(value, match.start()):
+        body = triple["body"]
+        first = re.match(r"\r?\n[ \t]*", body)
+        last = re.search(r"\r?\n[ \t]*\Z", body[first.end() if first else 0:])
+        prefix, suffix = (first[0] if first else ""), (last[0] if last else "")
+        quote = triple["quote"]
+        return triple.end(), triple["key"] + quote + prefix + MARK.format("secret") + suffix + quote
     key, quote, closing = match["key"], match["quote"], match["closing"] or ""
     if (closing and quote != _BACKTICK and key.endswith("=") and not any(c.isspace() for c in key)
             and value[end:end + 1] and value[end] not in "\r\n \t,;&|<>()]}"
@@ -164,6 +179,8 @@ def _mask_joined_bare(match):
 
 
 def _mask_assignments(value):
+    if "\n" in value:
+        value = _SPLIT_JSON.sub(lambda m: m[1] + MARK.format("secret") + m[2], value)
     value = _replace_spans(value, _QUOTED_ASSIGNMENT, _mask_quoted_assignment)
     if "\\" in value or '"' in value or "'" in value:
         value = _replace_spans(value, _JOINED_BARE, _mask_joined_bare)
@@ -177,16 +194,22 @@ _CODE_NAME = re.compile(r"[A-Za-z_]+(?:\.[A-Za-z_]+)+[)\]}:]*\Z")
 _SPACED_ASSIGNMENT = re.compile(r"[a-z_]+[ \t]+=[ \t]+\Z")
 _CODE_REFERENCE = re.compile(r"\w+(?:\.\w+)*[)\]}:]*\Z")
 _DIGIT_INSIDE_WORD = re.compile(r"\d[^\W\d_]")
+_LONG_DIGIT_SUFFIX = re.compile(r"[A-Za-z_]+_[0-9]{12,}[)\]}:]*")
 _KEY_WORD = re.compile(r"[A-Za-z][A-Za-z_-]*")
+_SHELL_REF = r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})"
+_HEADER_REF = re.compile(_SHELL_REF, re.A)
+_COOKIE_REF = re.compile(rf"(?:[A-Za-z0-9!#$%&*+.^_~|-]+=)?{_SHELL_REF}", re.A)
 
 
 def _code_value(match):
     value = match.group(2)
     if _CODE_CALL.match(value) or _CODE_NAME.match(value):
         return True
+    if _HEADER_REF.fullmatch(value) and re.fullmatch(r"(?i)api-key[ \t]*:[ \t]*", match[1]):
+        return True
     if (_SPACED_ASSIGNMENT.fullmatch(match.group(1)) and _CODE_REFERENCE.fullmatch(value)
             and (value[0].isalpha() or "_" in value or "." in value)
-            and not _DIGIT_INSIDE_WORD.search(value)):
+            and not _DIGIT_INSIDE_WORD.search(value) and not _LONG_DIGIT_SUFFIX.fullmatch(value)):
         return True
     return value.rstrip(")]}:") == _KEY_WORD.match(match.group(1)).group()
 
@@ -203,7 +226,8 @@ _COOKIE_HEADER = re.compile(
 
 def _mask_header_value(match, kind):
     quote, closing = match["quote"] or "", match["closing"] or ""
-    if _already_masked(match.string, match.end(1) + len(quote), match.end() - len(closing)):
+    start, end = match.end(1) + len(quote), match.end() - len(closing)
+    if _already_masked(match.string, start, end) or _header_reference(match.string[start:end], kind):
         return match[0]
     return match[1] + quote + MARK.format(kind) + closing
 
@@ -221,6 +245,9 @@ _FOLDED_HEAD = re.compile(
 _COOKIE_PAIR = re.compile(r"[A-Za-z0-9!#$%&*+.^_~|-]{1,128}=")
 _BARE_SCHEME = re.compile(r"(?im)^[ \t]{0,64}(bearer|basic)[ \t]{1,64}", re.A)
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{12,}")
+_SPLIT_BEARER = re.compile(
+    r"""(?i)(\bauthorization[ \t]*:[ \t]*bearer["']?[ \t]*\r?\n[ \t]*)"""
+    r"""[A-Za-z0-9._~+/=-]+(?=[ \t]*(?:["']|\r?\n|\Z))""")
 _BASIC_TOKEN = re.compile(r"[A-Za-z0-9+/]{2,}={0,2}")
 _ESCAPED_AUTH = re.compile(
     r"(:(?<=(?i:authorization):)(?<![A-Za-z0-9](?i:authorization):)"
@@ -237,6 +264,11 @@ def _header_kind(header, value, start):
         scheme = _AUTH_SCHEME.match(value, start)
         return (scheme.end(), _scheme_kind(scheme[1])) if scheme else (start, None)
     return start, "cookie" if header.endswith("cookie") else "secret"
+
+
+def _header_reference(value, kind):
+    pattern = _COOKIE_REF if kind == "cookie" else _HEADER_REF if kind == "secret" else None
+    return pattern is not None and pattern.fullmatch(value.rstrip(" \t"))
 
 
 def _closing_quote(value, start, quote, escape=""):
@@ -268,7 +300,7 @@ def _mask_json_header(match):
     if not kind:
         return None
     end = _closing_quote(value, match.end(), match["quote"], escape)
-    if start < end and not _already_masked(value, start, end):
+    if start < end and not (_already_masked(value, start, end) or _header_reference(value[start:end], kind)):
         return end, value[match.start():start] + MARK.format(kind)
     return None
 
@@ -293,7 +325,7 @@ def _mask_folded_header(match):
     if kind == "secret" and not (quote or match[0].endswith((" ", "\t"))):
         return None
     end = _closing_quote(value, start, quote) if quote else _line_end(value, start)
-    if start < end and not _already_masked(value, start, end):
+    if start < end and not (_already_masked(value, start, end) or _header_reference(value[start:end], kind)):
         return end, value[match.start():start] + MARK.format(kind)
     return None
 
@@ -315,8 +347,9 @@ def _mask_bare_scheme(match):
 
 
 def _mask_cookie(match):
-    if (match.end("head") == match.end()
-            or _already_masked(match.string, match.end("head"), match.end())):
+    start, end = match.end("head"), match.end()
+    if (start == end or _already_masked(match.string, start, end)
+            or _header_reference(match.string[start:end], "cookie")):
         return match[0]
     return (match["outer"] or "") + match["head"] + MARK.format("cookie")
 
@@ -392,6 +425,7 @@ def _mask_text(value):
     if '"' in value or "'" in value:
         value = _replace_spans(value, _JSON_HEADER, _mask_json_header)
     if "\n" in value:
+        value = _SPLIT_BEARER.sub(lambda m: m[1] + MARK.format("token"), value)
         value = _replace_spans(value, _FOLDED_BREAK, _mask_folded_header)
     if "\\ " in value or "\\\t" in value:
         value = _ESCAPED_AUTH.sub(lambda m: m[1] + MARK.format(_scheme_kind(m[2])), value)
