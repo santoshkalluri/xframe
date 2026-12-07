@@ -266,11 +266,12 @@ they are sent: a crash loses them.
                         This can save tokens on long jobs. It does nothing for short jobs. The default, /tool-cap off, lets Codex decide.
     /usage              plan usage per agent, with reset times, where and when it was seen,
                         and Codex credits when reported
-    /evidence           what xframe saw in the last finished reply. In full-screen mode,
+    /evidence           what xframe saw in the selected entry's last finished reply. In full-screen mode,
                         /evidence earlier opens the reply picker and /evidence all opens the full list.
-    /evidence structure changed code and check timing for the selected entry's last reply.
+    /evidence structure changed code and check timing for the selected entry's last finished reply.
                         Use /evidence structure earlier to find another reply (plain mode uses a number).
-                        Map leads can be incomplete or out of date. They give no proof that tests passed.
+                        Leads from the code map may be incomplete or out of date.
+                        They give no proof that tests passed.
     /review [agent]     ask another agent to review the selected agent's last finished ordinary reply
     /review show        preview the review request. Sending it reads the folder again.
     /catchup show       see finished turns xframe has not sent the selected agent

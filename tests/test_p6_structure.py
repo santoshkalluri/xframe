@@ -194,7 +194,7 @@ class Structure(unittest.TestCase):
                 output = line_view(ws, "/evidence structure")
                 self.assertIn("projects/nested/", output)
                 self.assertIn("\n  core.py\n", output)
-                self.assertIn(timing + ":", output.split("core.py", 1)[1])
+                self.assertIn(timing + " (by times reported by the agent):", output.split("core.py", 1)[1])
                 self.assertNotIn("decoy", output)
 
     def test_nested_map_copy_ignores_sparse_home_map_and_cleans_up(self):
@@ -515,7 +515,7 @@ class Structure(unittest.TestCase):
         self.assertIn("/evidence structure", readme)
         self.assertIn("proof that tests passed", readme)
 
-    def test_failed_and_garbage_map_output_give_no_leads(self):
+    def test_failed_and_garbage_map_output_are_reported(self):
         with Sandbox() as box:
             source_repo(box.workspace)
             ws, _ = plain(box, "structureafter")
@@ -523,7 +523,7 @@ class Structure(unittest.TestCase):
                 with self.subTest(mode=mode):
                     fake_map(box, mode)
                     output = line_view(ws, "/evidence structure")
-                    self.assertIn("the map gave no leads", output)
+                    self.assertIn("the map lookup failed", output)
                     self.assertIn(AFTER, output)
                     self.assertNotIn("junk.py", output)
                     self.assertNotIn("should not leak", output)

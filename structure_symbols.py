@@ -8,10 +8,10 @@ import os
 from pathlib import Path
 import re
 import stat
-import tempfile
 import time
 
 import folder_snapshot
+import structure_scratch
 
 PYTHON = {".py", ".pyi", ".pyw"}
 FILE_BYTES = 64 * 1024
@@ -136,13 +136,39 @@ def _matching_source(path, expected_hash, deadline):
         return bytes(data), ""
 
 
+def git_root(path):
+    return next((parent for parent in path.parents if (parent / ".git").exists()), None)
+
+
+def saved_status(path, row, info, deadline):
+    """Add the file status alongside names saved by the small-folder comparison."""
+    if row["kind"] == "removed":
+        return ["The file was removed in this reply."]
+    notes = []
+    if row["kind"] == "new":
+        notes.append("The file was new in this reply.")
+    if info is None:
+        notes.append("The file is no longer there.")
+    elif (row.get("hash") and info[1:3] != (row.get("mtime_ns"), row.get("ctime_ns"))
+            and time.monotonic() < deadline):
+        try:
+            _, note = _matching_source(path, row["hash"], deadline)
+            if note:
+                notes.append(note)
+        except OSError:
+            notes.append("The file could not be read for comparison.")
+    if git_root(path) is None:
+        notes.append("The file is not in a Git repository.")
+    return notes
+
+
 def git_parts(path, row, started, chat_folder, deadline, commits):
     """Compare the saved file bytes with a committed version using read-only Git commands."""
     if row["kind"] == "removed":
         return {}, "The file was removed in this reply."
     if row["kind"] == "new":
         return {}, "The file was new in this reply."
-    repo = next((parent for parent in path.parents if (parent / ".git").exists()), None)
+    repo = git_root(path)
     if repo is None:
         return {}, "The file is not in a Git repository."
     if not row.get("hash"):
@@ -183,8 +209,7 @@ def git_parts(path, row, started, chat_folder, deadline, commits):
             return {}, "The file is over 20,000 lines."
         if before == after:
             return {}, "The file matches the last commit before this reply."
-        with tempfile.TemporaryDirectory(prefix="xframe-structure-diff-", dir=folder_snapshot.scratch_parent(
-                chat_folder, repo)) as scratch:
+        with structure_scratch.directory(folder_snapshot.scratch_parent(chat_folder, repo)) as scratch:
             scratch = Path(scratch)
             (scratch / "before").write_bytes(before)
             (scratch / "after").write_bytes(after)
