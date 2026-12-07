@@ -583,11 +583,13 @@ def scope_note(reason, projects, *, commands_only=False):
             " Files that Git ignores are listed only when a file tool named them.")
 
 
-def command_label(command):
+def command_label(command, *, on_cut=None):
     # Old books saved a shortened, whitespace-folded summary with no exact shell text.
     text = redact.command(command.get("shell", "")).replace("\n", "↵").replace("\t", "⇥")
     if len(text) <= _COMMAND_LIMIT:
         return text
+    if on_cut:
+        on_cut()
     omitted = len(text) - _COMMAND_LIMIT
     while True:
         mark = f"\ncut here: {omitted} more characters\n"

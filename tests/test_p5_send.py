@@ -17,7 +17,7 @@ from test_step16 import run, send, settle, to
 from ui.items import Line, UserMessage
 
 ENDING = "Read this catch-up and answer in two or three lines about what you understood. Change nothing."
-EMPTY = "Nothing to catch up: Claude Code has seen every turn of this chat."
+EMPTY = "Nothing to catch up: xframe has sent Claude Code every finished turn of this chat."
 SHORT = "catch-up sent to Claude Code: 2 turns · 2 files · 2 commands"
 WORDS = "please check the note"
 
@@ -69,9 +69,10 @@ class CatchupSend(unittest.TestCase):
                 sent_files = part(prompt, HEADINGS[2])
                 self.assertIn(written, sent_files)
                 if clipped:
-                    for heading in (HEADINGS[0], HEADINGS[2], HEADINGS[3]):
+                    self.assertIn("1 older turn left out", prompt)
+                    for heading in (HEADINGS[2], HEADINGS[3]):
                         self.assertIn("cut here:", part(prompt, heading))
-                    self.assertIn("1 turn · 4 files · 1 command", output)
+                    self.assertIn("2 turns · 4 files · 1 command · 1 older turn left out · cut to fit", output)
                 else:
                     self.assertIn("3 turns · 5 files · 3 commands", output)
 
@@ -93,8 +94,8 @@ class CatchupSend(unittest.TestCase):
                             box.db.execute("UPDATE turn_events SET payload=json_remove(payload, '$.catchup_words') "
                                            "WHERE turn_id=? AND kind='user'", (turn_id,))
                     preview = show(box, claude)
-                    self.assertEqual(part(preview, HEADINGS[0]), "catch-up sent to Codex: finished")
-                    self.assertEqual(part(preview, HEADINGS[1]), f"To Codex:\n{words}")
+                    self.assertEqual(part(preview, HEADINGS[0]), "Codex: finished\ncatch-up sent to Codex: finished")
+                    self.assertEqual(part(preview, HEADINGS[1]), f"To Codex:\nStart this chat.\n\nTo Codex:\n{words}")
                     files = part(preview, HEADINGS[2])
                     for name in ("xframe/edit.txt", "xframe/.venv/keep.txt", "xframe/remove.txt",
                                  "council/shell.txt", "plain project/literal.txt", "top.txt"):
@@ -105,14 +106,14 @@ class CatchupSend(unittest.TestCase):
                     self.assertEqual(part(preview, HEADINGS[-1]), REPLY)
                     self.assertNotIn("Only in the delivered pack.", preview)
 
-    def test_waiting_send_keeps_cutoff_and_empty_send_returns_words(self):
+    def test_waiting_send_keeps_older_turns_and_empty_send_returns_words(self):
         with Sandbox(FAKE_MODE="normal") as box:
             gate = box.dir / "hold"
             os.environ["FAKE_GATE"] = str(gate)
 
             async def scenario(pilot, app):
                 await to(pilot, app, "codex")
-                await send(pilot, app, "Codex turn already seen.")
+                await send(pilot, app, "Codex turn from the start.")
                 await settle(pilot, app, 1)
                 await to(pilot, app, "claude")
                 await send(pilot, app, "Claude's last completed turn.")
@@ -121,8 +122,9 @@ class CatchupSend(unittest.TestCase):
                 os.environ["FAKE_BOOK_LITERAL"] = json.dumps([
                     ("printf 'new update\n' > note.txt", str(box.workspace))
                 ])
-                await send(pilot, app, "Codex changed the note. [fake:bookliteral]")
-                await settle(pilot, app, 3)
+                with patch.dict(os.environ, {"FAKE_MODE": "bookliteral"}):
+                    await send(pilot, app, "Codex changed the note.")
+                    await settle(pilot, app, 3)
                 await to(pilot, app, "claude")
                 await send(pilot, app, "Claude is busy. [fake:gate]")
                 await until(pilot, lambda: "Claude is busy." in last_prompt(box))
@@ -134,8 +136,10 @@ class CatchupSend(unittest.TestCase):
                 prompt = last_prompt(box)
                 self.assertIn("Codex changed the note.", prompt)
                 self.assertIn("new update", prompt)
-                self.assertNotIn("Codex turn already seen.", prompt)
+                self.assertIn("Codex turn from the start.", prompt)
                 self.assertTrue(prompt.endswith("What to do now\n" + WORDS))
+                self.assertEqual(box.db.execute("SELECT outcome FROM turns ORDER BY id DESC LIMIT 1").fetchone()[0],
+                                 "completed")
 
                 calls = box.turn_calls()
                 await send(pilot, app, f"/catchup send {WORDS}")
@@ -207,7 +211,7 @@ class CatchupSend(unittest.TestCase):
         with Sandbox() as box:
             codex = plain_source(box, "An earlier message.")
             claude = add_entry(box, codex, "claude")
-            line_mode(box, f"/resume {claude.session}", "An answer from this entry.")
+            line_mode(box, f"/resume {claude.session}", "An answer from this entry.", "/catchup send")
             calls = box.turn_calls()
             output = line_mode(box, f"/resume {claude.session}", "/catchup show", "/catchup send",
                                f"/catchup send {WORDS}")
@@ -255,7 +259,7 @@ class CatchupSend(unittest.TestCase):
 
                 run(box, scenario)
 
-    def test_completion_marks_seen_and_stop_failure_or_close_allows_retry(self):
+    def test_completion_covers_turns_and_stop_failure_or_close_allows_retry(self):
         for end in ("stopped", "failed", "closed"):
             with self.subTest(end=end), Sandbox() as box:
                 codex = plain_source(box, "Work the other entry missed.")
@@ -300,7 +304,7 @@ class CatchupSend(unittest.TestCase):
             self.assertNotIn(WORDS, preview)
             self.assertEqual(preview.count(INTRO), 1)
 
-    def test_running_other_turn_is_named_and_remains_unseen_when_it_finishes(self):
+    def test_running_other_turn_is_named_and_stays_pending_when_it_finishes(self):
         with Sandbox() as box:
             source_gate, catchup_gate = box.dir / "source", box.dir / "catchup"
             os.environ["FAKE_GATE"] = str(source_gate)

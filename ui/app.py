@@ -66,7 +66,8 @@ COMMANDS = [
     ("/sessions", "Open a saved chat", "resume history conversation"),
     ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply.", "files commands observed"),
     ("/review", "Ask another agent to review the last reply. /review show previews the request.", "verdict second opinion"),
-    ("/catchup", "See missed turns with /catchup show. Send them with /catchup send [message].", "missed turns preview"),
+    ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
+     "missed turns preview"),
     ("/providers", "API providers (F2)", "endpoint key model silk"),
     ("/model", "Which model the agent uses", "models alias"),
     ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
@@ -3572,7 +3573,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if self.is_command(word):
                 if word == "/catchup" and not self.terminal_mode and self.ws.task is None:
                     words = catchup.send_words(argument)
-                    if words is not None:
+                    if words is not None and not catchup.team_active(self.ws.db, self.thread.id):
                         self.send_composed(text, catchup_words=words)
                         return
                 self.composer.set_value("")
@@ -3624,7 +3625,7 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         self.pane.pending = False                # keep the entry if the next key switches away
         if catchup_words is not None:
-            text = catchup.Send(catchup_words, self.entry_name(agent), self.ws, self.catchup_context)
+            text = catchup.Send(catchup_words, self.entry_name(agent), self.catchup_context)
         else:
             text = self.take_attachment(text, typed if escape_slash else text)
         self.save_draft()
@@ -3791,7 +3792,8 @@ class XframeApp(Team, Jobs, Actions, App):
                     message = event.text
                     if prompt.words:
                         where = self.return_catchup_words(prompt.words)
-                        message = f"{catchup.EMPTY_WITH_WORDS} and your message is {where}."
+                        if message != catchup.CHAT_ONLY:
+                            message = f"{catchup.EMPTY_WITH_WORDS} and your message is {where}."
                     await self.note(message)
                     clean_end = empty_catchup = True
                     continue

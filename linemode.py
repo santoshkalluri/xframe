@@ -31,8 +31,8 @@ HELP = """  /new               start a new chat
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /review AGENT     ask another agent to review the last reply
   /review show      show the review request without sending it
-  /catchup show     show the turns this agent missed without sending anything
-  /catchup send     send the missed turns to this agent, with your message if given
+  /catchup show     show turns xframe has not sent this agent
+  /catchup send     send those turns, with your message if given
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
   /trust             what this folder would load and whether each agent trusts it
@@ -115,9 +115,11 @@ def input_line(draft):
 def return_catchup_words(ws, words, reason):
     ws.remember(words)
     if sys.stdin.isatty() and sys.stdout.isatty():
-        out(f"{reason} and your message is back in the input.")
+        if reason:
+            out(f"{reason} and your message is back in the input.")
         return words
-    out(f"{reason} and your message is in the input history.")
+    if reason:
+        out(f"{reason} and your message is in the input history.")
     return ""
 
 
@@ -332,13 +334,19 @@ def run(db):
                 words = catchup.send_words(argument)
                 if argument != "show" and words is None:
                     out(catchup.USAGE)
-                elif ws.task is not None:
+                elif ws.task is not None or catchup.team_active(db, ws.thread.id):
+                    if words:
+                        draft = return_catchup_words(ws, words, None)
                     out(catchup.CHAT_ONLY)
                 elif words is not None:
-                    result = (send(ws, catchup.Send(words, ws.name, ws)) if ws.thread.id else
+                    result = (send(ws, catchup.Send(words, ws.name)) if ws.thread.id else
                               catchup.NothingToSend(f"No chat is open for {redact.terminal(ws.name)}."))
                     if isinstance(result, catchup.NothingToSend):
-                        if words:
+                        if result.text == catchup.CHAT_ONLY:
+                            if words:
+                                draft = return_catchup_words(ws, words, None)
+                            out(result.text)
+                        elif words:
                             draft = return_catchup_words(ws, words, catchup.EMPTY_WITH_WORDS)
                         else:
                             out(result.text)

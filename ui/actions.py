@@ -152,12 +152,14 @@ class Actions(ProviderMenu):
         if argument != "show" and words is None:
             await self.note(catchup.USAGE)
             return
-        if self.terminal_mode or self.ws.task is not None:
+        if self.terminal_mode or self.ws.task is not None or catchup.team_active(self.ws.db, self.thread.id):
+            if words:
+                self.return_catchup_words(words)
             await self.note(catchup.CHAT_ONLY)
             return
         writer = self.pane
         if words is not None:
-            await self.route(catchup.Send(words, self.entry_name(writer.key), writer.ws, self.catchup_context),
+            await self.route(catchup.Send(words, self.entry_name(writer.key), self.catchup_context),
                              writer.key)
             return
         conversation = self.thread.id
@@ -165,7 +167,10 @@ class Actions(ProviderMenu):
         pack = await catchup.read(writer.ws.db, conversation, writer.ws.session, self.entry_name(writer.key),
                                   names=names, pending=pending)
         if self.thread.id == conversation and self.panes.get(writer.key) is writer:
-            await self.add(Line("", Text(pack.text)))
+            if catchup.team_active(writer.ws.db, conversation):
+                await self.note(catchup.CHAT_ONLY)
+            else:
+                await self.add(Line("", Text(pack.text)))
 
     def start_review(self, argument, *, choice=None, expected=None):
         self.cancel_review()
