@@ -333,7 +333,7 @@ class Workspace:
         self.thread.id = None
         self.entry_choice = None
 
-    def resume(self, native_id):
+    def resume(self, native_id, *, remember=True):
         if self.busy:
             raise ProtocolError(BUSY)
         row = sessions.get_session(self.db, native_id)
@@ -358,7 +358,8 @@ class Workspace:
         if "model" in row.keys() and row["model"] is not None:
             self.entry_model = row["model"] or ""            # the entry this session is
             self.entry_effort = row["effort"] or ""
-        sessions.set_setting(self.db, "last_agent", row["agent"])
+        if remember:
+            sessions.set_setting(self.db, "last_agent", row["agent"])
         return row
 
     def recent(self, limit=3):

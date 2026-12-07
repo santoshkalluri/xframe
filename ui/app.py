@@ -38,6 +38,7 @@ import reply_structure
 import history
 import redact
 import review
+import saved_find
 import sessions
 import tasks
 import usage as usage_mod
@@ -50,6 +51,7 @@ from ui import safe_output
 from ui.chooser import Choice, Chooser, Picker
 from ui.composer import Composer
 from ui.actions import Actions
+from ui.find import Find
 from ui.jobs import JobPanel, Jobs
 from ui.team import Team
 from ui.items import (STOPPING, OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_reading, AsciiScrollBar, CompactionFooter, Gutter, Line, QuietScrollBar, Rule, ToolRow, Transcript,
@@ -66,6 +68,7 @@ SEND_NOW_OPTION = "Send waiting messages now when you send a second one (on/off)
 COMMANDS = [
     ("/new", "Start a new chat", "clear fresh reset conversation"),
     ("/sessions", "Open a saved chat", "resume history conversation"),
+    ("/find", saved_find.HELP[0], "saved turns search history"),
     ("/evidence", "Show what xframe saw. Use /evidence earlier to pick a reply.", "files commands observed"),
     ("/evidence structure", reply_structure.HELP, "files structure callers tests check timing"),
     ("/review", "Ask another agent to review the last reply. /review show previews the request.", "verdict second opinion"),
@@ -1026,7 +1029,7 @@ class Fold(OutsideSelection, Static):
         return self.line(self.size.width or self.app.size.width)
 
 
-class XframeApp(Team, Jobs, Actions, App):
+class XframeApp(Team, Jobs, Actions, Find, App):
     ENABLE_COMMAND_PALETTE = False
     TITLE = "XFRAME"
     CSS = """
@@ -1098,6 +1101,7 @@ class XframeApp(Team, Jobs, Actions, App):
         self.draft_slot = None
         self.draft_value = None
         self.draft_snapshot = None
+        self.find_drafts = {}       # drafts kept in this window during read-only chat opens
         self.auto_send_now = sessions.setting(db, "autosend") == "on"
         self.order = []                  # agents in the order they joined this conversation
         self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
@@ -1323,7 +1327,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def remember_target(self, *, keep_used=False):
         """Save the selected entry by session or by its saved choice before the first send."""
-        if not self.thread.id:
+        if not self.thread.id or self.find_preview:
             return
         ws = self.ws
         key = f"chat.target:{self.thread.id}"
@@ -1353,7 +1357,7 @@ class XframeApp(Team, Jobs, Actions, App):
         if self.current not in self.panes:
             self.current = next(iter(self.panes))
 
-    def restore_entries(self, conversation, entries):
+    def restore_entries(self, conversation, entries, *, remember=True):
         """A saved chat's entries on their own sessions, with the usual fresh native entries
         for agents absent from the chat. Put first entries in tab order, then the rest as used.
         Returns {session: entry key}."""
@@ -1387,7 +1391,7 @@ class XframeApp(Team, Jobs, Actions, App):
             else:
                 key = self.new_entry_key(agent)
                 self.make_pane(key, agent, model=entry["model"], effort=entry["effort"])
-            self.panes[key].ws.resume(entry["session"])
+            self.panes[key].ws.resume(entry["session"], remember=remember)
             self.panes[key].last_used = len(order) + 1.0      # the order they were used in
             placed[entry["session"]] = key
             order.append(key)
@@ -1791,6 +1795,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def exit(self, result=None, return_code=0, message=None):
         self.cancel_structure()
+        self.cancel_find()
         for pane in self.panes.values():
             pane.ws.save_growing_reply()
         self.save_draft()
@@ -1799,7 +1804,7 @@ class XframeApp(Team, Jobs, Actions, App):
         if not self.ws.session and self.ws.entry_choice:
             ws = self.ws
             selected = json.dumps([self.current, ws.agent, ws.entry_model, ws.entry_effort])
-        if selected or sessions.setting(self.entry_db, self.START_ENTRY):
+        if not self.find_preview and (selected or sessions.setting(self.entry_db, self.START_ENTRY)):
             sessions.set_setting(self.entry_db, self.START_ENTRY, selected)
         super().exit(result, return_code, message)
 
@@ -1984,6 +1989,8 @@ class XframeApp(Team, Jobs, Actions, App):
             if self.chooser.picker.kind == "palette":
                 return [f"{g.up_down} move", "tab complete", f"{g.enter} run", "esc close"]
             return [f"{g.up_down} move", f"{g.enter} select", "esc close"]
+        if self.find_scan is not None:
+            return ["Searching saved turns", "esc cancel"]
         if self.ask is not None:
             return [f"{g.enter} save", "esc cancel"]
         if self.switch_mode:
@@ -2286,11 +2293,13 @@ class XframeApp(Team, Jobs, Actions, App):
         """Empty the window (another conversation). welcome=True: a new, empty conversation,
         so the welcome comes back; otherwise it is gone too."""
         self.cancel_structure()
+        self.cancel_find()
         self.evidence_request = self.evidence_turn = None
         self.evidence_building = False
         await self.drop_welcome()
         transcript = self.transcript
         transcript.rows = Rows()
+        transcript.initial_row = None
         transcript.paint_y = None
         await transcript.remove_children()
         self.last_item = None
@@ -2377,6 +2386,9 @@ class XframeApp(Team, Jobs, Actions, App):
                 return False
             picker = chooser.picker
             typed = self.composer.text.strip()
+            if picker.kind == "find" and (search := saved_find.command(typed)) is not None:
+                self.start_find(search[0])
+                return True
             if picker.kind == "palette" and " " in typed:
                 self.close_chooser()          # a command with words after it: Enter submits it
                 return False
@@ -2387,7 +2399,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if picker.kind == "palette" and (typed in ALIASES or typed in [c[0] for c in COMMANDS]
                                              or typed in agent_commands() or typed in RETIRED
                                              or typed in HIDDEN):
-                self.close_chooser()
+                self.close_chooser(resume_auto=typed != "/find")
                 self.composer.set_value("")
                 self.run_worker(self.command(typed, ""))
                 return True
@@ -2403,7 +2415,7 @@ class XframeApp(Team, Jobs, Actions, App):
         return False
 
     def on_chooser_picked(self, message):
-        self.close_chooser()
+        self.close_chooser(resume_auto=not (message.picker.kind == "palette" and message.choice.value == "/find"))
         if message.picker.kind == "didyoumean":
             action, command, argument = message.choice.value
             if action == "send":
@@ -2412,7 +2424,7 @@ class XframeApp(Team, Jobs, Actions, App):
                 self.composer.set_value("")
                 self.run_worker(self.command(command, argument))
             return
-        if not message.picker.keeps_input:
+        if not message.picker.keeps_input and message.picker.kind != "find":
             self.composer.set_value("")
         self.run_worker(self.picked(message.picker.kind, message.choice.value, message.picker))
 
@@ -2428,6 +2440,12 @@ class XframeApp(Team, Jobs, Actions, App):
         text = self.composer.text
         chooser = self.chooser
         picker = chooser.picker if chooser.is_open else None
+        if picker is not None and picker.kind == "find":
+            if chooser.query != text:
+                chooser.filter(text)
+            return
+        if self.find_scan is not None and saved_find.command(text) is not None:
+            self.cancel_find()
         slash = self.is_command_text(text)
         if picker is not None and picker.kind != "palette" and slash and (
                 not picker.keeps_input or not self.opened_with.strip()):
@@ -2444,7 +2462,7 @@ class XframeApp(Team, Jobs, Actions, App):
             if self.chooser.query != text[1:]:
                 self.chooser.filter(text[1:])
         elif picker is not None:
-            self.close_chooser()
+            self.close_chooser(resume_auto=saved_find.command(text) is None)
 
     def on_text_area_changed(self, event):
         self.save_draft_later()
@@ -2463,10 +2481,14 @@ class XframeApp(Team, Jobs, Actions, App):
         self.update_placeholder()
         self.refresh_status()
 
-    def close_chooser(self):
+    def close_chooser(self, *, resume_auto=True):
         if self.chooser.is_open:
+            kind = self.chooser.picker.kind
             self.chooser.close()
-            if self.auto_send_now:
+            if kind == "find" and self.find_draft is not None:
+                draft, self.find_draft = self.find_draft[0], None
+                self.composer.restore(draft)
+            elif resume_auto and self.auto_send_now:
                 self.call_later(self.resume_auto_send)
         self.update_placeholder()
         self.refresh_status()
@@ -2489,6 +2511,16 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def action_escape(self):
         self.finish_intro()
+        if self.chooser.is_open and self.chooser.picker.kind == "find":
+            self.close_chooser()
+            return
+        if self.ask is None and (search := saved_find.command(self.composer.text)) is not None:
+            self.cancel_find()
+            self.composer.set_value(search[1])
+            return
+        if self.cancel_find():
+            self.refresh_status()
+            return
         if not self.queue and self.cancel_review():
             return
         if self.attachment is not None:
@@ -2616,7 +2648,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def action_ctrl_c(self):
         self.finish_intro()
-        if self.chooser.is_open or self.ask is not None:
+        if self.chooser.is_open or self.ask is not None or self.find_scan is not None:
             self.action_escape()
         elif self.terminal_run is not None:
             self.terminal_run.stop()
@@ -2668,6 +2700,9 @@ class XframeApp(Team, Jobs, Actions, App):
         for name, text, extra in COMMANDS:
             if name in needs and not getattr(caps, needs[name]):
                 continue          # only offer what this agent supports
+            if name == "/find":
+                phrase, path = saved_find.HELP[1:3]
+                text = f"Search saved turns. Try {phrase} or {path}"
             rows.append(Choice(name, [(name, PLAIN), (text, DIM)], search=extra))
             if name == "/sessions":
                 rows.extend(self.agent_rows())       # /claude, /codex: right after the conversations
@@ -2829,17 +2864,20 @@ class XframeApp(Team, Jobs, Actions, App):
             self.update_attachment_target()
             self.refresh_status()
 
-    def select(self, key):
+    def select(self, key, *, remember=True):
         """Select the recipient of the next message, even while a reply runs."""
         if key == self.current or key not in self.panes:
             return
         self.cancel_review()
         self.cancel_structure()
         self.previous_entry, self.current = self.current, key
-        if not self.switch_mode:
+        if remember:
+            self.find_preview = False
+        if remember and not self.switch_mode:
             self.drop_unused(keep=key)       # (while Tab is down a tap may still be taken back)
         self.transcript.refresh_band_labels()
-        sessions.set_setting(self.ws.db, "last_agent", self.agent_of(key))
+        if remember:
+            sessions.set_setting(self.ws.db, "last_agent", self.agent_of(key))
         self.exit_armed = 0.0
         if not self.switch_mode:
             self.update_attachment_target()
@@ -3005,6 +3043,8 @@ class XframeApp(Team, Jobs, Actions, App):
             self.select(value)
         elif kind == "sessions":
             await self.resume_conversation(value)
+        elif kind == "find":
+            await self.resume_conversation(value.conversation, hit=value)
         elif kind == "relay-partner":
             target, source = value
             if target == self.current:
@@ -3130,55 +3170,76 @@ class XframeApp(Team, Jobs, Actions, App):
         else:
             await self.note("Use /evidence, /evidence all or /evidence earlier.")
 
-    async def resume_conversation(self, conversation):
+    async def resume_conversation(self, conversation, *, hit=None):
         """Open a saved conversation in this window: its stream in time order, each agent back
         on its own session of it, with the saved recipient or the last speaker selected."""
         if self.running:
+            if hit is not None:
+                self.action_to_bottom()
             await self.note("A reply is running. Press esc to stop it first.")
             return
-        found = next((c for c in sessions.list_conversations(self.ws.db) if c["id"] == conversation), None)
-        if found is None:
-            await self.add(error_line(self.glyphs, "Unknown XFRAME conversation."))
-            return
-        self.save_draft()
-        self.remember_target()
+        if hit is not None:
+            if self.queue:
+                await self.find_note("Messages are waiting. Send them or take them back before opening a chat.")
+                return
+            found, _ = saved_find.saved_turn(self.ws.db, hit)
+            if found is None:
+                await self.find_note(saved_find.UNAVAILABLE)
+                return
+        else:
+            found = next((c for c in sessions.list_conversations(self.ws.db) if c["id"] == conversation), None)
+            if found is None:
+                await self.add(error_line(self.glyphs, "Unknown XFRAME conversation."))
+                return
+            self.save_draft()
+            self.remember_target()
+        same_chat = self.thread.id == conversation
+        if hit is not None and not same_chat and self.draft_slot is not None:
+            self.find_drafts[self.draft_slot] = (self.draft_value, self.current_draft())
         try:
-            placed = self.restore_entries(conversation, found["entries"])
+            placed = self.restore_entries(conversation, found["entries"], remember=hit is None)
         except ProtocolError as exc:
             await self.add(error_line(self.glyphs, str(exc)))
             return
         self.thread.id = conversation
-        self.attachment = None
+        self.find_preview = hit is not None
+        if hit is None or not same_chat:
+            self.attachment = None
         self.order = list(placed.values())
         target = sessions.setting(self.entry_db, f"chat.target:{conversation}")
-        target = sessions.fresh_sessions(self.entry_db, conversation).get(target, target)
+        aliases = sessions.fresh_sessions(self.entry_db, conversation)
+        target = aliases.get(target, target)
         last = placed.get(target) or next((key for key, pane in self.panes.items()
                                           if target and pane.ws.entry_choice == target), None)
         if last is None and target and target.startswith("entry:") and target[6:] in self.panes:
             last = target[6:]
         last = last or placed.get(found.get("last_session"))
+        if hit is not None:
+            last = placed.get(aliases.get(hit.native_id, hit.native_id)) or last
         if last is not None:
-            self.select(last)
+            self.select(last, remember=hit is None)
         elif self.current not in self.panes:
             self.current = next(iter(self.panes))
         self.previous_entry = None          # reopening selected the last speaker on its own
-        self.load_draft()
+        if hit is None or not same_chat:
+            self.load_draft(read_only=hit is not None)
         self.queue.clear()
         for pane in self.panes.values():
             pane.paused = False
         self.show_queue()
         self.seen_notices = set()
         await self.clear_transcript()
-        await self.replay(conversation)
+        await self.replay(conversation, hit=hit)
         self.update_placeholder()
         self.refresh_status()                     # the line must show this conversation now
-        self.update_view()                        # its folder may be another one
+        if hit is None:
+            self.update_view()                    # its folder may be another one
 
     @property
     def thread(self):
         return self.ws.thread
 
-    async def replay(self, conversation):
+    async def replay(self, conversation, *, hit=None):
         turns = history.conversation_turns(self.ws.db, conversation)
         commands = sessions.terminal_runs(self.ws.db, conversation)
         g = self.glyphs
@@ -3202,8 +3263,11 @@ class XframeApp(Team, Jobs, Actions, App):
         aliases = sessions.fresh_sessions(self.ws.db, conversation)
         chat_sessions = [(r[1], r[2]) for r in rows if aliases.get(r[0], r[0]) == r[0]]
         sessions_models = {r[0]: r[2] for r in rows}
+        mark = None
         for row in turns:
             logged = history.turn_events(self.ws.db, row["id"])
+            if hit is not None:
+                logged = [(kind, saved_find.masked_event(kind, data)) for kind, data in logged]
             if row["agent"] not in billed:
                 status = self.ws.status(row["agent"]) if agents.known(row["agent"]) else None
                 billed[row["agent"]] = bool(status and (status.account or {}).get("billed") is True)
@@ -3233,9 +3297,17 @@ class XframeApp(Team, Jobs, Actions, App):
                 block = block_row(row["agent"], g, rows)
                 block.data = row["id"]
                 asked.append(block)
+            if hit is not None and row["id"] == hit.turn_id:
+                text = Text("Find match", style=ACCENT_BOLD)
+                text.append(f" · {hit.speaker} · {hit.snippet}", style=PLAIN)
+                mark = item_row(Line(g.select, text, glyph_style=ACCENT_BOLD, single=True))
+                asked.insert(0, mark)
             pieces.append((row["finished"] or row["started"], asked))
         transcript = self.transcript
-        transcript.initial_end = True
+        if mark is None:
+            transcript.initial_end = True
+        else:
+            transcript.reveal_on_layout(mark)
         transcript.append_rows([row for _, group in sorted(pieces, key=lambda piece: piece[0])
                                 for row in group])
 
@@ -3270,6 +3342,10 @@ class XframeApp(Team, Jobs, Actions, App):
         if name == "/evidence structure":     # the command picker can pass the whole name
             name, argument = "/evidence", "structure"
         name = ALIASES.get(name, name)
+        if name == "/find":
+            self.start_find(argument)
+            return
+        self.cancel_find()
         if name != "/evidence":
             self.action_to_bottom()
         if name in RETIRED:
@@ -3359,6 +3435,7 @@ class XframeApp(Team, Jobs, Actions, App):
         session the first time it is sent a message."""
         self.save_draft()
         self.remember_target()
+        self.find_preview = False
         self.reset_entries(self.start_entries())
         for pane in self.panes.values():
             pane.ws.new_conversation()
@@ -3552,6 +3629,8 @@ class XframeApp(Team, Jobs, Actions, App):
             if name == "/evidence structure":
                 rows.append(("", Text("Use /evidence structure earlier to pick an earlier reply in this entry.",
                                       style=DIM)))
+            if name == "/find":
+                rows.extend(("", Text(line, style=DIM)) for line in saved_find.HELP[1:])
             if name == "/sessions":
                 for command, key in agent_commands().items():
                     rows.append((command, Text(f"Select {agents.name(key)}", style=DIM)))
@@ -3613,6 +3692,12 @@ class XframeApp(Team, Jobs, Actions, App):
         """Decide what Enter took before the composer can handle another key."""
         text = self.composer.text
         stripped = text.strip()
+        if self.ask is None and (search := saved_find.command(text)) is not None:
+            self.composer.set_value(search[1])
+            self.close_chooser(resume_auto=False)
+            self.start_find(search[0])
+            return
+        self.cancel_find()
         if stripped or self.attachment is not None or (self.queue and self.paused):
             self.cancel_review()
         if self.ask is not None:
@@ -3677,6 +3762,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def send_composed(self, typed, *, escape_slash=False, catchup_words=None):
         """Take the editor and stamp its recipient in the same key handler."""
+        self.find_preview = False
         agent = self.current
         self.composer.set_value("")
         if typed.strip():
@@ -4153,10 +4239,11 @@ class XframeApp(Team, Jobs, Actions, App):
         return f"draft:folder:{folder}"
 
     def current_draft(self):
-        return {"text": self.composer.text, "attachment": self.attachment,
+        text = self.find_draft[1] if self.find_draft is not None else self.composer.text
+        return {"text": text, "attachment": self.attachment,
                 "parked": [list(message) for message in self.unsent]}
 
-    def load_draft(self):
+    def load_draft(self, *, read_only=False):
         self.draft_slot = self.draft_key()
         self.draft_value = sessions.setting(self.entry_db, self.draft_slot)
         empty = {"text": "", "attachment": None, "parked": []}
@@ -4164,12 +4251,15 @@ class XframeApp(Team, Jobs, Actions, App):
             saved = json.loads(self.draft_value) if self.draft_value is not None else empty
         except ValueError:
             saved = empty
-        self.draft_snapshot = saved
-        self.unsent = deque(saved["parked"])
+        disk_value, draft = self.find_drafts.pop(self.draft_slot, (None, None))
+        if draft is None or disk_value != self.draft_value:
+            draft = saved
+        self.draft_snapshot = draft if read_only else saved
+        self.unsent = deque(draft["parked"])
         self.composer.position = None
-        self.composer.set_value(saved["text"])
-        self.set_attachment(saved["attachment"])
-        if not saved["text"] and saved["attachment"] is None and self.unsent:
+        self.composer.set_value(draft["text"])
+        self.set_attachment(draft["attachment"])
+        if not read_only and not draft["text"] and draft["attachment"] is None and self.unsent:
             self.restore_unsent(*self.unsent.popleft())
 
     def save_draft_later(self):
@@ -4185,6 +4275,8 @@ class XframeApp(Team, Jobs, Actions, App):
             return
         slot = self.draft_key()
         draft = self.current_draft() if self.is_mounted_input() else self.draft_snapshot
+        if draft is not None and saved_find.command(draft["text"]) is not None:
+            return
         if slot == self.draft_slot and draft == self.draft_snapshot:
             return
         value = json.dumps(textsafe.stored(redact.deep(draft))) if any(draft.values()) else None
@@ -4347,6 +4439,7 @@ class XframeApp(Team, Jobs, Actions, App):
 
     def on_unmount(self):
         self.cancel_structure()
+        self.cancel_find()
         self.job_stop_now()                          # a task's try is cut off, not left running
         self.stop_terminal()                         # also when XFRAME ends some other way
         self.stop_voice()
@@ -4654,7 +4747,7 @@ class XframeApp(Team, Jobs, Actions, App):
                 or pane.auto_send_worker is not None or pane.manual_send_workers):
             return
         waiting = [text for key, text in self.queue if key == pane.key]
-        menu_or_question = self.chooser.is_open or self.ask is not None
+        menu_or_question = self.chooser.is_open or self.ask is not None or self.find_scan is not None
         if pane.job_turn or not pane.replying:     # a quiet supervisor turn uses the workspace directly
             if len(waiting) == 2 and not menu_or_question:
                 pane.auto_send_refused = True

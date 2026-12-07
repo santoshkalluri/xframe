@@ -20,6 +20,7 @@ class Choice:
     search: str = ""                 # extra words to match
     enabled: bool = True
     name_column: int = 0             # column that gets prefix priority
+    detail: str = ""                 # a second line for saved-turn excerpts
 
 
 @dataclass
@@ -113,9 +114,14 @@ class Chooser(Widget):
         self.query = query
         if self.picker is None:
             return
+        literal = query.strip().casefold()
         ranked = []
         for order, choice in enumerate(self.picker.choices):
-            value = score(query.strip(), choice, match_dashes=self.picker.kind == "sessions")
+            if self.picker.kind == "find":
+                text = " ".join([str(value) for value, _ in choice.cells] + [choice.detail]).casefold()
+                value = 0 if literal in text else None
+            else:
+                value = score(query.strip(), choice, match_dashes=self.picker.kind == "sessions")
             if value is not None:
                 ranked.append((-value if query.strip() else 0, order, choice))
         ranked.sort(key=lambda item: (item[0], item[1]))
@@ -150,18 +156,22 @@ class Chooser(Widget):
     def visible_rows(self):
         # Leave the transcript at least a few rows; the overlay never takes over a small screen.
         space = max(1, (self.app.size.height - 6) // 2)
-        return max(1, min(self.MAX_ROWS, space, len(self.matches) or 1))
+        return max(1, min(self.MAX_ROWS, space // self.row_height, len(self.matches) or 1))
+
+    @property
+    def row_height(self):
+        return 2 if self.picker is not None and self.picker.kind == "find" and self.matches else 1
 
     def get_content_height(self, container, viewport, width):
         if self.picker is None:
             return 0
-        return self.HEAD + self.visible_rows()
+        return self.HEAD + self.visible_rows() * self.row_height
 
     def on_click(self, event):
         row = event.y - self.HEAD
         if self.picker is None or row < 0 or not self.matches:
             return
-        index = self.top + row
+        index = self.top + row // self.row_height
         if index < len(self.matches) and self.matches[index].enabled:
             self.index = index
             self.refresh()
@@ -228,4 +238,7 @@ class Chooser(Widget):
                 out.append(cell, style=style)
                 if not last:
                     out.append("  ")
+            if self.row_height == 2:
+                out.append("\n  ")
+                out.append(cell_pad(choice.detail, max(0, width - 2), g.ellipsis), style=DIM)
         return out
