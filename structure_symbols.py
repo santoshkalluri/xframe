@@ -1,5 +1,6 @@
 """Bounded source comparisons for the reply evidence book."""
 
+import private_files
 import ast
 from difflib import SequenceMatcher
 from hashlib import sha256
@@ -211,8 +212,8 @@ def git_parts(path, row, started, chat_folder, deadline, commits):
             return {}, "The file matches the last commit before this reply."
         with structure_scratch.directory(folder_snapshot.scratch_parent(chat_folder, repo)) as scratch:
             scratch = Path(scratch)
-            (scratch / "before").write_bytes(before)
-            (scratch / "after").write_bytes(after)
+            private_files.write_bytes(scratch / "before", before)
+            private_files.write_bytes(scratch / "after", after)
             diff = git(scratch, "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color",
                        "--no-indent-heuristic", "--diff-algorithm=myers", "--text", "--unified=0", "--",
                        "before", "after")

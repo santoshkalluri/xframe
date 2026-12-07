@@ -1,5 +1,6 @@
 """The XFRAME workspace: transcript / input / status line, top to bottom."""
 
+import private_files
 import asyncio
 from collections import deque
 from contextlib import closing
@@ -430,13 +431,13 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             continue
         if kind == "user" and data.get("mid"):
             # Sent while it worked (alt+s): where it was read, in the reply, as it was shown live.
-            read = Text(one_line(data.get("text", ""), 300))
+            read = Text(one_line(redact.terminal(data.get("text", "")), 300))
             read.append("  read", style=DIM)
             items.append(Line("›", read))
             continue
         if kind == "user":
             plan = "advice" if data.get("advice") else bool(data.get("plan"))
-            divider = data.get("fresh_divider", "")
+            divider = redact.terminal(data.get("fresh_divider", ""))
             refreshing = refreshing or bool(divider)
             if divider and row["outcome"] not in ("completed", "running"):
                 divider = fresh.rolled_back_divider(divider)
@@ -449,7 +450,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
                                      earlier_turn=reply_pack.attachment_note(data) if data.get("earlier_turn") else ""))
         elif kind == "text":
             has_reply = True
-            source = data.get("text", "")
+            source = redact.terminal(data.get("text", ""))
             body, separator, tail = source.rpartition("\n")
             if data.get("truncated") and separator and tail.startswith("cut here: "):
                 items.append(ReplyText(source=body).row)
@@ -457,8 +458,11 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             else:
                 items.append(ReplyText(source=source).row)
         elif kind in ("tool_start", "tool_end"):
-            tool = events.Tool(data.get("id", ""), data.get("name", ""), data.get("summary", ""),
-                                 data.get("state", "running"), data.get("output", ""))
+            shell = data.get("shell")
+            summary = (one_line(redact.command(shell), 400) if shell
+                       else redact.terminal(data.get("summary", "")))
+            tool = events.Tool(data.get("id", ""), redact.terminal(data.get("name", "")), summary,
+                               data.get("state", "running"), redact.terminal(data.get("output", "")))
             if tool.id not in tools:
                 model = tools[tool.id] = ToolState(tool, g)
                 if items and isinstance(getattr(items[-1], "data", None), ToolState):
@@ -471,11 +475,11 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
                 continue
             seen.add(data.get("text", ""))
             make = config_line if level == "config" else warn_line if level == "warn" else info_line
-            items.append(make(g, data.get("text", "")))
+            items.append(make(g, redact.terminal(data.get("text", ""))))
         elif kind == "error":
-            items.append(agent_error(g, data.get("text", ""), data.get("detail", ""), row["agent"]))
+            items.append(agent_error(g, redact.terminal(data.get("text", "")), redact.terminal(data.get("detail", "")), row["agent"]))
         elif kind == "chat_evidence":
-            evidence_line = data.get("text", "")
+            evidence_line = redact.terminal(data.get("text", ""))
         elif kind == "result":
             done = events.Done(bool(data.get("ok")), data.get("seconds"), data.get("cost"),
                                  data.get("tokens_in"), data.get("tokens_out"))
@@ -507,6 +511,32 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
     if refreshing and row["outcome"] != "completed":
         items.append(info_line(g, fresh.previous(name)))
     return items
+
+
+class ReviewLine(Line):
+    """A verdict checked again while its transcript row is visible."""
+
+    def __init__(self, result):
+        self.result = result
+        super().__init__("", review.display_line(result), style=DIM, tight=True)
+
+    def on_mount(self):
+        if self.result.get("reviewed_files"):
+            self.set_interval(1.0, self.check_files)
+
+    async def check_files(self):
+        words = await asyncio.to_thread(review.display_line, self.result)
+        if self.is_attached and words != self.text.plain:
+            self.text = Text(words, style=DIM)
+            try:
+                self.query_one(".main", Static).update(self.text)
+            except NoMatches:
+                return
+            self.refresh(layout=True)
+
+
+def review_row(result):
+    return Row(make=functools.partial(ReviewLine, result), top=0, tight_first=True)
 
 
 class StatusLine(OutsideSelection, Static):
@@ -1703,8 +1733,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if not fresh:
                 models = adapter.scan_versions()
                 try:
-                    cache.parent.mkdir(parents=True, exist_ok=True)
-                    cache.write_text(json.dumps({"scanned": time.time(), "models": models}))
+                    private_files.directory(cache.parent)
+                    private_files.write_text(cache, json.dumps({"scanned": time.time(), "models": models}))
                 except OSError:
                     pass
             adapter.known_versions = models
@@ -3469,7 +3499,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     label = f"{agents.name(row['agent'])} {adapter.display_model(model) if model else 'default'}"
             items = render_turn(g, row, logged, billed[row["agent"]],
                                 seen=self.seen_notices, label=label)
-            items.extend(Line("", text, style=DIM, tight=True) for text in review.lines(self.ws.db, row["id"], logged))
+            items.extend(review_row(result) for result in review.results(self.ws.db, row["id"], logged))
             asked = [item_row(w) for w in items if isinstance(w, UserMessage)]
             said = [item_row(w) if isinstance(w, Widget) else w for w in items
                     if not isinstance(w, UserMessage)]
@@ -4298,15 +4328,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 elif isinstance(event, chat_evidence.Recorded):
                     await add(Line("", event.text, style=DIM, single=True, tight=True))
                 elif isinstance(event, review.Recorded):
-                    def verdict_line():
-                        return Line("", event.text, style=DIM, tight=True)
-
                     original = next((row for row in self.transcript.rows.entries if row.data == event.source_id), None)
                     if original is not None and original.nested is not None:
-                        original.nested.register([item_row(verdict_line())])
+                        original.nested.register([review_row(event.result)])
                         original.invalid = True
                         self.transcript.refresh(layout=True)
-                    await add(verdict_line())
+                    pane.block.insert_row(review_row(event.result), pane.running_line)
                 elif isinstance(event, events.Exit):
                     ended_turn = ws.turn
                     pane.turn_over = True
@@ -5135,7 +5162,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 pane.auto_send_refused = True  # the oldest goes after the reply, ahead of the rest
 
     async def send_now(self, pane, text, *, automatic=False):
-        said = Text(one_line(getattr(text, "shown", str(text)), 300))
+        said = Text(one_line(redact.terminal(getattr(text, "shown", str(text))), 300))
         said.append(f"  {self.MID_SENT}", style=DIM)
         line = Line("›", said)
         ordered = automatic or (self.auto_send_now and pane.replying)
@@ -5175,7 +5202,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         text, item, line, automatic, ordered = found
         pane.mid_sent.remove(found)
         if event.state == "read":
-            said = Text(one_line(getattr(item, "shown", text), 300))
+            said = Text(one_line(redact.terminal(getattr(item, "shown", text)), 300))
             said.append("  read", style=DIM)
             line.text = said
             if line.is_attached:
@@ -5548,8 +5575,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         now = time.monotonic()
         try:
             folder = sessions.state_dir()
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / f"voice-stale-{time.strftime('%Y%m%d-%H%M%S')}.txt").write_text("\n".join(lines) + "\n")
+            private_files.directory(folder)
+            path = folder / f"voice-stale-{time.strftime('%Y%m%d-%H%M%S')}.txt"
+            private_files.write_text(path, redact.terminal("\n".join(lines)) + "\n")
             for old in sorted(folder.glob("voice-stale-*.txt"))[:-self.STALE_KEEP]:
                 old.unlink()
         except OSError:
@@ -5715,13 +5743,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if session not in self.closing_transcript:
             self.closing_transcript.append(session)
         folder = sessions.state_dir() / "windows"
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_files.directory(folder)
         token = secrets.token_hex(8)
         status = folder / f"{token}.status"
         job = folder / f"{token}.job"
         database = ws.db.execute("PRAGMA database_list").fetchone()[2]
-        descriptor = os.open(job, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)     # holds the environment
-        with os.fdopen(descriptor, "w") as handle:
+        with private_files.open_file(job, "x") as handle:  # holds the environment
             child_env = ws.adapter.process_env()
             json.dump({"argv": argv, "cwd": cwd, "env": dict(os.environ) if child_env is None else child_env,
                        "db": database, "session": session,

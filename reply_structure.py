@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import datetime
 from hashlib import sha256
+import private_files
 import math
 import os
 from pathlib import Path
@@ -13,7 +14,6 @@ import signal
 import sqlite3
 import stat
 import subprocess
-import tempfile
 import time
 
 import chat_evidence
@@ -98,7 +98,7 @@ def _copy_map(folder, target, files, deadline, cancelled):
             if folder_snapshot._stat_values(os.fstat(reader.fileno())) != stamp:
                 raise ValueError("map changed while opening")
             remaining = stamp[0]
-            with (target.parent / path.name).open("wb") as writer:
+            with private_files.open_file(target.parent / path.name, "wb") as writer:
                 while remaining:
                     _check_time(deadline, cancelled)
                     data = reader.read(min(remaining, 1 << 20))
@@ -122,7 +122,7 @@ def _map_stamp(db_path, folder):
 def _impact(executable, db, folder, name, deadline, cancelled):
     _check_time(deadline, cancelled)
     args = [executable, "--db", str(db), "impact", "--depth", "3", "--", name]
-    with tempfile.TemporaryFile(dir=db.parent) as output, subprocess.Popen(
+    with private_files.temporary_file(dir=db.parent) as output, subprocess.Popen(
             structure_scratch.map_command(args),
             cwd=folder, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
             start_new_session=True) as process:

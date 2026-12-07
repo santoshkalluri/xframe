@@ -20,6 +20,7 @@ XFRAME talks to agents only through this interface and the registry
 (agents/__init__.py). Unsupported capabilities are reported, never simulated.
 """
 
+import private_files
 import asyncio
 from dataclasses import dataclass, field, fields
 import json
@@ -63,7 +64,7 @@ def neutral_folder(*avoid):
 
     folder = sessions.state_dir() / "neutral"
     try:
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_files.directory(folder)
         info = os.lstat(folder)
         if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and clear(folder):
             return str(folder)
@@ -392,6 +393,9 @@ class AgentAdapter:
         if self.profile_key_names:
             return {k: v for k, v in os.environ.items() if k not in self.profile_key_names}
         return None
+
+    def output_secret(self):
+        return ""
 
     def clean_output(self, value):
         return value
@@ -1211,13 +1215,14 @@ def report_folder():
     folder = os.path.join(base, f"xframe-keeper-{os.getuid()}")
     try:
         os.mkdir(folder, 0o700)
+        os.chmod(folder, 0o700)
     except FileExistsError:
         pass
     except OSError:
-        return tempfile.mkdtemp(prefix="xframe-keeper-")
+        return private_files.scratch_directory(prefix="xframe-keeper-")
     info = os.lstat(folder)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        return tempfile.mkdtemp(prefix="xframe-keeper-")
+        return private_files.scratch_directory(prefix="xframe-keeper-")
     now = time.time()
     for name in os.listdir(folder):
         path = os.path.join(folder, name)

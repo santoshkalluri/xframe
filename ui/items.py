@@ -34,6 +34,7 @@ from textual.widgets import Label, Markdown, Static
 from textual.widgets._markdown import (MarkdownFence, MarkdownParagraph, MarkdownTable,
                                        MarkdownTableContent, MarkdownTableCellContents)
 
+import redact
 from textsafe import clean, one_line
 from terminal_ui import SUBTITLE
 from ui.transcript_window import Row, Rows, WindowColumn
@@ -479,7 +480,8 @@ class UserMessage(Widget):
     def __init__(self, text, glyphs, agent=None, terminal=False, relay=None, label=None, *,
                  single=False, divider="", earlier_turn=""):
         super().__init__()
-        self.text = text
+        masked = (redact.command if terminal else redact.terminal)(text)
+        self.text = text if masked == text else masked  # keep a saved hand-over's width-aware label
         self.label = label              # the entry's name when it is not just the agent's ("Codex gpt-6.2-sol")
         self.relay = relay              # "Codex": "↪ with Codex's reply" after the text, in yellow
         self.earlier_turn = earlier_turn

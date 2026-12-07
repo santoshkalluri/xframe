@@ -181,7 +181,9 @@ def main():
     signal.setitimer(signal.ITIMER_REAL, 0)
     closed = close_leftovers()
     try:
-        with open(report + ".part", "w") as handle:
+        fd = os.open(report + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             json.dump({"closed": closed}, handle)
         os.replace(report + ".part", report)
     except OSError:

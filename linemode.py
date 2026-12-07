@@ -177,7 +177,7 @@ async def fresh_command(ws, argument):
         if catchup.team_active(ws.db, ws.thread.id):
             out(fresh.TEAM_ONLY)
         else:
-            print(pack.text)
+            out(pack.text, tab=None)
     else:
         try:
             with fresh_escape(ws):
@@ -244,7 +244,7 @@ async def review_command(ws, argument):
         if catchup.team_active(ws.db, ws.thread.id):
             out("  " + review.CHAT_ONLY)
         else:
-            print(pack)  # already safe to print, including its tabs
+            out(pack, tab=None)
         return
     if not argument:
         out("  Use /review AGENT or /review show.")
@@ -583,12 +583,14 @@ def run(db):
     selected = {}
     hits = []
     draft = ""
-    out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)")
+    from line_input import TerminalInput
+    reader = TerminalInput() if sys.stdin.isatty() and sys.stdout.isatty() else None
+    out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)", flush=True)
     recover_turns(db)
     check_agents(ws)
     while True:
         try:
-            entry = input_line(draft)
+            entry = reader.read(draft) if reader else input_line(draft)
             draft = ""
         except (EOFError, KeyboardInterrupt):
             out()
@@ -735,7 +737,7 @@ def run(db):
                     out(f"No chat is open for {redact.terminal(ws.name)}.")
                 else:
                     preview = catchup.load(db, ws.thread.id, ws.session, ws.name)
-                    print(catchup.pack(preview))  # pack already uses history's cleaning and redaction
+                    out(review.catchup_display(preview), tab=None)
             elif command == "/fresh":
                 try:
                     asyncio.run(fresh_command(ws, argument))

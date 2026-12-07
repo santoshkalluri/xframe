@@ -1550,6 +1550,25 @@ def appserver_turn(out, stop, thread, turn, mode):
                 return False
         return item("agentMessage", {"id": key, "text": text})
 
+    if mode in ("secstream", "sectiming", "secprovider"):
+        key = os.environ.get("XFRAME_PROVIDER_KEY") if mode == "secprovider" else "sk-" + "Generated" * 4
+        if mode == "sectiming":
+            chunks = [f"stream line {number:04d}: the generated reply stays readable.\n" for number in range(3000)]
+            chunks.append("Timing reply finished.")
+        else:
+            chunks = ["Stream before " + key[:11], key[11:] + " stream after.\n"]
+        msg = "sec-reply"
+        if mode == "secstream":
+            item("commandExecution", {"id": "sec-tool", "command": "printf test",
+                "status": "failed", "exitCode": 1, "aggregatedOutput": "Tool output " + key})
+        item("agentMessage", {"id": msg, "text": ""}, started=True)
+        for chunk in chunks:
+            if not note("item/agentMessage/delta", {"itemId": msg, "delta": chunk},
+                        0 if mode == "sectiming" else .45):
+                return
+        item("agentMessage", {"id": msg, "text": "".join(chunks)})
+        return completed()
+
     if mode == "review":
         if query := os.environ.get("FAKE_REVIEW_SEARCH"):
             item("webSearch", {"id": "review-search", "query": query})

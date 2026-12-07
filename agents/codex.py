@@ -13,6 +13,7 @@ Fallback when the app server cannot run a turn: codex exec resume --json [-m M]
 Native terminal: codex resume [-m M] [-c model_reasoning_effort=E] ID.
 """
 
+import private_files
 import json
 import os
 import re
@@ -20,7 +21,6 @@ import selectors
 import shlex
 import signal
 import subprocess
-import tempfile
 import time
 import uuid
 
@@ -130,7 +130,7 @@ class AppServer:
         self.timeout = timeout
 
     def __enter__(self):
-        self.errors = tempfile.TemporaryFile()
+        self.errors = private_files.temporary_file()
         self.process = self.ready = self.report = None
         try:
             command = self.adapter.server_command() if self.adapter else ["codex", "app-server"]

@@ -1,11 +1,11 @@
 """Scratch directories and map processes owned by a structure view."""
+import private_files
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
 import sys
-import tempfile
 import time
 
 _PREFIX = "xframe-structure-view-"
@@ -80,4 +80,4 @@ def clean(parent, deadline):
 def directory(parent):
     pid = os.getpid()
     _, birth = _process(pid)
-    return tempfile.TemporaryDirectory(prefix=f"{_PREFIX}{pid}-{birth}-", dir=parent)
+    return private_files.temporary_directory(prefix=f"{_PREFIX}{pid}-{birth}-", dir=parent)

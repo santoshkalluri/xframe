@@ -3,6 +3,7 @@
 from datetime import datetime
 
 from textsafe import path_key, stored
+from redact import terminal
 import sessions
 
 # Stored states today are 'open' and 'closed'. Later lifecycle states slot in here.
@@ -24,13 +25,13 @@ def initialize(db):
 
 def record(db, task_id, message):
     db.execute("INSERT INTO task_events(task_id, stamp, message) VALUES (?, ?, ?)",
-               stored((task_id, datetime.now().astimezone().isoformat(timespec="seconds"), message)))
+               stored((task_id, datetime.now().astimezone().isoformat(timespec="seconds"), terminal(message))))
 
 
 def create(db, objective, workspace, agent):
     with db:
         task_id = db.execute("INSERT INTO tasks(objective, workspace, agent) VALUES (?, ?, ?)",
-                             stored((objective, path_key(workspace), agent))).lastrowid
+                             stored((terminal(objective), path_key(workspace), agent))).lastrowid
         record(db, task_id, "Task created")
     return task_id
 

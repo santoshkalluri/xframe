@@ -15,6 +15,7 @@ hidden box is mirrored live at the cursor. No Space for RELEASE seconds ends the
 piece is final when the hidden screen shows neither "listening…" nor "Transcribing…" and its
 text has not changed for SETTLE seconds (or GIVE_UP seconds after the release).
 """
+import private_files
 import asyncio
 import atexit
 import fcntl
@@ -53,9 +54,9 @@ STALE = 1.5              # a confirmed hold whose hidden screen shows no voice s
 def settings_file(folder):
     """The hidden session's settings, in XFRAME's own state folder (the user's ~/.claude
     files are never touched)."""
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    private_files.directory(folder)
     path = folder / "voice-settings.json"
-    path.write_text(json.dumps(SETTINGS))
+    private_files.write_text(path, json.dumps(SETTINGS))
     return path
 
 

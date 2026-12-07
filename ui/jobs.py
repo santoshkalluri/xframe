@@ -12,6 +12,7 @@ from rich.text import Text
 from textual.widgets import Static
 
 import agents
+import redact
 import sessions
 from agents import base as events
 from agents.keeper import GRACE
@@ -425,7 +426,7 @@ class Jobs:
             await self.add(error_line(self.glyphs, f"That is not a task list I can use: {exc} Nothing was created."))
             reply = Reply(streaming=False)
             await self.add(reply, mutable=True)
-            await reply.finish(answer or "(no answer)")
+            await reply.finish(redact.terminal(answer) or "(no answer)")
             self.transcript.archive(reply, item_row(reply))
             return
         self.plan_wait = {"text": plan["text"], "tasks": tasks, "answer": answer, "agent": pane.agent,

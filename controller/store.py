@@ -5,6 +5,7 @@ hear about changes after the commit, never inside it. Nothing here starts an age
 The Phase 1 job cards (table `tasks`) are not touched.
 """
 
+import private_files
 import asyncio
 import fcntl
 import hashlib
@@ -1307,8 +1308,8 @@ def hold_folder_lock(folder):
     key = hashlib.sha256(os.fsencode(Path(folder).resolve())).hexdigest()
     directory = sessions.state_dir() / "job-folder-locks"
     try:
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        handle = (directory / key).open("a")
+        private_files.directory(directory)
+        handle = private_files.open_file(directory / key, "a")
     except OSError as exc:
         raise Refused(f"Cannot create the job folder lock in {directory}: {exc.strerror or exc}.") from None
     try:
@@ -1346,8 +1347,8 @@ def hold_job_activity(db, job_id, *, exclusive=False):
 
 
 def hold_record_lock(path, *, exclusive=True):
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    handle = os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o600), "r+b")
+    private_files.directory(path.parent)
+    handle = os.fdopen(private_files.descriptor(path, os.O_CREAT | os.O_RDWR), "r+b")
     try:
         fcntl.flock(handle, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
     except OSError:

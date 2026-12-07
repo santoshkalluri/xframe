@@ -1,5 +1,6 @@
 """Folder observations shared by chat replies and team attempts."""
 
+import private_files
 import hashlib
 import json
 import os
@@ -97,10 +98,10 @@ def git_result(folder, *args, deadline=None, snapshot_seconds=SNAPSHOT_SECONDS, 
             worktree = Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve()
             # Freeze the checked bytes so a concurrent index replacement cannot slip a split index in.
             parent = scratch_parent(worktree, original.resolve().parent)
-            with tempfile.TemporaryDirectory(prefix="xframe-index-", dir=parent) as tmp:
+            with private_files.temporary_directory(prefix="xframe-index-", dir=parent) as tmp:
                 copy = Path(tmp) / "index"
                 if data is not None:
-                    copy.write_bytes(data)
+                    private_files.write_bytes(copy, data)
                 env["GIT_INDEX_FILE"] = str(copy)
                 return run(*args)
         return run(*args)

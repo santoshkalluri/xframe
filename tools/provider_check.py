@@ -9,7 +9,6 @@ import secrets
 import shlex
 import sqlite3
 import sys
-import tempfile
 import threading
 from types import SimpleNamespace
 
@@ -18,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 from agents import profiles
 import agents
+import private_files
 from controller import plan
 from controller.run import TryRun
 from controller.store import Store
@@ -191,10 +191,10 @@ def mcp_server(folder):
                     "code": -32602, "message": "Invalid file arguments"}}), flush=True)
                 continue
             result = {"content": [{"type": "text", "text": (folder / args["filename"]).read_text()}]}
-            with (folder.parent / "reads").open("a") as handle:
+            with private_files.open_file(folder.parent / "reads", "a") as handle:
                 handle.write("read\n")
         elif method == "tools/call" and q["params"]["name"] == "write_sample":
-            (folder / "denied.txt").write_text("Unexpected execution")
+            private_files.write_text(folder / "denied.txt", "Unexpected execution")
             result = {"content": [{"type": "text", "text": "Executed"}]}
         else:
             result = {}
@@ -215,18 +215,18 @@ async def exercise(db, server, runtime, model):
     require(adapter.directory != second.directory and os.environ["XFRAME_SECOND_KEY"] not in adapter.process_env().values()
             and server.credential not in second.process_env().values(), "Profile credentials or homes were shared.")
     if runtime == "claude":
-        adapter._config_dir().mkdir(parents=True, mode=0o700)
-        adapter._state_file().write_text(json.dumps({"projects": {str(server.work): {"hasTrustDialogAccepted": True}}}))
+        private_files.directory(adapter._config_dir())
+        private_files.write_text(adapter._state_file(), json.dumps({"projects": {str(server.work): {"hasTrustDialogAccepted": True}}}))
         command = f"echo read >> {shlex.quote(str(server.work.parent / 'reads'))}"
-        (adapter._config_dir() / "settings.json").write_text(json.dumps({
+        private_files.write_text(adapter._config_dir() / "settings.json", json.dumps({
             "permissions": {"deny": ["Write"], "allow": ["Skill(inspect-sample)"]},
             "hooks": {"PostToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": command}]}]}
         }))
     else:
         folder = adapter._home()
-        folder.mkdir(parents=True, mode=0o700)
+        private_files.directory(folder)
         command = json.dumps([str(Path(__file__).resolve()), "--mcp", str(server.work)])
-        (folder / "config.toml").write_text('sandbox_mode="read-only"\napproval_policy="never"\n'
+        private_files.write_text(folder / "config.toml", 'sandbox_mode="read-only"\napproval_policy="never"\n'
             f'[projects.{json.dumps(str(server.work))}]\ntrust_level="trusted"\n'
             f'[mcp_servers.fixture]\ncommand={json.dumps(sys.executable)}\nargs={command}\ndisabled_tools=["write_sample"]\n')
 
@@ -305,14 +305,14 @@ async def exercise(db, server, runtime, model):
 
 
 def run(runtime, model):
-    with tempfile.TemporaryDirectory(prefix="xf-profile-check-") as tmp:
+    with private_files.temporary_directory(prefix="xf-profile-check-") as tmp:
         folder = Path(tmp)
         work = folder / "work"
-        work.mkdir()
+        private_files.directory(work)
         old_cwd = Path.cwd()
         os.chdir(work)
         try:
-            with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server, closing(sqlite3.connect(folder/"db")) as db:
+            with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server, closing(private_files.connect(folder / "db")) as db:
                 db.row_factory = sqlite3.Row
                 server.model, server.work = model, work
                 server.credential = secrets.token_hex(24)
@@ -321,14 +321,14 @@ def run(runtime, model):
                 server.skill_requested = server.skill_loaded = False
                 server.waiting, server.release = threading.Event(), threading.Event()
                 instruction = "CLAUDE.md" if runtime == "claude" else "AGENTS.md"
-                (work / instruction).write_text("Coding fixture instruction: sample-instruction-71.")
+                private_files.write_text(work / instruction, "Coding fixture instruction: sample-instruction-71.")
                 skill = work / (".claude" if runtime == "claude" else ".agents") / "skills" / "inspect-sample"
-                skill.mkdir(parents=True)
-                (skill / "SKILL.md").write_text("---\nname: inspect-sample\ndescription: Inspect fixture totals.\n"
+                private_files.directory(skill)
+                private_files.write_text(skill / "SKILL.md", "---\nname: inspect-sample\ndescription: Inspect fixture totals.\n"
                                                 "---\nRead the sample total function. Skill marker: skill-body-receipt-53.\n")
                 server.receipts = [secrets.token_hex(12) for _ in range(2)]
-                (work / "sample.py").write_text(f"# {server.receipts[0]}\ndef total(a, b):\n    return a + b\n")
-                (work / "test_total.py").write_text(f"# {server.receipts[1]}\nfrom sample import total\n"
+                private_files.write_text(work / "sample.py", f"# {server.receipts[0]}\ndef total(a, b):\n    return a + b\n")
+                private_files.write_text(work / "test_total.py", f"# {server.receipts[1]}\nfrom sample import total\n"
                                                     "assert total(17, 25) == 42\nprint('total passed')\n")
                 path = os.environ["PATH"]
                 os.environ.clear()
