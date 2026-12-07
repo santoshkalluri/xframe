@@ -423,6 +423,11 @@ class ReplyBlock(WindowColumn, Vertical):
         return result
 
     def archive_row(self):
+        # A mid-run send may still be waiting for a read receipt at turn end.
+        # Save its displayed text before the containing block can leave the window.
+        for widget, row in self.rows.mounted.items():
+            if row.make is None and type(widget) is Line:
+                self.archive(widget, item_row(widget))
         return block_row(self.agent, self.glyphs, self.rows)
 
     def insert_row(self, row, before=None):
@@ -2383,7 +2388,7 @@ def block_row(agent, glyphs, rows):
         return rows.estimate(max(1, width - 1))
 
     return Row(make=partial(ReplyBlock, agent, glyphs, rows=rows), estimate=estimate, nested=rows,
-               resident=any(row.resident for row in rows.entries))
+               resident=any(row.resident or row.make is None for row in rows.entries))
 
 
 class ReplyText:

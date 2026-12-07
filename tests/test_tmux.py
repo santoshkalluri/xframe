@@ -241,10 +241,7 @@ class RealTerminalTest(unittest.TestCase):
                 time.sleep(1.5)
                 prompt = [line for line in self.screen().splitlines() if line.startswith("\u276f ")]
                 self.assertEqual(prompt[-1].strip(), "\u276f abcdef", self.screen())
-                self.keys("C-c")
-                self.keys("C-c")
-                self.keys("C-c")
-                self.keys("C-c")
+                self.keys("C-c", "C-c")
                 self.wait_for("XFRAME-EXITED-0")
 
     def test_bracketed_paste_with_escapes_never_submits(self):
@@ -308,7 +305,7 @@ class RealTerminalTest(unittest.TestCase):
                         press = (lambda: (self.keys("-l", "/exit"), self.keys("Enter"))) if how == "/exit" \
                             else (lambda: self.keys(how))
                         press()
-                        first = self.wait_for(re.compile(r"(Claude Code|Codex) is replying|ctrl\+c again to exit"))
+                        first = self.wait_for(re.compile(r"(Claude Code|Codex) is replying|ctrl\+[cd] again to exit"))
                         self.assertNotIn("XFRAME-EXITED", first)
                         press()
                         code = "0"
