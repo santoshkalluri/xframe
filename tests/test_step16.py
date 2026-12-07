@@ -317,7 +317,8 @@ class Conversations(unittest.TestCase):
                 await pilot.pause(0.4)
                 opened = (stream(app), app.current, plain_screen(app),
                           {k: p.ws.session for k, p in app.panes.items()})
-                await send(pilot, app, "more")                  # Claude Code spoke last: selected
+                await to(pilot, app, "claude")                  # reopened on Codex, the entry selected when the chat was left
+                await send(pilot, app, "more")
                 await settle(pilot, app, 3)
                 await to(pilot, app, "codex")
                 await send(pilot, app, "again")
@@ -326,7 +327,7 @@ class Conversations(unittest.TestCase):
             before, ids, listed, (after, selected, screen, reconnected) = run(box, scenario)
             self.assertEqual(after, before)                             # the same stream, in time order
             self.assertNotIn("AGENT ORCHESTRATION FRAMEWORK", screen)   # an opened chat: just the chat
-            self.assertEqual(selected, "claude")
+            self.assertEqual(selected, "codex")     # the chat's saved selection, not who spoke last
             self.assertEqual(reconnected, ids)
             self.assertNotIn("Chat:", screen)
             self.assertNotIn("earlier messages follow", screen)
