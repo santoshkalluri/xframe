@@ -493,6 +493,8 @@ def interactive(agent, native_id, record=None):
         # Dies at once with its reason on stderr, as a CLI refusing its arguments does.
         sys.stderr.write("warming up\nError: No conversation found with session ID: "
                          f"{native_id}\n")
+        if detail := os.environ.get("FAKE_NATIVE_STDERR"):
+            sys.stderr.write(detail + "\n")
         sys.exit(1)
     if agent == "codex" and record is not None and record.exists():
         # Like the real codex resume: settings are appended at start, message or not.
@@ -1549,6 +1551,8 @@ def appserver_turn(out, stop, thread, turn, mode):
         return item("agentMessage", {"id": key, "text": text})
 
     if mode == "review":
+        if query := os.environ.get("FAKE_REVIEW_SEARCH"):
+            item("webSearch", {"id": "review-search", "query": query})
         text = review_answer(
             lambda command, run: item("commandExecution", {"id": "review-command", "command": command,
                 "status": "failed" if run.returncode else "completed", "exitCode": run.returncode,

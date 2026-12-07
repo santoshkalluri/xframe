@@ -466,8 +466,7 @@ def native_run(job_path):
         ran = time.monotonic() - started
         if ran < SHORT_RUN_SECONDS:
             if code:
-                lines = [line for line in redact.terminal(tail).splitlines() if line.strip()]
-                error_tail = "\n".join(lines[-3:])
+                error_tail = sessions.native_error_tail(tail)
             write_status(status, state="ended", code=code, seconds=ran, pid=os.getpid())   # still closable by XFRAME
             # It ended soon after it started, whatever its exit code: keep its own words on
             # screen and say why, instead of the window just vanishing.
