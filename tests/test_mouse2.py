@@ -96,10 +96,7 @@ class MouseGestures(unittest.TestCase):
                     end = visible[-1 if direction > 0 else 0][1]
                     self.assertGreater(direction * (held - before), 2)
                     first, last = sorted((start, end))
-                    # The copy is what was highlighted at the release. One scroll step may still
-                    # have been on its way to the screen then: its row is shown, not copied.
-                    near = REPLY[first + 1:last + 1] if direction < 0 else REPLY[first:last]
-                    self.assertIn(app.clipboard.splitlines(), (REPLY[first:last + 1], near))
+                    self.assertEqual(app.clipboard.splitlines(), REPLY[first:last + 1])
                     self.assertIs(app.focused, app.composer)
                     await pilot.pause(.25)
                     self.assertEqual(numbered(app)[0][1], after)

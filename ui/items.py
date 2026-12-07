@@ -25,13 +25,14 @@ from textual.geometry import Offset, Region, Size, Spacing
 from textual.highlight import HighlightTheme
 from textual.layout import Layout, WidgetPlacement
 from textual.scrollbar import ScrollBar, ScrollBarRender
-from textual.selection import SelectEnd, Selection
+from textual.selection import Selection
 from textual.strip import Strip
 from textual.style import Style as VisualStyle
 from textual.visual import RenderOptions
 from textual.widget import Widget
 from textual.widgets import Label, Markdown, Static
-from textual.widgets._markdown import MarkdownFence, MarkdownTable, MarkdownTableContent, MarkdownTableCellContents
+from textual.widgets._markdown import (MarkdownFence, MarkdownParagraph, MarkdownTable,
+                                       MarkdownTableContent, MarkdownTableCellContents)
 
 from textsafe import clean, one_line
 from terminal_ui import SUBTITLE
@@ -626,26 +627,13 @@ class MonoCode(HighlightTheme):
     }
 
 
-class CodeLabel(Label):
-    """Render the lines Textual asks for when each source line fits on one row."""
+class UnwrappedLines:
+    """Format just the requested row when each source line fits on one row."""
 
-    def __init__(self, content, highlight=None):
-        super().__init__(content, id="code-content", expand=True)
-        self.line_source = None
-        self.source_lines = ()
-        self.highlight = highlight
-
-    def get_content_height(self, container, viewport, width):
-        content = self._render()
-        if (width and isinstance(content, Content) and "\t" not in content.plain
-                and content.get_optimal_width(self.styles, width) <= width):
-            return content.plain.count("\n") + 1
-        return super().get_content_height(container, viewport, width)
+    line_source = None
+    source_lines = ()
 
     def render_line(self, y):
-        if self.highlight is not None:
-            highlight, self.highlight = self.highlight, None
-            self.update(highlight(), layout=False)
         content = self._render()
         width = self.size.width
         if (not width or not isinstance(content, Content)
@@ -668,7 +656,33 @@ class CodeLabel(Label):
             style = VisualStyle.from_styles(self.screen.get_component_styles("screen--selection"))
             line = line.stylize(style, start, len(line) if end == -1 else end)
         options = RenderOptions(self._get_style, self.styles, None, None)
-        return line.render_strips(width, 1, self.visual_style, options)[0].apply_offsets(0, y)
+        strip = line.render_strips(width, 1, self.visual_style, options)[0].apply_offsets(0, y)
+        if line.spans and self.auto_links and not self.screen._selecting:
+            strip = strip._apply_link_style(self.link_style)
+        return strip
+
+
+class CodeLabel(UnwrappedLines, Label):
+    def __init__(self, content, highlight=None):
+        super().__init__(content, id="code-content", expand=True)
+        self.highlight = highlight
+
+    def get_content_height(self, container, viewport, width):
+        content = self._render()
+        if (width and isinstance(content, Content) and "\t" not in content.plain
+                and content.get_optimal_width(self.styles, width) <= width):
+            return content.plain.count("\n") + 1
+        return super().get_content_height(container, viewport, width)
+
+    def render_line(self, y):
+        if self.highlight is not None:
+            highlight, self.highlight = self.highlight, None
+            self.update(highlight(), layout=False)
+        return super().render_line(y)
+
+
+class LongParagraph(UnwrappedLines, MarkdownParagraph):
+    pass
 
 
 class MonoFence(MarkdownFence):
@@ -933,8 +947,11 @@ class QuietMarkdown(Markdown):
     ASCII_BULLETS = ["- ", "* ", "+ ", "- ", "* "]
 
     def get_block_class(self, block_name):
-        if self.long_document and block_name in ("fence", "code_block"):
-            return DeferredFence
+        if self.long_document:
+            if block_name in ("fence", "code_block"):
+                return DeferredFence
+            if block_name == "paragraph_open":
+                return LongParagraph
         return super().get_block_class(block_name)
 
     def update(self, markdown):
@@ -2023,8 +2040,6 @@ class Transcript(WindowColumn, VerticalScroll):
             self.paint_y = y
             self.thumb_fraction = None
             self.initial_row = None
-            if old_y != y and self.screen._auto_select_scroll_timer is not None:
-                self.call_after_refresh(self.refresh_drag_end)
         else:
             self.paint_y = previous
             if self.thumb_fraction is not None and destination is not None and destination[0].resident:
@@ -2043,6 +2058,13 @@ class Transcript(WindowColumn, VerticalScroll):
         self.paint_range = (start, end)
         return self.limit_placements(full, Region(0, start, size.width, end - start))
 
+    def stop_edge_scroll(self):
+        # The timer can request another row before it is on screen. End the
+        # drag in the viewport that the pointer was actually over.
+        if self.paint_y is not None:
+            self.set_reactive(Widget.scroll_y, self.paint_y)
+            self.set_reactive(Widget.scroll_target_y, self.paint_y)
+
     @staticmethod
     def limit_placements(full, region):
         # Keep virtual geometry for scrolling. The compositor only needs to walk
@@ -2054,10 +2076,13 @@ class Transcript(WindowColumn, VerticalScroll):
     def pinned(self):
         return self.initial_end or (self.is_anchored and not self._anchor_released)
 
+    @property
+    def can_update_window(self):
+        return self.is_attached and not (self._pruning or self._closing or self.app._exit)
+
     def request_window(self):
-        if not self.window_pending and self.is_attached and not self._pruning and not self._closing:
-            self.window_pending = True
-            self.call_after_refresh(self.update_window)
+        if not self.window_pending and self.can_update_window:
+            self.window_pending = self.call_after_refresh(self.update_window)
 
     async def update_window(self):
         try:
@@ -2066,7 +2091,8 @@ class Transcript(WindowColumn, VerticalScroll):
             self.window_pending = False
 
     async def _update_window(self):
-        if self.loading_selection:
+        # An after-refresh callback can run while Textual prunes the screen.
+        if not self.can_update_window or self.loading_selection:
             return
         rows = self.rows
         area = self.scrollable_content_region
@@ -2126,10 +2152,8 @@ class Transcript(WindowColumn, VerticalScroll):
         if mounted:
             async def refresh_after_mount():
                 await asyncio.gather(*mounted)
-                if self.is_attached and self.rows is rows:
+                if self.can_update_window and self.rows is rows:
                     self.refresh(layout=True)
-                    if drag and self.screen._selecting:
-                        self.call_after_refresh(self.refresh_drag_end)
 
             if preparing_large_reply:
                 self.run_worker(refresh_after_mount(), group="transcript-mount")
@@ -2219,25 +2243,6 @@ class Transcript(WindowColumn, VerticalScroll):
             reply.markdown.preload_grids(start - top, end - top)
         reply.markdown.trim_grids(min(start for start, _ in ranges) - top,
                                   max(end for _, end in ranges) - top, protected)
-
-    def refresh_drag_end(self):
-        # Textual's edge-scroll timer moves the rows under the pointer. Resolve
-        # the endpoint again after painting the new window.
-        screen = self.screen
-        state = screen._select_state
-        if state is None or state.end is None or not screen._selecting:
-            return
-        pointer = state.screen_offset
-        start = state.start.content_widget or state.start.container
-        if self not in start.ancestors:
-            return
-        if pointer not in self.scrollable_content_region:
-            screen._update_select()
-            return
-        widget, offset = screen.get_widget_and_offset_at(*pointer)
-        if widget is not None:
-            end = SelectEnd(widget.parent, widget, offset) if offset is not None else SelectEnd(widget, None, None)
-            screen._select_state = state.update_end(pointer, end)
 
     def to_end(self):
         self.scroll_end(animate=False, immediate=True)

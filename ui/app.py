@@ -1752,6 +1752,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         into the input right here, in arrival order. Sent on to the transcript (focused first at
         start), it bubbles back to on_key and could land after a later key the input took directly
         (seen in tmux as "abdc" for "abcd")."""
+        if isinstance(event, tevents.MouseEvent) and self._exit:
+            return
         if isinstance(event, (tevents.MouseDown, tevents.MouseUp, tevents.Click)) and event.button not in (0, 1):
             # Right and middle buttons do nothing in xframe: never part of a double click (that
             # would select the whole line), never a new selection. What is highlighted stays, and
@@ -1882,6 +1884,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     def exit(self, result=None, return_code=0, message=None):
         self.cancel_structure()
         self.cancel_find()
+        if self.screen_stack and isinstance(self.screen, TranscriptScreen):
+            self.screen._stop_auto_scroll()
         for pane in self.panes.values():
             pane.ws.save_growing_reply()
         self.save_draft()

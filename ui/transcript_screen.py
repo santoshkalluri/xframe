@@ -33,6 +33,8 @@ class TranscriptScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.selected_raw = {}
+        self.edge_drag = None
+        self.selection_repaints = set()
 
     def keep_selected_raw(self, raw, markdown):
         state = self._select_state
@@ -57,6 +59,7 @@ class TranscriptScreen(Screen):
 
     def clear_selection(self):
         super().clear_selection()
+        self.edge_drag = None
         self.finish_selection_copy()
 
     def _screen_resized(self, size):
@@ -145,9 +148,15 @@ class TranscriptScreen(Screen):
             x = min(max(event.x, self.region.x), self.region.right - 1)
             y = min(max(event.y, self.region.y), self.region.bottom - 1)
             event = event._apply_offset(x - event.x, y - event.y)
-        if isinstance(event, events.MouseUp) and self._auto_select_scroll_timer is not None:
-            if transcript is not None:
-                transcript.refresh_drag_end()
+        edge_drag = transcript is not None and transcript is self.edge_drag and state.end is not None
+        release_edge = edge_drag and isinstance(event, events.MouseUp)
+        moving_off_edge = (edge_drag and isinstance(event, events.MouseMove)
+                           and self._auto_select_scroll_timer is not None)
+        if release_edge:
+            if self._auto_select_scroll_timer is not None:
+                transcript.stop_edge_scroll()
+            self._stop_auto_scroll()
+            self.refresh_drag_end(transcript, event.screen_offset)
         press = (isinstance(event, events.MouseDown) and event.button == 1
                  and not event.is_forwarded and self.app.mouse_captured is None)
         if press:
@@ -164,7 +173,16 @@ class TranscriptScreen(Screen):
                         # already queued at the app, still reaches the thumb.
                         self.app.capture_mouse(widget)
         super()._forward_event(event)
+        if release_edge:
+            # TextSelected is queued by Textual. Paint these same offsets
+            # before the app can copy them.
+            self.edge_drag = None
+            self._compositor_refresh()
+        elif moving_off_edge and self._auto_select_scroll_timer is None and self._selecting:
+            transcript.stop_edge_scroll()
+            self._compositor_refresh()
         if press and self.app.mouse_captured is None:
+            self.edge_drag = None
             self.resolve_padding_start()
 
     def resolve_padding_start(self):
@@ -201,9 +219,11 @@ class TranscriptScreen(Screen):
                 return
 
     def _start_auto_scroll(self, widget, direction, speed):
-        if isinstance(widget, Transcript) and direction < 0 and widget.pinned:
-            widget.initial_end = False
-            widget.release_anchor()
+        if isinstance(widget, Transcript):
+            self.edge_drag = widget
+            if direction < 0 and widget.pinned:
+                widget.initial_end = False
+                widget.release_anchor()
         super()._start_auto_scroll(widget, direction, speed)
 
     def _check_auto_scroll(self, select_widget, mouse_coordinate, delta_y):
@@ -234,6 +254,13 @@ class TranscriptScreen(Screen):
 
     def _compositor_refresh(self):
         try:
+            if self.edge_drag is not None and self._selecting and not self.app._exit:
+                state = self._select_state
+                if state is not None and state.end is not None:
+                    self.refresh_drag_end(self.edge_drag, state.screen_offset)
+            if self.selection_repaints:
+                self._compositor.update_widgets(self.selection_repaints)
+                self.selection_repaints.clear()
             super()._compositor_refresh()
         except Exception as error:
             if not self.recover_transcript_selection(error):
@@ -262,12 +289,31 @@ class TranscriptScreen(Screen):
             if not self.recover_transcript_selection(error):
                 raise
 
-    async def _watch_selections(self, old, current):
+    def _watch_selections(self, old, current):
         try:
-            await super()._watch_selections(old, current)
+            # Invalidate the changed strips in this frame. Textual's default
+            # asynchronous watcher can leave them painted with old offsets.
+            for widget in old.keys() | current.keys():
+                if old.get(widget) != current.get(widget):
+                    widget.selection_updated(current.get(widget))
+                    self.selection_repaints.add(widget)
         except Exception as error:
             if not self.recover_transcript_selection(error, old):
                 raise
+
+    def refresh_drag_end(self, transcript, pointer):
+        # The edge timer moves the text under a stationary pointer. Resolve
+        # its offset in the new geometry before that frame is painted.
+        state = self._select_state
+        if pointer in transcript.scrollable_content_region:
+            widget, offset = self.get_widget_and_offset_at(*pointer)
+            if widget is None:
+                return
+            end = (SelectEnd(widget.parent, widget, offset) if offset is not None
+                   else SelectEnd(widget, None, None))
+        else:
+            end = SelectEnd(transcript, None, None)
+        self._select_state = state.update_end(pointer, end)
 
     def update_transcript_selection(self, state):
         if state is not None and state.end is not None and state.is_attached_to_dom():
