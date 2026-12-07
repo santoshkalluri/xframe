@@ -255,6 +255,10 @@ class Provider:
         env.update(self.native_env(secret))
         return env
 
+    def process_path(self):
+        # The profile inherits PATH. Listing programs doesn't need to bind credentials.
+        return os.get_exec_path()
+
     def output_secret(self):
         return os.environ.get(self.key_env, "")
 

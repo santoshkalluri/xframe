@@ -1083,11 +1083,12 @@ def claude_turn(native_id, mode, prompt=""):
         stream_text("The note says `PLUM-204`. The parser test **fails**: the last line is lost.")
         result("done")
     elif mode == "denied":
-        tool("toolu_fake_denied", "Bash", {"command": "rm -rf build/"},
+        data = {"command": os.getenv("FAKE_DENIED_COMMAND", "rm -rf build/")}
+        tool("toolu_fake_denied", "Bash", data,
              "Claude requested permissions to use Bash, but you haven't granted it yet.", True)
         stream_text("I could not run that command because permission was not granted.")
         result("done", denials=[{"tool_name": "Bash", "tool_use_id": "toolu_fake_denied",
-                                 "tool_input": {"command": "rm -rf build/"}}])
+                                 "tool_input": data}])
     elif mode == "showcase":
         tool("toolu_fake_read", "Read", {"file_path": os.path.join(os.getcwd(), "embedded.py")},
              "1\tdef lines(chunks):", False)
@@ -1931,9 +1932,14 @@ def appserver_turn(out, stop, thread, turn, mode):
         message("One test fails.")
         return completed()
     if mode == "denied":
-        item("commandExecution", {"id": "item_2", "command": "/bin/bash -lc 'touch /etc/x'",
-                                  "aggregatedOutput": "touch: cannot touch '/etc/x': Read-only file system\n",
-                                  "exitCode": 1, "status": "failed"})
+        if command := os.getenv("FAKE_DENIED_COMMAND"):
+            data = {"id": "item_2", "command": command}
+            item("commandExecution", {**data, "status": "inProgress"}, started=True)
+            item("commandExecution", {**data, "status": "declined"})
+        else:
+            item("commandExecution", {"id": "item_2", "command": "/bin/bash -lc 'touch /etc/x'",
+                                      "aggregatedOutput": "touch: cannot touch '/etc/x': Read-only file system\n",
+                                      "exitCode": 1, "status": "failed"})
         message("The sandbox blocked that write.")
         return completed()
     if mode in ("working", "fence"):
