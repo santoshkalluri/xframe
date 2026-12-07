@@ -626,8 +626,12 @@ class FolderObservation:
 
 
 def commands(db, turn_id, tools):
+    return commands_from_events(history.command_events(db, turn_id), tools)
+
+
+def commands_from_events(events, tools):
     by_id = {}
-    for kind, stamp, data in history.command_events(db, turn_id):
+    for kind, stamp, data in events:
         row = by_id.setdefault(data["id"], {"id": data["id"], "command": "", "start": None, "end": None,
                                             "exit_code": None, "state": "running"})
         if text := data.get("summary"):
