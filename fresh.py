@@ -41,8 +41,7 @@ class Request(str):
         original_words = words
         ending = "\n\n" + ENDING
         if words:
-            room = min(catchup.OWNER_LIMIT, catchup.PACK_LIMIT - len(pack.text) - len(catchup.OWNER_ENDING))
-            words = reply_pack.bounded(words, room)
+            words = catchup.words_to_send(pack, words)
             ending = catchup.OWNER_ENDING + words
         request = super().__new__(cls, pack.text + ending)
         request.words = words
@@ -116,7 +115,7 @@ def _build(preview, waiting):
     verdicts = sorted(preview.reviews.values(), key=lambda result: result.get("time", 0))
     reviews = reply_pack.bounded("\n".join(map(review.line, verdicts)), catchup.REVIEWS_LIMIT, on_cut=mark_cut)
     open_work = [*preview.unfinished, *preview.unfinished_reviews, *waiting]
-    unfinished = reply_pack.bounded("\n".join(open_work), catchup.RUNNING_LIMIT, on_cut=mark_cut)
+    unfinished = reply_pack.bounded_owner("\n".join(open_work), catchup.RUNNING_LIMIT, on_cut=mark_cut)
     after_files = [
         "Commands xframe saw\n" + commands,
         "Review verdicts xframe recorded\n" + (reviews or "No review verdicts recorded."),

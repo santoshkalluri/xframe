@@ -69,7 +69,7 @@ class CatchupTruth(unittest.TestCase):
             claude = add_entry(box, codex, "claude")
             output = line_mode(box, f"/resume {claude.session}", "/catchup send", "/catchup show")
             prompt = last_prompt(box)
-            self.assertNotIn("FIRST OWNER WORDS", prompt)
+            self.assertIn("FIRST OWNER WORDS", prompt)
             self.assertIn("cut here:", prompt)
             self.assertIn("LAST OWNER WORDS", prompt)
             short = next(line for line in output.splitlines() if line.startswith("catch-up sent"))

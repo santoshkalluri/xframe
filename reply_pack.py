@@ -105,6 +105,31 @@ def bounded(text, limit, *, tail=False, max_lines=None, omitted=0, on_cut=None):
     return _bounded(safe(text), limit, tail=tail, max_lines=max_lines, omitted=omitted, on_cut=on_cut)
 
 
+def bounded_owner(text, limit, *, on_cut=None):
+    """Keep the start and end of an owner's message, including a single long line."""
+    text = safe(text)
+    if len(text) <= limit:
+        return text
+    if on_cut:
+        on_cut()
+    total = text.count("\n") + 1
+    marker = f"cut here: {total} more lines"
+    room = limit - len(marker) - 2
+    if room < 2:
+        return marker[:max(0, limit)]
+    head_room = room // 2
+    head, tail = text[:head_room], text[-(room - head_room):]
+    above = head.rpartition("\n")[0]
+    below = tail.partition("\n")[2]
+    if above:
+        head = above
+        total -= head.count("\n") + 1
+    if below:
+        tail = below
+        total -= tail.count("\n") + 1
+    return f"{head}\ncut here: {total} more lines\n{tail}"
+
+
 def _bounded(text, limit, *, tail=False, max_lines=None, omitted=0, on_cut=None):
     excerpt, kept = _bound_text(text, limit, tail=tail, max_lines=max_lines, omitted=omitted)
     if on_cut and (omitted or kept < (text.count("\n") + 1 if text else 0)):
@@ -293,7 +318,12 @@ def file_name(row):
     return f"{project}/{row['path']}" if project and project != "." else row["path"]
 
 
-def _change(root, name, row, start_commit, repos, deadline, on_cut):
+def _file_stat(path):
+    info = folder_snapshot._stat(path, strict=True)
+    return info if info is not None and not stat.S_ISDIR(info[4]) else None
+
+
+def _change(root, name, row, book, repos, deadline, on_cut):
     if (any(part in ("", ".", "..") for part in name.split("/")) or "[redacted:" in name
             or redact.text(name) != name):
         return "File details unavailable.", False
@@ -305,9 +335,11 @@ def _change(root, name, row, start_commit, repos, deadline, on_cut):
             return "File details unavailable.", False
         try:
             info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                info = None
         except (FileNotFoundError, NotADirectoryError):
             info = None
-        expected = folder_snapshot._stat(path, strict=True) if info is not None else None
+        expected = _file_stat(path) if info is not None else None
         if info is not None and expected is None:
             return "File details unavailable.", False
         data, issue = _file_data(path, deadline, info) if info is not None else (b"", "")
@@ -317,6 +349,8 @@ def _change(root, name, row, start_commit, repos, deadline, on_cut):
             lines.append("no longer there")
         elif info is not None and row["kind"] == "removed":
             lines.append("there again now")
+        elif info is not None and row.get("mode", info.st_mode) != info.st_mode:
+            lines.append("changed again since the reply")
         elif info is not None and row.get("hash"):
             digest = folder_snapshot.describe(path, expected=expected, deadline=deadline)[1] if expected else None
             if digest is None:
@@ -334,7 +368,7 @@ def _change(root, name, row, start_commit, repos, deadline, on_cut):
                 raise folder_snapshot.FolderLook("repository lookup failed")
         repo = repos[folder]
         if repo is None:
-            if folder_snapshot._stat(path, strict=True) != expected or parent.resolve() != parent:
+            if _file_stat(path) != expected or parent.resolve() != parent:
                 return "File details unavailable.", False
             if info is not None:
                 lines.append(_untracked(data, issue, deadline, on_cut))
@@ -370,12 +404,18 @@ def _change(root, name, row, start_commit, repos, deadline, on_cut):
                     and not reply_places._git_marker(root / project)):
                 return "\n".join(filter(None, lines)), True
             untracked = _untracked(data, issue, deadline, on_cut)
-        if folder_snapshot._stat(path, strict=True) != expected or parent.resolve() != parent:
+        if _file_stat(path) != expected or parent.resolve() != parent:
             return "File details unavailable.", False
         if diff:
             lines.append(diff)
         elif untracked is None:
-            if present and start_commit and start_commit != present and repo in (root, *root.parents):
+            if root.is_relative_to(repo):
+                start_commit = book.get("start_commit") or ""
+            else:
+                project = repo.relative_to(root).as_posix()
+                start_commit = next((row["commit"] for row in book.get("start_commits", ())
+                                     if row["path"] == project), "")
+            if present and start_commit != present and _COMMIT.fullmatch(start_commit):
                 committed = _diff(repo, deadline, start_commit, present, *paths)
                 if committed.returncode == 0 and committed.stdout:
                     if _committed_key(repo, start_commit, git_name, deadline):
@@ -390,13 +430,16 @@ def _change(root, name, row, start_commit, repos, deadline, on_cut):
     return "\n".join(filter(None, dict.fromkeys(lines))), False
 
 
-def look_only_note(book, *, review_request=False):
-    if book.get("look_only") and (changed := sum(row["kind"] != "reported" for row in book["files"])):
-        if review_request:
-            return history.review_change_line(changed)
-        count = chat_evidence._count(changed, "file")
-        return f"xframe read the owner's message as a request to look only. {count} changed during the reply."
-    return ""
+def look_only_note(book, *, review_request=False, quiet=False):
+    if not book.get("look_only"):
+        return ""
+    changed = sum(row["kind"] != "reported" for row in book["files"])
+    if not changed:
+        return "xframe read the owner's message as a request to look only." if quiet else ""
+    if review_request:
+        return history.review_change_line(changed)
+    count = chat_evidence._count(changed, "file")
+    return f"xframe read the owner's message as a request to look only. {count} changed during the reply."
 
 
 def folder_note(book):
@@ -413,10 +456,16 @@ def file_lines(entries):
     return [line for summary in summaries for line in summary], changes
 
 
-def file_summaries(entries, *, on_cut=None):
+def file_summaries(entries, *, on_cut=None, change_limit=None):
     """Keep each file's heading and its optional note together."""
     listed, changes, repos = [], [], {}
     deadline = time.monotonic() + GIT_SECONDS
+    unread = 0
+    first_diff_room = 0
+    if change_limit is not None:
+        # Reserve space to count file details beyond the excerpt.
+        change_limit -= len(f"\ncut here: {len(entries)} more file details")
+        first_diff_room = max(0, min(CHANGE_LIMIT, change_limit // 2))
     for root, row, book in entries:
         name = file_name(row)
         label = chat_evidence.path_label(name)
@@ -425,16 +474,32 @@ def file_summaries(entries, *, on_cut=None):
         summary = [f"{row['kind']} {label}{digest}{note}"]
         listed.append(summary)
         if row["kind"] != "reported":
+            if change_limit is not None:
+                if not first_diff_room and change_limit < len(label) + 32:
+                    unread += 1
+                    continue
+                # One slow file must not change the excerpt for later files.
+                deadline = time.monotonic() + GIT_SECONDS
             # Older books may have had control characters stripped from these labels.
-            start = book.get("start_commit") or ""
-            change, no_earlier_copy = (_change(root, name, row, start if _COMMIT.fullmatch(start) else None,
-                                               repos, deadline, on_cut)
+            change, no_earlier_copy = (_change(root, name, row, book, repos, deadline, on_cut)
                                        if root is not None and book.get("exact_paths")
                                        else ("File details unavailable.", False))
             if no_earlier_copy:
                 summary.append(NO_EARLIER_COPY)
             if change:
-                changes.append(f"{label}\n{change}")
+                detail = f"{label}\n{change}"
+                if change_limit is not None:
+                    if "\ndiff --git " in detail or "\nUntracked content:\n" in detail:
+                        first_diff_room = 0
+                    room = change_limit - first_diff_room
+                    if room < len(label) + 32:
+                        unread += 1
+                        continue
+                    detail = _bounded(detail, room)
+                    change_limit -= len(detail) + 1
+                changes.append(detail)
+    if unread:
+        changes.append(f"cut here: {unread} more file details")
     return listed, changes
 
 

@@ -261,7 +261,7 @@ def _file(project, path, kind, info, deadline, note=""):
     elif info is not None:
         note = "xframe ran out of time to hash it"
     return {"project": project, "path": path.name, "kind": kind, "hash": digest,
-            **(folders.change_times(info) if kind != "reported" else {}),
+            **(folders.change_metadata(info) if kind != "reported" else {}),
             **({"note": note} if note else {})}
 
 

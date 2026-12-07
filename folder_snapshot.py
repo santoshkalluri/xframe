@@ -143,8 +143,8 @@ def _stat_values(info):
     return (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_mode)
 
 
-def change_times(info):
-    return {"mtime_ns": info[1], "ctime_ns": info[2]} if info is not None else {}
+def change_metadata(info):
+    return {"mtime_ns": info[1], "ctime_ns": info[2], "mode": info[4]} if info is not None else {}
 
 
 def _stat(path, strict=False):
@@ -213,6 +213,7 @@ def _walk(folder, deadline, ignored, file_limit, chat, pruned=()):
 
     strict = ignored is not None
     files = {}
+    repositories = []
     root = os.fspath(folder)
     if chat:
         ignored = {os.fspath(path) for path in ignored}
@@ -230,6 +231,8 @@ def _walk(folder, deadline, ignored, file_limit, chat, pruned=()):
         if chat:
             # The fast path also filters caches and xframe's own files before counting.
             hidden = base == root and home
+            if base != root and (".git" in dirs or ".git" in names):
+                repositories.append(Path(base))
             dirs[:] = [name for name in dirs if name not in (".git", "__pycache__")
                        and not (hidden and name.startswith(".")) and os.path.join(base, name) not in ignored]
             links = {name for name in dirs if os.path.islink(os.path.join(base, name))}
@@ -271,7 +274,8 @@ def _walk(folder, deadline, ignored, file_limit, chat, pruned=()):
             files[str(full.relative_to(folder))] = value
             if len(files) > file_limit or time.monotonic() > deadline:
                 return None
-    return {"kind": "walk", "root": str(folder), "files": files, **({"pruned": pruned} if pruned else {})}
+    return {"kind": "walk", "root": str(folder), "files": files, **({"pruned": pruned} if pruned else {}),
+            **({"repositories": repositories} if repositories else {})}
 
 
 def _git_look(folder, deadline, snapshot_seconds):

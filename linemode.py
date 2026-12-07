@@ -38,7 +38,7 @@ HELP = """  /new               start a new chat
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /evidence structure [N]  show changed code and check timing for this entry's reply
   /evidence structure earlier  list replies. Map leads give no proof that tests passed.
-  /review AGENT     ask another agent to review the last reply
+  /review AGENT     ask another agent to review the selected agent's last finished ordinary reply
   /review show      show the review request without sending it
   /catchup show     show turns xframe has not sent this agent
   /catchup send     send those turns, with your message if given
