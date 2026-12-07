@@ -48,16 +48,21 @@ class HelpAndQueue(unittest.TestCase):
             output.truncate()
             with patch("builtins.input", side_effect=[
                     "/help" + "\u00a0" * 2045, "/sessions" + " " * 4085,
-                    f"/resume {ws.session}", "/exit"]):
+                    f"/resume {ws.session}", "/exit"]), patch("sys.stdin.isatty", return_value=True):
                 linemode.run(box.db)
             plain = output.getvalue()
-        phrases = (
-            "about 4,000 bytes", "cut by the terminal before xframe sees it", "each line is sent or run on its own",
-            "There is no waiting list or 20-message limit", "read after it, in order",
-            "Ctrl+C during a reply drops lines typed ahead", "A failed reply still lets those lines run",
+        shared = (
+            "There is no waiting list or 20-message limit",
             "continues the chat without printing its old turns",
         )
-        for source, words in (("README", readme()), ("plain /help", plain)):
+        help_phrases = shared + (
+            "The terminal editor supports long lines",
+            "With bracketed paste, pasted lines form one draft",
+            "Without bracketed paste, each Enter or pasted line break sends or runs one line",
+            "Lines typed during a reply run in order when it ends",
+            "Ctrl+C stops a reply and keeps entered lines",
+        )
+        for source, words, phrases in (("README", readme(), shared), ("plain /help", plain, help_phrases)):
             with self.subTest(source=source):
                 words = " ".join(words.split())
                 self.assertEqual([phrase for phrase in phrases if phrase not in words], [])

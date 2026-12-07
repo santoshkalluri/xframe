@@ -359,7 +359,8 @@ def main():
         else:
             out("Provider removed.")
         return
-    if args.action is None and (args.json or not (sys.stdin.isatty() and sys.stdout.isatty())):
+    if args.action is None and (args.json or not (
+            os.environ.get("XFRAME_PLAIN") or (sys.stdin.isatty() and sys.stdout.isatty()))):
         parser.print_help()
         return
     if args.action is None:
