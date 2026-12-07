@@ -510,9 +510,12 @@ def run(db):
             elif command == "/native":
                 argv, cwd, lock = asyncio.run(ws.prepare_native())
                 started = time.monotonic()
-                code, tail = sessions.run_native(argv, cwd, tuple(h.fileno() for h in lock.handles))
+                code, tail = sessions.run_native(argv, cwd, tuple(h.fileno() for h in lock.handles),
+                                                 echo_stderr=False)
                 seconds = time.monotonic() - started
                 grew, _ = ws.finish_native(lock, code, seconds)
+                if code and (detail := sessions.native_error_tail(tail)):
+                    out("  " + detail.replace("\n", "\n  "))
                 what = "continued in" if grew else "opened"
                 out(f"  {what} {agents.name(ws.agent)}'s terminal, exit {code}, {seconds:.0f}s"
                       + (", nothing was sent" if grew is False else ""))

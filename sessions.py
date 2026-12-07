@@ -547,12 +547,19 @@ def finish_session(db, native_id, code):
 last_closed = []     # what the keeper closed after the last native run (agents/keeper.py)
 
 
-def run_native(argv, workspace, lock_fds):
+def native_error_tail(tail):
+    """Redact before selecting the last nonempty lines, including folded headers."""
+    import redact
+
+    return "\n".join([line for line in redact.terminal(tail).splitlines() if line.strip()][-3:])
+
+
+def run_native(argv, workspace, lock_fds, *, echo_stderr=True):
     """Run the interactive CLI in the foreground of this terminal.
 
-    Returns (exit code, the last lines it wrote to stderr). Its stderr is passed through
-    to the terminal as it comes and a copy of the tail is kept, because the screen is
-    redrawn when XFRAME comes back and a fast failure would otherwise be wiped unseen.
+    Returns (exit code, the last lines it wrote to stderr). The native window can show
+    stderr as it comes. Line mode keeps it off the chat terminal and shows a masked tail
+    if the program fails.
     The lock handles are passed down: a native terminal can outlive XFRAME (it is in the
     foreground of the user's terminal) and keeps the session locked while it runs.
     """
@@ -571,7 +578,7 @@ def run_native(argv, workspace, lock_fds):
         process = subprocess.Popen(argv, cwd=workspace, pass_fds=lock_fds, stderr=subprocess.PIPE)
 
         def tee():
-            out = sys.__stderr__.buffer if hasattr(sys.__stderr__, "buffer") else None
+            out = sys.__stderr__.buffer if echo_stderr and hasattr(sys.__stderr__, "buffer") else None
             while True:
                 chunk = os.read(process.stderr.fileno(), 4096)
                 if not chunk:

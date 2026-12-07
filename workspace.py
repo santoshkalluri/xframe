@@ -816,8 +816,14 @@ class Workspace:
             async for event in adapter.stream_events(self.turn):
                 self.last_event_at = time.monotonic()
                 point = None
-                if isinstance(event, events.Tool) and event.output:
-                    event = dataclasses.replace(event, output=redact.terminal(event.output))
+                if isinstance(event, events.Tool):
+                    # Shell summaries are already masked by the adapter before folding or clipping.
+                    def masked(value):
+                        return redact.terminal(value) if value else value     # None and "" stay as they are
+
+                    summary = event.summary if event.command else masked(event.summary)
+                    event = dataclasses.replace(event, name=masked(event.name), summary=summary,
+                                                output=masked(event.output))
                 if observation is not None:
                     if isinstance(event, events.Tool):
                         observation.saw_tool(event)

@@ -528,7 +528,7 @@ and recognized API key and token headers, curl's `-u`/`--user user:password`,
 and `password`/`passwd`/`secret`/`token`/`api_key`/`auth_token`/`access_key`
 assignments of six or more characters, with markers like `[redacted: api key]`.
 Tool output and command labels use the same masking on the live screen and in
-replay. Reply text is masked in replay and in the exit transcript. Not redacted: secrets without
+replay. Agent reply prose is shown as written live and masked when saved. Not redacted: secrets without
 one of these shapes (a bare random string, a password in a sentence), cookies
 passed another way (`curl -b`), credentials in a URL query string, and task
 objectives and notes. The agents' own session files
