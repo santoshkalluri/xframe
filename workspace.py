@@ -333,7 +333,7 @@ class Workspace:
         self.thread.id = None
         self.entry_choice = None
 
-    def resume(self, native_id):
+    def resume(self, native_id, *, remember=True):
         if self.busy:
             raise ProtocolError(BUSY)
         row = sessions.get_session(self.db, native_id)
@@ -358,7 +358,8 @@ class Workspace:
         if "model" in row.keys() and row["model"] is not None:
             self.entry_model = row["model"] or ""            # the entry this session is
             self.entry_effort = row["effort"] or ""
-        sessions.set_setting(self.db, "last_agent", row["agent"])
+        if remember:
+            sessions.set_setting(self.db, "last_agent", row["agent"])
         return row
 
     def recent(self, limit=3):
@@ -990,7 +991,23 @@ class Workspace:
         if not adapter.detect():
             return False
         observations = await asyncio.to_thread(adapter.read_usage, self.run_folder())
-        return bool(observations) and usage.store(self.db, adapter.id, observations, "app-server")
+        if not observations:
+            return False
+        db = self.db
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        deadline = time.monotonic() + timeout / 1000
+        while True:
+            # A background usage write must leave the screen free to handle keys.
+            db.execute("PRAGMA busy_timeout=0")
+            try:
+                if usage.store(db, adapter.id, observations, "app-server"):
+                    return True
+            finally:
+                db.execute(f"PRAGMA busy_timeout={timeout}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.25, remaining))
 
     def usage(self, agent=None):
         return usage.latest(self.db, agent or self.agent)
