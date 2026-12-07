@@ -5,7 +5,7 @@ from textual.geometry import Offset
 from textual.screen import Screen
 from textual.selection import SELECT_ALL, SelectEnd, Selection
 
-from ui.items import Transcript, TranscriptScrollBar
+from ui.items import ReplyBlock, Transcript, TranscriptScrollBar
 
 
 def owning_transcript(widget):
@@ -135,13 +135,22 @@ class TranscriptScreen(Screen):
         return None
 
     def _forward_event(self, event):
+        state = self._select_state
+        transcript = owning_transcript(state.start.container) if state and self._selecting else None
+        if (transcript is not None and not event.is_forwarded
+                and isinstance(event, (events.MouseMove, events.MouseUp))
+                and event.offset not in self.region and self.region):
+            # Hit testing needs a cell on the screen. Keep the original screen
+            # coordinates so selection still knows which edge was crossed.
+            x = min(max(event.x, self.region.x), self.region.right - 1)
+            y = min(max(event.y, self.region.y), self.region.bottom - 1)
+            event = event._apply_offset(x - event.x, y - event.y)
         if isinstance(event, events.MouseUp) and self._auto_select_scroll_timer is not None:
-            state = self._select_state
-            transcript = owning_transcript(state.start.container) if state else None
             if transcript is not None:
                 transcript.refresh_drag_end()
-        if (isinstance(event, events.MouseDown) and event.button == 1
-                and not event.is_forwarded and self.app.mouse_captured is None):
+        press = (isinstance(event, events.MouseDown) and event.button == 1
+                 and not event.is_forwarded and self.app.mouse_captured is None)
+        if press:
             try:
                 widget, _ = self.get_widget_at(event.x, event.y)
             except errors.NoWidget:
@@ -155,6 +164,41 @@ class TranscriptScreen(Screen):
                         # already queued at the app, still reaches the thumb.
                         self.app.capture_mouse(widget)
         super()._forward_event(event)
+        if press and self.app.mouse_captured is None:
+            self.resolve_padding_start()
+
+    def resolve_padding_start(self):
+        state = self._select_state
+        if state is None or state.end is not None:
+            return
+        start = state.start
+        widget = start.content_widget or start.container
+        if start.content_offset is not None and widget.allow_select and not widget.is_container:
+            return
+        block = next((node for node in widget.ancestors_with_self if isinstance(node, ReplyBlock)), None)
+        if block is None:
+            return
+        x, y = state.screen_offset
+        candidates = []
+        for leaf, (_, clip) in self._compositor.visible_widgets.items():
+            if leaf.is_container or not leaf.allow_select or block not in leaf.ancestors:
+                continue
+            region = leaf.content_region.intersection(clip)
+            if region and region.y <= y < region.bottom and not region.x <= x < region.right:
+                distance = max(region.x - x, x - region.right + 1)
+                candidates.append((distance, x >= region.right, leaf))
+        for _, from_end, leaf in sorted(candidates, key=lambda candidate: candidate[0]):
+            offset = self.line_offset(leaf, y - leaf.content_region.y, from_end=from_end)
+            if offset is not None:
+                container = leaf.parent
+                start = start._replace(
+                    container=container, content_widget=leaf, content_offset=offset,
+                    container_pointer_delta=state.screen_offset - container.region.offset,
+                    container_initial_offset=container.region.offset,
+                    container_initial_scroll_offset=container.scroll_offset,
+                )
+                self.set_reactive(Screen._select_state, state._replace(start=start))
+                return
 
     def _start_auto_scroll(self, widget, direction, speed):
         if isinstance(widget, Transcript) and direction < 0 and widget.pinned:
@@ -167,9 +211,15 @@ class TranscriptScreen(Screen):
         transcript = owning_transcript(state.start.container) if state else None
         if transcript is not None:
             area = transcript.scrollable_content_region
-            if not area.y <= mouse_coordinate[1] < area.bottom:
-                self._stop_auto_scroll()
-                return
+            x, y = mouse_coordinate
+            if area and not area.y <= y < area.bottom:
+                if transcript.region.y <= y < transcript.region.bottom:
+                    # The blank bottom padding is still part of the chat.
+                    self._stop_auto_scroll()
+                    return
+                select_widget = transcript
+                mouse_coordinate = (min(max(x, area.x), area.right - 1),
+                                    min(max(y, area.y), area.bottom - 1))
         super()._check_auto_scroll(select_widget, mouse_coordinate, delta_y)
 
     def recover_transcript_selection(self, error, previous=()):
