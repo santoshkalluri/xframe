@@ -184,7 +184,7 @@ class Actions(ProviderMenu):
         ws = pane.ws
         name = self.entry_name(key)
         if catchup.team_active(ws.db, ws.thread.id):
-            await self.note(catchup.CHAT_ONLY)
+            await self.note(fresh.TEAM_ONLY)
             return
         if self.terminal_mode or ws.task is not None or (pane.replying and pane.job_turn):
             await self.note(fresh.CHAT_ONLY)
@@ -203,7 +203,7 @@ class Actions(ProviderMenu):
                                     names=names, pending=pending, waiting=waiting)
             if self.thread.id == conversation and self.panes.get(key) is pane:
                 if catchup.team_active(ws.db, conversation):
-                    await self.note(catchup.CHAT_ONLY)
+                    await self.note(fresh.TEAM_ONLY)
                 else:
                     await self.add(Line("", Text(pack.text)))
             return
@@ -235,8 +235,8 @@ class Actions(ProviderMenu):
         return True
 
     async def review_command(self, argument, *, token, choice=None, expected=None):
-        if self.terminal_mode or self.ws.task is not None:
-            await self.note("/review is for chat replies.")
+        if self.terminal_mode or self.ws.task is not None or catchup.team_active(self.ws.db, self.thread.id):
+            await self.note(review.CHAT_ONLY)
             return
         writer = self.pane
         source_key = writer.key
@@ -256,7 +256,10 @@ class Actions(ProviderMenu):
             text = await asyncio.to_thread(review.pack, source)
             if self.review_build is token and self.thread.id == conversation and self.panes.get(source_key) is writer:
                 self.review_build = None
-                await self.add(Line("", Text(text)))
+                if catchup.team_active(writer.ws.db, conversation):
+                    await self.note(review.CHAT_ONLY)
+                else:
+                    await self.add(Line("", Text(text)))
             return
 
         available = [key for key, p in self.panes.items() if key != source_key and p.ws.status().installed]
@@ -304,6 +307,9 @@ class Actions(ProviderMenu):
         if (self.review_build is not token or self.thread.id != conversation
                 or self.current != source_key or self.panes.get(source_key) is not writer):
             return
+        if catchup.team_active(writer.ws.db, conversation):
+            await self.note(review.CHAT_ONLY)
+            return
         if self.panes.get(target) is not pane:
             await self.note(review.NO_AGENT)
             return
@@ -320,6 +326,8 @@ class Actions(ProviderMenu):
         pane.pending = False
         pane.last_used = time.monotonic()
         self.review_build = None
+        if source.skipped:
+            await self.note(source.skipped)
         await self.start_turn(review.Request(pack, source, source_name, reviewer_name), target)
 
     # -- tasks ----------------------------------------------------------------

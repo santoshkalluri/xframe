@@ -1,5 +1,6 @@
 """Saved reply facts formatted for review and catch-up packs."""
 
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -112,6 +113,8 @@ def bounded_owner(text, limit, *, on_cut=None):
         return text
     if on_cut:
         on_cut()
+    if "\n" not in text:
+        return _cut_line(text, limit, middle=True)
     total = text.count("\n") + 1
     marker = f"cut here: {total} more lines"
     room = limit - len(marker) - 2
@@ -130,6 +133,22 @@ def bounded_owner(text, limit, *, on_cut=None):
     return f"{head}\ncut here: {total} more lines\n{tail}"
 
 
+def _cut_line(line, limit, *, middle=False, tail=False):
+    kept = limit
+    while True:
+        marker = f"cut here: {len(line) - kept} more characters"
+        room = limit - len(marker) - (2 if middle else 1)
+        if room <= int(middle):
+            return f"cut here: {len(line)} more characters"[:max(0, limit)]
+        if room == kept:
+            break
+        kept = room
+    if middle:
+        head = kept // 2
+        return f"{line[:head]}\n{marker}\n{line[-(kept - head):]}"
+    return f"{marker}\n{line[-kept:]}" if tail else f"{line[:kept]}\n{marker}"
+
+
 def _bounded(text, limit, *, tail=False, max_lines=None, omitted=0, on_cut=None):
     excerpt, kept = _bound_text(text, limit, tail=tail, max_lines=max_lines, omitted=omitted)
     if on_cut and (omitted or kept < (text.count("\n") + 1 if text else 0)):
@@ -146,6 +165,8 @@ def _bound_text(text, limit, *, tail=False, max_lines=None, omitted=0):
     lines = text.split("\n") if text else []
     if not omitted and len(text) <= limit and (max_lines is None or len(lines) <= max_lines):
         return text, len(lines)
+    if not omitted and len(lines) == 1 and len(text) > limit and max_lines != 0:
+        return _cut_line(text, limit, tail=tail), 0
     kept = []
     size = 0
     ordered = reversed(lines) if tail else iter(lines)
@@ -178,7 +199,7 @@ def _diff_excerpt(data, on_cut):
     return _bounded(safe(data.decode("utf-8", "replace")).rstrip("\n"), CHANGE_LIMIT, on_cut=on_cut)
 
 
-def _raw_diff(repo, name, info, deadline, on_cut):
+def _raw_diff(repo, name, info, data, deadline, on_cut):
     missing = "Diff against the last commit unavailable."
     entry = _git(repo, deadline, "ls-tree", "-z", "-l", "HEAD", "--", f":(literal){name}")
     if entry.returncode:
@@ -216,17 +237,9 @@ def _raw_diff(repo, name, info, deadline, on_cut):
             current = "b/" + name if paired else name
             copy = folder / current
             copy.parent.mkdir(parents=True, exist_ok=True)
-            path = repo / name
             if stat.S_ISLNK(info.st_mode):
-                copy.symlink_to(os.readlink(path))
-            elif stat.S_ISREG(info.st_mode) and info.st_size <= folder_snapshot.HASH_BYTES:
-                with open(path, "rb", opener=_open_file) as handle:
-                    actual = os.fstat(handle.fileno())
-                    if not stat.S_ISREG(actual.st_mode) or (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
-                        return missing
-                    data = handle.read(folder_snapshot.HASH_BYTES + 1)
-                if len(data) > folder_snapshot.HASH_BYTES:
-                    return missing
+                copy.symlink_to(os.fsdecode(data))
+            elif stat.S_ISREG(info.st_mode):
                 copy.write_bytes(data)
                 copy.chmod(stat.S_IMODE(info.st_mode) & 0o777)
             else:
@@ -236,10 +249,6 @@ def _raw_diff(repo, name, info, deadline, on_cut):
             "--no-renames", "--no-color", "--", previous, current,
             deadline=deadline, isolated=True, snapshot_seconds=GIT_SECONDS)
     return _diff_excerpt(diff.stdout, on_cut) if diff.returncode in (0, 1) else missing
-
-
-def _open_file(name, flags):
-    return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
 def _holds_private_key(data):
@@ -323,16 +332,16 @@ def _file_stat(path):
     return info if info is not None and not stat.S_ISDIR(info[4]) else None
 
 
-def _change(root, name, row, book, repos, deadline, on_cut):
+def _change(root, name, row, book, repos, deadline, on_cut, current_fingerprint):
     if (any(part in ("", ".", "..") for part in name.split("/")) or "[redacted:" in name
             or redact.text(name) != name):
-        return "File details unavailable.", False
+        return "File details unavailable.", False, None
     path = root / name
     lines = []
     try:
         parent = path.parent
         if parent.resolve() != parent:
-            return "File details unavailable.", False
+            return "File details unavailable.", False, None
         try:
             info = path.lstat()
             if stat.S_ISDIR(info.st_mode):
@@ -341,10 +350,12 @@ def _change(root, name, row, book, repos, deadline, on_cut):
             info = None
         expected = _file_stat(path) if info is not None else None
         if info is not None and expected is None:
-            return "File details unavailable.", False
+            return "File details unavailable.", False, None
         data, issue = _file_data(path, deadline, info) if info is not None else (b"", "")
         if _holds_private_key(data):
-            return PRIVATE_KEY, False
+            return PRIVATE_KEY, False, None
+        digest = sha256(data).hexdigest() if info is not None and (not issue or stat.S_ISLNK(info.st_mode)) else None
+        update = digest if current_fingerprint and row.get("hash") and digest != row["hash"] else None
         if info is None and row["kind"] != "removed":
             lines.append("no longer there")
         elif info is not None and row["kind"] == "removed":
@@ -352,10 +363,9 @@ def _change(root, name, row, book, repos, deadline, on_cut):
         elif info is not None and row.get("mode", info.st_mode) != info.st_mode:
             lines.append("changed again since the reply")
         elif info is not None and row.get("hash"):
-            digest = folder_snapshot.describe(path, expected=expected, deadline=deadline)[1] if expected else None
             if digest is None:
                 lines.append("File details unavailable.")
-            elif digest != row["hash"]:
+            elif digest != row["hash"] and not update:
                 lines.append("changed again since the reply")
         folder = next((p for p in (parent, *parent.parents) if p.is_dir()), root)
         if folder not in repos:
@@ -369,22 +379,22 @@ def _change(root, name, row, book, repos, deadline, on_cut):
         repo = repos[folder]
         if repo is None:
             if _file_stat(path) != expected or parent.resolve() != parent:
-                return "File details unavailable.", False
+                return "File details unavailable.", False, None
             if info is not None:
                 lines.append(_untracked(data, issue, deadline, on_cut))
-            return "\n".join(lines), row["kind"] == "changed"
+            return "\n".join(lines), row["kind"] in ("changed", "written"), update
         git_name = path.relative_to(repo).as_posix()
         paths = ("--", f":(literal){git_name}", f":(exclude,literal){git_name}/")
         head = _git(repo, deadline, "rev-parse", "--verify", "-q", "HEAD")
         present = head.stdout.decode("ascii").strip() if head.returncode == 0 else None
         if present and _committed_key(repo, present, git_name, deadline):
-            return PRIVATE_KEY, False
+            return PRIVATE_KEY, False, None
         if issue and not stat.S_ISLNK(info.st_mode):
             if row["kind"] == "new":
                 lines.append(_untracked(data, issue, deadline, on_cut))
             else:
                 lines.append("File details unavailable.")
-            return "\n".join(lines), False
+            return "\n".join(lines), False, None
 
         tracked_entry = False
         can_read_untracked = False
@@ -397,15 +407,15 @@ def _change(root, name, row, book, repos, deadline, on_cut):
                 tracked_entry = os.fsencode(git_name) in tracked.stdout.split(b"\0")
                 can_read_untracked = not tracked_entry
         # Raw bytes against the committed blob: no filter, external diff or text converter is ever run.
-        diff = _raw_diff(repo, git_name, info if tracked_entry else None, deadline, on_cut)
+        diff = _raw_diff(repo, git_name, info if tracked_entry else None, data, deadline, on_cut)
         if can_read_untracked:
             project = row.get("project")
-            if (row["kind"] == "changed" and project is not None and not diff
+            if (row["kind"] in ("changed", "written") and project is not None and not diff
                     and not reply_places._git_marker(root / project)):
-                return "\n".join(filter(None, lines)), True
+                return "\n".join(filter(None, lines)), True, None
             untracked = _untracked(data, issue, deadline, on_cut)
         if _file_stat(path) != expected or parent.resolve() != parent:
-            return "File details unavailable.", False
+            return "File details unavailable.", False, None
         if diff:
             lines.append(diff)
         elif untracked is None:
@@ -419,15 +429,16 @@ def _change(root, name, row, book, repos, deadline, on_cut):
                 committed = _diff(repo, deadline, start_commit, present, *paths)
                 if committed.returncode == 0 and committed.stdout:
                     if _committed_key(repo, start_commit, git_name, deadline):
-                        return PRIVATE_KEY, False
+                        return PRIVATE_KEY, False, None
                     lines.extend((COMMITTED_DIFF, _diff_excerpt(committed.stdout, on_cut)))
-                    return "\n".join(filter(None, dict.fromkeys(lines))), False
+                    return "\n".join(filter(None, dict.fromkeys(lines))), False, update
             lines.append(NO_DIFF)
         if untracked is not None:
             lines.append(untracked)
     except (OSError, ValueError, RuntimeError, folder_snapshot.FolderLook):
         lines.append("File details unavailable.")
-    return "\n".join(filter(None, dict.fromkeys(lines))), False
+        update = None
+    return "\n".join(filter(None, dict.fromkeys(lines))), False, update
 
 
 def look_only_note(book, *, review_request=False, quiet=False):
@@ -456,7 +467,7 @@ def file_lines(entries):
     return [line for summary in summaries for line in summary], changes
 
 
-def file_summaries(entries, *, on_cut=None, change_limit=None):
+def file_summaries(entries, *, on_cut=None, change_limit=None, current_fingerprint=False):
     """Keep each file's heading and its optional note together."""
     listed, changes, repos = [], [], {}
     deadline = time.monotonic() + GIT_SECONDS
@@ -468,7 +479,7 @@ def file_summaries(entries, *, on_cut=None, change_limit=None):
         first_diff_room = max(0, min(CHANGE_LIMIT, change_limit // 2))
     for root, row, book in entries:
         name = file_name(row)
-        label = chat_evidence.path_label(name)
+        label = chat_evidence.file_label(row, name)
         digest = f" · SHA-256 {row['hash']}" if row.get("hash") else ""
         note = f" · {row['note']}" if row.get("note") else ""
         summary = [f"{row['kind']} {label}{digest}{note}"]
@@ -481,9 +492,12 @@ def file_summaries(entries, *, on_cut=None, change_limit=None):
                 # One slow file must not change the excerpt for later files.
                 deadline = time.monotonic() + GIT_SECONDS
             # Older books may have had control characters stripped from these labels.
-            change, no_earlier_copy = (_change(root, name, row, book, repos, deadline, on_cut)
-                                       if root is not None and book.get("exact_paths")
-                                       else ("File details unavailable.", False))
+            change, no_earlier_copy, updated = (
+                _change(root, name, row, book, repos, deadline, on_cut, current_fingerprint)
+                if root is not None and book.get("exact_paths") else ("File details unavailable.", False, None))
+            if updated:
+                summary[0] = (f"{row['kind']} {label} · SHA-256 {updated}"
+                              " · changed again since this reply; shown as it is now" + note)
             if no_earlier_copy:
                 summary.append(NO_EARLIER_COPY)
             if change:

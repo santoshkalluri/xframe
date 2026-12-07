@@ -491,12 +491,12 @@ class WhereTheReplyWorked(unittest.TestCase):
             turn = box.db.execute("SELECT * FROM turns").fetchone()
             self.assertEqual(saved["method"], "where-the-reply-worked")
             self.assertEqual({(f["project"], f["path"], f["kind"]): f["hash"] for f in saved["files"]}, {
-                ("xframe", "edit.txt", "changed"): hashlib.sha256(b"file tool").hexdigest(),
-                ("xframe", ".venv/keep.txt", "new"): hashlib.sha256(b"ignored file").hexdigest(),
+                ("xframe", "edit.txt", "written"): hashlib.sha256(b"file tool").hexdigest(),
+                ("xframe", ".venv/keep.txt", "written"): hashlib.sha256(b"ignored file").hexdigest(),
                 ("xframe", "remove.txt", "removed"): None,
-                ("council", "shell.txt", "changed"): hashlib.sha256(b"shell").hexdigest(),
-                ("plain project", "literal.txt", "changed"): hashlib.sha256(b"cd").hexdigest(),
-                (".", "top.txt", "changed"): hashlib.sha256(b"top").hexdigest(),
+                ("council", "shell.txt", "written"): hashlib.sha256(b"shell").hexdigest(),
+                ("plain project", "literal.txt", "written"): hashlib.sha256(b"cd").hexdigest(),
+                (".", "top.txt", "written"): hashlib.sha256(b"top").hexdigest(),
             })
             self.assertIsNone(saved["projects"][0]["source"]["dirty"])
             self.assertTrue(saved["projects"][0]["source"]["commit"])

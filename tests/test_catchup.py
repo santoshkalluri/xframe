@@ -424,9 +424,11 @@ class Catchup(unittest.TestCase):
             claude = add_entry(box, codex, "claude")
             files = part(show(box, claude), HEADINGS[2])
             self.assertEqual(files.count("changed note.txt · SHA-256"), 1)
-            self.assertIn(hashlib.sha256(b"newest-saved").hexdigest(), files)
+            self.assertIn(hashlib.sha256(b"newest-on-disk\n").hexdigest(), files)
+            self.assertNotIn(hashlib.sha256(b"newest-saved").hexdigest(), files)
             self.assertNotIn(hashlib.sha256(b"changed").hexdigest(), files)
-            self.assertIn("note.txt\nchanged again since the reply\ndiff --git", files)
+            self.assertIn("changed again since this reply; shown as it is now", files)
+            self.assertIn("note.txt\ndiff --git", files)
             self.assertIn("+newest-on-disk", files)
             self.assertIn("added.txt\nno longer there", files)
             self.assertIn("removed.txt\nthere again now", files)
@@ -494,8 +496,10 @@ class Catchup(unittest.TestCase):
             files = part(show(box, focus), HEADINGS[2])
             self.assertIn("changed note.txt", files)
             self.assertIn("no earlier copy to compare with", files)
-            self.assertIn("added.txt\nchanged again since the reply\nUntracked content:\ncurrent new", files)
-            self.assertIn("note.txt\nchanged again since the reply\nUntracked content:\ncurrent changed", files)
+            for path, content in (("added.txt", "current new"), ("note.txt", "current changed")):
+                digest = hashlib.sha256(content.encode()).hexdigest()
+                self.assertIn(f"{path} · SHA-256 {digest} · changed again since this reply; shown as it is now", files)
+                self.assertIn(f"{path}\nUntracked content:\n{content}", files)
             self.assertIn("removed.txt\nthere again now\nUntracked content:\ncurrent recreated", files)
 
     def test_command_cap_priority_order_output_and_marks(self):

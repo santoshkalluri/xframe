@@ -1,8 +1,10 @@
 """Build a manual review from the ordinary chat's saved observations."""
 
 from dataclasses import dataclass
+from itertools import islice
 import json
 from pathlib import Path
+import re
 import time
 
 import agents
@@ -19,8 +21,13 @@ CLAIM_LIMIT = 10_000
 COMMANDS_LIMIT = 12_000
 FILES_LIMIT = PACK_LIMIT - OWNER_LIMIT - CLAIM_LIMIT - COMMANDS_LIMIT - 2_000
 
-VERDICTS = ("accepted", "needs revision", "insufficient evidence", "incorrect conclusion", "blocked",
-            "human judgment required")
+CHAT_ONLY = "/review is for chat replies."
+VERDICTS = {
+    "accepted": ("accepted", "accept", "approve", "approved", "lgtm", "looks good"),
+    "needs revision": ("needs revision", "needs changes", "revise", "reject", "rejected", "changes requested"),
+}
+_VERDICT_PREFIX = re.compile(r"""^\s*(?:(?:[>*_+\-•"'“‘]|\d+[.)])\s*)*verdict[*_]*:""", re.I)
+_VERDICT_EDGES = " \t*_\"'“”‘’"
 INSTRUCTIONS = (
     "Look only. Do not change any file of the project. You may read files and run commands; anything you need "
     "to write goes in a NEW folder that you make with `mktemp -d`; never use or remove a folder with a fixed "
@@ -44,8 +51,7 @@ INSTRUCTIONS = (
     "- `needs revision`: at least one of the owner's points still goes wrong in some ordinary way, also when "
     "the change made it rarer and also when that way behaved the same before the change. If you would write "
     "a point under 'still open', this is the verdict.\n"
-    "- `insufficient evidence`: you could not try at least one of the owner's points for real.\n"
-    "- the other three only when they plainly fit.\n"
+    "If you could not try one of the owner's points, say what evidence is missing in your explanation.\n"
     "Faults that are not one of the owner's points go under the heading `Other findings` and never change "
     "the verdict.\n"
     "After the verdict line give one line per owner's point: the point, what you tried, what you saw.\n"
@@ -70,6 +76,7 @@ class Source:
     attachment_note: str = ""
     attached: str = ""
     handover: str = ""
+    skipped: str = ""
 
 
 class Request(str):
@@ -97,23 +104,26 @@ def named(argument, agent, *labels):
     return argument.casefold().lstrip("/") in {label.casefold() for label in names}
 
 
-def latest(db, conversation, folder, native_id):
+def _select(db, conversation, native_id):
     if not conversation or not native_id:
         return None
+    entry = [native_id, *(candidate for candidate, active in sessions.fresh_sessions(db, conversation).items()
+                          if candidate != native_id and active == native_id)]
     rows = db.execute("""
-        SELECT t.id, t.native_id, t.agent, u.payload
+        SELECT t.id, t.native_id, t.agent, t.outcome, u.payload
         FROM turns t JOIN turn_events u ON u.id=(
           SELECT id FROM turn_events WHERE turn_id=t.id AND kind='user' ORDER BY seq LIMIT 1)
         WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
                (SELECT native_id FROM agent_sessions WHERE conversation=?)))
-          AND t.native_id=? AND t.task_id IS NULL AND t.finished IS NOT NULL
+          AND t.native_id IN (SELECT value FROM json_each(?)) AND t.task_id IS NULL AND t.finished IS NOT NULL
           AND t.outcome IN ('completed', 'interrupted', 'failed', 'crashed')
           AND json_extract(u.payload, '$.review_turn') IS NULL
           AND json_extract(u.payload, '$.plan') IS NOT TRUE
           AND json_extract(u.payload, '$.advice') IS NOT TRUE
         ORDER BY t.finished DESC, t.id DESC
-        """, (conversation, conversation, native_id))
-    for turn_id, native_id, agent, raw in rows:
+        """, (conversation, conversation, json.dumps(entry)))
+    skipped = ""
+    for turn_id, native_id, agent, outcome, raw in rows:
         asked = json.loads(raw)
         refreshing = bool(asked.get("fresh_divider")) or "fresh_words" in asked
         carried = refreshing or bool(asked.get("catchup_turns"))
@@ -134,21 +144,40 @@ def latest(db, conversation, folder, native_id):
             continue
         messages = [data for _, data in history.user_messages(db, turn_id) if data.get("mid")]
         if owner.strip() or messages or asked.get("relay") or carried:
+            if outcome != "completed":
+                if not skipped:
+                    skipped = ("The newest turn was stopped; this reviews the reply before it."
+                               if outcome == "interrupted"
+                               else "The newest turn failed; this reviews the reply before it.")
+                continue
             if messages:
                 messages.sort(key=lambda data: data.get("mid_order", 0))
                 steered = [f"(sent during the reply)\n{words}" for data in messages
                            if (words := reply_pack.owner_words(data)).strip()]
                 owner = "\n\n".join(filter(None, (owner, *steered)))
-            claim = history.final_answer(db, turn_id)
-            session = sessions.get_session(db, native_id)
-            book = history.reply_evidence(db, turn_id) or {}
-            note = reply_pack.attachment_note(asked)
-            attached_id = asked.get("relay_turn")
-            attached = (reply_pack.attached_text(asked) if note and type(attached_id) is int
-                        and attached_id != turn_id else "")
-            return Source(turn_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
-                          owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached, short_line)
+            return turn_id, native_id, agent, asked, owner, short_line, skipped
     return None
+
+
+def latest_id(db, conversation, native_id):
+    selected = _select(db, conversation, native_id)
+    return selected[0] if selected else None
+
+
+def latest(db, conversation, folder, native_id):
+    selected = _select(db, conversation, native_id)
+    if selected is None:
+        return None
+    turn_id, native_id, agent, asked, owner, short_line, skipped = selected
+    claim = history.final_answer(db, turn_id)
+    session = sessions.get_session(db, native_id)
+    book = history.reply_evidence(db, turn_id) or {}
+    note = reply_pack.attachment_note(asked)
+    attached_id = asked.get("relay_turn")
+    attached = (reply_pack.attached_text(asked) if note and type(attached_id) is int
+                and attached_id != turn_id else "")
+    return Source(turn_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
+                  owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached, short_line, skipped)
 
 
 def _files(source, room):
@@ -211,8 +240,9 @@ def pack(source):
     note = reply_pack.bounded(source.attachment_note, 400)
     owner = reply_pack.bounded_owner(source.owner, OWNER_LIMIT - (len(note) + 1 if note else 0))
     parts = ["Owner's message\n" + "\n".join(filter(None, (owner, note)))]
-    if source.handover:
-        parts.append("xframe's message\n" + reply_pack.bounded(source.handover, 400))
+    if source.skipped or source.handover:
+        parts.append("xframe's message\n" + "\n".join(filter(None, (
+            source.skipped, reply_pack.bounded(source.handover, 400)))))
     if source.attached:
         parts.append("Attached to the owner's message (an agent's account, not evidence)\n"
                      + reply_pack.bounded(source.attached, ATTACHED_LIMIT, tail=True))
@@ -228,8 +258,13 @@ def pack(source):
 
 
 def verdict_for(answer):
-    first = next((line.strip().lower() for line in answer.splitlines() if line.strip()), "")
-    return next((verdict for verdict in VERDICTS if first == f"verdict: {verdict}"), "none given")
+    for line in islice((line for line in answer.splitlines() if line.strip()), 5):
+        if match := _VERDICT_PREFIX.match(line):
+            words = line[match.end():].strip(_VERDICT_EDGES)
+            normalized = " ".join(words.casefold().split())
+            return next((verdict for verdict, aliases in VERDICTS.items() if normalized in aliases),
+                        f"verdict not understood: {one_line(reply_pack.safe(words))}")
+    return "none given"
 
 
 def record(log, request, agent, model, book, verdict):

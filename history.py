@@ -300,6 +300,8 @@ def _evidence_paths(book):
         yield book, "folder"
     for row in book.get("files", ()):
         yield row, "path"
+        if row.get("renamed_from"):
+            yield row, "renamed_from"
         if row.get("project") is not None:
             yield row, "project"
     for project in book.get("projects", ()):

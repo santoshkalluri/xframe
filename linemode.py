@@ -160,7 +160,7 @@ def fresh_escape(ws):
 
 async def fresh_command(ws, argument):
     if catchup.team_active(ws.db, ws.thread.id):
-        out(catchup.CHAT_ONLY)
+        out(fresh.TEAM_ONLY)
     elif ws.task is not None:
         out(fresh.CHAT_ONLY)
     elif not ws.session or not ws.thread.id:
@@ -168,7 +168,7 @@ async def fresh_command(ws, argument):
     elif argument == "show":
         pack = await fresh.read(ws.db, ws.thread.id, ws.session, ws.name)
         if catchup.team_active(ws.db, ws.thread.id):
-            out(catchup.CHAT_ONLY)
+            out(fresh.TEAM_ONLY)
         else:
             print(pack.text)
     else:
@@ -177,7 +177,7 @@ async def fresh_command(ws, argument):
                 await turn(ws, fresh.Send(argument, ws.name))
         except ProtocolError as exc:
             out(str(exc))
-            if str(exc) != catchup.CHAT_ONLY:
+            if str(exc) != fresh.TEAM_ONLY:
                 out(fresh.previous(ws.name))
 
 
@@ -219,8 +219,8 @@ def return_catchup_words(ws, words, reason):
 
 
 async def review_command(ws, argument):
-    if ws.task is not None:
-        out("  /review is for chat replies.")
+    if ws.task is not None or catchup.team_active(ws.db, ws.thread.id):
+        out("  " + review.CHAT_ONLY)
         return
     if not ws.thread.id:
         out(f"No chat is open for {redact.terminal(ws.name)}.")
@@ -233,7 +233,11 @@ async def review_command(ws, argument):
         out("  " + review.NO_REPLY)
         return
     if argument.casefold() == "show":
-        print(await asyncio.to_thread(review.pack, source))  # already safe to print, including its tabs
+        pack = await asyncio.to_thread(review.pack, source)
+        if catchup.team_active(ws.db, ws.thread.id):
+            out("  " + review.CHAT_ONLY)
+        else:
+            print(pack)  # already safe to print, including its tabs
         return
     if not argument:
         out("  Use /review AGENT or /review show.")
@@ -253,6 +257,9 @@ async def review_command(ws, argument):
         out(f"  No open agent named {one_line(redact.terminal(argument), 60)}.")
         return
     pack = await asyncio.to_thread(review.pack, source)
+    if catchup.team_active(ws.db, ws.thread.id):
+        out("  " + review.CHAT_ONLY)
+        return
     if sessions.setting(ws.db, f"closed:{session}"):
         out(f"  No open agent named {one_line(redact.terminal(argument), 60)}.")
         return
@@ -260,6 +267,8 @@ async def review_command(ws, argument):
     reviewer.resume(session)
     reviewer.thread = ws.thread
     request = review.Request(pack, source, agents.name(source.agent), reviewer.name)
+    if source.skipped:
+        out("  " + source.skipped)
     try:
         await turn(reviewer, request)
     except asyncio.CancelledError:
@@ -542,7 +551,9 @@ def run(db):
                     replies = (history.evidence_replies(db, ws.thread.id, limit=number, native_id=ws.session)
                                if ws.session else [])
                     if 1 <= number <= len(replies):
-                        book = history.reply_evidence(db, replies[number - 1]["id"])
+                        default_id = review.latest_id(db, ws.thread.id, ws.session) if not argument else None
+                        turn_id = default_id or replies[number - 1]["id"]
+                        book = history.reply_evidence(db, turn_id)
                         if book is None:
                             out("  xframe has no saved evidence for this reply.")
                         else:
@@ -550,7 +561,6 @@ def run(db):
                                 out("  " + title)
                                 for label, value in rows:
                                     out(f"    {label}  {value}")
-                        turn_id = replies[number - 1]["id"]
                         for line in review.lines(db, turn_id, history.turn_events(db, turn_id)):
                             out("  " + line)
                     else:

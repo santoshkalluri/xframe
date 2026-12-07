@@ -100,6 +100,7 @@ class Evidence(unittest.TestCase):
                            "Check this Python file (sample.py) without editing it",
                            "Read README.md only"):
                 with self.subTest(prompt=prompt):
+                    (box.workspace / "reviewer.txt").unlink(missing_ok=True)
                     _, live = reply(box, prompt)
                     self.assertIn("you asked for a check · 1 file changed", live)
             for prompt in ("Please inspect sample.py and fix it", "Read README.md. Edit it.",

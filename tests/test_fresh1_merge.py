@@ -11,6 +11,7 @@ from unittest.mock import patch
 from helpers import Sandbox
 
 import catchup
+import fresh
 import history
 from agents.base import Turn
 from test_app import plain_screen, until
@@ -109,11 +110,11 @@ class FreshMerge(unittest.TestCase):
                 lines = lambda: [line.text.plain for line in app.query(Line)]
                 try:
                     for command in ("/fresh show", "/fresh carry on"):
-                        before = lines().count(catchup.CHAT_ONLY)
+                        before = lines().count(fresh.TEAM_ONLY)
                         await send(pilot, app, command)
-                        self.assertEqual(lines().count(catchup.CHAT_ONLY), before + 1)
+                        self.assertEqual(lines().count(fresh.TEAM_ONLY), before + 1)
                     plain = await asyncio.to_thread(plain_refusal)
-                    self.assertEqual(plain.splitlines()[-2:], [catchup.CHAT_ONLY, catchup.CHAT_ONLY])
+                    self.assertEqual(plain.splitlines()[-2:], [fresh.TEAM_ONLY, fresh.TEAM_ONLY])
                 finally:
                     gate.touch()
 

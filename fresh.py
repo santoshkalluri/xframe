@@ -12,6 +12,7 @@ from usage import tokens_short
 INTRO = "This is a fresh session continuing this chat, built by xframe from its own records."
 ENDING = "Read this hand-over, answer in two or three lines what you understood and what is unfinished, and change nothing."
 CHAT_ONLY = "/fresh is only available in chat."
+TEAM_ONLY = "/fresh is for chat replies."
 
 
 def busy(name):
@@ -24,6 +25,11 @@ def no_session(name):
 
 def previous(name):
     return f"{name} will continue on its previous session."
+
+
+def rolled_back_divider(divider):
+    name, _, _ = divider.partition(" started a fresh session here")
+    return f"{name}'s fresh session was not kept"
 
 
 class Send(str):
