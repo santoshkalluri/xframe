@@ -158,6 +158,7 @@ hint and stay in the input. XFRAME never clears text it did not act on.
     /              command list: type to filter, up/down, enter runs, tab completes
     esc            close a list; take back the newest waiting message; else interrupt the reply
     alt+x          stop the selected entry's reply and send its waiting message
+                   (when no reply runs in any entry: stop the running task)
     tab            select the other agent. The next recipient shows immediately
     tab + left     open Codex's own program in its own terminal window, on this chat's Codex
                    session (a new one if it has none); this window stays as it is

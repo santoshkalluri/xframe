@@ -2645,7 +2645,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if not self.queue and self.cancel_review():
             return
         if self.attachment is not None and self.chooser_draft is None:
-            self.set_attachment(None)               # before any other meaning of Esc
+            self.set_attachment(None, now=True)     # before any other meaning of Esc
             return
         if self.chooser.is_open:
             kind = self.chooser.picker.kind
@@ -3692,7 +3692,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             ("//text", "send a message that starts with /"),
             ("alt+t", "open the task card (or plan) that waits for you, as /tasks does; a card that arrives "
                       "while you type never takes your keys"),
-            ("alt+x", "stop the selected entry's reply and send its waiting message (no reply there: stop the task)"),
+            ("alt+x", "stop the selected entry's reply and send its waiting message (no reply anywhere: stop the task)"),
             ("alt+s", "send your message now; the model keeps working and reads it at its next step"),
             ("a  r  v", "on a task's review card: accept, reject and try again, view the work"),
             ("s  l", "on a cut-off or failed task: start it again, leave it"),
@@ -4834,11 +4834,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.run_worker(self.note("No finished reply from another agent to attach yet."))
             return
         if self.attachment is None:
-            self.set_attachment(found[0])
+            self.set_attachment(found[0], now=True)
             return
         ids = [r["id"] for r in found]
         index = ids.index(self.attachment["id"]) if self.attachment["id"] in ids else -1
-        self.set_attachment(found[index + 1] if index + 1 < len(found) else None)
+        self.set_attachment(found[index + 1] if index + 1 < len(found) else None, now=True)
 
     # -- Alt+R: replies pass between the two agents by themselves ------------------------
     auto = None                    # {"keys": (one entry, the other), "done": passes so far, "max": the limit}
@@ -4880,9 +4880,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         elif target is not None:
             self.stop_and_hear = self.stop_and_hear | {target.key}
             self.stop_reply(target)
-        elif self.job_run is not None:
-            self.job_stop_now(show_stopping=True)      # no reply here: a task's try stops, as Esc stops it
+        elif self.job_run is not None and not self.replying_panes:
+            self.job_stop_now(show_stopping=True)      # no reply anywhere: a task's try stops, as Esc stops it
         else:
+            # Also with a task running while another entry replies: Alt+X never reaches past the
+            # selected entry to stop something the owner is not looking at.
             self.run_worker(self.note(f"{self.entry_name(self.current)} has no running reply.", local=True))
 
     MID_SENT = "sent while it works · it reads it at its next step"
@@ -5276,12 +5278,14 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.run_worker(self.note(f"{self.relay_name(old)}'s reply is no longer attached: "
                                       "it would go back to its own author."))
 
-    def set_attachment(self, item):
+    def set_attachment(self, item, *, now=False):
+        """now: the owner's own key (Ctrl+R, Esc) attached or removed it. That is saved at once: a
+        hard end in the typing delay must not bring back a reply he removed or lose one he attached."""
         if self.draft_slot is not None and item is not None and self.attachment is None and not self.composer.text:
             self.draft_recipient = self.entry_target()
         self.attachment = item
         if self.draft_slot is not None:
-            self.save_draft_later()
+            self.save_draft() if now else self.save_draft_later()
         self.show_relay()
 
     def update_attachment_target(self):

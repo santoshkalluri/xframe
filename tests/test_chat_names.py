@@ -63,7 +63,10 @@ class ChatNames(unittest.TestCase):
             self.assertEqual(self.app.conversation_title(), "Start the audit")
         finally:
             self.db.set_trace_callback(None)
-        self.assertFalse(any("turn_events" in stmt for stmt in statements))
+        # Titles never come from the messages. The one allowed look at events is the fresh-session
+        # chain: it reads only the sessions that /fresh replaced, not every chat's turns.
+        reads = [stmt for stmt in statements if "turn_events" in stmt and "fresh_divider" not in stmt]
+        self.assertEqual(reads, [])
 
     def test_filler_is_skipped_and_a_substantive_slash_message_is_kept(self):
         filler = ("hi", "hello", "hey", "boss", "hey boss", "yo", "ok", "test", "clear", "/team hi",
