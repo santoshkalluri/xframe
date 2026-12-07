@@ -35,6 +35,7 @@ import time
 
 import sessions
 from sessions import ProtocolError
+import redact
 from textsafe import StreamCleaner, clean, one_line
 import usage
 
@@ -356,10 +357,10 @@ def short_path(value, workspace):
     try:
         path = Path(value)
         if path.is_absolute() and workspace and path.is_relative_to(workspace):
-            return str(path.relative_to(workspace)) or "."
+            return redact.path(str(path.relative_to(workspace))) or "."
     except (TypeError, ValueError):
         pass
-    return str(value)
+    return redact.path(str(value))
 
 
 def tool_path(value, workspace):

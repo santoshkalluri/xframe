@@ -192,11 +192,13 @@ class TurnLog:
             for item, key in _evidence_paths(payload):
                 path = item[key]
                 label = textsafe.clean(path, tab=None)
-                redacted = redact.text(path)
-                if redacted != path or redact.text(label) != label:
-                    item[key] = redact.text(textsafe.clean(redacted, tab=None))
+                redacted = redact.path(path)
+                if redacted != path or redact.path(label) != label:
+                    item[key] = redact.path(textsafe.clean(redacted, tab=None))
                 elif (encoded := textsafe.path_key(path)) != path:
                     item[key + "_key"] = encoded
+        if kind in ("tool_start", "tool_end") and payload.get("paths"):
+            payload["paths"] = [dict(row, path=redact.path(row["path"])) for row in payload["paths"]]
         saved = redact.deep(payload)
         if kind in ("tool_start", "tool_end") and saved.get("summary") and (shell := saved.get("shell")):
             # The whole command still has the line breaks that delimit headers.

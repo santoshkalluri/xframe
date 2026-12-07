@@ -158,7 +158,7 @@ def verdict_text(verdict):
 def item(turn_id, who, data):
     paths = []
     for index, path in enumerate(data.files):
-        paths.append(quote(path, inline=True))
+        paths.append(quote(path, inline=True, filename=True))
         left = len(data.files) - index - 1
         if len(", ".join(paths)) + (len(f", +{left} more") if left else 0) > 105:
             paths[-1] = f"+{left + 1} more"

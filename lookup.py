@@ -85,7 +85,7 @@ def detail(turn_id, facts):
     lines.extend([f"{quote(aware.command_text(cmd), inline=True, command=True)} · "
                   f"{chat_evidence.command_status(cmd)}" for cmd in facts.commands] or ["None saved."])
     lines.append("Changed files")
-    lines.extend([quote(path, inline=True) for path in facts.files] or ["None saved."])
+    lines.extend([quote(path, inline=True, filename=True) for path in facts.files] or ["None saved."])
     lines.append("Verdict")
     lines.extend([f"{quote(verdict, inline=True)} by {quote(reviewer, inline=True)}"
                   for reviewer, verdict in map(aware.verdict_text, facts.verdicts)] or ["None saved."])
