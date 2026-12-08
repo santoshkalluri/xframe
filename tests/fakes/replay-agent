@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Serve only the next pinned turn. The test fake owns ordinary CLI discovery and RPC."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fakeagent
+
+AGENT = Path(sys.argv[0]).name
+ROOT = Path(os.environ["XFRAME_REPLAY_WORK"]).resolve()
+STATE = Path(os.environ["XFRAME_REPLAY_INPUT"]).parent
+
+
+def next_turn(prompt):
+    turns = json.loads((STATE / "streams.json").read_text())
+    with (STATE / "position").open("r+") as cursor:
+        fcntl.flock(cursor, fcntl.LOCK_EX)
+        index = int(cursor.read())
+        if index >= len(turns) or turns[index]["agent"] != AGENT:
+            raise ValueError(f"Unexpected turn {index + 1} for {AGENT}")
+        cursor.seek(0)
+        cursor.write(str(index + 1))
+        cursor.truncate()
+    return turns[index]
+
+
+def after_tool(tool_id):
+    deadline = time.monotonic() + 5
+    with sqlite3.connect(STATE / "state.db") as db:
+        while time.monotonic() < deadline:
+            row = db.execute("SELECT stamp FROM turn_events WHERE turn_id=(SELECT max(id) FROM turns) "
+                             "AND kind='tool_end' AND json_extract(payload,'$.id')=?", (tool_id,)).fetchone()
+            if row:
+                # Evidence orders ctime and command receipt at whole-second precision.
+                time.sleep(max(0, int(row[0]) + 1.05 - time.time()))
+                return
+            time.sleep(.01)
+    raise ValueError(f"Missing saved tool completion: {tool_id}")
+
+
+def packets(turn, session, turn_id):
+    for step in turn.get("events", []):
+        if "write" in step:
+            file = step["write"]
+            target = (ROOT / file["path"]).resolve()
+            if not target.is_relative_to(ROOT) or target == ROOT:
+                raise ValueError("Replay write must be inside its generated workspace")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(file["text"])
+        elif "after_tool" in step:
+            after_tool(step["after_tool"])
+        else:
+            wire = json.dumps(step)
+            for old, new in (("$SESSION", session), ("$TURN", turn_id), ("$WORK", str(ROOT))):
+                wire = wire.replace(old, new)
+            yield json.loads(wire)
+    if "answer" in turn:
+        text = turn["answer"]
+        if AGENT == "claude":
+            yield {"type": "assistant", "session_id": session, "message": {
+                "id": "m1", "role": "assistant", "content": [{"type": "text", "text": text}]}}
+            yield {"type": "result", "session_id": session, "subtype": "success", "result": text,
+                   "usage": {"input_tokens": 12, "output_tokens": 4}, "duration_ms": 40}
+        else:
+            yield {"method": "item/completed", "params": {"threadId": session, "turnId": turn_id,
+                   "item": {"id": "m1", "type": "agentMessage", "text": text}}}
+            yield {"method": "turn/completed", "params": {"threadId": session,
+                   "turn": {"id": turn_id, "status": "completed", "durationMs": 40}}}
+
+
+def claude_stream(session, turn, prompt):
+    try:
+        for packet in packets(turn, session, ""):
+            print(json.dumps(packet), flush=True)
+    except Exception as exc:
+        (STATE / "stream-error").write_text(str(exc))
+        raise
+
+
+def codex_stream(out, stop, session, turn_id, turn):
+    try:
+        for packet in packets(turn, session, turn_id):
+            out(packet)
+    except Exception as exc:
+        # Surface a fixture failure to the scorer even if xframe recovers from it.
+        (STATE / "stream-error").write_text(str(exc))
+        out({"method": "turn/completed", "params": {"threadId": session, "turn": {
+            "id": turn_id, "status": "failed", "error": {"message": str(exc)}}}})
+
+
+if __name__ == "__main__":
+    fakeagent.mode_for = next_turn
+    fakeagent.claude_turn = claude_stream
+    fakeagent.appserver_turn = codex_stream
+    if AGENT == "claude":
+        fakeagent.claude(sys.argv[1:])
+    elif AGENT == "codex" and (sys.argv[1:2] != ["exec"] or sys.argv[1:] == ["exec", "resume", "--help"]):
+        fakeagent.codex(sys.argv[1:])
+    else:
+        sys.exit("Unsupported replay command")

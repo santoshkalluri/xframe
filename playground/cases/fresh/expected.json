@@ -1,0 +1,37 @@
+{
+  "accepted_pack_saved": true,
+  "distinct_attempt_ids": 3,
+  "divider": [
+    "Claude Code started a fresh session here · previous context 190k / 200k tokens"
+  ],
+  "first_accounts_cut": [
+    "cut here: 15 more lines"
+  ],
+  "first_omitted": [],
+  "first_owner_section": "To Claude Code:\nThroughout the migration keep the legacy zone field readable.\n\nTo Claude Code:\nRecord the staging checkpoints, then hand the migration over before the context fills.",
+  "first_prompt_sha256": "b85f996e49627af21f9d4a302adab7be9188e5aa0711a8b338b778b1670996af",
+  "new_session_after_reopen": true,
+  "preview_calls": 0,
+  "preview_exactly_sent": true,
+  "previous_context": [
+    190000,
+    200000
+  ],
+  "reopened_old": true,
+  "retry_carries": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "retry_line": [
+    "fresh session for Claude Code: 4 turns · 0 files · 1 command · Continue the migration, verify the result, and end with the required done line."
+  ],
+  "retry_omitted": [],
+  "retry_outcome": "completed",
+  "retry_prompt_sha256": "4c0e7437543ed05ff7639d734625069acf761bdd4a10ce5496289f98a9c15eee",
+  "rollback_line": [
+    "Claude Code will continue on its previous session."
+  ],
+  "unsuccessful_outcome": "failed"
+}

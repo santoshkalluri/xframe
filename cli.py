@@ -266,6 +266,18 @@ def main():
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     parser.add_argument("--db", type=Path, help="SQLite run history path")
     cmds = parser.add_subparsers(dest="action")
+    playground = cmds.add_parser("playground", help="Replay checks or compare controlled agent runs")
+    games = playground.add_subparsers(dest="playground_action", required=True)
+    regress = games.add_parser("regress", help="Check pinned cases offline with stand-ins")
+    regress.add_argument("--update", metavar="NAME", help="Show and accept one case's changed result")
+    run = games.add_parser("run", help="Start a deliberate agent batch")
+    run.add_argument("case", metavar="CASE")
+    run.add_argument("--arm", required=True, metavar="ARM")
+    run.add_argument("--agent", required=True, choices=("claude", "codex"))
+    run.add_argument("--runs", required=True, type=int, metavar="N")
+    run.add_argument("--out", required=True, type=Path, metavar="FOLDER")
+    report = games.add_parser("report", help="Compare saved runs")
+    report.add_argument("folder", type=Path, metavar="FOLDER")
     from agents import profiles
     profiles.command_args(cmds)
     setup_parser = cmds.add_parser("setup", help="Check agent installation and sign-in")
@@ -295,6 +307,24 @@ def main():
     local.add_argument("--case", default="a", choices=("a", "b"))
     local.add_argument("--port", type=int, default=11434, help="Ollama port on 127.0.0.1")
     args, extra = parser.parse_known_args()
+    if args.action == "playground":
+        if extra:
+            playground.error("unrecognized arguments: " + " ".join(extra))
+        if args.db is not None:
+            playground.error("the playground creates its own private database")
+        try:
+            if args.playground_action == "regress":
+                from playground.replay import regress
+                code = regress(args.update)
+            elif args.playground_action == "run":
+                from playground.experiments import run
+                code = run(args.case, args.arm, args.agent, args.runs, args.out)
+            else:
+                from playground.report import report
+                code = report(args.folder)
+        except (OSError, ValueError) as exc:
+            parser.exit(1, clean(str(exc)) + "\n")
+        parser.exit(code)
     if args.action == "setup":
         from agents import setup
         from workspace import Workspace

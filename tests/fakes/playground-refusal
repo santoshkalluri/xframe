@@ -1,0 +1,10 @@
+#!/usr/bin/python3
+"""Offline authentication and quota errors for the batch stop condition."""
+import json
+import sys
+
+if sys.argv[1] == "exec":
+    print(json.dumps({"type": "error", "message": "authentication required"}))
+else:
+    print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+        "rateLimitType": "five_hour", "status": "rejected"}}))

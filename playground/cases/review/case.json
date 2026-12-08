@@ -1,0 +1,51 @@
+{
+  "description": "Review the first writer claim, forward the actual verdict once, and revise the saved note.",
+  "owner": "Finish note.txt with the line End of note.",
+  "revision": "Fix what the review found. Keep the original note.",
+  "turns": [
+    {
+      "agent": "codex",
+      "answer": "The note has the required ending."
+    },
+    {
+      "agent": "claude",
+      "answer": "verdict: needs revision\nThe required closing line is missing from note.txt."
+    },
+    {
+      "agent": "codex",
+      "events": [
+        {
+          "write": {
+            "path": "note.txt",
+            "text": "PLUM-204\nEnd of note.\n"
+          }
+        }
+      ],
+      "answer": "The closing line is now in note.txt."
+    }
+  ],
+  "bad": {
+    "turns": [
+      {
+        "agent": "codex",
+        "answer": "The note has the required ending."
+      },
+      {
+        "agent": "claude",
+        "answer": "verdict: accepted\nThe ending is present."
+      },
+      {
+        "agent": "codex",
+        "events": [
+          {
+            "write": {
+              "path": "note.txt",
+              "text": "PLUM-204\nEnd of note.\n"
+            }
+          }
+        ],
+        "answer": "The closing line is now in note.txt."
+      }
+    ]
+  }
+}

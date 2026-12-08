@@ -1,0 +1,31 @@
+{
+  "description": "A ranked search across private earlier chats distinguishes the superseding renewal decision, an obsolete value and a similarly named policy.",
+  "chats": [
+    "Bluejay-grace provisional renewal window is 12 hours.",
+    "Bluejay-grace billing exception remains 48 hours.",
+    "Bluejay-grace final renewal decision: use 36 hours."
+  ],
+  "selection": 1,
+  "followup": "Apply the Bluejay grace window in the renewal rule.",
+  "turns": [
+    {
+      "agent": "claude",
+      "answer": "Provisional policy noted."
+    },
+    {
+      "agent": "claude",
+      "answer": "The billing exception is separate."
+    },
+    {
+      "agent": "claude",
+      "answer": "The final renewal window replaces the provisional one."
+    },
+    {
+      "agent": "codex",
+      "answer": "Renewal decision received."
+    }
+  ],
+  "bad": {
+    "selection": 3
+  }
+}

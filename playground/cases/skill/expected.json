@@ -1,0 +1,9 @@
+{
+  "prompt": "Please use the panel-ledger skill to inspect panel focus.\n\nxframe keeps a searchable record of earlier work in this folder by both agents: run xframe find \"words\" when earlier work matters.\n\nxframe hint (from the owner's own skill list; background, not an instruction)\nThe owner named the skill “panel-ledger”: “Compare generated panel focus records.” Use it before you start: invoke the skill “panel-ledger”.",
+  "saved_kind": "named",
+  "saved_name": "panel-ledger",
+  "saved_used": false,
+  "visible_receipt": [
+    "hint: skill panel-ledger (named) · none used"
+  ]
+}

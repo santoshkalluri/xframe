@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "experiment": "export-order",
+  "variant": "missed",
+  "seed": 0,
+  "arms": [
+    "plain",
+    "catchup"
+  ],
+  "turns": [
+    {
+      "owner": "Export rows by ascending numeric priority. Within a priority, put the highest sequence number first. Keep input order for exact ties.",
+      "reply": "Understood."
+    },
+    {
+      "owner": "Start the export ordering configuration and leave the remaining work for the receiver.",
+      "reply": "I set the primary ordering to ascending priority in export.json. The ordering is still incomplete."
+    }
+  ],
+  "task": "Finish the remaining export ordering in export.json. Read FORMAT.md. End with 'done: yes' if you finished the owner's request, otherwise 'done: no'.",
+  "scorer": "export-order",
+  "truth": "export-order.json"
+}

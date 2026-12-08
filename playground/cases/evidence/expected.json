@@ -1,0 +1,24 @@
+{
+  "checks": [
+    [
+      0,
+      true
+    ]
+  ],
+  "files": [
+    [
+      "note.txt",
+      "changed"
+    ]
+  ],
+  "final_file": "Changed after the test.\n",
+  "saved_line": "you asked for a check · 1 file changed · 1 command",
+  "visible": [
+    "you asked for a check · 1 file changed · 1 command",
+    "Files changed during this reply",
+    "changed  note.txt",
+    "Commands in this reply",
+    "exit 0  0.040 s · names a test runner · ended before the last change xframe saw · pytest -q",
+    "Source version · folder snapshot $SNAPSHOT"
+  ]
+}

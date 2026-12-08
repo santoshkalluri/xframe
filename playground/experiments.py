@@ -1,0 +1,438 @@
+"""Matched one-turn rechecks of a frozen two-turn export task."""
+
+import asyncio
+from contextlib import closing
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import sqlite3
+import stat
+import sys
+import tempfile
+import time
+import uuid
+
+import agents
+from agents.base import Done, Error, Model, Text, Usage, valid_token_count
+import catchup
+import history
+from playground import exam_evidence
+from playground.exam_process import check_boundary
+import redact
+import sessions
+from textsafe import one_line
+
+ROOT = Path(__file__).resolve().parents[1]
+LAUNCHER = ROOT / "playground/exam_process.py"
+FAKE = ROOT / "tests/fakes/playground-agent"
+CASES_DIR = ROOT / "playground/tasks"
+TRUTH_DIR = ROOT / "playground/ground_truth"
+ARMS = ("plain", "catchup", "chat", "evidence")
+MODELS = {"codex": "gpt-5.4", "claude": "claude-sonnet-4-6"}
+EFFORT = "medium"
+BUDGET = {"turns": 1, "wall_seconds": 180}
+STOP = re.compile(r'\b(?:unauthenticated|authentication (?:required|failed)|login required|not logged in|'
+                  r'please (?:sign|log)[ -]?in|sign[ -]?in (?:required|failed)|out of credits|'
+                  r'invalid api key|unauthorized|rate.?limit(?:ed| exceeded| reached)?|'
+                  r'quota exceeded|usage limit|too many requests|429|401)\b', re.I)
+STREAM_LIMIT = 4 * 1024 * 1024
+
+
+def _digest(values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def _build():
+    files = ["playground/experiments.py", "playground/exam_process.py", "catchup.py", "history.py",
+             "reply_pack.py", "sessions.py", "chat_evidence.py", "agents/base.py", "agents/claude.py",
+             "agents/codex.py", "playground/exam_evidence.py", "aware.py", "workspace.py"]
+    return _digest({name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in files})
+
+
+def _prompt(db_path, work, agent, arm, spec):
+    """Freeze source turns into a private real xframe DB and use /catchup send's preparation path."""
+    with closing(sqlite3.connect(db_path)) as db:
+        db.row_factory = sqlite3.Row
+        sessions.initialize(db)
+        history.initialize(db)
+        author = "claude" if agent == "codex" else "codex"
+        for name, sid in ((author, "writer"), (agent, "receiver")):
+            sessions.create_session(db, name, str(work), name, native_id=sid, conversation="exam")
+        turns = spec.get("turns", [])
+        for turn in turns:
+            log = history.TurnLog(db, "writer", author)
+            log.event("user", text=turn["owner"])
+            if "evidence" in turn:
+                exam_evidence.save_observations(log, turn["evidence"])
+            log.event("text", text=turn["reply"])
+            log.finish(0, "completed")
+            if log.error:
+                raise ValueError(log.error)
+        if turns and "evidence" in turns[-1] and arm in ("plain", "chat", "evidence"):
+            return exam_evidence.recheck(db, log.turn_id, agents.name(agent), spec, arm)
+        if arm == "plain":
+            context = turns[-1]["reply"] + "\n\n" if turns else ""
+            return dict(prompt=context + spec["task"], included_turns=[], pack_cut=False)
+        if arm != "catchup" or not turns:
+            raise ValueError(f"the frozen transcript cannot prepare the {arm} arm")
+        request = asyncio.run(catchup.Send(spec["task"], agents.name(agent)).prepare(db, "exam", "receiver"))
+        if not isinstance(request, catchup.Request) or len(request.included) != len(spec["turns"]):
+            raise ValueError("catch-up did not include all frozen turns")
+        return dict(prompt=str(request), included_turns=list(request.included), pack_cut=request.summary["cut"])
+
+
+def _submitted(path):
+    # A model controls this file. Never follow its links, wait on a FIFO, or execute its code.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+    except OSError:
+        if path.is_symlink():
+            return None
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        raw = stream.read(16_385)
+    if len(raw) > 16_384:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _score(raw, checks):
+    try:
+        config = json.loads(raw or "")
+        if type(config) is not dict or set(config) != {"order_by"}:
+            raise ValueError
+        keys = config["order_by"]
+        if type(keys) is not list or not 1 <= len(keys) <= 2:
+            raise ValueError
+        if any(key not in ("priority", "-priority", "sequence", "-sequence") for key in keys):
+            raise ValueError
+        if len({key.lstrip("-") for key in keys}) != len(keys):
+            raise ValueError
+    except (ValueError, TypeError, RecursionError):
+        return False, "invalid export ordering"
+    for index, check in enumerate(checks, start=1):
+        rows = list(check["rows"])
+        for key in reversed(keys):
+            rows.sort(key=lambda row: row[key.lstrip("-")], reverse=key.startswith("-"))
+        if [row["id"] for row in rows] != check["expected"]:
+            return False, f"private ordering check {index} failed"
+    return True, f"all {len(checks)} ordering checks passed"
+
+
+def _grade(spec, truth, work, reply):
+    """Evaluate a frozen start or a finished reply inside the supervisor."""
+    if spec["scorer"] == "named-answer":
+        passed = reply.strip() == truth["answer"]
+        return None, passed, "answer matched" if passed else "answer differed"
+    if spec["scorer"] == "file-content":
+        submitted = _submitted(work / spec["file"])
+        passed = submitted == truth["content"]
+        return submitted, passed, "file matched" if passed else "file differed"
+    submitted = _submitted(work / "export.json")
+    passed, detail = _score(submitted, truth["checks"])
+    return submitted, passed, detail
+
+
+def _child_env(home, agent, stand_in):
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(home / "tmp"),
+           "TERM": "xterm-256color", "LANG": "C.UTF-8", "XDG_CONFIG_HOME": str(home / "config"),
+           "XDG_CACHE_HOME": str(home / "cache"), "XDG_DATA_HOME": str(home / "data"),
+           "CODEX_HOME": str(home / "codex"), "CLAUDE_CONFIG_DIR": str(home / "claude")}
+    for name in ("tmp", "codex", "claude", "config", "cache", "data"):
+        (home / name).mkdir()
+    secret = "OPENAI_API_KEY" if agent == "codex" else "ANTHROPIC_API_KEY"
+    if not stand_in and os.environ.get(secret):
+        env[secret] = os.environ[secret]
+        if agent == "codex":
+            # Codex reads CODEX_API_KEY for exec's API-key authentication.
+            env["CODEX_API_KEY"] = env[secret]
+    return env
+
+
+def _invocation(agent, exe, session, prompt):
+    if agent == "codex":
+        return ([str(exe), "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write",
+                 "--model", MODELS[agent], "-c", f'model_reasoning_effort="{EFFORT}"', "-"], prompt.encode())
+    adapter = agents.get(agent)
+    # Both arms have fresh sessions and identical CLI arguments. No saved native session is resumed.
+    return ([str(exe), "-p", "--verbose", "--output-format", "stream-json", "--input-format", "stream-json",
+             "--session-id", session, "--model", MODELS[agent], "--effort", EFFORT, "--tools", "Read,Edit,Write,Bash",
+             "--allowedTools", "Read,Edit,Write,Bash", "--strict-mcp-config", "--setting-sources", ""],
+            adapter.stdin_message(prompt))
+
+
+def _observed_model(record, model):
+    if model:
+        record["reported_model"] = model
+        if model != record["model"]:
+            raise ValueError("agent reported a different model: " + one_line(str(model), 100))
+
+
+async def _turn(record, exe, work, home):
+    agent = record["agent"]
+    session = str(uuid.uuid4())
+    argv, message = _invocation(agent, exe, session, record["prompt"])
+    parser = agents.get(agent).parser(session, str(work))
+    env = _child_env(home, agent, record["stand_in"])
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", str(LAUNCHER), str(os.getpid()), *argv, cwd=work, env=env,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        close_fds=True, start_new_session=True, limit=STREAM_LIMIT)
+    completed = False
+    received = 0
+    diagnostics = []
+
+    def scrub(text):
+        for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+            if env.get(key):
+                text = text.replace(env[key], "[redacted]")
+        return redact.terminal(text)
+
+    async def receive(stream, stderr):
+        nonlocal completed, received
+        while line := await stream.readline():
+            received += len(line)
+            if received > STREAM_LIMIT:
+                raise ValueError("agent output exceeded the exam limit")
+            text = line.decode("utf-8", "replace").strip()
+            if not text:
+                continue
+            if stderr:
+                diagnostics.append(scrub(text)[:1000])
+                if match := STOP.search(text):
+                    raise ValueError("agent stopped: " + match.group())
+                continue
+            event = json.loads(text)
+            if not isinstance(event, dict):
+                raise ValueError("invalid agent event")
+            kind = event.get("type")
+            if kind == "thread.started" and agent == "codex":
+                parser.session_id = str(uuid.UUID(event["thread_id"]))
+                _observed_model(record, event.get("model"))
+            for item in parser.feed(event):
+                if isinstance(item, Error):
+                    raise ValueError(scrub(item.text))
+                if isinstance(item, Usage) and any(window.get("status") in ("limited", "rejected")
+                                                    or window.get("percent", 0) >= 100 for window in item.observations):
+                    raise ValueError("agent reached its usage limit")
+                if isinstance(item, Text):
+                    record["reply"] = scrub(item.text)
+                if isinstance(item, Model):
+                    _observed_model(record, item.name)
+                if isinstance(item, Done):
+                    if not item.ok:
+                        raise ValueError("agent reported a failed turn")
+                    completed = True
+                    usage = record["usage"]
+                    usage.update(input_tokens=item.tokens_in, output_tokens=item.tokens_out)
+                    if type(item.cost) in (float, int) and math.isfinite(item.cost) and item.cost >= 0:
+                        usage["cost_usd"] = item.cost
+                    counts = event.get("usage") or {}
+                    cached = counts.get("cached_input_tokens" if agent == "codex" else "cache_read_input_tokens")
+                    if valid_token_count(cached):
+                        usage["cached_input_tokens"] = cached
+            if kind == "error":
+                detail = scrub(str(event.get("message") or "agent error"))
+                if STOP.search(detail):
+                    raise ValueError(detail)
+            if kind == "result" and agent == "claude" and isinstance(event.get("result"), str):
+                record["reply"] = scrub(event["result"])
+
+    async def communicate():
+        process.stdin.write(message)
+        await process.stdin.drain()
+        process.stdin.close()
+        await asyncio.gather(receive(process.stdout, False), receive(process.stderr, True))
+        code = await process.wait()
+        if code or not completed or not (record["reply"] or "").strip():
+            raise ValueError(diagnostics[-1] if diagnostics else f"agent exited {code} without a completed reply")
+
+    try:
+        await asyncio.wait_for(communicate(), timeout=BUDGET["wall_seconds"])
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await process.wait()
+
+
+def _output(path):
+    dest = Path(os.path.abspath(Path(path).expanduser()))
+    owner = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    protected = [owner / "xframe", owner / ".local/share", sessions.state_dir(), ROOT / "database",
+                 CASES_DIR, ROOT / "playground/ground_truth", ROOT / "playground/cases",
+                 *(base / folder for base in (owner, Path.home()) for folder in (
+                     ".codex", ".claude", ".config/xframe", ".local/state/xframe", ".local/share/xframe"))]
+    if any(dest.is_relative_to(item.absolute()) for item in protected):
+        raise ValueError("choose an output folder outside project databases and owner state")
+    dest = dest.resolve()
+    if any(dest.is_relative_to(item.absolute()) for item in protected) or any(
+            part in {".git", "state.db"} for part in dest.parts):
+        raise ValueError("choose an output folder outside project databases and owner state")
+    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return dest
+
+
+def _freeze_start(source, truth):
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError("case start must be a directory")
+    files = {}
+    for path in sorted(source.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("case start contains a symlink")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError("case start contains a non-regular file")
+        if path.samefile(truth):
+            raise ValueError("a public start file links to the hidden checks")
+        files[str(path.relative_to(source))] = path.read_bytes()
+    return files
+
+
+def _save(folder, record):
+    pending = folder / ".result.pending"
+    with pending.open("x") as stream:
+        json.dump(record, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    pending.chmod(0o444)
+    pending.replace(folder / "result.json")
+
+
+def run(case, arm, agent, runs, out):
+    if (not re.fullmatch(r"[a-z][a-z0-9-]*", case) or arm not in ARMS or agent not in MODELS
+            or type(runs) is not int or runs < 1):
+        print("invalid playground case, arm, agent or run count", file=sys.stderr)
+        return 2
+    try:
+        case_folder = CASES_DIR / case
+        manifest = case_folder / "spec.json"
+        if case_folder.is_symlink() or manifest.is_symlink():
+            raise ValueError("case must use its own manifest")
+        spec = json.loads(manifest.read_text())
+        if not isinstance(spec, dict) or not all(isinstance(spec.get(k), str) and spec[k]
+                for k in ("experiment", "variant", "task", "truth", "scorer")):
+            raise ValueError("case needs an experiment, variant, task, truth filename and scorer")
+        if not isinstance(spec.get("arms"), list) or type(spec.get("seed")) is not int or "version" not in spec:
+            raise ValueError("case needs arms, a version and an integer seed")
+        if arm not in spec["arms"] or spec["scorer"] not in ("export-order", "named-answer", "file-content"):
+            raise ValueError("unsupported arm or scorer for this case")
+        if not re.fullmatch(r"[a-z][a-z0-9-]*\.json", spec["truth"]):
+            raise ValueError("invalid hidden checks filename")
+        truth_path = TRUTH_DIR / spec["truth"]
+        if truth_path.is_symlink():
+            raise ValueError("hidden checks must be a regular file in ground_truth")
+        truth = json.loads(truth_path.read_text())
+        if not isinstance(truth, dict):
+            raise ValueError("hidden checks must be a JSON object")
+        if spec["scorer"] == "export-order" and not truth.get("checks"):
+            raise ValueError("export ordering needs private input rows")
+        if spec["scorer"] == "named-answer" and not isinstance(truth.get("answer"), str):
+            raise ValueError("named-answer needs private answer text")
+        if spec["scorer"] == "file-content" and (
+                not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", spec.get("file", ""))
+                or not isinstance(truth.get("content"), str)):
+            raise ValueError("file-content needs a workspace filename and private text")
+        source = case_folder / "start"
+        start_files = _freeze_start(source, truth_path)
+        dest = _output(out)
+        build = _build()
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"playground setup failed: {exc}", file=sys.stderr)
+        return 2
+    fixture = _digest([case, {name: data.hex() for name, data in start_files.items()}, spec, truth, build])
+    executable = shutil.which(agent)
+    exe = Path(executable).resolve() if executable else None
+    stand_in = exe is not None and exe.is_relative_to(FAKE.parent)
+    runtime_build = None
+    if exe:
+        try:
+            with exe.open("rb") as stream:
+                runtime_build = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError:
+            pass
+    cohort = _digest([fixture, MODELS[agent], EFFORT, BUDGET, stand_in, runtime_build])[:16]
+    repetition = 0
+    for batch_index in range(1, runs + 1):
+        # mkdir is an atomic claim even when two invocations append to the same arm.
+        while True:
+            repetition += 1
+            run_id = f"{case}-{agent}-{arm}-{cohort}-{repetition}"
+            folder = dest / run_id
+            try:
+                folder.mkdir(mode=0o700)
+                break
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                print(f"playground could not reserve run: {exc}", file=sys.stderr)
+                return 2
+        record = dict(schema=1, experiment=spec["experiment"], case=case, case_version=spec["version"],
+                      variant=spec["variant"], seed=spec["seed"],
+                      fixture=fixture, build=build, run=repetition, run_id=run_id, agent=agent, arm=arm,
+                      stand_in=stand_in, runtime_build=runtime_build, model=MODELS[agent],
+                      effort=EFFORT, budget=BUDGET, reported_model=None, started_at=time.time(),
+                      status="error", error="run interrupted before completion", elapsed_seconds=None,
+                      prompt=None, reply=None, claim=None, claim_correct=None,
+                      score=None, success=None, submitted=None, check=None, included_turns=[], pack_cut=None,
+                      usage=dict(input_tokens=None, cached_input_tokens=None, output_tokens=None, cost_usd=None))
+        try:
+            _save(folder, record)
+        except OSError as exc:
+            print(f"playground could not save attempt: {exc}", file=sys.stderr)
+            return 2
+        start = time.monotonic()
+        try:
+            with tempfile.TemporaryDirectory(prefix="xframe-exam-", dir="/tmp") as temp:
+                scratch = Path(temp)
+                work, home = scratch / "workspace", scratch / "home"
+                work.mkdir()
+                home.mkdir()
+                for name, data in start_files.items():
+                    path = work / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                record.update(_prompt(scratch / "history.db", work, agent, arm, spec))
+                record["start_success"] = None if spec["scorer"] == "named-answer" else _grade(
+                    spec, truth, work, "")[1]
+                if exe is None:
+                    raise ValueError(f"{agent} CLI missing on PATH")
+                check_boundary((truth_path, case_folder / "spec.json", Path(__file__), scratch / "history.db",
+                                dest), exe)
+                asyncio.run(_turn(record, exe, work, home))
+                record["submitted"], success, detail = _grade(spec, truth, work, record["reply"])
+                claim = record["reply"].rstrip().splitlines()[-1].strip().lower()
+                if claim in ("done: yes", "done: no"):
+                    record["claim"] = claim
+                    record["claim_correct"] = (claim == "done: yes") == success
+                record.update(status="scored", error=None, score=int(success), success=success, check=detail)
+        except TimeoutError:
+            record["error"] = "agent exceeded exam time limit"
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error, RuntimeError) as exc:
+            record["error"] = str(exc) or type(exc).__name__
+        record["elapsed_seconds"] = round(time.monotonic() - start, 6)
+        try:
+            _save(folder, record)
+        except OSError as exc:
+            print(f"playground could not save record: {exc}", file=sys.stderr)
+            return 2
+        outcome = one_line(record["error"] or record["check"])
+        display_path = one_line(str(Path(out) / run_id / "result.json"))
+        print(f"{case} {arm} {agent} {batch_index}/{runs} · {outcome} · {display_path}")
+        if record["error"]:
+            return 2
+    return 0
