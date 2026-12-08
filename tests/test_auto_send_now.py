@@ -1,19 +1,18 @@
-"""Send waiting chat messages into the same reply with /autosend. Stand-ins only."""
+"""Send waiting chat messages into the same reply by default. Stand-ins only."""
 import os
-import sqlite3
 import unittest
 
 from helpers import Sandbox
 from test_app import plain_screen, until
-from test_send_now import MID, prompts, running_gate, users
+from test_send_now import prompts, running_gate, users
 from test_step16 import run, send, settle, to
 from test_step20 import said
 from test_supervisor import ONE, WRITES, started, team
 
 
-ON = "send now on"
-OFF = "send now off"
-HELP = "Send waiting messages now when you send a second one (on/off)"
+ALWAYS = "Send now is always on: a second message sends the waiting ones (alt+s sends one right away)."
+HELP = ("The first follow-up waits. A second sends both in order into the running reply. "
+        "Alt+S sends one waiting message right away.")
 REFUSED = "{} could not take it mid-run; it goes after this reply."
 
 
@@ -32,46 +31,25 @@ def steers(box):
 
 
 class AutoSendNow(unittest.TestCase):
-    def test_off_by_default_and_command_is_listed(self):
+    def test_old_command_is_hidden_and_help_explains_waiting_messages(self):
         with Sandbox() as box:
-            gate = gate_for(box)
-
             async def scenario(pilot, app):
-                await running_gate(pilot, app, box)
-                await send(pilot, app, "first")
-                await send(pilot, app, "second")
-                self.assertEqual(list(app.queue), [("claude", "first"), ("claude", "second")])
-                self.assertNotIn(MID, plain_screen(app))
-                gate.write_text("go")
-                await settle(pilot, app, 3)
-                self.assertEqual(prompts(box, "claude")[1:], ["first", "second"])
-                self.assertEqual(mid_users(box), [])
-
-                await send(pilot, app, "/help")
-                self.assertIn(HELP, app.help_text()[0])
-                await send(pilot, app, "/shortcuts")
-                self.assertIn(HELP, app.shortcuts_text()[0])
+                for text in (app.help_text()[0], app.shortcuts_text()[0]):
+                    self.assertNotIn("/autosend", text)
+                    self.assertIn(HELP, text)
                 await pilot.press("/", *"autose")
-                self.assertIn("/autosend", plain_screen(app))
+                self.assertNotIn("/autosend", plain_screen(app))
 
             run(box, scenario)
 
-    def test_on_and_off_words_set_the_state_they_name(self):
+    def test_old_command_always_answers_with_the_same_line(self):
         with Sandbox() as box:
             async def scenario(pilot, app):
-                await send(pilot, app, "/autosend off")
-                self.assertFalse(app.auto_send_now, "off must never switch it on")
-                await send(pilot, app, "/autosend on")
-                self.assertTrue(app.auto_send_now)
-                await send(pilot, app, "/autosend on")
-                self.assertTrue(app.auto_send_now, "on twice stays on")
-                await send(pilot, app, "/autosend maybe")
-                self.assertTrue(app.auto_send_now, "an unknown word changes nothing")
-                self.assertIn("Use /autosend, /autosend on or /autosend off.", plain_screen(app))
-                await send(pilot, app, "/autosend off")
-                self.assertFalse(app.auto_send_now)
-                await send(pilot, app, "/autosend")
-                self.assertTrue(app.auto_send_now, "alone it still flips")
+                for suffix in ("", " on", " off", " maybe"):
+                    before = said(app)
+                    await send(pilot, app, "/autosend" + suffix)
+                    self.assertEqual(said(app)[len(before):], [ALWAYS])
+                self.assertEqual(box.turn_calls(), [])
 
             run(box, scenario)
 
@@ -80,7 +58,6 @@ class AutoSendNow(unittest.TestCase):
             gate = gate_for(box)
 
             async def scenario(pilot, app):
-                await send(pilot, app, "/autosend")
                 await running_gate(pilot, app, box)
                 strip = app.query_one("#queued")
                 turn = app.ws.turn
@@ -107,7 +84,6 @@ class AutoSendNow(unittest.TestCase):
             gate = gate_for(box)
 
             async def scenario(pilot, app):
-                await send(pilot, app, "/autosend")
                 await running_gate(pilot, app, box)
                 for message in ("first", "second", "third"):
                     await send(pilot, app, message)
@@ -129,7 +105,6 @@ class AutoSendNow(unittest.TestCase):
             gate = gate_for(box)
 
             async def scenario(pilot, app):
-                await send(pilot, app, "/autosend")
                 await running_gate(pilot, app, box, "codex")
                 for message in ("first", "second", "third"):
                     await send(pilot, app, message)
@@ -149,7 +124,6 @@ class AutoSendNow(unittest.TestCase):
             gate = gate_for(box)
 
             async def scenario(pilot, app):
-                await send(pilot, app, "/autosend")
                 await running_gate(pilot, app, box)
                 for message in ("first", "second", "third"):
                     await send(pilot, app, message)
@@ -167,7 +141,6 @@ class AutoSendNow(unittest.TestCase):
     def test_the_supervisor_turn_is_left_alone(self):
         with team(ONE, WRITES, FAKE_ADVICE="wait") as box:
             async def scenario(pilot, app):
-                await send(pilot, app, "/autosend")
                 await started(pilot, app)
                 await until(pilot, lambda: app.advice_waiting, timeout=30)
                 key = next(iter(app.advice_waiting.values()))
@@ -189,7 +162,6 @@ class AutoSendNow(unittest.TestCase):
             gate = gate_for(box)
 
             async def scenario(pilot, app):
-                await send(pilot, app, "/autosend")
                 await running_gate(pilot, app, box, "codex")
                 await send(pilot, app, "codex extra")
                 await running_gate(pilot, app, box)
@@ -207,44 +179,42 @@ class AutoSendNow(unittest.TestCase):
 
             run(box, scenario)
 
-    def test_the_option_survives_a_restart(self):
+    def test_saved_off_is_ignored_and_left_in_place(self):
         with Sandbox() as box:
             gate = gate_for(box)
+            box.db.execute("INSERT INTO settings VALUES ('autosend', 'off')")
+            box.db.commit()
+            queries = []
+            box.db.set_trace_callback(queries.append)
 
-            async def enable(pilot, app):
-                await send(pilot, app, "/autosend")
-
-            async def restart(pilot, app):
+            async def scenario(pilot, app):
                 await running_gate(pilot, app, box, "codex")
                 await send(pilot, app, "first")
                 await send(pilot, app, "second")
-                self.assertEqual(steers(box), ["first", "second"])
-                gate.write_text("go")
+                await until(pilot, lambda: steers(box) == ["first", "second"], timeout=3)
+                gate.touch()
                 await settle(pilot, app, 1)
                 self.assertEqual(mid_users(box), ["first", "second"])
+                await send(pilot, app, "/autosend on")
 
-            run(box, enable)
-            box.db.close()
-            box.db = sqlite3.connect(box.db_path)
-            box.db.row_factory = sqlite3.Row
-            run(box, restart)
+            run(box, scenario)
+            self.assertFalse(any("'autosend'" in query.lower() for query in queries))
+            saved, = box.db.execute("SELECT value FROM settings WHERE key='autosend'").fetchone()
+            self.assertEqual(saved, "off")
 
-    def test_turning_it_off_leaves_waiting_messages_in_line(self):
+    def test_old_off_command_does_not_change_a_waiting_message_or_the_next_send(self):
         with Sandbox() as box:
             gate = gate_for(box)
 
             async def scenario(pilot, app):
-                await send(pilot, app, "/autosend")
                 await running_gate(pilot, app, box)
                 await send(pilot, app, "first")
-                await send(pilot, app, "/autosend")
-                self.assertIn(ON, plain_screen(app))
-                self.assertIn(OFF, plain_screen(app))
+                await send(pilot, app, "/autosend off")
+                self.assertEqual(app.queue, [("claude", "first")])
                 await send(pilot, app, "second")
-                self.assertEqual(app.queue, [("claude", "first"), ("claude", "second")])
-                gate.write_text("go")
-                await settle(pilot, app, 3)
-                self.assertEqual(mid_users(box), [])
-                self.assertEqual(prompts(box, "claude")[1:], ["first", "second"])
+                await until(pilot, lambda: not app.queue, timeout=3)
+                gate.touch()
+                await settle(pilot, app, 1)
+                self.assertEqual(mid_users(box), ["first", "second"])
 
             run(box, scenario)

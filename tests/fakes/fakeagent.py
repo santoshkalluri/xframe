@@ -1082,13 +1082,24 @@ def claude_turn(native_id, mode, prompt=""):
              "1 failed, 4 passed in 0.31s\nexit status 1", True)
         stream_text("The note says `PLUM-204`. The parser test **fails**: the last line is lost.")
         result("done")
-    elif mode == "denied":
-        data = {"command": os.getenv("FAKE_DENIED_COMMAND", "rm -rf build/")}
-        tool("toolu_fake_denied", "Bash", data,
-             "Claude requested permissions to use Bash, but you haven't granted it yet.", True)
-        stream_text("I could not run that command because permission was not granted.")
-        result("done", denials=[{"tool_name": "Bash", "tool_use_id": "toolu_fake_denied",
-                                 "tool_input": data}])
+    elif mode in ("denied", "hookblock", "hookanddenied"):
+        denials = []
+
+        def denied_call(tool_id, command, output):
+            data = {"command": command}
+            tool(tool_id, "Bash", data, output, True)
+            denials.append({"tool_name": "Bash", "tool_use_id": tool_id, "tool_input": data})
+
+        if mode in ("hookblock", "hookanddenied"):
+            denied_call("toolu_fake_hook", os.getenv("FAKE_HOOK_COMMAND", "curl https://example.invalid"),
+                        "PreToolUse:Bash hook error: Blocked web shell action; use mcp__mitmproxy__send_request; "
+                        "override with MCP_WEB_FALLBACK=1 and state why.")
+        if mode in ("denied", "hookanddenied"):
+            denied_call("toolu_fake_denied", os.getenv("FAKE_DENIED_COMMAND", "rm -rf build/"),
+                        "Claude requested permissions to use Bash, but you haven't granted it yet.")
+        if mode == "denied":
+            stream_text("I could not run that command because permission was not granted.")
+        result("done", denials=denials)
     elif mode == "showcase":
         tool("toolu_fake_read", "Read", {"file_path": os.path.join(os.getcwd(), "embedded.py")},
              "1\tdef lines(chunks):", False)

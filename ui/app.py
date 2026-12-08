@@ -70,8 +70,6 @@ from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, LINE, PLAIN
                       unicode_ok)
 from workspace import FinishedContext, SIMPLE_LINE, SessionStarted, Workspace, relative_time, simple_on, tilde
 
-SEND_NOW_OPTION = "Send waiting messages now when you send a second one (on/off)"
-
 COMMANDS = [
     ("/new", "Start a new chat", "clear fresh reset conversation"),
     ("/sessions", "Open a saved chat", "resume history conversation"),
@@ -103,7 +101,6 @@ COMMANDS = [
     ("/trust", "What this folder would load and whether each agent trusts it; it changes nothing",
      "hooks mcp project trusted"),
     ("/simple", "A line asking the agents for short, plain answers (ctrl+s: on/off)", "style plain short words"),
-    ("/autosend", SEND_NOW_OPTION, "automatic alt+s push"),
     ("/shortcuts", "Every key, one per line", "keys hotkeys"),
     ("/auto", "How many passes alt+r makes between the agents; /auto <1-50> sets it", "relay passes limit"),
     ("/help", "Keys and commands", "keys shortcuts"),
@@ -112,7 +109,7 @@ COMMANDS = [
 ALIASES = {"/resume": "/sessions", "/quit": "/exit", "/clear": "/new",
            "/bench": "/benchmark", "/models": "/model", "/open": "/native", "/keys": "/shortcuts"}
 RETIRED = ("/agents", "/agent")           # replaced by one command per agent (/claude, /codex)
-HIDDEN = ("/task",)                        # "/task some text": a quiet shortcut, not listed (/tasks is the door)
+HIDDEN = ("/task", "/autosend")           # accepted when typed, absent from the command list
 
 
 def agent_commands():
@@ -772,7 +769,7 @@ class Pane:
         self.live_context = None
         self.turn_over = True
         self.job_turn = False         # its running turn is xframe's (a plan or the supervisor's advice)
-        self.mid_sent = []            # (text, message, line, automatic, ordered) sent mid-run, not read yet
+        self.mid_sent = []            # (text, message, line, automatic) sent mid-run, not read yet
         self.manual_send_workers = set()
         self.auto_send_started = False
         self.auto_send_refused = False
@@ -1166,7 +1163,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.chooser_draft = None
         self.usage_reset_at = None
         self.find_drafts = {}       # drafts kept in this window during read-only chat opens
-        self.auto_send_now = sessions.setting(db, "autosend") == "on"
         self.order = []                  # agents in the order they joined this conversation
         self.windows = {}                # agent -> its own terminal window, while open (OwnWindow)
         self.takeback_hinted = False     # "Clear the input to take back..." said once
@@ -2737,7 +2733,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 if restore_draft:
                     self.composer.restore(draft)
                     self.draft_revision = self.composer.revision
-            if kind != "find" and resume_auto and self.auto_send_now:
+            if kind != "find" and resume_auto:
                 self.call_later(self.resume_auto_send)
         self.update_placeholder()
         self.refresh_status()
@@ -2757,8 +2753,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.open_plan_chooser()                # Esc on "What should change?": the plan's menu, plan kept
         elif ask is not None and ask.kind == "job-end-reject":
             self.open_end_menu(ask.context)         # Esc on "What is wrong?" (the whole job): its menu again
-        if self.auto_send_now:
-            self.call_later(self.resume_auto_send)
+        self.call_later(self.resume_auto_send)
 
     def action_escape(self):
         self.finish_intro()
@@ -2870,7 +2865,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         else:
             if pressed_at is None:
                 pressed_at = time.monotonic()
-            if self.auto_send_now and pressed_at < self.pane.auto_send_esc_until:
+            if pressed_at < self.pane.auto_send_esc_until:
                 self.pane.auto_send_esc_until = 0.0
                 self.run_worker(self.note(f"Already sent to {self.entry_name(self.current)}. "
                                           "Esc again to stop the reply."))
@@ -3651,16 +3646,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         elif name == "/simple":
             await self.simple_command(argument)
         elif name == "/autosend":
-            word = argument.strip().lower()
-            if word not in ("", "on", "off"):
-                await self.note("Use /autosend, /autosend on or /autosend off.")
-                return
-            state = word or ("off" if self.auto_send_now else "on")   # alone it flips; a word sets what it names
-            if sessions.set_setting(self.ws.db, "autosend", state):
-                self.auto_send_now = state == "on"
-                await self.note(f"send now {state}")
-            else:
-                await self.note("Could not save the send now setting.")
+            await self.note("Send now is always on: a second message sends the waiting ones (alt+s sends one right away).")
         elif name == "/team":
             await self.team_command(argument)
         elif name == "/auto":
@@ -3820,7 +3806,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         """Every key xframe has, with what it does (/help and /shortcuts)."""
         g = self.glyphs
         return [
-            ("enter", "send to the selected entry. It waits if its entry is busy (up to 20). "
+            ("enter", "send to the selected entry. Up to 20 messages can wait. "
                       "Each entry can run its own reply at the same time."),
             ("ctrl+j", "new line (also alt+enter, or \\ then enter)"),
             (g.up_down, "previous and next input"),
@@ -3847,17 +3833,16 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             ("alt+x", "stop the selected entry's reply and send its waiting message. "
                       "If the selected entry is idle and another entry is replying, nothing stops. "
                       "If no reply is running anywhere, stop the running team task."),
-            ("alt+s", "send your message now; the model keeps working and reads it at its next step"),
+            ("alt+s", "The first follow-up waits. A second sends both in order into the running reply. "
+                      "Alt+S sends one waiting message right away."),
             ("a  r  v", "on a task's review card: accept, reject and try again, view the work"),
             ("s  l", "on a cut-off or failed task: start it again, leave it"),
             ("e", "on a plan's menu: change the list (enter starts it, d drops it; esc only closes the menu)"),
         ]
 
     def shortcuts_text(self):
-        """/shortcuts: the keys and the send now option, one per line."""
-        rows = self.key_rows()
-        rows.append(("/autosend", SEND_NOW_OPTION))
-        sections = [(Text("keys", style=BOLD), [(key, Text(about, style=DIM)) for key, about in rows])]
+        """/shortcuts: the keys, one per line."""
+        sections = [(Text("keys", style=BOLD), [(key, Text(about, style=DIM)) for key, about in self.key_rows()])]
         return _flat(sections), columns(sections, label_width=12)
 
     def help_text(self):
@@ -4051,8 +4036,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if ask.review_lock is not None:
                 ask.review_lock.close()
         self.refresh_status()
-        if self.auto_send_now:
-            self.call_later(self.resume_auto_send)
+        self.call_later(self.resume_auto_send)
 
     def send_composed(self, typed, *, escape_slash=False, catchup_words=None):
         """Take the editor and stamp its recipient in the same key handler."""
@@ -4121,8 +4105,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 return
             self.queue.append((agent, text))     # never two programs on one session: the waiting
             self.show_queue()                    # row says it goes out when that window is closed
-            if self.auto_send_now:
-                await self.maybe_auto_send_now(pane)
+            await self.maybe_auto_send_now(pane)
             await self.send_next()               # an agent that is free starts at once
             return
         await self.start_turn(text, agent)
@@ -4470,11 +4453,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             # The reply can end while a steer is waiting for an answer. Return any unread
             # messages before releasing the pane for its next reply.
             if not (self._closing or self._closed):
-                if ended_turn is not None and (self.auto_send_now or pane.auto_send_worker is not None):
+                if ended_turn is not None:
                     ended_turn.finish_steering()
-                if self.auto_send_now:
-                    for worker in tuple(pane.manual_send_workers):
-                        await worker.wait()
+                for worker in tuple(pane.manual_send_workers):
+                    await worker.wait()
                 if pane.auto_send_worker is not None:
                     await pane.auto_send_worker.wait()
                 if pane.auto_send_unread:
@@ -5131,8 +5113,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 await self.maybe_auto_send_now(pane)
 
     async def maybe_auto_send_now(self, pane):
-        if not self.auto_send_now:
-            return
         if (not (pane.replying or pane.ws.busy) or isinstance(pane.turn_prompt, fresh.Send) or pane.auto_send_refused
                 or pane.auto_send_worker is not None or pane.manual_send_workers):
             return
@@ -5152,8 +5132,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     async def send_waiting_now(self, pane):
         """Use Alt+S for this entry's oldest messages, one at a time."""
         try:
-            while self.auto_send_now and not (pane.turn_over or pane.auto_send_refused
-                                             or self.chooser.is_open or self.ask is not None):
+            while not (pane.turn_over or pane.auto_send_refused or self.chooser.is_open or self.ask is not None):
                 index = next((i for i, (key, _) in enumerate(self.queue) if key == pane.key), None)
                 if index is None:
                     break
@@ -5197,7 +5176,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         found = self.send_now_target()
         if found is None or found[0].job_turn:
             if found is not None or self.job_run is not None:
-                if found is not None and self.auto_send_now:
+                if found is not None:
                     pane = found[0]
                     if pane.auto_send_refused:
                         return
@@ -5205,8 +5184,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 self.run_worker(self.note(self.SEND_NOW_CHAT_ONLY))
             return
         pane, text, index = found
-        if text is None or pane.auto_send_worker is not None or (
-                self.auto_send_now and (pane.manual_send_workers or (pane.replying and pane.turn_over))):
+        if (text is None or pane.auto_send_worker is not None or pane.manual_send_workers
+                or (pane.replying and pane.turn_over)):
             return
         if index is not None:
             self.queue.pop(index)
@@ -5220,18 +5199,16 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             sent = await self.send_now(pane, text)
         finally:
             pane.manual_send_workers.discard(get_current_worker())
-        if self.auto_send_now:
-            if sent:
-                await self.maybe_auto_send_now(pane)
-            else:
-                pane.auto_send_refused = True  # the oldest goes after the reply, ahead of the rest
+        if sent:
+            await self.maybe_auto_send_now(pane)
+        else:
+            pane.auto_send_refused = True  # the oldest goes after the reply, ahead of the rest
 
     async def send_now(self, pane, text, *, automatic=False):
         said = Text(one_line(redact.terminal(getattr(text, "shown", str(text))), 300))
         said.append(f"  {self.MID_SENT}", style=DIM)
         line = Line("›", said)
-        ordered = automatic or (self.auto_send_now and pane.replying)
-        entry = (str(text), text, line, automatic, ordered)
+        entry = (str(text), text, line, automatic)
         pane.mid_sent.append(entry)      # the agent can echo the message before steer returns
         ok, _ = await pane.ws.steer(text)
         if not ok and entry in pane.mid_sent:
@@ -5264,7 +5241,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         found = next((entry for entry in sent if entry[0] == event.text), None)
         if found is None:
             return
-        text, item, line, automatic, ordered = found
+        text, item, line, automatic = found
         pane.mid_sent.remove(found)
         if event.state == "read":
             said = Text(one_line(redact.terminal(getattr(item, "shown", text)), 300))
@@ -5282,10 +5259,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return
         if line.is_attached:
             await line.remove()
-        if ordered or self.auto_send_now:
-            pane.auto_send_unread.append(item)
-        else:
-            self.queue_first(pane.key, item)
+        pane.auto_send_unread.append(item)
         await self.send_now_refused(pane, automatic)
 
     def action_open_waiting(self):

@@ -105,7 +105,8 @@ class CatchupSend(unittest.TestCase):
                     self.assertNotIn("Only in the delivered pack.", preview)
 
     def test_waiting_send_keeps_older_turns_and_empty_send_returns_words(self):
-        with Sandbox(FAKE_MODE="normal") as box:
+        # The busy agent refuses a send into its reply, so the message and the catch-up both wait for its end.
+        with Sandbox(FAKE_MODE="normal", FAKE_NO_STEER="1") as box:
             gate = box.dir / "hold"
             os.environ["FAKE_GATE"] = str(gate)
 
@@ -223,9 +224,9 @@ class CatchupSend(unittest.TestCase):
             self.assertEqual(claude.history()[-1], WORDS)
             self.assertEqual(box.turn_calls(), calls)
 
-    def test_waiting_row_escape_and_draft_work_with_autosend_on_and_off(self):
-        for enabled in (False, True):
-            with self.subTest(autosend=enabled), Sandbox() as box:
+    def test_waiting_catchup_row_escape_and_draft_with_old_send_command(self):
+        for suffix in ("", " off"):
+            with self.subTest(old_command=suffix), Sandbox() as box:
                 gate = box.dir / "busy"
                 os.environ["FAKE_GATE"] = str(gate)
 
@@ -233,9 +234,8 @@ class CatchupSend(unittest.TestCase):
                     await to(pilot, app, "codex")
                     await send(pilot, app, "Stay busy. [fake:gate]")
                     await until(pilot, lambda: bool(last_prompt(box, "codex")))
-                    if enabled:
-                        await send(pilot, app, "/autosend")
-                    self.assertEqual(app.auto_send_now, enabled)
+                    await send(pilot, app, "/autosend" + suffix)
+                    self.assertIn("Send now is always on:", plain_screen(app))
                     await send(pilot, app, f"/catchup send {WORDS}")
                     command = f"/catchup send {WORDS}"
                     self.assertIn("catch-up to Codex · " + WORDS, app.queue_text(146).plain)

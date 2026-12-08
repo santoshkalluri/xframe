@@ -230,7 +230,7 @@ class UsageAndSending(unittest.TestCase):
 
                 run(box, scenario)
 
-    def test_autosend_appends_simple_to_both_followups(self):
+    def test_automatic_send_appends_simple_to_both_followups(self):
         for runtime in ("claude", "codex"):
             with self.subTest(runtime=runtime), Sandbox(XFRAME_NO_SIMPLE="") as box:
                 gate = box.dir / "gate"
@@ -239,7 +239,6 @@ class UsageAndSending(unittest.TestCase):
 
                 async def scenario(pilot, app):
                     await send(pilot, app, "/simple " + line)
-                    await send(pilot, app, "/autosend on")
                     await running_gate(pilot, app, box, runtime)
                     await send(pilot, app, "first")
                     await send(pilot, app, "second")

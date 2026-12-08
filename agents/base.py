@@ -105,6 +105,7 @@ class Tool:
     file_paths: tuple[tuple[str, str], ...] = ()
     read_paths: tuple[str, ...] = ()
     skill: str | None = None
+    hook_blocked: bool = False
 
 
 @dataclass
