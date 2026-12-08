@@ -21,6 +21,7 @@ import time
 import agents
 from agents import setup
 from agents import base as events
+import chat_memory
 import aware
 import catchup
 import chat_evidence
@@ -58,6 +59,7 @@ HELP = f"""  /new               start a new chat
                      {reply_structure.PROOF}
   /review AGENT     ask another agent to review the selected agent's last finished ordinary reply
   /review show      show the review request without sending it
+  /constraints      list chat rules, add WORDS or drop ID
   /aware [on|off]   show or set automatic chat awareness
   /skills           list skills, named and used counts, and cue totals
   /skills on|off|why  set additions or explain the last decision
@@ -94,7 +96,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
+LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -151,6 +153,8 @@ async def turn(ws, prompt):
                 continue
             if isinstance(event, catchup.Delivery):
                 out(event.line)
+                if event.memory_row:
+                    out("  " + event.memory_row)
                 continue
             if isinstance(event, fresh.Finished):
                 if not event.active:
@@ -738,6 +742,8 @@ def _run_lines(db, reader):
                     turns = "1 saved turn. The full screen shows it." if count == 1 else (
                         f"{count} saved turns. The full screen shows them.")
                     out(f"  resumed {ws.name}: {one_line(name, 60)}. {turns}")
+                    for line in chat_memory.question_lines(db, ws.thread.id):
+                        out(line)
                     if sessions.fresh_was_cut(db, ws.thread.id, ws.session):
                         out(fresh.previous(ws.name))
             elif command == "/evidence":
@@ -779,6 +785,8 @@ def _run_lines(db, reader):
                     run_async(review_command(ws, argument))
                 except KeyboardInterrupt:
                     out("\n  interrupted")
+            elif command == "/constraints":
+                out(run_async(ws.constraints(argument)))
             elif command == "/aware":
                 out(aware.command(db, argument))
             elif command == "/skills":

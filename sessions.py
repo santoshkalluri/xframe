@@ -97,6 +97,9 @@ def migrate_conversations(db):
     db.execute("CREATE INDEX IF NOT EXISTS turns_conversation ON turns(conversation, id)")
     db.commit()
     migrate_entries(db)
+    if missing:
+        import chat_memory
+        chat_memory.initialize(db)
 
 
 def migrate_entries(db):

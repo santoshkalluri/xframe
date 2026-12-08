@@ -40,6 +40,7 @@ import skills
 import knowledge
 import catchup
 import fresh
+import chat_memory
 import chat_evidence
 import reply_structure
 import history
@@ -80,6 +81,7 @@ COMMANDS = [
     ("/evidence structure", reply_structure.HELP, "files structure callers tests check timing"),
     ("/review", "Ask another agent to review the selected entry's last completed ordinary reply. "
                 "/review show previews the request.", "verdict second opinion"),
+    ("/constraints", "List this chat’s rules, add WORDS or drop ID", "owner decisions memory"),
     ("/aware", "Show or set automatic chat awareness (on/off)", "history automatic lookup"),
     ("/skills", "List skills, named and used counts, and cue totals", "guidance instructions"),
     ("/knowledge", "List knowledge commands and how often they were offered and run", "retrieval rag"),
@@ -467,7 +469,7 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             refreshing = refreshing or bool(divider)
             if divider and row["outcome"] not in ("completed", "running"):
                 divider = fresh.rolled_back_divider(divider)
-            single = bool(divider or data.get("catchup_turns"))
+            single = bool(divider or "catchup_turns" in data)
             compact = data.get("review_turn") or single
             shown = catchup.saved_line(data, logged) if single else data.get("text", "")
             items.append(UserMessage(data.get("shown", shown) if data.get("relay") else shown,
@@ -1115,6 +1117,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         background: ansi_default;
     }
     #chooser { display: none; }
+    #open-questions { height: auto; max-height: 5; overflow-y: auto; display: none; }
     #input-row { height: auto; width: 1fr; }
     #prompt { width: 2; }
     """
@@ -1623,6 +1626,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         yield Chooser(self.glyphs, id="chooser")
         yield QueuedLine(id="queued")
         yield RelayLine(id="relay")
+        yield Static(id="open-questions", markup=False)
         yield AgentsLine(id="agents-line")
         with Horizontal(id="input-row"):
             yield Gutter(Text(self.glyphs.prompt, style=ACCENT_BOLD), id="prompt")
@@ -3530,6 +3534,17 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         else:
             await self.note("Use /evidence, /evidence all or /evidence earlier.")
 
+    def show_open_questions(self):
+        names, _ = self.catchup_context()
+        if names and self.thread.id:
+            for old, current in sessions.fresh_sessions(self.ws.db, self.thread.id).items():
+                if current in names:
+                    names[old] = names[current]
+        lines = chat_memory.question_lines(self.ws.db, self.thread.id, names) if self.thread.id else []
+        widget = self.query_one("#open-questions", Static)
+        widget.update(Text("\n".join(lines), style=WARN))
+        widget.display = bool(lines)
+
     async def resume_conversation(self, conversation, *, hit=None):
         """Open a saved conversation in this window: its stream in time order, each agent back
         on its own session of it, with the saved recipient or the last speaker selected."""
@@ -3589,6 +3604,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.seen_notices = set()
         await self.clear_transcript()
         await self.replay(conversation, hit=hit)
+        self.show_open_questions()
         self.update_placeholder()
         self.refresh_status()                     # the line must show this conversation now
         if hit is None:
@@ -3731,6 +3747,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.open_chooser(self.sessions_picker())
         elif name == "/evidence":
             await self.evidence_command(argument)
+        elif name == "/constraints":
+            await self.note(await self.ws.constraints(argument))
         elif name == "/aware":
             await self.note(aware.command(self.ws.db, argument))
         elif name == "/skills":
@@ -3815,6 +3833,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             pane.paused = False
         self.show_queue()
         await self.clear_transcript(welcome=True)
+        self.show_open_questions()
 
     def leaving_needs_asking(self):
         """A reply that is really running (not only its bookkeeping) or a waiting message."""
@@ -4359,8 +4378,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         try:
             permission_handler = self.prompt_provider_permission if plan is None else None
             last_event = pane.busy_since
+            question_visible = self.query_one("#open-questions").display
             async for event in ws.send(prompt, permission_handler=permission_handler, save_status=save_status,
                                        settings=settings):
+                if question_visible and ws.turn is not None:
+                    self.show_open_questions()
+                    question_visible = False
                 if isinstance(event, (catchup.Request, fresh.Request)):
                     pane.turn_user.text = event.shown
                     if isinstance(event, fresh.Request):
@@ -4376,6 +4399,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     pane.turn_user.refresh(layout=True)
                     continue
                 if isinstance(event, catchup.Delivery):
+                    pane.turn_user.awareness = event.memory_row
                     pane.turn_user.text = event.line
                     pane.turn_user.refresh(layout=True)
                     continue
@@ -4516,6 +4540,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 elif isinstance(event, events.Error):
                     await add(agent_error(self.glyphs, event.text, event.detail, turn_agent))
                 elif isinstance(event, events.Steered):
+                    if event.state == "read" and self.query_one("#open-questions").display:
+                        self.show_open_questions()
                     await self.mid_message(pane, event)
                 elif isinstance(event, chat_evidence.Recorded):
                     await add(Line("", event.text, style=DIM, single=True, tight=True))
@@ -4628,6 +4654,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 try:
                     if reply is not None and reply.streaming:
                         await reply.finish(block=block)
+                    self.show_open_questions()
                     self.update_placeholder()
                     self.refresh_status()
                 except NoMatches:
