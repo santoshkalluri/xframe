@@ -22,7 +22,6 @@ import fcntl
 import json
 import os
 import re
-import shutil
 import signal
 import struct
 import subprocess
@@ -443,5 +442,7 @@ class Dictation:
 
 
 def find_program(env=None):
-    env = os.environ if env is None else env
-    return shutil.which("claude", path=env.get("PATH"))
+    import agents
+    from agents import discovery
+    program = agents.get("claude").program if env is None else discovery.locate("claude", env.get("PATH"))
+    return program.path if program else None

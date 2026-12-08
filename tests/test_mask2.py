@@ -274,7 +274,7 @@ class RealKeys(unittest.TestCase):
         self.socket = box.dir / "tmux.sock"
         env = {key: value for key, value in os.environ.items()
                if key.startswith(("FAKE_", "XFRAME_")) or key in
-               ("PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_RUNTIME_DIR")}
+               ("PATH", "PYTHONPATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_RUNTIME_DIR")}
         home = box.dir / "home"
         home.mkdir(exist_ok=True)
         env.update(HOME=str(home), TERM="xterm-256color", XFRAME_PLAIN="1" if plain else "",

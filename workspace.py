@@ -153,7 +153,8 @@ class Workspace:
         never in the folder in use; then what an approved folder changes is read (refresh_view)."""
         key = key or self.agent
         await asyncio.to_thread(agents.get(key).check_once, self.run_folder(), again)
-        await self.refresh_view(key)
+        if agents.get(key).program:
+            await self.refresh_view(key)
 
     async def refresh_view(self, key=None):
         """What a turn in the run folder uses instead of your own setup (its model, its login),
@@ -1331,7 +1332,7 @@ def simple_on(db):
 def simple_line(db):
     """The line added to a message now, or "" when /simple is off."""
     return (sessions.setting(db, "simple.line") or SIMPLE_LINE) if simple_on(db) else ""
-RECHECK_AFTER = 30          # seconds between checks of an agent that did not answer or could not start
+RECHECK_AFTER = events.PROBE_RETRY_SECONDS          # seconds between checks of an agent that did not answer or could not start
 
 
 class StoppedBeforeStart(ProtocolError):

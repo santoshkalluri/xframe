@@ -349,13 +349,14 @@ class StateTruth(unittest.TestCase):
     def test_failed_login_check_is_not_ready(self):
         with Sandbox(FAKE_CLAUDE_AUTH="broken") as box:
             async def scenario(pilot, app):
-                return app.ws.status("claude"), plain_screen(app)
-            status, screen = run_app(box, (150, 34), scenario)
+                await until(pilot, lambda: app.ws.agent == "codex")
+                return app.ws.status("claude"), app.ws.status(), plain_screen(app)
+            status, selected, screen = run_app(box, (150, 34), scenario)
             self.assertEqual(status.state, "login unknown")
             self.assertIn("login unknown: `claude auth status`: Error: could not read credentials", screen)
             first = [line for line in screen.splitlines() if "Claude Code 2.1.331" in line][0]
             self.assertNotIn("●", first.split("Claude Code")[0][-3:])        # no green "ready" dot
-            self.assertNotIn("new chat · ready", screen)
+            self.assertEqual((selected.id, selected.state), ("codex", "ready"))
 
     def test_slow_probe_never_freezes_or_lies(self):
         with Sandbox(FAKE_CLAUDE_VERSION_DELAY="20") as box:

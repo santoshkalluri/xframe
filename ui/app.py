@@ -32,6 +32,7 @@ from textual.widgets import Static
 from textual.worker import WorkerFailed, get_current_worker
 
 import agents
+from agents import setup
 from agents import base as events
 from agents.profiles import Provider
 import aware
@@ -103,6 +104,7 @@ COMMANDS = [
     ("/simple", "A line asking the agents for short, plain answers (ctrl+s: on/off)", "style plain short words"),
     ("/shortcuts", "Every key, one per line", "keys hotkeys"),
     ("/auto", "How many passes alt+r makes between the agents; /auto <1-50> sets it", "relay passes limit"),
+    ("/setup", "Check agent installation and sign-in", "install ready"),
     ("/help", "Keys and commands", "keys shortcuts"),
     ("/exit", "Leave XFRAME", "quit close"),
 ]
@@ -1186,6 +1188,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.attachment = None           # Ctrl+R: another agent's finished reply for the next message
         self.review_build = None
         self.voice_failed_said = False
+        self.setup_card = None
+        self.setup_ready_agent = None
+        self.setup_waiting = False
+        self.setup_started = False
+        self.setup_polling = set()
         self._welcome = None
         self.welcome_models = None       # the models the welcome last named (refresh_status)
         self.busy_seconds = ()           # the running replies' whole seconds the agents line shows
@@ -1641,6 +1648,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if not self.typeahead:
             self.start_intro()           # someone already typing does not get an animation
         self.check_agents()
+        self.set_interval(4, self.poll_setup)
         self.start_model_versions()
         self.start_disk()
         self.start_jobs()
@@ -1983,6 +1991,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         threads, during the intro), then usage. Results replace anything cached. again=True
         checks anew (back from the agent's own terminal, after a turn that failed): the
         agent shows "checking" until the new answer is in."""
+        startup = keys is None
         keys = keys or agents.ids()
 
         async def one(key):
@@ -1993,12 +2002,16 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.set_timer(0.1, self.refresh_facts)
             # In XFRAME's neutral folder, never the one in use; then what an approved folder changes.
             await self.ws.ensure_checked(key, again)
-            agents.get(key).capabilities(self.ws.db)      # already probed: just stored for next start
             self.refresh_facts()
         await asyncio.gather(*(one(key) for key in keys))
         self.start_voice()
-        if not any(s.installed for s in self.welcome.facts["agents"]):
-            await self.no_agents_hint()
+        if startup and not self.setup_started:
+            self.setup_started = True
+            self.setup_waiting = not any(s.usable for s in self.welcome.agents)
+            if self.setup_waiting:
+                await self.show_setup()
+            else:
+                self.select_ready_agent(self.welcome.agents)
         self.update_placeholder()
         self.refresh_usage()
 
@@ -2013,8 +2026,26 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.welcome.set_facts(facts)
         else:
             self.welcome.facts = facts          # gone with the first message; facts still read
+        if self.setup_started:
+            statuses = facts["agents"]
+            ready = [s for s in statuses if s.usable]
+            if self.setup_ready_agent not in {s.id for s in ready}:
+                self.setup_ready_agent = None
+            if self.setup_waiting and ready:
+                self.setup_waiting = False
+                self.setup_ready_agent = ready[0].id
+                self.select_ready_agent(ready)
+            elif not ready and all(s.state != "checking" for s in statuses):
+                self.setup_waiting = True
+            if self.setup_card and self.setup_card.is_attached:
+                self.update_setup_card(self.setup_text(statuses))
         self.update_placeholder()
         self.refresh_status()
+
+    def select_ready_agent(self, statuses):
+        ready = next((s.id for s in statuses if s.usable and s.id in setup.INSTALL), None)
+        if ready and self.pane.agent in setup.INSTALL and not self.ws.status().usable and not self.running:
+            self.select(self.bring_back(ready), remember=False)
 
     @work(group="view", exclusive=True)
     async def update_view(self):
@@ -2031,12 +2062,60 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if changed:
             self.refresh_facts()
 
-    async def no_agents_hint(self):
-        adapters = [agents.get(key) for key in agents.ids()]
-        found = ", ".join(a.executable for a in adapters)
-        names = " or ".join(a.name for a in adapters)
-        await self.add(warn_line(self.glyphs, f"No agent CLI found on PATH ({found}). Install {names}, "
-                                              "then start XFRAME again."))
+    def setup_text(self, statuses=None):
+        styles = {"heading": BOLD, "ready": ACCENT, "waiting": WARN, "missing": DIM, "error": ERROR, "plain": PLAIN}
+        facts = [setup.fact(s) for s in (statuses or self.welcome.agents)]
+        text = Text()
+        for words, role in setup.lines(facts, width=max(20, self.size.width - 5)):
+            text.append(words + "\n", style=styles[role])
+        if self.setup_ready_agent:
+            text.append(f"{agents.name(self.setup_ready_agent)} is ready.", style=ACCENT)
+        text.rstrip()
+        return text
+
+    async def show_setup(self):
+        text = self.setup_text()
+        if self.setup_card and self.setup_card.is_attached and self.last_item is self.setup_card:
+            self.update_setup_card(text)
+        else:
+            self.setup_card = Line("", text)
+            await self.add(self.setup_card, mutable=True)
+
+    def update_setup_card(self, text):
+        if text != self.setup_card.text:
+            self.setup_card.text = text
+            if self.setup_card.is_mounted:
+                self.setup_card.query_one(".main", Static).update(text)
+
+    FOCUS_ACCOUNT_WAIT = 4     # seconds between sign-in checks when the user comes back to the window
+
+    def on_app_focus(self):
+        self.poll_setup(focus=True)
+
+    def poll_setup(self, focus=False):
+        if self.welcome is not None and (self.setup_started or self.welcome.is_mounted) and not self.leaving:
+            for key in setup.INSTALL:
+                if agents.known(key) and key not in self.setup_polling:
+                    self.setup_polling.add(key)
+                    self.poll_program(key, focus)
+
+    @work(group="setup")
+    async def poll_program(self, key, focus=False):
+        try:
+            await self.refresh_program(key, focus=focus)
+        finally:
+            self.setup_polling.discard(key)
+
+    async def refresh_program(self, key, manual=False, focus=False):
+        adapter = agents.get(key)
+        state = next((s.state for s in self.welcome.agents if s.id == key), "checking")
+        changed = await asyncio.to_thread(adapter.refresh_installation, self.ws.run_folder(), state, manual,
+                                          self.setup_waiting, self.FOCUS_ACCOUNT_WAIT if focus else None)
+        if changed and not self.leaving:
+            self.refresh_facts()
+            if adapter.program and self.ws.status(key).usable:
+                await self.ws.refresh_view(key)
+                self.refresh_facts()
 
     # -- ticking --------------------------------------------------------------
     def tick(self):
@@ -2189,8 +2268,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             text = self.ask.placeholder
         elif self.terminal_mode:
             text = "Type a command"
-        elif self.welcome.agents and not any(a.installed or a.state == "checking" for a in self.welcome.agents):
-            text = "no agent installed"
+        elif self.welcome.agents and not any(a.usable or a.state == "checking" for a in self.welcome.agents):
+            text = "no agent ready" if any(a.installed for a in self.welcome.agents) else "no agent installed"
         else:
             text = f"Message {self.entry_name(self.input_target)}"
         self.composer.placeholder = text
@@ -3637,6 +3716,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         elif name == "/usage":
             text, body = self.usage_report()
             await self.add(Line("", text, body=body))
+        elif name == "/setup":
+            await asyncio.gather(*(self.refresh_program(key, manual=True) for key in setup.INSTALL if agents.known(key)))
+            await self.show_setup()
         elif name == "/help":
             text, body = self.help_text()
             await self.add(Line("", text, body=body))
@@ -4098,6 +4180,14 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if pane.replying or pane.ws.busy or pane.paused or agent in self.windows or pane.needs \
                 or pane.closing is not None \
                 or any(a == agent for a, _ in self.queue):
+            # A queued or steered message must not interrupt a still-running process
+            # whose executable has just been removed.
+            adapter = pane.ws.adapter
+            if pane.agent in setup.INSTALL and not adapter.still_installed() and not await asyncio.to_thread(adapter.detect):
+                self.give_back(text, agent)
+                await self.note(pane.ws.agent_info().refusal("installed"))
+                self.refresh_facts()
+                return
             if len(self.queue) >= QUEUE_CAP:
                 self.give_back(text, agent)
                 self.bell()

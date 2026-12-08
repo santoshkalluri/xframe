@@ -249,7 +249,7 @@ class CodexModelsAndStreaming(unittest.TestCase):
             self.assertEqual(efforts[1:], ["low", "medium", "high", "xhigh"])
             turn = [c for c in box.calls() if c["argv"][:1] == ["app-server:turn/start"]][-1]["argv"]
             self.assertEqual(turn[2:4], ["gpt-6.2-sol", "xhigh"])
-            self.assertEqual(argv[:6], ["codex", "resume", "-m", "gpt-6.2-sol", "-c",
+            self.assertEqual(argv[:6], [str(box.bin / "codex"), "resume", "-m", "gpt-6.2-sol", "-c",
                                         "model_reasoning_effort=xhigh"])
 
     def test_claude_native_gets_model_and_effort(self):
@@ -260,7 +260,7 @@ class CodexModelsAndStreaming(unittest.TestCase):
             ws.set_effort("high")
             argv, _, lock = asyncio.run(ws.prepare_native())
             ws.finish_native(lock, 0, 0)
-            self.assertEqual(argv[:5], ["claude", "--model", "sonnet", "--effort", "high"])
+            self.assertEqual(argv[:5], [str(box.bin / "claude"), "--model", "sonnet", "--effort", "high"])
 
     def test_codex_reply_streams_and_labels_follow_events(self):
         with Sandbox(FAKE_DELAY="0.15") as box:

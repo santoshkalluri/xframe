@@ -133,7 +133,8 @@ class AppServer:
         self.errors = private_files.temporary_file()
         self.process = self.ready = self.report = None
         try:
-            command = self.adapter.server_command() if self.adapter else ["codex", "app-server"]
+            import agents
+            command = (self.adapter or agents.get("codex")).server_command()
             argv, self.report = kept(command, die=False)   # it may start on any thread
             self.process = subprocess.Popen(argv, cwd=neutral_folder(self.near),
                                             env=self.adapter.process_env() if self.adapter else None,
@@ -818,7 +819,8 @@ class Codex(AgentAdapter):
     colour = "#3bc9db"       # cyan
     colour_slot = 6
     tab_position = 0         # the left tab
-    executable = "codex"
+    program_name = "codex"
+    login_args = "login"
     worker_usage = "Codex: checked while it works. In fallback mode, checked when the try ends"
 
     def short_model(self, model):
@@ -868,14 +870,10 @@ class Codex(AgentAdapter):
             model_aliases=tuple(m["id"] for m in models),
             effort_levels=tuple(efforts))
 
-    def check(self, workspace=None):
-        """Probe, then one app-server conversation: login, models with their efforts, config."""
-        self._begin_check()
-        facts = self.probe_now(near=workspace)
-        if facts.get("error"):
-            self._checked = True
-            self._checked_at = time.monotonic()
-            return facts
+    def read_account(self, workspace):
+        if "_server_info" in self.__dict__:
+            # The install check already read models and config. Only sign-in can have changed.
+            return super().read_account(workspace)
         info = {}
         try:
             with AppServer(workspace, timeout=15, adapter=self) as server:
@@ -897,11 +895,8 @@ class Codex(AgentAdapter):
         except (ProtocolError, OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as exc:
             info["error"] = one_line(exc, 120) or exc.__class__.__name__
         self._server_info = info
-        self._checked_at = time.monotonic()
         self._account = (self._account_from(info["account"]) if "account" in info else
                          {"logged_in": None, "reason": f"its app server did not answer: {info.get('error', '?')}"})
-        self._checked = True
-        return facts
 
     def account(self, workspace=None):
         """account/read: no account means not logged in. No turn is spent."""

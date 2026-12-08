@@ -24,6 +24,28 @@ counts and recent tasks, and recent chats here (a dot per agent that took part,
 the first message, its age). Empty sections are left out. The overview stays at the
 top of the chat and scrolls away with it; `/new` shows it again.
 
+## First start
+
+Use Python 3.11 or later and either agent program with its own sign-in. After
+[installing xframe](#install), pick one command to run in another terminal.
+
+| Agent | Install with npm | Sign in |
+| --- | --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/setup) | `npm install -g @anthropic-ai/claude-code` | `claude auth login` |
+| [Codex](https://developers.openai.com/codex/cli/) | `npm install -g @openai/codex` | `codex login` |
+
+Run `xframe setup` to check. Then run `xframe` in your project. If neither agent
+is ready, the chat shows **Agent setup**. Each row gives the agent's state and
+what to do next. Leave the window open while you install or sign in. When the
+card says “Codex is ready.” or “Claude Code is ready.”, type your first message.
+Use `/setup` to see both agents and their paths later. In plain line mode,
+`/setup` runs the check again.
+
+xframe looks on PATH first, then in `~/.local/bin`, `~/.claude/local`, `~/bin`,
+the `bin` under the prefix in `~/.npmrc`, `~/.npm-global/bin`, the newest Node
+version's `bin` in `~/.nvm/versions/node`, `~/.volta/bin`, `~/.bun/bin`,
+`/usr/local/bin`, and `/opt/homebrew/bin`, in that order.
+
 ## What the agents know by themselves
 
 When you send a message, xframe can add a short record of what the other
@@ -802,7 +824,7 @@ across XFRAME with no other change.
 
 ## Install
 
-Python 3.10 or later.
+Python 3.11 or later.
 
     python3 -m venv .venv
     uv pip install --python .venv/bin/python -r requirements.txt

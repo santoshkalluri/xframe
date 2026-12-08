@@ -780,6 +780,8 @@ def claude(argv):
         argv = StreamIn.start(argv)
     log("claude", argv)
     if argv == ["--version"]:
+        if reason := os.environ.get("FAKE_CLAUDE_START_ERROR"):
+            fail(reason, 127)
         time.sleep(float(os.environ.get("FAKE_CLAUDE_VERSION_DELAY", "0")))
         print(os.environ.get("FAKE_CLAUDE_VERSION", "2.1.331") + " (Claude Code)")
         return

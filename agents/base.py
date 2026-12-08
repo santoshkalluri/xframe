@@ -3,7 +3,7 @@
 The owner's architecture (docs/ARCHITECTURE.md, section 5) asks for one interface
 around every agent CLI:
 
-    detect()          is the executable on PATH (returns its path or None)
+    detect()          locate the executable (returns its path or None)
     capabilities()    an explicit report: what is supported, with a reason when not
     start_session()   reserve a new native session id
     resume_session()  continue an existing native session id
@@ -21,6 +21,7 @@ XFRAME talks to agents only through this interface and the registry
 """
 
 import private_files
+from agents import discovery
 import asyncio
 from dataclasses import dataclass, field, fields
 import json
@@ -42,6 +43,7 @@ import usage
 LINE_LIMIT = 64 * 1024 * 1024
 STDERR_KEEP = 16 * 1024
 PROBE_VERSION = 3
+PROBE_RETRY_SECONDS = 30
 
 
 def neutral_folder(*avoid):
@@ -321,6 +323,9 @@ class Status:
     usage_note: str = ""      # why no usage is shown, when none is
     credit_balance: str = ""  # concise account balance when the provider reports dollars
 
+    path: str | None = None
+    outside_path: bool = False
+
     @property
     def usable(self):
         return self.state == "ready"
@@ -392,7 +397,7 @@ class AgentAdapter:
     """Base for one agent CLI. Subclasses fill in the agent-specific parts."""
     id = ""              # stored in the database (agent_sessions.agent): never change it
     name = ""            # shown to the user
-    executable = ""
+    program_name = ""
     shows_usage_left = False
     worker_usage = "checked when the try ends"
     # Its own accent (tab, reply bar, footer name): a dark-theme starting point that ui.theme
@@ -424,8 +429,28 @@ class AgentAdapter:
         return value
 
     def detect(self):
-        """The executable's path when it is on PATH, else None."""
-        return shutil.which(self.executable)
+        """Refresh the location used by probes, account reads, turns and native windows."""
+        name = self.program_name or type(self).executable  # older adapters supply a class string
+        self._program = discovery.locate(name) if isinstance(name, str) and name else None
+        self._search_env = (os.environ.get("HOME"), os.environ.get("PATH"))
+        return self._program.path if self._program else None
+
+    @property
+    def program(self):
+        if self.__dict__.get("_search_env") != (os.environ.get("HOME"), os.environ.get("PATH")):
+            self.detect()
+        return self._program
+
+    @property
+    def executable(self):
+        program = self.program
+        if program is None:
+            raise FileNotFoundError(f"{self.name} is not installed")
+        return program.path
+
+    def still_installed(self):
+        program = self.program
+        return program is not None and os.path.isfile(program.path) and os.access(program.path, os.X_OK)
 
     def probe(self, path, cwd):
         """Ask the installed CLI what it supports (its --version and --help), run in `cwd` (a
@@ -444,9 +469,12 @@ class AgentAdapter:
         trusted across launches. With probe=False and no probe yet in this run, the
         last report saved in the database is used for the first frame only, or None.
         """
-        path = self.detect()
+        if probe:
+            self.detect()
+        program = self.program
+        path = program.path if program else None
         if not path:
-            return Capabilities(self.id, self.name, no("not found on PATH"))
+            return Capabilities(self.id, self.name, no("not found in PATH or the usual install folders"))
         facts = self._facts.get(path)
         if facts is None and probe:
             facts = self.probe_now(path)            # in the neutral folder
@@ -475,9 +503,9 @@ class AgentAdapter:
     def probe_now(self, path=None, near=None):
         """Probe the CLI now (blocking; safe in a thread) and remember it for this run. It
         runs in the neutral folder (never in or below `near`, the folder in use)."""
-        path = path or self.detect()
+        path = path or (self.program.path if self.program else None)
         if not path:
-            return {"error": "not found on PATH", "probe": PROBE_VERSION}
+            return {"error": "not found in PATH or the usual install folders", "probe": PROBE_VERSION}
         try:
             facts = {**self.probe(path, neutral_folder(near)), "probe": PROBE_VERSION}
         except subprocess.CalledProcessError as exc:
@@ -494,17 +522,36 @@ class AgentAdapter:
         self._facts[path] = facts
         return facts
 
-    def check_once(self, workspace=None, again=False):
+    def check_once(self, workspace=None, again=False, refresh_account=False):
         """check(), once per run unless `again`: a second caller (a message sent while the
         start-up check still runs) waits for the first instead of probing again. again=True
         checks anew (back from the agent's own terminal, after a failed turn). Blocking:
         call it in a thread, never from the screen's own loop."""
-        import threading
         lock = self.__dict__.setdefault("_check_lock", threading.Lock())
         with lock:
-            path = self.detect()
-            if again or not self.__dict__.get("_checked") or (path and self._facts.get(path) is None):
-                self.check(workspace)       # first time, asked again, or a different executable
+            self.detect()
+            program = self.program
+            changed = program != getattr(self, "_checked_program", None)
+            if again or changed or not getattr(self, "_checked", False) or (program and program.path not in self._facts):
+                self.check(workspace)
+                return True
+            if refresh_account and program and not self._facts.get(program.path, {}).get("error"):
+                self.read_account(workspace)
+                return True
+            return False
+
+    def refresh_installation(self, workspace, state, manual=False, waiting=True, account_wait=None):
+        """Look for a changed executable. Reuse its version while checking sign-in."""
+        needs_login = state in ("not logged in", "login unknown", "login failed")
+        broken = state in ("cannot start", "did not answer")
+        retry = manual or time.monotonic() - getattr(self, "_checked_at", 0) >= PROBE_RETRY_SECONDS
+        # The sign-in check starts the agent's program: by itself only while no agent is usable, and then
+        # not more often than the retry time (a program that hangs would otherwise be started without end).
+        # The caller shortens the wait when the user comes back to the window.
+        account_wait = PROBE_RETRY_SECONDS if account_wait is None else account_wait
+        again_account = waiting and time.monotonic() - getattr(self, "_account_at", 0) >= account_wait
+        return self.check_once(workspace, again=broken and retry,
+                               refresh_account=manual or (needs_login and again_account))
 
     def mark_checking(self):
         """Show "checking" from the moment a new check is decided, before its thread runs."""
@@ -517,7 +564,10 @@ class AgentAdapter:
         self._checked = False
         for name in ("_account", "_server_info"):
             self.__dict__.pop(name, None)
-        self._facts.pop(self.detect(), None)
+        self.detect()
+        self._checked_program = self.program
+        if self.program:
+            self._facts.pop(self.program.path, None)
 
     def check(self, workspace=None):
         """Everything slow, in one go (blocking; run it in a thread): probe, login state,
@@ -525,14 +575,18 @@ class AgentAdapter:
         self._begin_check()
         facts = self.probe_now(near=workspace)
         if not facts.get("error"):
-            try:
-                self._account = self.account(workspace)
-            except Exception as exc:          # the check itself broke: unknown, not ready
-                self._account = {"logged_in": None,
-                                 "reason": f"the login check failed: {one_line(exc, 120) or exc.__class__.__name__}"}
+            self.read_account(workspace)
         self._checked = True
         self._checked_at = time.monotonic()
         return facts
+
+    def read_account(self, workspace):
+        self._account_at = time.monotonic()
+        try:
+            self._account = self.account(workspace)
+        except Exception as exc:
+            self._account = {"logged_in": None,
+                             "reason": f"the login check failed: {one_line(exc, 120) or exc.__class__.__name__}"}
 
     def account(self, workspace=None):
         """Login state as the CLI reports it without a turn, or None when it cannot tell:
@@ -614,12 +668,14 @@ class AgentAdapter:
         view = view or {}
         if view.get("login"):
             rows = []          # another login: your plan's usage windows say nothing about it
+        program = self.program
         status = Status(self.id, self.name, bool(caps and caps.installed),
                         one_line(caps.version, 60) if caps else "", running, rows,
                         account=self.__dict__.get("_account"), model=model,
                         effort=effort, model_source=source, turns_via=self.turns_via,
                         folder_login=one_line(view.get("login") or "", 160),
-                        unknown_model=self.unknown_model)
+                        unknown_model=self.unknown_model, path=program.path if program else None,
+                        outside_path=bool(program and program.outside_path))
         if not rows:
             billed = (self.__dict__.get("_account") or {}).get("billed") is True or view.get("login")
             status.usage_note = ("not shown: this login pays per token, the plan's windows say nothing "
@@ -635,7 +691,7 @@ class AgentAdapter:
         elif caps.problem:
             status.model = status.effort = ""           # a broken agent shows no model or usage
             status.usage = []
-            noanswer = (self._facts.get(self.detect()) or {}).get("noanswer")
+            noanswer = (self._facts.get(status.path) or {}).get("noanswer")
             status.state, status.reason = ("did not answer" if noanswer else "cannot start"), caps.problem
         elif account.get("logged_in") is False:
             status.state = "not logged in"

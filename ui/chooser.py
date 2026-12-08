@@ -124,6 +124,8 @@ class Chooser(Widget):
                 value = 0 if literal in text else None
             else:
                 value = score(query.strip(), choice, match_dashes=self.picker.kind == "sessions")
+                if self.picker.kind == "palette" and literal == "se" and choice.value == "/sessions":
+                    value = 500  # keep /se + Enter opening saved chats now that /setup also matches
             if value is not None:
                 ranked.append((-value if query.strip() else 0, order, choice))
         ranked.sort(key=lambda item: (item[0], item[1]))

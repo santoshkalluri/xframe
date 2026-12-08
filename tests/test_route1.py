@@ -39,7 +39,7 @@ class Terminal:
         home = box.dir / "home"
         home.mkdir(exist_ok=True)
         env = {key: value for key, value in os.environ.items()
-               if key.startswith(("FAKE_", "XFRAME_")) or key in ("PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+               if key.startswith(("FAKE_", "XFRAME_")) or key in ("PATH", "PYTHONPATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
                                                                   "XDG_RUNTIME_DIR")}
         env.update(HOME=str(home), LANG="C.UTF-8", TERM="xterm-256color")
         env.pop("XFRAME_PLAIN", None)

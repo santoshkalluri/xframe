@@ -92,7 +92,7 @@ class RealTerminalTest(unittest.TestCase):
         home = box.dir / "home"
         home.mkdir(exist_ok=True)
         env = [f"{key}={value}" for key, value in os.environ.items()
-               if key.startswith(("FAKE_", "XFRAME_")) or key in ("PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME")]
+               if key.startswith(("FAKE_", "XFRAME_")) or key in ("PATH", "PYTHONPATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME")]
         env += [f"HOME={home}", "FAKE_NATIVE_SECONDS=30", "LANG=" + os.environ.get("LANG", "C.UTF-8"), *extra]
         # TMUX too (set by this private server for its pane): an agent's own window then opens
         # as a new window of this same private server.

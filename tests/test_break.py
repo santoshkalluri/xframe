@@ -479,7 +479,7 @@ class EnvironmentAttacks(unittest.TestCase):
                 await send(pilot, app, "hello?")
                 return welcome, plain_screen(app)
             welcome, after = run_app(box, (110, 30), scenario)
-            self.assertIn("No agent CLI found on PATH", welcome)
+            self.assertIn("Agent setup", welcome)
             self.assertIn("not installed", welcome)
             self.assertIn("is not installed", after)
 

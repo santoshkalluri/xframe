@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKES = ROOT / "tests" / "fakes"
@@ -47,6 +48,11 @@ class Sandbox:
             (self.codex_home / "config.toml").write_text(
                 f'[projects."{self.workspace.resolve()}"]\ntrust_level = "trusted"\n')
         self.saved = dict(os.environ)
+        self.home = self.dir / "install-home"
+        self.home.mkdir()
+        from agents import discovery
+        self.system_bins = patch.object(discovery, "SYSTEM_BINS", ())
+        self.system_bins.start()
         # Never a real terminal window on the owner's screen: no display, no known terminal,
         # no tmux. A test that wants a window sets XFRAME_TERMINAL to the fake terminal.
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "TMUX", "TILIX_ID", "KITTY_WINDOW_ID", "WEZTERM_PANE",
@@ -54,6 +60,8 @@ class Sandbox:
                      "GNOME_TERMINAL_SERVICE", "GNOME_TERMINAL_SCREEN", "XTERM_VERSION", "XFRAME_TERMINAL"):
             os.environ.pop(name, None)
         os.environ.update({
+            "HOME": str(self.home),
+            "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "tests/isolated"), os.getenv("PYTHONPATH")))),
             "PATH": f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
             "FAKE_STATE": str(self.dir / "fake-state"),
             "FAKE_LOG": str(self.log),
@@ -82,6 +90,7 @@ class Sandbox:
         return self
 
     def __exit__(self, *exc):
+        self.system_bins.stop()
         self.db.close()
         os.environ.clear()
         os.environ.update(self.saved)

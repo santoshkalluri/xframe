@@ -547,7 +547,7 @@ class WelcomeInTmux(unittest.TestCase):
                     # Pin the environment inside the pane as well as at server launch.
                     env = {key: value for key, value in os.environ.items()
                            if key.startswith(("FAKE_", "XFRAME_")) or key in (
-                               "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "PYTHONDONTWRITEBYTECODE")}
+                               "PATH", "PYTHONPATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "PYTHONDONTWRITEBYTECODE")}
                     env["HOME"] = str(box.dir)
                     pane = "exec env -i TERM=\"$TERM\" LANG=C.UTF-8 " + shlex.join(
                         [f"{key}={value}" for key, value in env.items()]) + " " + command

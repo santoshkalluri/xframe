@@ -19,6 +19,7 @@ import threading
 import time
 
 import agents
+from agents import setup
 from agents import base as events
 import aware
 import catchup
@@ -60,6 +61,7 @@ HELP = f"""  /new               start a new chat
   /skills           list skills, named and used counts, and cue totals
   /skills on|off|why  set additions or explain the last decision
   /skills block|unblock|pin|unpin NAME  manage skills for this folder (up to three pins)
+  /setup            check agent installation and sign-in
   /knowledge        list commands offered to the agent and their run counts
   /knowledge add NAME | COMMAND | WHEN  register a command with QUERY for the query
   /knowledge remove NAME  remove a command
@@ -88,7 +90,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
+LINE_COMMANDS = {"/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -330,19 +332,29 @@ def trust(ws, folder=None):
     out(f"  {folder} - nothing was changed")
 
 
+def select_first_ready(ws, facts):
+    ready = [row["id"] for row in facts if row["state"] == "ready"]
+    native = next((key for key in ready if key in setup.INSTALL), None)
+    if native and ws.agent not in ready and ws.agent in setup.INSTALL:
+        ws.set_agent(native)
+        out(f"  agent: {ws.name}")
+    return bool(ready)
+
+
 def check_agents(ws):
     """Login and model facts for each agent (line mode has no background: it waits once)."""
     out("  checking agents...", end="", flush=True)
-    for key in agents.ids():
-        try:
-            agents.get(key).check(ws.path)
-        except Exception:                      # one broken agent must not stop the others
-            pass
+    facts = setup.inspect(ws)
     out("\r" + " " * 22 + "\r", end="")
+    if not select_first_ready(ws, facts):
+        out(setup.text(facts))
+        return False
     for key in agents.ids():
         status = ws.status(key)
-        out(f"  {status.name} {status.version}  {status.state}"
+        location = f" · found in {setup.short_path(os.path.dirname(status.path))}" if status.outside_path else ""
+        out(f"  {status.name} {status.version}  {status.state}{location}"
               + (f": {status.reason}" if status.reason and status.state != "ready" else ""))
+    return True
 
 
 async def show_usage(ws):
@@ -628,7 +640,7 @@ def _run_lines(db, reader):
     draft = ""
     out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)", flush=True)
     recover_turns(db)
-    check_agents(ws)
+    waiting_for_setup = not check_agents(ws)
     while True:
         try:
             entry = reader.read(draft) if reader else input_line(draft)
@@ -651,6 +663,9 @@ def _run_lines(db, reader):
                 return
             if command == "/help":
                 out(HELP.replace("{agents}", "  ".join(agents.commands(LINE_COMMANDS))))
+            elif command == "/setup":
+                facts = setup.inspect(ws)
+                out(setup.text(facts))
             elif command == "/new":
                 ws.new_conversation()
                 selected.clear()
@@ -814,6 +829,9 @@ def _run_lines(db, reader):
                   and not run_async(skills.known_slash(ws.run_folder(), command))):
                 out(f"  {command} is not a command (/help lists them); start with // to send it as a message")
             else:
+                if waiting_for_setup:
+                    facts = [setup.fact(ws.status(key)) for key in agents.ids()]
+                    waiting_for_setup = not select_first_ready(ws, facts)
                 slot, saved = find_draft(ws)
                 item = saved.get("attachment")
                 sent = typed.lstrip()[1:] if entry.startswith("//") else typed

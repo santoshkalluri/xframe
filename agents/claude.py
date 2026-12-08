@@ -343,7 +343,8 @@ class Claude(AgentAdapter):
     colour = "#ffa94d"       # orange
     colour_slot = 3
     tab_position = 1         # the right tab
-    executable = "claude"
+    program_name = "claude"
+    login_args = "auth login"
     worker_usage = "Claude: checked at the end of each model message and when the try ends"
     short_name = "Claude"
 

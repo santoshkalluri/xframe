@@ -8,10 +8,12 @@ Each item can describe itself as a history record and be rebuilt from one.
 import asyncio
 import io
 from functools import partial
+from pathlib import Path
 import os
 import re
 import time
 
+from agents.discovery import short_path
 from pygments.token import Token
 from rich.segment import Segment, Segments
 from rich.style import Style
@@ -1780,6 +1782,8 @@ class Welcome(Static):
                 piece.append("  " + agent.name, style=PLAIN if agent.installed else DIMMER)   # wide circles
                 if agent.version:
                     piece.append(" " + agent.version, style=DIM)
+                if agent.outside_path:
+                    piece.append(f" {g.dot} found in {short_path(Path(agent.path).parent)}", style=DIM)
                 if not ready:
                     words = {"checking": "checking" + g.ellipsis}.get(agent.state, agent.state)
                     if agent.state in ("cannot start", "limit reached", "did not answer"):

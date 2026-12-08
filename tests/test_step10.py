@@ -384,7 +384,7 @@ class AgentCommands(unittest.TestCase):
                 return row, notes(app), app.ws.agent
             row, said, agent = run_app(box, scenario)
             self.assertEqual(row, "switch to Codex · not installed")
-            self.assertIn("Not switched: Codex is not installed (not found on PATH).", said)
+            self.assertIn("Not switched: Codex is not installed (not found in PATH or the usual install folders).", said)
             self.assertEqual(agent, "claude")
         with Sandbox() as box:
             async def scenario(pilot, app):

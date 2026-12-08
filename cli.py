@@ -268,6 +268,8 @@ def main():
     cmds = parser.add_subparsers(dest="action")
     from agents import profiles
     profiles.command_args(cmds)
+    setup_parser = cmds.add_parser("setup", help="Check agent installation and sign-in")
+    setup_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     begin = cmds.add_parser("start", help="Create a run and print the agent's source packet")
     begin.add_argument("--case", default="a", choices=("a", "b"), help="Benchmark case (default: a)")
     begin.add_argument("--agent", default="manual", help="Agent or model label")
@@ -293,6 +295,16 @@ def main():
     local.add_argument("--case", default="a", choices=("a", "b"))
     local.add_argument("--port", type=int, default=11434, help="Ollama port on 127.0.0.1")
     args, extra = parser.parse_known_args()
+    if args.action == "setup":
+        from agents import setup
+        from workspace import Workspace
+        if extra:
+            parser.error("unrecognized arguments: " + " ".join(extra))
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            facts = setup.inspect(Workspace(db))
+        out(json.dumps(facts) if args.json else setup.text(facts))
+        parser.exit(0 if any(row["state"] == "ready" for row in facts) else 1)
     if args.action == "find":
         import lookup
         if extra:
