@@ -436,8 +436,8 @@ class Runs:
     def tool(self, event):
         if not self.items:
             return False
-        if event.state == "denied":
-            # Claude can report a denial in its turn result, after an error event for the call.
+        if event.state == "denied" or event.hook_blocked:
+            # The tool never ran. A denial can arrive after an error event for the call.
             self.pending.pop(event.id, None)
             prior = self.ended.get(event.id, {})
             self.ended[event.id] = {}

@@ -321,15 +321,18 @@ also while messages wait.
 
 ### Waiting messages
 
-Enter sends to the entry selected at that moment. If its entry is busy, the message
-waits (at most 20 waiting across the window). One line says when the list is full.
+Enter sends to the entry selected at that moment. During a reply, the first follow-up
+waits. A second follow-up to that entry sends both in order into the running reply.
+Alt+S sends a waiting message right away. Up to 20 messages can wait across the window.
+One line says when the list is full.
 The waiting messages are listed right above the input, oldest
 first, each with its "→ Agent" tag ("1 waiting  …  → Claude Code"; more than four: the
 first three, then "+N more waiting"), so the queue can hold messages for both agents.
 When a reply ends cleanly, the oldest message waiting for that entry goes out.
 Esc takes back the newest waiting one across all agents (into the empty input,
 with its agent selected again). With a draft in the input, clear it first. With none
-waiting, Esc interrupts. A reply that fails or is
+waiting, Esc interrupts. Right after an automatic send, the first Esc tells you the
+messages already went. A reply that fails or is
 interrupted pauses that entry's waiting messages: "N messages waiting
 · enter sends the next · esc takes them back". Waiting messages are not stored before
 they are sent: a crash loses them.

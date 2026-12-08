@@ -102,13 +102,15 @@ class Close(unittest.TestCase):
         self.assertRegex(line, r"^── ●  Codex [^─]+── ●  Claude Code")
 
     def test_a_running_reply_needs_a_second_close_and_waiting_messages_come_back(self):
-        with Sandbox(FAKE_DELAY="0.05") as box:
+        # Keep both messages waiting by having the running agent refuse the mid-reply send.
+        with Sandbox(FAKE_DELAY="0.05", FAKE_NO_STEER="1") as box:
             async def scenario(pilot, app):
                 await two_codex_entries(pilot, app)
                 await send(pilot, app, "slow one [fake:slow]")
                 await until(pilot, lambda: app.pane.replying)
                 await send(pilot, app, "waiting one")
                 await send(pilot, app, "waiting two")
+                await until(pilot, lambda: app.queue == [("codex~2", "waiting one"), ("codex~2", "waiting two")])
                 app.composer.set_value("/close")
                 await pilot.press("enter")
                 await pilot.pause(0.3)

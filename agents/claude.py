@@ -27,6 +27,7 @@ import uuid
 from agents.base import (AgentAdapter, Capabilities, Compacted, Compacting, Context, ContextWindow, Done, Error, Model, Notice, ProtocolMismatch, Steered,
                          Text, TextDelta, Tool, Usage, first_error_line, model_options, neutral_folder, no, short_path,
                          token_counts, token_total, tool_path, tool_reads, valid_token_count, yes)
+from quoted_text import quote
 from textsafe import clean, one_line
 import redact
 import sessions
@@ -113,6 +114,8 @@ class Parser:
         self.streamed = set()      # message ids whose text came as deltas
         self.shown_errors = set()
         self.tools = {}
+        self.tool_skills = {}
+        self.hook_blocks = {}
         self.missing_session = False
         self.message_usage = {}
         self.turn_tokens = 0
@@ -234,7 +237,7 @@ class Parser:
                 name = block.get("name", "tool")
                 self.tools[block["id"]] = name
                 data = block.get("input")
-                paths, command, skill = (), None, None
+                paths, command = (), None
                 if isinstance(data, dict):
                     if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
                         path = tool_path(data.get("file_path") or data.get("notebook_path")
@@ -244,12 +247,12 @@ class Parser:
                     elif name == "Bash" and isinstance(data.get("command"), str):
                         command = data["command"]
                     elif name == "Skill" and isinstance(data.get("skill"), str):
-                        skill = data["skill"]
+                        self.tool_skills[block["id"]] = data["skill"]
                 summary = one_line(redact.command(command), 400) if command else summarize_input(
                     name, data, self.workspace)
                 out.append(Tool(block["id"], one_line(name, 60), summary,
                                 command=command, file_paths=paths,
-                                read_paths=tool_reads(name, data, self.workspace), skill=skill))
+                                read_paths=tool_reads(name, data, self.workspace)))
         return out + ([reading] if reading is not None else [])
 
     def _tool_results(self, event):
@@ -258,9 +261,16 @@ class Parser:
         for block in content if isinstance(content, list) else []:
             if isinstance(block, dict) and block.get("type") == "tool_result":
                 tool_id = block.get("tool_use_id", "")
+                output = clean(result_text(block.get("content")))
+                failed = bool(block.get("is_error"))
+                hook_blocked = failed and output.startswith("PreToolUse:")
+                if hook_blocked and tool_id:
+                    _, marker, reason = output.partition("hook error: ")
+                    self.hook_blocks[tool_id] = reason if marker else output
+                skill = self.tool_skills.pop(tool_id, None)
                 out.append(Tool(tool_id, self.tools.get(tool_id, ""),
-                                state="error" if block.get("is_error") else "ok",
-                                output=clean(result_text(block.get("content")))))
+                                state="error" if failed else "ok", output=output,
+                                skill=None if failed else skill, hook_blocked=hook_blocked))
         return out
 
     @staticmethod
@@ -274,19 +284,35 @@ class Parser:
                  and block.get("type") == "text"] if isinstance(content, list) else []
         return [Steered("".join(texts), "echo")] if any(texts) else []
 
-    def _result(self, event):
+    def _permission_denials(self, denials):
         out = []
+        blocked = {}
+        for denial in denials:
+            tool_id = denial.get("tool_use_id", "")
+            if tool_id in self.hook_blocks:
+                blocked[tool_id] = self.hook_blocks[tool_id]
+                continue
+            name = denial.get("tool_name") or self.tools.get(tool_id, "tool")
+            out.append(Tool(tool_id, one_line(name, 60), state="denied",
+                            output="Permission denied"))
+        if out:
+            out.append(Notice(self.permission_notice))
+        if blocked:
+            reasons = list(dict.fromkeys(blocked.values()))
+            reason = quote(reasons[0], inline=True, limit=160 + 2)[1:-1].replace('"', "'")
+            more = f" and {len(reasons) - 1} more" if len(reasons) > 1 else ""
+            noun = "command" if len(blocked) == 1 else "commands"
+            stop = "" if not more and reason.endswith((".", "!", "?")) else "."   # no second full stop after the hook's own
+            out.append(Notice(f'Your hook blocked {len(blocked)} {noun}: "{reason}"{more}{stop} '
+                              "Nothing is waiting for approval.", "xframe"))
+        return out
+
+    def _result(self, event):
         errors = event.get("errors") or []
         text = " ".join(map(str, errors)) if isinstance(errors, list) else str(errors)
         if "No conversation found with session ID" in text:
             self.missing_session = True
-        for denial in event.get("permission_denials") or []:
-            tool_id = denial.get("tool_use_id", "")
-            name = denial.get("tool_name") or self.tools.get(tool_id, "tool")
-            out.append(Tool(tool_id, one_line(name, 60), state="denied",
-                            output="Permission denied"))
-        if event.get("permission_denials"):
-            out.append(Notice(self.permission_notice))
+        out = self._permission_denials(event.get("permission_denials") or [])
         if event.get("is_error"):
             message = one_line(event.get("result") or text or "The turn failed.", 8000)
             if message not in self.shown_errors:
