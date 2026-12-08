@@ -108,6 +108,40 @@ class Tool:
     read_paths: tuple[str, ...] = ()
     skill: str | None = None
     hook_blocked: bool = False
+    mcp: dict | None = None
+
+
+@dataclass
+class Hook:
+    """One reported hook run. A start carries blocked=None until an outcome arrives."""
+    event: str
+    tool: str
+    blocked: bool | None
+    message: str
+    id: str = ""
+    tool_id: str = ""
+
+
+def event_label(value, limit=120):
+    return one_line(redact.terminal(value), limit) if isinstance(value, str) else ""
+
+
+def mcp_metadata(server, tool, arguments=None):
+    """Describe JSON arguments without copying keys, values or nested material."""
+    types = {str: "string", int: "number", float: "number", bool: "boolean",
+             list: "array", dict: "object", type(None): "null"}
+    if isinstance(arguments, dict):
+        counts = {}
+        for value in arguments.values():
+            kind = types.get(type(value), "unknown")
+            counts[kind] = counts.get(kind, 0) + 1
+        shape = ", ".join(f"{count} {kind}" for kind, count in sorted(counts.items()))
+        shape = shape or "no arguments"
+    elif arguments is None:
+        shape = ""
+    else:
+        shape = types.get(type(arguments), "unknown")
+    return {"server": event_label(server, None), "tool": event_label(tool, None), "arguments": shape}
 
 
 @dataclass

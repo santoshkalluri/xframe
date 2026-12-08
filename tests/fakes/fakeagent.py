@@ -150,7 +150,7 @@ def mode_for(prompt):
         auto = auto_mode()
         if auto:
             return auto
-    match = re.search(r"\[fake:([a-z]+)\]", prompt)
+    match = re.search(r"\[fake:([a-z][a-z0-9]*)\]", prompt)
     return match.group(1) if match else os.environ.get("FAKE_MODE", "normal")
 
 
@@ -787,6 +787,8 @@ def claude(argv):
         return
     if argv == ["--help"]:
         print(CLAUDE_HELP)
+        if os.environ.get("FAKE_CLAUDE_HOOK_EVENTS"):
+            print("  --include-hook-events  Include hook lifecycle events in the output stream")
         if os.environ.get("FAKE_CLAUDE_OLD_HELP"):
             print("  --verbose  Verbose output (this build lacks --autocompact support)")
         else:
@@ -814,6 +816,9 @@ def claude(argv):
     if argv and argv[0] == "-p":
         head = ["-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages"]
         rest = argv[5:]
+        hook_events = rest[:1] == ["--include-hook-events"]
+        if hook_events and os.environ.get("FAKE_CLAUDE_HOOK_EVENTS"):
+            rest = rest[1:]
         options = {}
         while rest[:1] and rest[0] in ("--model", "--effort") and len(rest) > 1:
             options[rest[0]] = rest[1]
@@ -853,7 +858,7 @@ def claude(argv):
             handle.write(json.dumps({"type": "user", "message": {"content": prompt}}, separators=(",", ":")) + "\n")
         if StreamIn.on:
             StreamIn.echo(prompt, native_id)                   # its own first message, shown again
-        claude_turn(native_id, mode_for(prompt), prompt)
+        claude_turn(native_id, mode_for(prompt), prompt, hook_events=hook_events)
         StreamIn.end()
         return
     if "--settings" in argv:
@@ -873,7 +878,7 @@ def claude(argv):
     interactive("claude", rest[1], record)
 
 
-def claude_turn(native_id, mode, prompt=""):
+def claude_turn(native_id, mode, prompt="", *, hook_events=False):
     recorded = fixture_lines("claude_turn.jsonl", {CLAUDE_RECORDED_ID: native_id,
                                                    RECORDED_WORKSPACE: os.getcwd(),
                                                    '"utilization":0.01': '"utilization":'
@@ -1090,6 +1095,28 @@ def claude_turn(native_id, mode, prompt=""):
              "1\tdef lines(chunks):", False)
         stream_text(LONG_MARKDOWN)
         result(LONG_MARKDOWN)
+    elif mode == "rec1":
+        if not hook_events:
+            emit({"type": "system", "subtype": "hook_response", "session_id": native_id,
+                  "uuid": str(uuid.uuid4()), "hook_id": "rec1-setup", "hook_event": "SessionStart",
+                  "hook_name": "SessionStart:startup", "exit_code": 0, "outcome": "success",
+                  "output": "Catalog ready.", "stdout": "Catalog ready.", "stderr": ""})
+        for name in ("lookup", "refresh"):
+            tool("rec1-" + name, "mcp__catalog__" + name, {"query": "rec1-private-argument"},
+                 "rec1-private-result", name == "refresh")
+        if hook_events:
+            emit({"type": "system", "subtype": "hook_started", "session_id": native_id,
+                  "uuid": str(uuid.uuid4()), "hook_id": "rec1-post", "hook_event": "PostToolUse",
+                  "hook_name": "PostToolUse:mcp__catalog__lookup"})
+            emit({"type": "system", "subtype": "hook_response", "session_id": native_id,
+                  "uuid": str(uuid.uuid4()), "hook_id": "rec1-post", "hook_event": "PostToolUse",
+                  "hook_name": "PostToolUse:mcp__catalog__lookup", "exit_code": 0, "outcome": "success",
+                  "output": "Catalog check passed.", "stdout": "Catalog check passed.", "stderr": ""})
+        tool("rec1-shell", "Bash", {"command": "echo checked"},
+             "PreToolUse:Bash hook error: Write approval required. API_KEY=rec1-private-hook", True)
+        stream_text("Catalog check complete.")
+        result("done", denials=[{"tool_name": "Bash", "tool_use_id": "rec1-shell",
+                                "tool_input": {"command": "echo checked"}}])
     elif mode == "toolfail":
         tool("toolu_fake_ok", "Read", {"file_path": os.path.join(os.getcwd(), "note.txt")}, "1\tPLUM-204", False)
         tool("toolu_fake_bash", "Bash", {"command": "pytest -q tests/test_parser.py"},
@@ -1595,6 +1622,29 @@ def appserver_turn(out, stop, thread, turn, mode):
         message(reply, size=len(reply))
         return completed()
 
+    if mode == "rec1":
+        for name in ("lookup", "refresh"):
+            call = {"id": "rec1-" + name, "server": "catalog", "tool": name,
+                    "arguments": {"query": "rec1-private-argument"}}
+            item("mcpToolCall", {**call, "status": "inProgress"}, started=True)
+            error = {"message": "rec1-private-result"} if name == "refresh" else None
+            item("mcpToolCall", {**call, "status": "failed" if error else "completed", "error": error,
+                                 "result": None if error else {"content": [{"type": "text", "text": "rec1-private-result"}]},
+                                 "durationMs": None if error else 1250})
+        for event, status, reason in (("postToolUse", "completed", "Catalog check passed."),
+                                      ("preToolUse", "blocked", "Write approval required. API_KEY=rec1-private-hook")):
+            run = {"id": "rec1-" + event, "eventName": event, "handlerType": "command", "executionMode": "sync",
+                   "scope": "turn", "source": "user", "sourcePath": "/tmp/rec1/hooks.json", "displayOrder": 0,
+                   "startedAt": 1, "statusMessage": None}
+            note("hook/started", {"run": {**run, "status": "running", "completedAt": None, "durationMs": None,
+                                         "entries": []}})
+            note("hook/completed", {"run": {**run, "status": status, "completedAt": 2, "durationMs": 1,
+                                           "entries": [{"kind": "feedback", "text": reason}]}})
+        message("Catalog check complete.")
+        counts = {"inputTokens": 41000, "outputTokens": 180}
+        note("thread/tokenUsage/updated", {"tokenUsage": {"last": counts, "total": counts}})
+        return completed()
+
     if mode in ("secstream", "sectiming", "secprovider", "secfragment"):
         key = os.environ.get("XFRAME_PROVIDER_KEY") if mode == "secprovider" else "sk-" + "Generated" * 4
         pause = .45
@@ -2041,7 +2091,17 @@ def codex_turn(thread, mode):
         os.kill(os.getpid(), signal.SIGKILL)
     emit(started)
     emit({"type": "turn.started"})
-    if mode == "review":
+    if mode == "rec1":
+        for name in ("lookup", "refresh"):
+            call = {"id": "rec1-" + name, "server": "catalog", "tool": name,
+                    "arguments": {"query": "rec1-private-argument"}}
+            item("mcp_tool_call", {**call, "status": "in_progress"}, done=False)
+            error = {"message": "rec1-private-result"} if name == "refresh" else None
+            item("mcp_tool_call", {**call, "status": "failed" if error else "completed", "error": error,
+                                   "result": None if error else {"content": [{"type": "text", "text": "rec1-private-result"}]}})
+        item("agent_message", {"id": "msg_rec1", "text": "Catalog check complete."})
+        completed()
+    elif mode == "review":
         text = review_answer(
             lambda command, run: item("command_execution", {"id": "review-command", "command": command,
                 "status": "failed" if run.returncode else "completed", "exit_code": run.returncode,

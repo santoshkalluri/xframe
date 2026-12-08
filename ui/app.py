@@ -98,6 +98,7 @@ COMMANDS = [
     ("/voice", "Hold Space to talk (uses Claude Code's voice); /voice turns it on or off", "speech dictate microphone talk"),
     ("/compact-at", "Set when agents summarize the chat (150k, claude 150k, codex off)", "tokens compact limit"),
     ("/tool-cap", "Limit Codex tool results (500 to 10,000 tokens, or off)", "tokens output limit"),
+    ("/metrics", "Show saved chat metrics for this folder and all folders", "replies calls checks reviews tokens"),
     ("/usage", "Plan usage and provider balances", "limits quota weekly credits"),
     ("/trust", "What this folder would load and whether each agent trusts it; it changes nothing",
      "hooks mcp project trusted"),
@@ -320,30 +321,46 @@ def _flat(sections):
     return text
 
 
-def evidence_sections(db, turn_id, show_all, structure_folder=None, cancelled=None):
+def evidence_sections(db, turn_id, show_all, structure_folder=None, cancelled=None, group=None):
     if structure_folder is not None:
         details = reply_structure.for_reply(db, turn_id, structure_folder, cancelled=cancelled)
     else:
         book = history.reply_evidence(db, turn_id)
-        details = (chat_evidence.details(book, row_limit=None if show_all else 60) if book is not None
-                   else [("xframe has no saved evidence for this reply.", [])])
-        details.extend((line, []) for line in review.lines(db, turn_id, history.evidence_review_events(db, turn_id)))
+        if book is None:
+            details = [("xframe has no saved evidence for this reply. MCP and hooks: not recorded.", [])]
+        else:
+            details = chat_evidence.details(book, row_limit=None if show_all else 60, group=group, expand=show_all)
+        if not group:
+            details.extend((line, []) for line in review.lines(db, turn_id, history.evidence_review_events(db, turn_id)))
     parts = ([[(title if start == 0 else None, rows[start:start + 24])]
               for title, rows in details for start in range(0, max(len(rows), 1), 24)]
-             if show_all or structure_folder is not None else [details])
+             if show_all or group or structure_folder is not None else [details])
+
+    def heading(title):
+        if title is None:
+            return None
+        text = Text(title, style=DIM)
+        if not show_all and not group:
+            for prefix, name in (("MCP:", "mcp"), ("hooks:", "hooks")):
+                if title.startswith(prefix) and title.endswith("/evidence " + name):
+                    text.on(click=f"app.open_evidence_group({turn_id:d},'{name}')")
+        return text
+
     prepared = []
     for part in parts:
-        sections = [(Text(title, style=DIM) if title is not None else None,
-                     [(label, Text(value, style=DIM)) for label, value in rows]) for title, rows in part]
+        statuses = {"failed": ERROR, "blocked": WARN}
+        sections = [(heading(title),
+                     [(Text(label, style=statuses[label]) if label in statuses else label,
+                       Text(value, style=DIM)) for label, value in rows]) for title, rows in part]
         height = sum(len(rows) + (title is not None) for title, rows in part)
         prepared.append((_flat(sections), columns(sections, label_width=7), height))
     return prepared
 
 
-def evidence_from_database(path, turn_id, show_all, structure_folder=None, cancelled=None):
+def evidence_from_database(path, turn_id, show_all, structure_folder=None, cancelled=None, group=None):
     with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
-        return evidence_sections(db, turn_id, show_all, structure_folder, cancelled)
+        return evidence_sections(db, turn_id, show_all, structure_folder, cancelled, group)
 
 
 def window_closed(name, model="", ran=None, grew=None):
@@ -3406,20 +3423,23 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return True
         return False
 
-    def start_evidence(self, turn_id, *, show_all=False, structure=False):
+    def action_open_evidence_group(self, turn_id, group):
+        self.start_evidence(turn_id, group=group)
+
+    def start_evidence(self, turn_id, *, show_all=False, structure=False, group=None):
         self.cancel_structure()
-        self.run_worker(self.show_reply_evidence(turn_id, show_all=show_all, structure=structure),
+        self.run_worker(self.show_reply_evidence(turn_id, show_all=show_all, structure=structure, group=group),
                         group="evidence", exclusive=True)
 
     @local_output
     @guarded
-    async def show_reply_evidence(self, turn_id, *, show_all=False, structure=False):
+    async def show_reply_evidence(self, turn_id, *, show_all=False, structure=False, group=None):
         conversation = self.thread.id
         entry = self.current
         structure_folder = self.ws.run_folder() if structure else None
         cancelled = self.structure_cancel = threading.Event() if structure else None
         if not structure:
-            self.evidence_turn = (conversation, turn_id)
+            self.evidence_turn = (conversation, entry, turn_id)
         request = self.evidence_request = object()
         self.evidence_building = False
 
@@ -3444,12 +3464,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
                 def from_copy():
                     with closing(copy):
-                        return evidence_sections(copy, turn_id, show_all, structure_folder, cancelled)
+                        return evidence_sections(copy, turn_id, show_all, structure_folder, cancelled, group)
 
                 parts = await asyncio.to_thread(from_copy)
             else:
                 parts = await asyncio.to_thread(evidence_from_database, path, turn_id, show_all, structure_folder,
-                                                cancelled)
+                                                cancelled, group)
             if not still_here():
                 return
             if len(parts) == 1:
@@ -3488,15 +3508,16 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.note("No finished replies in this entry." if structure else "No finished replies in this chat.")
             return
         default_id = replies[0]["id"] if structure else review.latest_id(self.ws.db, self.thread.id, session)
-        if mode in ("", "all"):
-            previous = self.evidence_turn if mode == "all" else None
-            turn_id = previous[1] if previous and previous[0] == self.thread.id else default_id
+        if mode in ("", "all", "mcp", "hooks"):
+            previous = self.evidence_turn if mode else None
+            turn_id = previous[2] if previous and previous[:2] == (self.thread.id, self.current) else default_id
             if turn_id is None:
                 # Replies exist, but each answers a catch-up, a hand-over or a review request.
                 await self.note(f"{self.entry_name(self.current)} has no ordinary reply here yet. "
                                 "/evidence earlier lists its other replies.")
             else:
-                self.start_evidence(turn_id, show_all=mode == "all", structure=structure)
+                self.start_evidence(turn_id, show_all=mode == "all", structure=structure,
+                                    group=mode if mode in ("mcp", "hooks") else None)
         elif mode == "earlier":
             choices = [Choice(row["id"], [(one_line(redact.terminal(row["prompt"] or ""), 100), PLAIN),
                                           (agents.name(row["agent"]), DIM),
@@ -3734,6 +3755,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.note(await self.ws.compact_at(argument))
         elif name == "/tool-cap":
             await self.note(self.ws.tool_cap(argument))
+        elif name == "/metrics":
+            self.run_worker(self.show_metrics(), group="metrics", exclusive=True)
         elif name == "/usage":
             text, body = self.usage_report()
             await self.add(Line("", text, body=body))
@@ -3855,6 +3878,16 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             rows.append(f"{name}: {said} {g.dot} {loads}")
         rows.append(f"{tilde(folder)} {g.dot} nothing was changed")
         await self.add(Line("", Text("\n".join(rows), style=DIM)))
+
+    @local_output
+    @guarded
+    async def show_metrics(self):
+        import metrics
+        db, folder, conversation = self.ws.db, self.ws.run_folder(), self.thread.id
+        path = db.execute("PRAGMA database_list").fetchone()[2]
+        report = await asyncio.to_thread(metrics.read, Path(path), folder) if path else metrics.report(db, folder)
+        if not self.leaving and self.thread.id == conversation and self.ws.run_folder() == folder:
+            await self.add(Line("", Text(metrics.render(report))))
 
     def usage_report(self):
         """(plain text, laid-out body), as help_text."""

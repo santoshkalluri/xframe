@@ -16,6 +16,7 @@ Usage: the stream's rate_limit_event lines (`utilization` is a 0-1 fraction per 
 CLI's own schema); known only after a turn.
 """
 
+from collections import deque
 import json
 import os
 import re
@@ -24,9 +25,9 @@ import stat
 import subprocess
 import uuid
 
-from agents.base import (AgentAdapter, Capabilities, Compacted, Compacting, Context, ContextWindow, Done, Error, Model, Notice, ProtocolMismatch, Steered,
-                         Text, TextDelta, Tool, Usage, first_error_line, model_options, neutral_folder, no, short_path,
-                         token_counts, token_total, tool_path, tool_reads, valid_token_count, yes)
+from agents.base import (AgentAdapter, Capabilities, Compacted, Compacting, Context, ContextWindow, Done, Error, Hook, Model, Notice, ProtocolMismatch, Steered,
+                         Text, TextDelta, Tool, Usage, event_label, first_error_line, mcp_metadata, model_options, neutral_folder, no, short_path,
+                         option_help, token_counts, token_total, tool_path, tool_reads, valid_token_count, yes)
 from quoted_text import quote
 from textsafe import clean, one_line
 import redact
@@ -107,6 +108,12 @@ class Parser:
     permission_notice = ("Interactive turns cannot ask for permission. "
                          "Open the agent natively (ctrl+t) to approve tools.")
     token_usage = None
+    # Claude's hooks reference distinguishes an exit-2 veto from JSON decisions.
+    # SessionStart, for example, can fail but cannot block the session.
+    EXIT_VETO = frozenset(("PreToolUse", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
+                           "Stop", "SubagentStop", "TeammateIdle", "TaskCreated", "TaskCompleted", "ConfigChange",
+                           "PostToolBatch", "PreCompact", "PreModelSwitch", "Elicitation", "ElicitationResult"))
+    JSON_VETO = EXIT_VETO | {"PostToolUse", "PostToolUseFailure"}
 
     def __init__(self, session_id, workspace):
         self.session_id = session_id
@@ -114,8 +121,12 @@ class Parser:
         self.streamed = set()      # message ids whose text came as deltas
         self.shown_errors = set()
         self.tools = {}
+        self.mcp = {}
         self.tool_skills = {}
         self.hook_blocks = {}
+        self.seen_hooks = set()
+        self.started_hooks = set()
+        self.unpaired_blocks = {}
         self.missing_session = False
         self.message_usage = {}
         self.turn_tokens = 0
@@ -135,6 +146,8 @@ class Parser:
             raise ProtocolMismatch("Claude returned a different session ID.")
         if kind == "system" and subtype == "init" and event.get("model"):
             return [Model(one_line(event["model"], 80))]
+        if kind == "system" and subtype in ("hook_started", "hook_response"):
+            return self._hook_report(event)
         if kind == "stream_event":
             stream = event.get("event") or {}
             if self.token_usage is not None:
@@ -150,6 +163,88 @@ class Parser:
             observations = usage_from(event.get("rate_limit_info"))
             return [Usage(observations)] if observations else []
         return []
+
+    def _hook_event(self, hook, *, started=False):
+        # A blocked call can appear twice, once as a hook_response keyed by hook_id
+        # and again as a tool_result keyed by tool_use_id. Match the reported text
+        # and target one-to-one so repeated invocations of the same hook still count.
+        identity = (hook.id, hook.tool_id)
+        if identity in self.seen_hooks:
+            return []
+        if started:
+            if hook.id in self.started_hooks:
+                return []
+            self.started_hooks.add(hook.id)
+            return [hook]
+        self.seen_hooks.add(identity)
+        if hook.event == "PreToolUse" and hook.blocked and hook.tool and hook.message:
+            key = hook.tool, hook.message
+            unmatched = self.unpaired_blocks.setdefault(key, deque())
+            if unmatched and bool(unmatched[0].id) != bool(hook.id):
+                previous = unmatched.popleft()
+                hook.id = hook.id or previous.id
+                hook.tool_id = hook.tool_id or previous.tool_id
+            else:
+                unmatched.append(hook)
+        return [hook]
+
+    def _hook_report(self, event):
+        kind = event_label(event.get("hook_event"))
+        hook_id = event.get("hook_id")
+        outcome = event.get("outcome")
+        if not kind or not isinstance(hook_id, str) or not hook_id:
+            return []
+        name = event_label(event.get("hook_name"), None)
+        tool = ""
+        if kind in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"):
+            prefix = kind + ":"
+            if name.startswith(prefix) and re.fullmatch(r"[\w.-]+", name[len(prefix):]):
+                tool = name[len(prefix):]
+        if event["subtype"] == "hook_started":
+            return self._hook_event(Hook(kind, tool, None, "", id=hook_id), started=True)
+        if outcome not in ("success", "error", "cancelled"):
+            return []
+        output = event.get("stdout") or event.get("output")
+        decision = {}
+        if isinstance(output, str) and output.lstrip().startswith("{"):
+            try:
+                structured = json.loads(output)
+                if isinstance(structured, dict):
+                    decision = structured
+            except (ValueError, RecursionError):
+                pass
+            output = ""  # Hook output can contain context, edited arguments or credentials.
+        specific = decision.get("hookSpecificOutput")
+        if not isinstance(specific, dict) or specific.get("hookEventName") != kind:
+            specific = {}
+        permission = specific.get("decision") if kind == "PermissionRequest" else None
+        permission = permission if isinstance(permission, dict) else {}
+        code = event.get("exit_code")
+        refused_exit = code == 2 and kind in self.EXIT_VETO or kind == "WorktreeCreate" and type(code) is int and code != 0
+        refused_decision = kind in self.JSON_VETO and decision.get("decision") == "block"
+        refused_action = kind in ("Elicitation", "ElicitationResult") and specific.get("action") in ("decline", "cancel")
+        refused_tool = (kind in ("PreToolUse", "PreModelSwitch", "PreSkillShellCommand")
+                        and specific.get("permissionDecision") == "deny")
+        blocked = refused_exit or refused_decision or refused_action or refused_tool or permission.get("behavior") == "deny"
+        if outcome == "cancelled":
+            blocked = None
+        message = (specific.get("permissionDecisionReason") or permission.get("message") or decision.get("reason")
+                   or decision.get("systemMessage") or event.get("stderr"))
+        if kind == "UserPromptSubmit":
+            context = specific.get("additionalContext") or output
+            if not message and not blocked and outcome == "success" and isinstance(context, str) and context.strip():
+                message = "Added context to the prompt."
+        else:
+            message = message or output
+        return self._hook_event(Hook(kind, tool, blocked, event_label(message, None), id=hook_id))
+
+    def _mcp_use(self, block, *, complete):
+        name = block.get("name")
+        if isinstance(name, str) and name.startswith("mcp__"):
+            server, _, tool = name[5:].partition("__")
+            data = mcp_metadata(server, tool, block.get("input") if complete else None)
+            self.mcp[block["id"]] = data
+            return data
 
     def _usage_step(self, stream, parent):
         """One usage snapshot per completed model message, even when it had several content blocks."""
@@ -202,7 +297,8 @@ class Parser:
             block = stream.get("content_block") or {}
             if block.get("type") == "tool_use" and block.get("id"):
                 self.tools[block["id"]] = block.get("name", "tool")
-                return [Tool(block["id"], one_line(block.get("name", "tool"), 60))]
+                return [Tool(block["id"], event_label(block.get("name", "tool"), 60),
+                             mcp=self._mcp_use(block, complete=False))]
         elif kind == "content_block_delta":
             delta = stream.get("delta") or {}
             if delta.get("type") == "text_delta" and delta.get("text"):
@@ -237,6 +333,10 @@ class Parser:
                 name = block.get("name", "tool")
                 self.tools[block["id"]] = name
                 data = block.get("input")
+                if mcp := self._mcp_use(block, complete=True):
+                    out.append(Tool(block["id"], event_label(name, 60), mcp["arguments"], mcp=mcp,
+                                    read_paths=tool_reads(name, data, self.workspace)))
+                    continue
                 paths, command = (), None
                 if isinstance(data, dict):
                     if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
@@ -263,13 +363,23 @@ class Parser:
                 tool_id = block.get("tool_use_id", "")
                 output = clean(result_text(block.get("content")))
                 failed = bool(block.get("is_error"))
-                hook_blocked = failed and output.startswith("PreToolUse:")
-                if hook_blocked and tool_id:
-                    _, marker, reason = output.partition("hook error: ")
-                    self.hook_blocks[tool_id] = reason if marker else output
+                tool_name = self.tools.get(tool_id)
+                prefix = f"PreToolUse:{tool_name} hook error:"
+                hook_blocked = bool(failed and tool_name and output.startswith(prefix))
+                mcp = self.mcp.get(tool_id)
+                if hook_blocked:
+                    reason = output[len(prefix):].strip()
+                    self.hook_blocks[tool_id] = event_label(reason, None) if mcp else reason
+                    # An MCP result can contain arbitrary text. Only a separate
+                    # permission denial establishes that its tool never ran.
+                    if mcp:
+                        hook_blocked = False
+                    else:
+                        out.extend(self._hook_event(Hook("PreToolUse", event_label(tool_name, None), True,
+                                                         event_label(reason, None), tool_id=tool_id)))
                 skill = self.tool_skills.pop(tool_id, None)
-                out.append(Tool(tool_id, self.tools.get(tool_id, ""),
-                                state="error" if failed else "ok", output=output,
+                out.append(Tool(tool_id, event_label(self.tools.get(tool_id), None),
+                                state="error" if failed else "ok", output="" if mcp else output, mcp=mcp,
                                 skill=None if failed else skill, hook_blocked=hook_blocked))
         return out
 
@@ -290,12 +400,18 @@ class Parser:
         for denial in denials:
             tool_id = denial.get("tool_use_id", "")
             if tool_id in self.hook_blocks:
-                blocked[tool_id] = self.hook_blocks[tool_id]
+                reason = blocked[tool_id] = self.hook_blocks[tool_id]
+                if mcp := self.mcp.get(tool_id):
+                    name = event_label(self.tools.get(tool_id), None)
+                    out.extend(self._hook_event(Hook("PreToolUse", name, True, reason, tool_id=tool_id)))
+                    out.append(Tool(tool_id, name, state="error", hook_blocked=True, mcp=mcp))
                 continue
             name = denial.get("tool_name") or self.tools.get(tool_id, "tool")
-            out.append(Tool(tool_id, one_line(name, 60), state="denied",
+            mcp = self.mcp.get(tool_id) or self._mcp_use({"id": tool_id, "name": name,
+                                                          "input": denial.get("tool_input")}, complete=True)
+            out.append(Tool(tool_id, event_label(name, 60), state="denied", mcp=mcp,
                             output="Permission denied"))
-        if out:
+        if any(isinstance(event, Tool) and event.state == "denied" for event in out):
             out.append(Notice(self.permission_notice))
         if blocked:
             reasons = list(dict.fromkeys(blocked.values()))
@@ -491,6 +607,7 @@ class Claude(AgentAdapter):
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
         return {"version": version.removesuffix(" (Claude Code)").strip(),
+                "hook_events": bool(option_help(help_text, "--include-hook-events")),
                 "autocompact": bool(re.search(r"(?m)^[ \t]*(?:-\w, )?--autocompact(?=[\s=]|$)", help_text)),
                 "sessions": "--session-id" in help_text and "--resume" in help_text,
                 "stream": all(flag in help_text for flag in ("stream-json", "--include-partial-messages",
@@ -532,6 +649,8 @@ class Claude(AgentAdapter):
     def turn_argv(self, native_id, fresh, prompt, model=None, effort=None):
         argv = [self.executable, "-p", "--verbose", "--output-format", "stream-json",
                 "--include-partial-messages", "--input-format", "stream-json", "--replay-user-messages"]
+        if self._facts.get(argv[0], {}).get("hook_events"):
+            argv.append("--include-hook-events")
         if model:
             argv += ["--model", model]
         if effort:

@@ -50,6 +50,7 @@ HELP = f"""  /new               start a new chat
   /compact-at        show limits, or set one (150k, claude 150k, codex off)
   /tool-cap          show or set the Codex tool-result cap (500 to 10,000 tokens, or off)
   /usage             show plan usage and credits
+  /metrics           show saved chat metrics for this folder and all folders
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /evidence structure [N]  show changed code and check timing for this entry's reply
   /evidence structure earlier  list finished replies in this entry
@@ -80,6 +81,7 @@ HELP = f"""  /new               start a new chat
 Plain line mode
   /evidence earlier lists recent replies by number. Open one with /evidence N.
   /evidence all prints the usage for /evidence N. Use /evidence N for the full list.
+  /evidence mcp and /evidence hooks open those groups.
   The terminal editor supports long lines.
   With redirected output, the terminal can limit typed lines.
   With bracketed paste, pasted lines form one draft. Press Enter to send it.
@@ -90,7 +92,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
+LINE_COMMANDS = {"/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -714,6 +716,9 @@ def _run_lines(db, reader):
                 out(run_async(ws.compact_at(argument)))
             elif command == "/tool-cap":
                 out(ws.tool_cap(argument))
+            elif command == "/metrics":
+                import metrics
+                out(metrics.render(metrics.report(db, ws.run_folder())))
             elif command == "/usage":
                 run_async(show_usage(ws))
             elif command == "/resume":
@@ -737,8 +742,8 @@ def _run_lines(db, reader):
                 topic, _, position = argument.partition(" ")
                 if topic == "structure":
                     show_structure(ws, position.strip())
-                elif not argument or argument.isdecimal() and len(argument) < 10:
-                    if argument:
+                elif argument in ("", "mcp", "hooks") or argument.isdecimal() and len(argument) < 10:
+                    if argument.isdecimal():
                         number = int(argument)
                         replies = (history.evidence_replies(db, ws.thread.id, limit=number, native_id=ws.session,
                                                             entry_history=True) if ws.session else [])
@@ -746,16 +751,18 @@ def _run_lines(db, reader):
                     else:
                         turn_id = review.latest_id(db, ws.thread.id, ws.session)
                     if turn_id is not None:
+                        group = topic if topic in ("mcp", "hooks") else None
                         book = history.reply_evidence(db, turn_id)
                         if book is None:
-                            out("  xframe has no saved evidence for this reply.")
+                            out("  xframe has no saved evidence for this reply. MCP and hooks: not recorded.")
                         else:
-                            for title, rows in chat_evidence.details(book):
+                            for title, rows in chat_evidence.details(book, group=group, expand=argument.isdecimal()):
                                 out("  " + title)
                                 for label, value in rows:
                                     out(f"    {label}  {value}")
-                        for line in review.lines(db, turn_id, history.turn_events(db, turn_id)):
-                            out("  " + line)
+                        if not group:
+                            for line in review.lines(db, turn_id, history.evidence_review_events(db, turn_id)):
+                                out("  " + line)
                     else:
                         out("  No finished reply at that position.")
                 else:

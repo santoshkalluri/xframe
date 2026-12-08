@@ -286,6 +286,9 @@ def main():
     find.add_argument("words", nargs="*", metavar="WORDS")
     knowledge_parser = cmds.add_parser("knowledge", help="List or manage saved knowledge commands")
     knowledge_parser.add_argument("words", nargs=argparse.REMAINDER, metavar="WORDS")
+    metrics_parser = cmds.add_parser("metrics", help="Summarize saved chat activity")
+    metrics_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    metrics_parser.add_argument("--days", type=int, default=7, metavar="N", help="Calendar days including today")
     show = cmds.add_parser("show", help="Read a saved run")
     show.add_argument("id")
     cmds.add_parser("list", help="List runs and their current stage")
@@ -319,6 +322,19 @@ def main():
             parser.exit(2, one_line(str(exc)) + "\n")
         except (sqlite3.Error, OSError, KeyboardInterrupt, *lookup.BAD_EVENT):
             parser.exit(1, "xframe cannot read the saved record.\n")
+        return
+    if args.action == "metrics":
+        import metrics
+        if extra:
+            parser.error("unrecognized arguments: " + " ".join(extra))
+        path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
+        try:
+            result = metrics.read(path, Path.cwd(), days=args.days)
+        except ValueError as exc:
+            parser.error(str(exc))
+        except (OSError, sqlite3.Error):
+            parser.exit(1, "xframe cannot read the saved record.\n")
+        out(json.dumps(result, indent=2) if args.json else metrics.render(result))
         return
     if args.action == "knowledge":
         import knowledge

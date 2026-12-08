@@ -330,7 +330,53 @@ def review_change_line(count):
     return f"{files} changed during the review, which was look-only"
 
 
+def merge_hook(rows, hook):
+    """Join a lifecycle update and a tool denial when the agent supplies both IDs."""
+    hook_id, tool_id = hook.get("id"), hook.get("tool_id")
+    if not isinstance(hook_id, str):
+        hook_id = ""
+    if not isinstance(tool_id, str):
+        tool_id = ""
+    if not hook_id and not tool_id:
+        return
+    if hook_id and tool_id:
+        rows.pop(("tool", tool_id), None)
+    key = ("hook", hook_id) if hook_id else ("tool", tool_id)
+    previous = rows.get(key, {})
+    if hook.get("blocked") is not None or previous.get("blocked") is None:
+        for field in ("tool", "message"):
+            if not hook.get(field) and previous.get(field):
+                hook[field] = previous[field]
+        rows[key] = hook
+
+
+def legacy_hook_block(tool):
+    # Claude's tool result identifies both the hook event and the denied tool.
+    name, output = tool.get("name"), tool.get("output")
+    return (tool.get("state") == "error" and "hook_blocked" not in tool and
+            isinstance(name, str) and bool(name) and isinstance(output, str)
+            and output.startswith(f"PreToolUse:{name} hook error:"))
+
+
 def _saved_book(db, turn_id, book, *, details=False):
+    # Older books called a blocked Bash invocation a failed command. The original
+    # Claude tool result still distinguishes these denials from a command that ran.
+    if "hooks" not in book and any(cmd.get("state") == "error" for cmd in book.get("commands", ())):
+        results = db.execute("""
+            SELECT e.payload FROM turn_events e JOIN turns t ON t.id=e.turn_id
+            WHERE t.id=? AND t.agent='claude' AND e.kind='tool_end'
+              AND json_extract(e.payload, '$.state')='error'
+        """, (turn_id,))
+        blocked = set()
+        for (raw,) in results:
+            item = json.loads(raw)
+            if item.get("hook_blocked") is True or legacy_hook_block(item):
+                blocked.add(item["id"])
+        if blocked:
+            import chat_evidence
+            book["commands"] = [cmd for cmd in book["commands"] if cmd.get("id") not in blocked]
+            changed = [row for row in book["files"] if row["kind"] != "reported"]
+            book["text"] = chat_evidence.summary(book, changed)
     reviewing = book.get("reviewing")
     if not book.get("exact_paths") and (details or reviewing) and overlapping_turn(db, turn_id):
         notes = book.setdefault("notes", [])
