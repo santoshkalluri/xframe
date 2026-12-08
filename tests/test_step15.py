@@ -129,9 +129,10 @@ class SwitchMode(unittest.TestCase):
 
 class Waiting(unittest.TestCase):
     def test_messages_wait_and_go_in_order_one_after_another(self):
-        with Sandbox(FAKE_DELAY="0.05") as box:
+        # Codex refuses a send into its reply here, so every message waits for its end.
+        with Sandbox(FAKE_DELAY="0.05", FAKE_NO_STEER="1") as box:
             async def scenario(pilot, app):
-                await to(pilot, app, "claude")
+                await to(pilot, app, "codex")
                 await send(pilot, app, "one [fake:slow]")
                 await until(pilot, lambda: app.ws.busy)
                 for text in ("two", "three", "four"):
@@ -143,8 +144,8 @@ class Waiting(unittest.TestCase):
                 return waiting, shown
             waiting, shown = run(box, scenario)
             self.assertEqual(waiting, ["two", "three", "four"])
-            self.assertRegex(shown, r"waiting  Claude Code 1  two")
-            self.assertRegex(shown, r"\n {11}Claude Code 3  four")
+            self.assertRegex(shown, r"waiting  Codex 1  two")
+            self.assertRegex(shown, r"\n {11}Codex 3  four")
             self.assertEqual([p for _, p in prompts(box)], ["one [fake:slow]", "two", "three", "four"])
             turns = box.db.execute("SELECT started, finished FROM turns ORDER BY id").fetchall()
             self.assertEqual(len(turns), 4)
@@ -152,9 +153,10 @@ class Waiting(unittest.TestCase):
                 self.assertGreaterEqual(following["started"], previous["finished"])   # one after another
 
     def test_esc_takes_back_the_newest_first_and_never_interrupts_while_some_wait(self):
-        with Sandbox() as box:
+        # Codex refuses a send into its reply here, so both messages stay waiting.
+        with Sandbox(FAKE_NO_STEER="1") as box:
             async def scenario(pilot, app):
-                await to(pilot, app, "claude")
+                await to(pilot, app, "codex")
                 await send(pilot, app, "wait [fake:hang]")
                 await until(pilot, lambda: app.ws.turn is not None)
                 await send(pilot, app, "second")

@@ -242,7 +242,8 @@ class ClaudeModelNames(unittest.TestCase):
 
 class CloseKeepsMessagesWithTheirAgent(unittest.TestCase):
     def test_after_close_the_next_message_goes_to_the_same_agent_and_the_note_says_so(self):
-        with Sandbox(FAKE_DELAY="0.05") as box:
+        # The busy agent refuses a send into its reply, so both messages are still waiting at /close.
+        with Sandbox(FAKE_DELAY="0.05", FAKE_NO_STEER="1") as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "codex")
                 await send(pilot, app, "on codex")

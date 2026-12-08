@@ -241,9 +241,10 @@ class Trust(unittest.TestCase):
 
 class WaitingRows(unittest.TestCase):
     def test_up_to_four_rows_numbered_as_places_with_one_heading(self):
-        with Sandbox() as box:
+        # Codex refuses a send into its reply here, so the messages pile up in the waiting line.
+        with Sandbox(FAKE_NO_STEER="1") as box:
             async def scenario(pilot, app):
-                await to(pilot, app, "claude")
+                await to(pilot, app, "codex")
                 await send(pilot, app, "wait [fake:hang]")
                 await until(pilot, lambda: app.ws.turn is not None)
                 shapes = {}
@@ -252,7 +253,7 @@ class WaitingRows(unittest.TestCase):
                     if number in (6, 7):
                         await pilot.pause(0.2)
                         rows = plain_screen(app).splitlines()
-                        shapes[number] = [r for r in rows if "→ Claude Code" in r and "message" in r
+                        shapes[number] = [r for r in rows if "→ Codex" in r and "message" in r
                                           or "more waiting" in r]
                 await pilot.press("ctrl+c")
                 await until(pilot, lambda: not app.ws.busy, timeout=15)
@@ -260,8 +261,8 @@ class WaitingRows(unittest.TestCase):
             shapes = run(box, scenario)
         six = shapes[6]
         self.assertEqual(len(six), 4)                               # past four: the three oldest and one summary
-        self.assertRegex(six[0], r"^  waiting  Claude Code 1  message 1 +→ Claude Code")
-        self.assertRegex(six[2], r"^ {11}Claude Code 3  message 3 +→ Claude Code")
+        self.assertRegex(six[0], r"^  waiting  Codex 1  message 1 +→ Codex")
+        self.assertRegex(six[2], r"^ {11}Codex 3  message 3 +→ Codex")
         self.assertIn("+3 more waiting", six[-1])
         self.assertEqual(sum(row.startswith("  waiting") for row in six), 1)   # one heading, not a count
         seven = shapes[7]

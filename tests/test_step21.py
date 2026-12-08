@@ -60,7 +60,9 @@ class AtTheSameTime(unittest.TestCase):
         self.assertEqual({r[4] for r in rows}, {"completed"})
 
     def test_a_burst_for_both_agents_finishes_in_each_agents_order(self):
-        with Sandbox(FAKE_DELAY="0.02") as box:
+        # Codex refuses a send into its reply and keeps a waiting line; Claude Code's stand-in takes the
+        # send and never reads it, so its messages run after the reply too.
+        with Sandbox(FAKE_DELAY="0.02", FAKE_NO_STEER="1") as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "codex")
                 for text in ("a1 [fake:slow]", "a2", "a3"):
@@ -74,9 +76,9 @@ class AtTheSameTime(unittest.TestCase):
                 return shown
             shown = run(box, scenario, size=(146, 40))
             rows = logged(box)
-        self.assertRegex(shown, r"  waiting  Codex 1        a2 +→ Codex")
-        self.assertRegex(shown, r"\n {11}Codex 2        a3 +→ Codex")
-        self.assertRegex(shown, r"\n {11}Claude Code 1  b2 +→ Claude Code")
+        self.assertRegex(shown, r"  waiting  Codex 1 +a2 +→ Codex")
+        self.assertRegex(shown, r"\n {11}Codex 2 +a3 +→ Codex")
+        self.assertRegex(shown, r"b2  sent while it works")              # Claude Code takes them into its reply
         for agent, order in (("codex", ["a1 [fake:slow]", "a2", "a3"]), ("claude", ["b1 [fake:slow]", "b2", "b3"])):
             own = [r for r in rows if r[0] == agent]
             self.assertEqual([r[1] for r in own], order)
@@ -87,7 +89,8 @@ class AtTheSameTime(unittest.TestCase):
         self.assertLess(first_b[2], last_a[3])                           # the agents overlapped
 
     def test_a_failure_pauses_only_that_agents_queue(self):
-        with Sandbox(FAKE_DELAY="0.03") as box:
+        # Both agents refuse a send into their reply, so the messages run one after another.
+        with Sandbox(FAKE_DELAY="0.03", FAKE_NO_STEER="1") as box:
             async def scenario(pilot, app):
                 await to(pilot, app, "codex")
                 await send(pilot, app, "c1 [fake:slow]")

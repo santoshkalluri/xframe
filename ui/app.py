@@ -3806,8 +3806,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         """Every key xframe has, with what it does (/help and /shortcuts)."""
         g = self.glyphs
         return [
-            ("enter", "send to the selected entry. Up to 20 messages can wait. "
-                      "Each entry can run its own reply at the same time."),
+            ("enter", "send to the selected entry. It waits if its entry is busy; a second message sends both "
+                      "(up to 20 can wait). Each entry can run its own reply at the same time."),
             ("ctrl+j", "new line (also alt+enter, or \\ then enter)"),
             (g.up_down, "previous and next input"),
             ("esc", "close a list; take back the last waiting message; stop the reply (or a task's try)"),
