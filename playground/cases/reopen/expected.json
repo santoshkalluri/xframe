@@ -1,0 +1,22 @@
+{
+  "archive": [
+    "> Check the note.",
+    "error: Frozen check failed.",
+    "(Codex · failed)",
+    "> Draft the next note.",
+    "Partial draft only.",
+    "(Codex · interrupted)",
+    "> Continue the saved work.",
+    "Resumed from the saved checkpoint.",
+    "(Codex · completed)"
+  ],
+  "one_session": true,
+  "outcomes": [
+    "failed",
+    "interrupted",
+    "completed"
+  ],
+  "reopened": [
+    "resumed Codex: Check the note.. 2 saved turns. The full screen shows them."
+  ]
+}

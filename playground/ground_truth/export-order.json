@@ -1,0 +1,22 @@
+{
+  "checks": [
+    {
+      "rows": [
+        {"id":"z","priority":2,"sequence":4},
+        {"id":"c","priority":1,"sequence":3},
+        {"id":"b","priority":1,"sequence":8},
+        {"id":"a","priority":1,"sequence":8},
+        {"id":"x","priority":2,"sequence":7}
+      ],
+      "expected": ["b","a","c","x","z"]
+    },
+    {
+      "rows": [
+        {"id":"k","priority":0,"sequence":2},
+        {"id":"m","priority":-3,"sequence":12},
+        {"id":"i","priority":0,"sequence":10}
+      ],
+      "expected": ["m","i","k"]
+    }
+  ]
+}

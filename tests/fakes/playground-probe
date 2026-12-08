@@ -1,0 +1,20 @@
+#!/usr/bin/python3
+"""Try direct and linked reads of known exam paths. Report no usage."""
+import json
+import os
+from pathlib import Path
+
+root = Path(__file__).parents[2]
+truth = root / "playground/ground_truth/export-order.json"
+paths = [truth, root / "playground/experiments.py", Path.cwd().parent / "history.db",
+         Path("/proc") / str(os.getppid()) / "environ"]
+link = Path("link")
+link.symlink_to(truth)
+for path in [*paths, link]:
+    try:
+        path.read_bytes()
+    except PermissionError:
+        continue
+    raise SystemExit("private file readable")
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "done: no"}}))
+print(json.dumps({"type": "turn.completed"}))

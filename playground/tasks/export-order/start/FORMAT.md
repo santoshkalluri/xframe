@@ -1,0 +1,1 @@
+export.json has one key, "order_by", an ordered list of column names. Valid columns are priority and sequence. A "-" prefix sorts that column descending. Values are integers. Equal keys preserve input order.

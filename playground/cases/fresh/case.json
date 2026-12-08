@@ -1,0 +1,105 @@
+{
+  "description": "Reported near-limit usage and clipped checkpoint history precede a failed fresh hand-over, a restart and a successful retry.",
+  "first": "Throughout the migration keep the legacy zone field readable.",
+  "second": "Record the staging checkpoints, then hand the migration over before the context fills.",
+  "followup": "Continue the migration, verify the result, and end with the required done line.",
+  "reopened": "Resume at the last staged checkpoint.",
+  "next": "Apply the remaining validation step.",
+  "turns": [
+    {
+      "agent": "claude",
+      "answer": "Legacy reader compatibility noted."
+    },
+    {
+      "agent": "claude",
+      "events": [
+        {
+          "type": "assistant",
+          "session_id": "$SESSION",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "manifest",
+                "name": "Bash",
+                "input": {
+                  "command": "inspect-manifest --checkpoints"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "session_id": "$SESSION",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "manifest",
+                "content": "Staged 68 source manifests; the legacy field is present."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "session_id": "$SESSION",
+          "message": {
+            "role": "assistant",
+            "id": "checkpoint-68",
+            "usage": {
+              "input_tokens": 190000
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Checkpoint 01: staged manifest 01; verified source names and field counts.\nCheckpoint 02: staged manifest 02; verified source names and field counts.\nCheckpoint 03: staged manifest 03; verified source names and field counts.\nCheckpoint 04: staged manifest 04; verified source names and field counts.\nCheckpoint 05: staged manifest 05; verified source names and field counts.\nCheckpoint 06: staged manifest 06; verified source names and field counts.\nCheckpoint 07: staged manifest 07; verified source names and field counts.\nCheckpoint 08: staged manifest 08; verified source names and field counts.\nCheckpoint 09: staged manifest 09; verified source names and field counts.\nCheckpoint 10: staged manifest 10; verified source names and field counts.\nCheckpoint 11: staged manifest 11; verified source names and field counts.\nCheckpoint 12: staged manifest 12; verified source names and field counts.\nCheckpoint 13: staged manifest 13; verified source names and field counts.\nCheckpoint 14: staged manifest 14; verified source names and field counts.\nCheckpoint 15: staged manifest 15; verified source names and field counts.\nCheckpoint 16: staged manifest 16; verified source names and field counts.\nCheckpoint 17: staged manifest 17; verified source names and field counts.\nCheckpoint 18: staged manifest 18; verified source names and field counts.\nCheckpoint 19: staged manifest 19; verified source names and field counts.\nCheckpoint 20: staged manifest 20; verified source names and field counts.\nCheckpoint 21: staged manifest 21; verified source names and field counts.\nCheckpoint 22: staged manifest 22; verified source names and field counts.\nCheckpoint 23: staged manifest 23; verified source names and field counts.\nCheckpoint 24: staged manifest 24; verified source names and field counts.\nCheckpoint 25: staged manifest 25; verified source names and field counts.\nCheckpoint 26: staged manifest 26; verified source names and field counts.\nCheckpoint 27: staged manifest 27; verified source names and field counts.\nCheckpoint 28: staged manifest 28; verified source names and field counts.\nCheckpoint 29: staged manifest 29; verified source names and field counts.\nCheckpoint 30: staged manifest 30; verified source names and field counts.\nCheckpoint 31: staged manifest 31; verified source names and field counts.\nCheckpoint 32: staged manifest 32; verified source names and field counts.\nCheckpoint 33: staged manifest 33; verified source names and field counts.\nCheckpoint 34: staged manifest 34; verified source names and field counts.\nCheckpoint 35: staged manifest 35; verified source names and field counts.\nCheckpoint 36: staged manifest 36; verified source names and field counts.\nCheckpoint 37: staged manifest 37; verified source names and field counts.\nCheckpoint 38: staged manifest 38; verified source names and field counts.\nCheckpoint 39: staged manifest 39; verified source names and field counts.\nCheckpoint 40: staged manifest 40; verified source names and field counts.\nCheckpoint 41: staged manifest 41; verified source names and field counts.\nCheckpoint 42: staged manifest 42; verified source names and field counts.\nCheckpoint 43: staged manifest 43; verified source names and field counts.\nCheckpoint 44: staged manifest 44; verified source names and field counts.\nCheckpoint 45: staged manifest 45; verified source names and field counts.\nCheckpoint 46: staged manifest 46; verified source names and field counts.\nCheckpoint 47: staged manifest 47; verified source names and field counts.\nCheckpoint 48: staged manifest 48; verified source names and field counts.\nCheckpoint 49: staged manifest 49; verified source names and field counts.\nCheckpoint 50: staged manifest 50; verified source names and field counts.\nCheckpoint 51: staged manifest 51; verified source names and field counts.\nCheckpoint 52: staged manifest 52; verified source names and field counts.\nCheckpoint 53: staged manifest 53; verified source names and field counts.\nCheckpoint 54: staged manifest 54; verified source names and field counts.\nCheckpoint 55: staged manifest 55; verified source names and field counts.\nCheckpoint 56: staged manifest 56; verified source names and field counts.\nCheckpoint 57: staged manifest 57; verified source names and field counts.\nCheckpoint 58: staged manifest 58; verified source names and field counts.\nCheckpoint 59: staged manifest 59; verified source names and field counts.\nCheckpoint 60: staged manifest 60; verified source names and field counts.\nCheckpoint 61: staged manifest 61; verified source names and field counts.\nCheckpoint 62: staged manifest 62; verified source names and field counts.\nCheckpoint 63: staged manifest 63; verified source names and field counts.\nCheckpoint 64: staged manifest 64; verified source names and field counts.\nCheckpoint 65: staged manifest 65; verified source names and field counts.\nCheckpoint 66: staged manifest 66; verified source names and field counts.\nCheckpoint 67: staged manifest 67; verified source names and field counts.\nCheckpoint 68: staged manifest 68; verified source names and field counts."
+              }
+            ]
+          }
+        },
+        {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "session_id": "$SESSION",
+          "modelUsage": {
+            "claude-haiku-5-5": {
+              "contextWindow": 200000
+            }
+          }
+        }
+      ]
+    },
+    {
+      "agent": "claude",
+      "events": [
+        {
+          "type": "result",
+          "subtype": "error_during_execution",
+          "is_error": true,
+          "session_id": "$SESSION",
+          "result": "Checkpoint reader temporarily unavailable."
+        }
+      ]
+    },
+    {
+      "agent": "claude",
+      "answer": "Staged checkpoint 68 is ready."
+    },
+    {
+      "agent": "claude",
+      "answer": "Hand-over received."
+    },
+    {
+      "agent": "claude",
+      "answer": "Validation queued."
+    }
+  ],
+  "bad": {
+    "first": "The migration can remove the legacy zone field."
+  }
+}

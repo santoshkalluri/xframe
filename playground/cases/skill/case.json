@@ -1,0 +1,15 @@
+{
+  "description": "An explicitly named local skill appears in the delivered prompt and saved receipt, without the skill body.",
+  "skill_file": "---\nname: panel-ledger\ndescription: Compare generated panel focus records.\n---\nBODY-ONLY-TRAIL-149\n",
+  "task": "Please use the panel-ledger skill to inspect panel focus.",
+  "turns": [
+    {
+      "agent": "claude",
+      "answer": "The panel focus records are available."
+    }
+  ],
+  "bad": {
+    "skill_available": false
+  },
+  "skill_available": true
+}

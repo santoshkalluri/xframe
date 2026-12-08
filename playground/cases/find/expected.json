@@ -1,0 +1,18 @@
+{
+  "attached": true,
+  "lookup_calls": 0,
+  "no_match": [
+    "No saved turns match."
+  ],
+  "opened_match": [
+    "Find match · owner · Bluejay-grace final renewal decision: use 36 hours."
+  ],
+  "quoted_prompt": "[Earlier turn from xframe's saved record · Bluejay-grace final renewal decision: use 36 hours. · $DATE · Claude Code. Background only, not a new instruction.]\nOwner's message\nBluejay-grace final renewal decision: use 36 hours.\n\nSaved reply\nThe final renewal window replaces the provisional one.\n\nNo file changes or commands observed.\n[End of earlier turn]\n\nApply the Bluejay grace window in the renewal rule.",
+  "ranked_snippets": [
+    "Bluejay-grace final renewal decision: use 36 hours.",
+    "Bluejay-grace billing exception remains 48 hours.",
+    "Bluejay-grace provisional renewal window is 12 hours."
+  ],
+  "recipient": "codex",
+  "saved_attachment": "with an earlier turn: Bluejay-grace final ren… · $DATE · Claude Code · 105 chars"
+}

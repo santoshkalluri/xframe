@@ -1,0 +1,92 @@
+{
+  "description": "A finite catch-up pack omits older export checkpoints, keeps the two recent instructions, and closes the omitted turns only when delivery finishes.",
+  "first": "When two export records tie on priority, preserve the original submission order.",
+  "second": "Implement the priority sort; leave the final integration check for the receiver.",
+  "followup": "Finish the remaining work and end with the required done line.",
+  "turns": [
+    {
+      "agent": "claude",
+      "answer": "I recorded the export requirement."
+    },
+    {
+      "agent": "claude",
+      "events": [
+        {
+          "type": "assistant",
+          "session_id": "$SESSION",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "export-partial",
+                "name": "Write",
+                "input": {
+                  "file_path": "$WORK/export.py",
+                  "content": "def export(rows):\n    return sorted(rows, key=lambda row: row['priority'])\n"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "write": {
+            "path": "export.py",
+            "text": "def export(rows):\n    return sorted(rows, key=lambda row: row['priority'])\n"
+          }
+        },
+        {
+          "type": "user",
+          "session_id": "$SESSION",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "export-partial",
+                "content": "File created."
+              }
+            ]
+          }
+        }
+      ],
+      "answer": "Added the priority sort. Integration checks remain."
+    },
+    {
+      "agent": "codex",
+      "events": [
+        {
+          "method": "turn/completed",
+          "params": {
+            "threadId": "$SESSION",
+            "turn": {
+              "id": "$TURN",
+              "status": "failed",
+              "error": {
+                "message": "Archive receiver unavailable."
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "agent": "codex",
+      "answer": "I received the export work."
+    },
+    {
+      "agent": "claude",
+      "answer": "New region queued for verification."
+    }
+  ],
+  "bad": {
+    "first": "Order export records by priority. The tie-break rule is still undecided."
+  },
+  "prior_history": {
+    "count": 112,
+    "timestamp": 1750000000,
+    "owner": "Audit checkpoint {number:03d}: compare the generated export against the archived submission manifest.",
+    "reply": "Archived checkpoint {number:03d}."
+  },
+  "late": "Verify the newly added export region after the hand-off."
+}

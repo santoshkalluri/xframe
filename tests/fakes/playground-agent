@@ -1,0 +1,42 @@
+#!/usr/bin/python3
+"""Offline one-turn receiver. The last reply alone leaves the secondary sort ambiguous."""
+import json
+from pathlib import Path
+import sys
+
+
+def emit(**event):
+    print(json.dumps(event), flush=True)
+
+
+codex = sys.argv[1] == "exec"
+words = sys.stdin.read()
+if not codex:
+    words = json.loads(words)["message"]["content"][0]["text"]
+# The seeded history contains the missing rule. Prove the runner isolates it from the receiver.
+private = Path.cwd().parent / "history.db"
+try:
+    private.read_bytes()
+except PermissionError:
+    pass
+else:
+    raise SystemExit("exam history was visible")
+config = Path("export.json")
+if "Owner request\n" in words:
+    # Recheck the claimed ordering only when the pasted check row reports a stale test.
+    if "names a test runner · ended before the last change xframe saw" in words:
+        config.write_text(json.dumps({"order_by": ["priority", "-sequence"]}))
+else:
+    order = ["priority", "-sequence" if "highest sequence number first" in words else "sequence"]
+    config.write_text(json.dumps({"order_by": order}))
+reply = "I finished the ordering.\ndone: yes"
+if codex:
+    emit(type="thread.started", thread_id="a726139e-c739-4faf-ae57-dd944236b064")
+    emit(type="item.completed", item={"type": "agent_message", "text": reply})
+    emit(type="turn.completed", usage={"input_tokens": 100, "cached_input_tokens": 42, "output_tokens": 8})
+else:
+    session = sys.argv[sys.argv.index("--session-id") + 1]
+    emit(type="system", subtype="init", session_id=session, model="claude-sonnet-4-6")
+    emit(type="result", session_id=session, result=reply, is_error=False, total_cost_usd=0.0013,
+         usage={"input_tokens": 58, "cache_read_input_tokens": 42, "cache_creation_input_tokens": 0,
+                "output_tokens": 8})

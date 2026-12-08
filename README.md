@@ -787,6 +787,40 @@ Ctrl+C during a reply keeps lines already entered. A failed reply still lets tho
 The ID names an agent's entry, as its `/sessions` row shows. That entry opens and becomes the chat's saved recipient, so the full screen opens on it too. `/claude` and `/codex` in plain mode are saved the same way.
 `/claude` and `/codex` save the selection for the next time you open the chat in either mode.
 
+## Playground
+
+```sh
+xframe playground regress
+xframe playground run export-order --arm plain --agent codex --runs 1 --out ~/xframe-exam-results
+xframe playground report ~/xframe-exam-results
+```
+
+`regress` is offline. It replays stand-ins against a new private database for
+each case. It compares the displayed rows, evidence, delivered prompts, session
+links, omitted turns and saved-chat search results. A mismatch exits 1. To add
+a replay, copy a folder in `playground/cases/`, name its existing `driver`,
+and edit its saved stream and known-bad input. Review the diff printed by
+`xframe playground regress --update NAME` to accept a wanted change.
+
+**Real batches cost money.** The supervisor starts them on purpose. Use the
+same output folder for each arm. Choose `claude` or `codex`. Compare `plain`
+with `catchup` on `export-order` and `export-order-stated`. The first case
+leaves an ordering rule out of the last reply. The second repeats it there.
+Compare `plain`, ordinary `chat`, and `evidence` on `evidence-stale` and
+`evidence-clean`. The evidence arm includes the displayed warning when the
+author's check predates the final edit. Each run gets a fresh work folder and
+home. A standalone CLI on PATH needs `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. Replay needs
+Linux x86-64 or arm64. Batches also need Landlock ABI 3 for filesystem isolation.
+
+To add an experiment, copy a case in `playground/tasks/`. Put public files in
+`start/`, set the task, prior turns, arms and scorer in `spec.json`, and keep
+the private checks in `playground/ground_truth/`. Use `export-order` for
+private ordering checks, `named-answer` for a private `answer` string, or
+`file-content` for a workspace filename in `file` and exact private `content`.
+The table shows attempts, successes, invalid
+runs and median cost in time and tokens. Stand-ins and small pilots get
+the verdict `no difference shown`.
+
 ## Benchmark
 
 The benchmark measures whether a reader can predict how an existing worker

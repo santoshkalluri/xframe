@@ -1,0 +1,15 @@
+{
+  "description": "A registered local knowledge command is offered once to the agent, with its query and a saved no-run receipt.",
+  "register": "/knowledge add archive | archive-lookup QUERY | When checking migration checkpoints",
+  "switch": "/knowledge on archive",
+  "task": "Check which migration checkpoints were verified before the archive was sealed.",
+  "turns": [
+    {
+      "agent": "claude",
+      "answer": "The saved checkpoint report is ready."
+    }
+  ],
+  "bad": {
+    "switch": "/knowledge off archive"
+  }
+}

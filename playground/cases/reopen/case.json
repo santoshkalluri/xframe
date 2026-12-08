@@ -1,0 +1,98 @@
+{
+  "description": "Reopen the private database after a failed turn, an interrupted partial turn, and a completed retry.",
+  "requests": [
+    "Check the note.",
+    "Draft the next note.",
+    "Continue the saved work."
+  ],
+  "turns": [
+    {
+      "agent": "codex",
+      "events": [
+        {
+          "method": "turn/completed",
+          "params": {
+            "threadId": "$SESSION",
+            "turnId": "$TURN",
+            "turn": {
+              "id": "$TURN",
+              "status": "failed",
+              "durationMs": 200,
+              "error": {
+                "message": "Frozen check failed."
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "agent": "codex",
+      "events": [
+        {
+          "method": "item/completed",
+          "params": {
+            "threadId": "$SESSION",
+            "turnId": "$TURN",
+            "item": {
+              "type": "agentMessage",
+              "id": "partial",
+              "text": "Partial draft only."
+            }
+          }
+        },
+        {
+          "method": "turn/completed",
+          "params": {
+            "threadId": "$SESSION",
+            "turnId": "$TURN",
+            "turn": {
+              "id": "$TURN",
+              "status": "interrupted",
+              "durationMs": 200,
+              "error": {
+                "message": "Interrupted by owner."
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "agent": "codex",
+      "answer": "Resumed from the saved checkpoint."
+    }
+  ],
+  "bad": {
+    "turns": [
+      {
+        "agent": "codex",
+        "events": [
+          {
+            "method": "turn/completed",
+            "params": {
+              "threadId": "$SESSION",
+              "turnId": "$TURN",
+              "turn": {
+                "id": "$TURN",
+                "status": "failed",
+                "durationMs": 200,
+                "error": {
+                  "message": "Frozen check failed."
+                }
+              }
+            }
+          }
+        ]
+      },
+      {
+        "agent": "codex",
+        "answer": "Partial draft only."
+      },
+      {
+        "agent": "codex",
+        "answer": "Resumed from the saved checkpoint."
+      }
+    ]
+  }
+}
