@@ -825,6 +825,7 @@ def _run_lines(db, reader):
                 from agents.base import closed_line
                 if closed_line(sessions.last_closed):
                     out("  " + closed_line(sessions.last_closed))
+                run_async(ws.ensure_checked(ws.agent, True))      # it may have logged in or out there
             elif (command.startswith("/") and not ("/" in command[1:] or "." in command or "~" in command)
                   and not run_async(skills.known_slash(ws.run_folder(), command))):
                 out(f"  {command} is not a command (/help lists them); start with // to send it as a message")

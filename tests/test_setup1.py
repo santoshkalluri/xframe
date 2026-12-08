@@ -288,6 +288,72 @@ class FirstStart(unittest.TestCase):
             self.assertNotIn("F2", card)                           # the shell and plain mode have no F2
             self.assertIn("xframe provider add", card)
 
+    def test_the_owner_is_not_moved_away_from_an_agent_that_holds_his_message(self):
+        with Sandbox(FAKE_CODEX_LOGIN="out") as box:
+            login = box.dir / "login"
+            login.write_text("out")
+            os.environ["FAKE_LOGIN_FILE"] = str(login)
+
+            async def scenario():
+                app = XframeApp(box.db, box.workspace)
+                async with app.run_test(size=(120, 32)) as pilot:
+                    await until(pilot, lambda: app.ws.status("claude").state == "not logged in")
+                    await until(pilot, lambda: app.ws.status("codex").state == "not logged in")
+                    await until(pilot, lambda: app.setup_waiting)
+                    self.assertEqual(app.pane.agent, "claude")
+                    app.composer.set_value("Held for Claude Code [fake:bookquiet]")
+                    await pilot.press("enter")
+                    await until(pilot, lambda: app.pane.needs == "login")
+                    app.composer.set_value("A draft for Claude Code")
+                    os.environ["FAKE_CODEX_LOGIN"] = "in"          # only the other agent signs in
+                    await app.refresh_program("codex", manual=True)
+                    await until(pilot, lambda: app.ws.status("codex").usable, timeout=8)
+                    await pilot.pause(0.5)
+                    self.assertEqual(app.pane.agent, "claude")
+                    self.assertEqual(app.composer.placeholder, "Message Claude Code")
+                    self.assertFalse(box.turn_calls())
+            asyncio.run(scenario())
+
+    def test_tab_arrow_opens_the_window_of_a_signed_out_agent(self):
+        with Sandbox() as box:
+            login = box.dir / "login"
+            login.write_text("out")
+            os.environ["FAKE_LOGIN_FILE"] = str(login)
+
+            async def scenario():
+                app = XframeApp(box.db, box.workspace)
+                async with app.run_test(size=(120, 32)) as pilot:
+                    await until(pilot, lambda: app.ws.status("claude").state == "not logged in")
+                    await until(pilot, lambda: app.ws.status("codex").usable)
+                    opened = []
+                    with patch.object(app, "open_window", opened.append):
+                        app.switch_open_program("right")           # Claude Code: where the owner logs in
+                        await pilot.pause(0.3)
+                    self.assertEqual([app.agent_of(key) for key in opened], ["claude"])
+                    self.assertNotIn("Not opened", plain_screen(app))
+            asyncio.run(scenario())
+
+    def test_plain_mode_sees_a_sign_in_made_in_the_agents_own_terminal(self):
+        import linemode
+        import sessions
+        with Sandbox(agents=("claude",)) as box:
+            login = box.dir / "login"
+            login.write_text("out")
+            os.environ["FAKE_LOGIN_FILE"] = str(login)
+
+            def native(argv, cwd, handles, **options):
+                login.write_text("in")                             # the owner logs in there
+                return 0, ""
+
+            def entries():
+                yield "/native"
+                yield "After signing in [fake:bookquiet]"
+                yield "/exit"
+            with chdir(box.workspace), patch("builtins.input", side_effect=entries()), \
+                    patch.object(sessions, "run_native", native), redirect_stdout(io.StringIO()) as screen:
+                linemode.run(box.db)
+            self.assertIn("Finished the generated reply.", screen.getvalue())
+
     def test_focus_adds_second_agent_without_a_card_or_a_switch(self):
         with Sandbox(agents=("claude",)) as box:
             async def scenario():

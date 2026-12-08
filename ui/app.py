@@ -2046,8 +2046,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         ready = next((s.id for s in statuses if s.usable and s.id in setup.INSTALL), None)
         mine = self.ws.status()
         # An agent that is only being checked again keeps the selection (back from its own window).
+        # Nor is the owner moved away from an agent that holds his waiting messages.
+        held = self.pane.needs or any(key == self.current for key, _ in self.queue)
         if ready and self.pane.agent in setup.INSTALL and not mine.usable and mine.state != "checking" \
-                and not self.running:
+                and not self.running and not held:
             self.select(self.bring_back(ready), remember=False)
 
     @work(group="view", exclusive=True)
@@ -3140,7 +3142,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         # The selected entry when it is that agent's, else that agent's most recently used one.
         target = self.current if self.pane.agent == agent else self.bring_back(agent)
         self.end_switch_mode()
-        if self.refusal(target):
+        # A signed-out agent's own window is where the owner logs in: only a missing program is refused.
+        if self.panes[target].ws.status(self.agent_of(target)).state == "not installed":
             self.run_worker(self.note(self.refusal(target).replace("Not switched", "Not opened")))
             return
         self.open_window(target)
