@@ -963,6 +963,8 @@ class Workspace:
                 if observation is not None:
                     if isinstance(event, events.Tool):
                         observation.saw_tool(event)
+                    elif isinstance(event, events.Hook):
+                        observation.saw_hook(event)
                     elif isinstance(event, events.Exit):
                         observation.sent_at_ns = getattr(self.turn, "sent_at_ns", None)
                         observation.end()
@@ -1102,7 +1104,8 @@ class Workspace:
             if observation is not None and not log.error:
                 try:
                     observation.sent_at_ns = getattr(self.turn, "sent_at_ns", None)
-                    book = await observation.save(log)
+                    hook_stream = getattr(self.turn, "via", None) != "exec --json"
+                    book = await observation.save(log, hook_stream=hook_stream)
                 except asyncio.CancelledError:
                     if fresh_from:
                         interrupted = True
@@ -1513,6 +1516,8 @@ class Recorder:
             seen["name"] = event.name or seen["name"]
             seen["summary"] = event.summary or seen["summary"]
             places = {}
+            if event.mcp:
+                seen["mcp"] = event.mcp
             if self.command_details:
                 if event.command:
                     seen["shell"] = redact.command(event.command)
@@ -1520,7 +1525,7 @@ class Recorder:
                     seen["cwd"] = event.cwd
                 if event.file_paths:
                     seen["paths"] = [{"path": path, "kind": kind} for path, kind in event.file_paths]
-                places = {key: seen[key] for key in ("cwd", "paths", "shell") if key in seen}
+                places = {key: seen[key] for key in ("cwd", "paths", "shell", "mcp") if key in seen}
             if event.state == "running":
                 fields = (seen["name"], seen["summary"], places)
                 if fields != seen.get("logged"):
@@ -1533,10 +1538,15 @@ class Recorder:
                 if self.command_details:
                     timing = {name: value for name in ("exit_code", "started", "ended", "duration")
                               if (value := getattr(event, name)) is not None}
-                output = redact.terminal(event.output)
+                if event.hook_blocked:
+                    timing["hook_blocked"] = True
+                output = "" if seen.get("mcp") else redact.terminal(event.output)
                 cut = {"output_cut": True} if len(output) > 4000 else {}
                 log.event("tool_end", id=event.id, name=seen["name"], summary=seen["summary"],
                           state=event.state, output=output[:4000], **cut, **places, **timing)
+        elif isinstance(event, events.Hook):
+            log.event("hook", event=event.event, tool=event.tool, tool_id=event.tool_id,
+                      blocked=event.blocked, message=event.message, id=event.id)
         elif isinstance(event, events.Steered) and event.state == "read":
             self.dropped = "".join(self.buffer).strip() or None
             self.flush()                     # what it had written so far comes before it

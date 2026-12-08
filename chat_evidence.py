@@ -550,6 +550,8 @@ class FolderObservation:
         self.sent_at_ns = None
         self.tools = {}
         self.tool_limit = False
+        self.mcp_calls = {}
+        self.hooks = {}
         self.owner_message = owner_message
         self.reviewing = reviewing
 
@@ -568,6 +570,30 @@ class FolderObservation:
 
     def saw_tool(self, event):
         self.saw_reply()
+        if event.mcp:
+            now = time.time()
+            call = self.mcp_calls.setdefault(event.id, {"id": event.id, "start": None, "seconds": None})
+            # Some terminal events omit the arguments already reported on the start.
+            for key, value in event.mcp.items():
+                if value or key not in call:
+                    call[key] = value
+            if event.started is not None:
+                call["reported_start"] = event.started
+            if event.state == "running":
+                if call["start"] is None:
+                    call["start"] = now
+                call.setdefault("status", "unfinished")
+            else:
+                call.setdefault("end", now)
+                call["status"] = ("blocked" if event.hook_blocked else
+                                  {"ok": "ok", "error": "failed", "denied": "denied"}[event.state])
+                if event.duration is not None:
+                    call["seconds"] = event.duration
+                elif (reported := call.get("reported_start")) is not None and event.ended is not None:
+                    if event.ended >= reported:
+                        call["seconds"] = event.ended - reported
+                elif call["start"] is not None:
+                    call["seconds"] = max(0, call["end"] - call["start"])
         if event.id in self.tools or event.file_paths or event.cwd or event.command:
             if event.id not in self.tools and len(self.tools) >= reply_places.TOOL_LIMIT:
                 self.tool_limit = True
@@ -578,6 +604,11 @@ class FolderObservation:
                 paths = tuple((prior | dict(event.file_paths)).items())
             self.tools[event.id] = (paths, event.cwd or cwd,
                                     event.command[:_COMMAND_LIMIT] if event.command else command, event.state)
+
+    def saw_hook(self, event):
+        history.merge_hook(self.hooks, {"event": event.event, "tool": event.tool, "id": event.id,
+                                        "tool_id": event.tool_id, "blocked": event.blocked,
+                                        "message": event.message, "stamp": time.time()})
 
     def end(self):
         if self.after is None:
@@ -592,7 +623,7 @@ class FolderObservation:
                 self.sent_at_ns, observed_end_ns, time.monotonic() + END_SECONDS - .015, self.tool_limit,
                 self.before_sources)
 
-    async def save(self, log):
+    async def save(self, log, *, hook_stream=True):
         self.end()
         await asyncio.wait({self.after}, timeout=max(0, self.deadline - self.loop.time()))
         if self.after.done():
@@ -603,6 +634,8 @@ class FolderObservation:
                     "cutoff": _cutoff(self.before_look) or "time",
                     "notes": ["xframe ran out of time to look in the named folders."]}
         book["commands"] = commands(log.db, log.turn_id, self.tools)
+        book["mcp_calls"] = list(self.mcp_calls.values())
+        book["hooks"] = list(self.hooks.values()) if hook_stream or self.hooks else None
         book["folder"] = str(self.folder)
         if start_commit := (self.before_look or {}).get("start_commit"):
             book["start_commit"] = start_commit
@@ -620,7 +653,7 @@ class FolderObservation:
         changed = [row for row in book["files"] if row["kind"] != "reported"]
         _mark_commands(book["commands"], changed)
         active = book["files"] or book["commands"] or any(paths for paths, *_ in self.tools.values())
-        book["text"] = summary(book, changed) if active else ""
+        book["text"] = summary(book, changed) if active or book["mcp_calls"] or book["hooks"] else ""
         log.event("chat_evidence", **book)
         return book
 
@@ -648,7 +681,7 @@ def commands_from_events(events, tools):
                 row["start"] = stamp
         else:
             row.update(end=data.get("ended", stamp), exit_code=data.get("exit_code"),
-                       state=data.get("state"), duration=data.get("duration"))
+                       state="denied" if data.get("hook_blocked") else data.get("state"), duration=data.get("duration"))
             if data.get("ended") is not None:
                 row["ended_reported"] = True
                 # An agent can finish before xframe saves the start of a fast tool.
@@ -773,19 +806,63 @@ def summary(book, changed):
         parts.append(_count(len(book["commands"]), "command") + (f", {failed:,} failed" if failed else ""))
         if unchecked:
             parts.append("files not checked")
+    for key, noun in (("mcp_calls", "MCP call"), ("hooks", "hook")):
+        if book.get(key):
+            parts.append(_count(len(book[key]), noun))
     if changed:
-        if book["look_only"]:
+        if book.get("look_only"):
             if not book.get("reviewing"):
                 return " · ".join(["you asked for a check", *parts])
             return " · ".join([history.review_change_line(len(changed)), *parts[1:]])
     if not parts and book.get("method") != reply_places.METHOD and any(
-            note.startswith("xframe could not") for note in book["notes"]):
+            note.startswith("xframe could not") for note in book.get("notes", ())):
         parts.append("see /evidence for what could not be read")
     return "xframe saw: " + " · ".join(parts) if parts else ""
 
 
-def details(book, *, row_limit=None):
+def event_sections(book, *, group=None, expand=False):
+    sections = []
+    for name, key in (("MCP", "mcp_calls"), ("hooks", "hooks")):
+        if group and name.lower() != group:
+            continue
+        records = book.get(key)
+        if records is None:
+            sections.append((f"{name}: not recorded", []))
+            continue
+        if key == "mcp_calls":
+            failed = sum(call["status"] == "failed" for call in records)
+            title = f"MCP: {_count(len(records), 'call')} · {failed} failed"
+        else:
+            title = f"hooks: {len(records)} ran · {sum(h['blocked'] is True for h in records)} blocked"
+            if pending := sum(h["blocked"] is None for h in records):
+                title += f" · {_count(pending, 'outcome')} not recorded"
+        rows = []
+        if records and (expand or group):
+            if key == "mcp_calls":
+                for call in records:
+                    seconds = call["seconds"]
+                    timing = "time not recorded" if seconds is None else f"{seconds:.3f} s"
+                    name = ".".join(filter(None, (call["server"], call["tool"]))) or "tool not recorded"
+                    arguments = call["arguments"] or "arguments not recorded"
+                    rows.append((call["status"], redact.terminal(f"{name} · {timing} · {arguments}")))
+            else:
+                for hook in records:
+                    tool = hook["tool"]
+                    if not tool and hook["event"] in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
+                        tool = "tool not reported"
+                    detail = " · ".join(filter(None, (hook["event"], tool, hook["message"])))
+                    state = {True: "blocked", False: "allowed", None: "outcome not recorded"}[hook["blocked"]]
+                    rows.append((state, redact.terminal(detail)))
+        elif records:
+            title += f"   /evidence {name.lower()}"
+        sections.append((title, rows))
+    return sections
+
+
+def details(book, *, row_limit=None, group=None, expand=False):
     """Headings and rows shared by the transcript list and plain view."""
+    if group:
+        return event_sections(book, group=group)
     sections = []
     omitted = 0
 
@@ -836,6 +913,7 @@ def details(book, *, row_limit=None):
         sections.append(("No file changes or commands observed.", []))
     if not scoped:
         sections.append((f"Source version · {_version(book['source'])}", []))
+    sections.extend(event_sections(book, expand=expand))
     sections.extend((note, []) for note in book["notes"])
     if omitted:
         sections.append((f"{omitted:,} more rows: /evidence all", []))

@@ -28,9 +28,9 @@ import asyncio
 from decimal import Decimal
 from pathlib import Path
 
-from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Compacted, Compacting, Done, Error, Exit, Model, Notice,
+from agents.base import (LINE_LIMIT, AgentAdapter, Capabilities, Compacted, Compacting, Done, Error, Exit, Hook, Model, Notice,
                          ProtocolError, ProtocolMismatch, Text, TextDelta, Tool, Turn, Usage, Context, die_with_parent,
-                         closed_names, first_error_line, kept, model_options, neutral_folder, no, short_path,
+                         closed_names, event_label, first_error_line, kept, mcp_metadata, model_options, neutral_folder, no, short_path,
                          token_counts, token_total, tool_path, tool_reads, valid_token_count, yes)
 from textsafe import clean, one_line
 import redact
@@ -249,6 +249,7 @@ class Parser:
             return []
         status = item.get("status")
         code, command, cwd, paths, reads = None, None, None, (), ()
+        mcp = None
         if kind == "command_execution":
             command = unwrap_command(item.get("command"))
             summary = one_line(redact.command(command), 400)
@@ -262,7 +263,8 @@ class Parser:
                                          for c in changes if isinstance(c, dict)), 400)
             failed = status == "failed"
         elif kind == "mcp_tool_call":
-            summary = one_line(f"{item.get('server', '')}.{item.get('tool', '')}".strip("."), 200)
+            mcp = mcp_metadata(item.get("server"), item.get("tool"), item.get("arguments"))
+            summary = ".".join(part for part in (mcp["server"], mcp["tool"]) if part)
             failed = status == "failed" or bool(item.get("error"))
             reads = tool_reads(item.get("tool"), item.get("arguments"), self.workspace)
         elif kind == "web_search":
@@ -276,13 +278,10 @@ class Parser:
             state = "running"
         else:
             state = "error" if failed else "ok"
-        output = item.get("aggregated_output") or ""
-        if kind == "mcp_tool_call" and item.get("error"):
-            error = item["error"]
-            output = error.get("message", "") if isinstance(error, dict) else str(error)
+        output = "" if mcp else item.get("aggregated_output") or ""
         return [Tool(item.get("id", ""), self.TOOL_TYPES[kind], summary, state, clean(output),
                      exit_code=code if type(code) is int else None, cwd=cwd, command=command,
-                     file_paths=paths, read_paths=reads)]
+                     file_paths=paths, read_paths=reads, mcp=mcp)]
 
 
 def _seconds(milliseconds):
@@ -294,6 +293,7 @@ def tool_from_item(item, workspace, completed):
     kind = item.get("type")
     status = item.get("status")
     timing = {}
+    mcp = None
     command, cwd, paths, reads = None, None, (), ()
     if kind == "commandExecution":
         command = unwrap_command(item.get("command"))
@@ -314,11 +314,14 @@ def tool_from_item(item, workspace, completed):
         failed, output = status in ("failed", "declined"), ""
     elif kind == "mcpToolCall":
         name = "MCP"
-        summary = one_line(f"{item.get('server', '')}.{item.get('tool', '')}".strip("."), 200)
+        mcp = mcp_metadata(item.get("server"), item.get("tool"), item.get("arguments"))
+        summary = ".".join(part for part in (mcp["server"], mcp["tool"]) if part)
         error = item.get("error")
         failed = status == "failed" or bool(error)
         reads = tool_reads(item.get("tool"), item.get("arguments"), workspace)
-        output = (error.get("message", "") if isinstance(error, dict) else str(error or ""))
+        output = ""
+        timing = {"duration": _seconds(item.get("durationMs")), "started": _seconds(item.get("startedAtMs")),
+                  "ended": _seconds(item.get("completedAtMs"))}
     elif kind == "webSearch":
         name, summary, failed, output = "Search", one_line(item.get("query", ""), 400), False, ""
     else:
@@ -330,7 +333,32 @@ def tool_from_item(item, workspace, completed):
     else:
         state = "error" if failed else "ok"
     return Tool(item.get("id", ""), name, summary, state, clean(output),
-                cwd=cwd, command=command, file_paths=paths, read_paths=reads, **timing)
+                cwd=cwd, command=command, file_paths=paths, read_paths=reads, mcp=mcp, **timing)
+
+
+def hook_from_run(run, *, started=False):
+    """An app-server hook run has its own id but no tool id or name."""
+    if not isinstance(run, dict):
+        return None
+    hook_id, event, status = run.get("id"), event_label(run.get("eventName")), run.get("status")
+    if not isinstance(hook_id, str) or not hook_id or not event:
+        return None
+    label = event[0].upper() + event[1:]
+    if started:
+        return Hook(label, "", None, event_label(run.get("statusMessage"), None), id=hook_id) if status == "running" else None
+    if status not in ("completed", "blocked", "failed", "stopped"):
+        return None
+    entries = run.get("entries")
+    message = event_label(run.get("statusMessage"), None)
+    for entry in entries if isinstance(entries, list) else ():
+        if not isinstance(entry, dict) or not isinstance(entry.get("text"), str) or not entry["text"].strip():
+            continue
+        if entry.get("kind") in ("error", "warning", "feedback", "stop"):
+            message = event_label(entry["text"], None)
+            break
+        if not message and entry.get("kind") == "context" and event == "userPromptSubmit" and status == "completed":
+            message = "Added context to the prompt."
+    return Hook(label, "", status in ("blocked", "stopped"), message, id=hook_id)
 
 
 class AppServerTurn(Turn):
@@ -439,6 +467,8 @@ class AppServerTurn(Turn):
         open_text = {}                       # agentMessage id: its text so far, until it completes
         compacting = set()
         compacted = set()
+        started_hooks = set()
+        completed_hooks = set()
         try:
             try:
                 # The stop flag is checked before every step: Esc before turn/start means
@@ -545,7 +575,14 @@ class AppServerTurn(Turn):
                             yield Compacted(boundary_id=item_id)
                         continue
                 self.observe_item(method, params)
-                if method == "item/agentMessage/delta":
+                if method in ("hook/started", "hook/completed") and turn_id and params.get("turnId") == turn_id:
+                    starting = method == "hook/started"
+                    hook = hook_from_run(params.get("run"), started=starting)
+                    if (params.get("threadId") == self.session_id and hook and hook.id not in completed_hooks
+                            and (not starting or hook.id not in started_hooks)):
+                        (started_hooks if starting else completed_hooks).add(hook.id)
+                        yield hook
+                elif method == "item/agentMessage/delta":
                     if params.get("itemId"):
                         open_text[params["itemId"]] = open_text.get(params["itemId"], "") + params.get("delta", "")
                     yield TextDelta(params.get("delta", ""))    # cleaned as a stream in Turn.events
@@ -571,6 +608,11 @@ class AppServerTurn(Turn):
                     else:
                         tool = tool_from_item(item, self.workspace, method == "item/completed")
                         if tool:
+                            if tool.mcp:
+                                if method == "item/started" and tool.started is None:
+                                    tool.started = _seconds(params.get("startedAtMs"))
+                                if method == "item/completed" and tool.ended is None:
+                                    tool.ended = _seconds(params.get("completedAtMs"))
                             tools.add(tool.id)
                             yield tool
                 elif method == "thread/tokenUsage/updated":
