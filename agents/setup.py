@@ -3,6 +3,7 @@
 import shlex
 
 import agents
+import redact
 from agents.discovery import short_path
 from textsafe import one_line
 
@@ -15,6 +16,8 @@ INSTALL = {
 
 WATCH = "Full-screen xframe keeps looking and continues as soon as an agent is ready."
 API = "No subscription? F2 sets up an API provider (it still needs one of the two programs installed)."
+# Plain mode and the shell have no F2.
+API_SHELL = "No subscription? `xframe provider add` sets up an API provider (it still needs one of the two programs installed)."
 
 
 def fact(status):
@@ -25,7 +28,7 @@ def fact(status):
     if state == "not installed":
         state, step = "not found", install
     elif state in ("cannot start", "did not answer"):
-        reason = status.reason.removeprefix("cannot start: ")
+        reason = redact.text(status.reason.removeprefix("cannot start: "))    # its own words may hold a key
         state, step = "cannot start", install
     elif state in ("not logged in", "login failed") and status.id in INSTALL:
         binary = status.id
@@ -49,8 +52,9 @@ def fact(status):
     return dict(id=status.id, name=name, state=state, reason=one_line(reason), path=path, next_step=step, docs=docs)
 
 
-def lines(facts, width=80):
-    """Pairs of text and style role. Commands have their own complete line."""
+def lines(facts, width=80, screen=True):
+    """Pairs of text and style role. Commands have their own complete line. screen=False: plain
+    mode and the shell, where F2 does nothing."""
     has_command = any(row["state"] in ("not found", "cannot start", "not signed in", "found, native terminal only")
                       for row in facts)
     yield ("Agent setup · run commands in another terminal" if has_command else "Agent setup"), "heading"
@@ -63,17 +67,19 @@ def lines(facts, width=80):
             role = {"not found": "missing", "cannot start": "error"}.get(state, "waiting")
             if state == "not signed in":
                 state = "found, not signed in"
+                if row["path"]:
+                    state += "  " + short_path(row["path"])
             elif state == "cannot start":
                 state = f"found but cannot start: {row['reason']}"
             yield one_line(f"{row['name']} · {state}", width), role
         if step:
             yield "  " + step, "plain"
     yield WATCH, "plain"
-    yield API, "plain"
+    yield (API if screen else API_SHELL), "plain"
 
 
 def text(facts):
-    return "\n".join(line for line, _ in lines(facts))
+    return "\n".join(line for line, _ in lines(facts, screen=False))
 
 
 def inspect(ws):

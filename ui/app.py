@@ -2044,7 +2044,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def select_ready_agent(self, statuses):
         ready = next((s.id for s in statuses if s.usable and s.id in setup.INSTALL), None)
-        if ready and self.pane.agent in setup.INSTALL and not self.ws.status().usable and not self.running:
+        mine = self.ws.status()
+        # An agent that is only being checked again keeps the selection (back from its own window).
+        if ready and self.pane.agent in setup.INSTALL and not mine.usable and mine.state != "checking" \
+                and not self.running:
             self.select(self.bring_back(ready), remember=False)
 
     @work(group="view", exclusive=True)
@@ -2078,6 +2081,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.setup_card and self.setup_card.is_attached and self.last_item is self.setup_card:
             self.update_setup_card(text)
         else:
+            if self.setup_card and self.setup_card.is_attached:
+                await self.transcript.discard(self.setup_card)     # one card: an older one would contradict it
             self.setup_card = Line("", text)
             await self.add(self.setup_card, mutable=True)
 
@@ -2109,13 +2114,26 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     async def refresh_program(self, key, manual=False, focus=False):
         adapter = agents.get(key)
         state = next((s.state for s in self.welcome.agents if s.id == key), "checking")
+        # A message that waits for this agent's sign-in keeps the check going, like an empty first start.
+        held = [p for p in self.panes.values() if p.agent == key and p.needs in ("login", "start")]
         changed = await asyncio.to_thread(adapter.refresh_installation, self.ws.run_folder(), state, manual,
-                                          self.setup_waiting, self.FOCUS_ACCOUNT_WAIT if focus else None)
-        if changed and not self.leaving:
+                                          self.setup_waiting or bool(held),
+                                          self.FOCUS_ACCOUNT_WAIT if focus else None)
+        if self.leaving:
+            return
+        # The same file put back counts as no change for the check, but what is shown must follow.
+        if changed or self.ws.status(key).state != state:
             self.refresh_facts()
             if adapter.program and self.ws.status(key).usable:
                 await self.ws.refresh_view(key)
                 self.refresh_facts()
+        if held and self.ws.status(key).usable:
+            for pane in held:
+                pane.needs = None                  # signed in (or it starts now): its waiting messages go
+            self.show_queue()
+            self.refresh_agents_line()
+            if self.queue:
+                await self.send_next()
 
     # -- ticking --------------------------------------------------------------
     def tick(self):

@@ -194,7 +194,7 @@ class Session(unittest.TestCase):
         self.assertTrue(path.startswith(str(box.dir / "state")))          # XFRAME's own state folder
         self.assertEqual(argv[1:], ["--model", "haiku", "--tools", "", "--strict-mcp-config", "--settings", path])
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["cwd"], str(Path(os.path.expanduser("~")).resolve()))   # the home folder
+        self.assertEqual(calls[0]["cwd"], str(box.home.resolve()))   # the home folder (the sandbox's own)
 
     def test_the_hidden_program_has_the_pty_as_its_controlling_terminal(self):
         with voice_box() as box:

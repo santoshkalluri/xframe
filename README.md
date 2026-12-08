@@ -27,7 +27,8 @@ top of the chat and scrolls away with it; `/new` shows it again.
 ## First start
 
 Use Python 3.11 or later and either agent program with its own sign-in. After
-[installing xframe](#install), pick one command to run in another terminal.
+[installing xframe](#install), pick one agent and run its two commands in another
+terminal: first install, then sign in.
 
 | Agent | Install with npm | Sign in |
 | --- | --- | --- |
@@ -40,6 +41,18 @@ what to do next. Leave the window open while you install or sign in. When the
 card says “Codex is ready.” or “Claude Code is ready.”, type your first message.
 Use `/setup` to see both agents and their paths later. In plain line mode,
 `/setup` runs the check again.
+
+If the shell answers `command not found` to a sign-in command, the program is
+installed outside PATH. Use the full sign-in command the card shows for it.
+
+A message you send while an agent is signed out waits. It goes out by itself
+once xframe sees the sign-in (it looks again about every half minute, when you
+come back to the window, and on `/setup`).
+
+In a folder the agent has not worked in before, the agent itself first asks
+whether it may work there. xframe says so in one line and names the key that
+opens the agent's own window; answer there, and the message goes out. See
+[Trust](#trust).
 
 xframe looks on PATH first, then in `~/.local/bin`, `~/.claude/local`, `~/bin`,
 the `bin` under the prefix in `~/.npmrc`, `~/.npm-global/bin`, the newest Node
@@ -827,7 +840,8 @@ across XFRAME with no other change.
 Python 3.11 or later.
 
     python3 -m venv .venv
-    uv pip install --python .venv/bin/python -r requirements.txt
+    .venv/bin/python -m pip install -r requirements.txt
+    mkdir -p ~/.local/bin
     ln -s "$PWD/xframe" ~/.local/bin/xframe
 
 ## Tests

@@ -174,6 +174,120 @@ class FirstStart(unittest.TestCase):
                     self.assertEqual(auth_calls(box), after)
             asyncio.run(scenario())
 
+    def test_a_message_that_waited_for_sign_in_goes_once_after_sign_in(self):
+        with Sandbox(agents=("claude",)) as box:
+            login = box.dir / "login"
+            login.write_text("out")
+            os.environ["FAKE_LOGIN_FILE"] = str(login)
+
+            async def scenario():
+                app = XframeApp(box.db, box.workspace)
+                async with app.run_test(size=(120, 32)) as pilot:
+                    await until(pilot, lambda: app.ws.status("claude").state == "not logged in")
+                    app.composer.set_value("Sent while signed out [fake:bookquiet]")
+                    await pilot.press("enter")
+                    await until(pilot, lambda: "waits until you log in" in plain_screen(app))
+                    self.assertFalse(box.turn_calls())
+                    login.write_text("in")
+                    app.composer.set_value("/setup")
+                    await pilot.press("enter")
+                    await until(pilot, lambda: len(box.turn_calls()) == 1, timeout=10)
+                    await until(pilot, lambda: not app.running and not app.queue, timeout=10)
+                    self.assertNotIn("waits until you log in", plain_screen(app))
+                    self.assertIsNone(app.pane.needs)
+                    app.composer.set_value("Only this one [fake:bookquiet]")
+                    await pilot.press("enter")
+                    await until(pilot, lambda: len(box.turn_calls()) == 2, timeout=10)
+                    await until(pilot, lambda: not app.running, timeout=10)
+                    self.assertEqual(len(box.turn_calls()), 2)
+            asyncio.run(scenario())
+
+    def test_a_waiting_message_keeps_the_sign_in_check_going_beside_a_ready_agent(self):
+        with Sandbox() as box:
+            login = box.dir / "login"
+            login.write_text("out")
+            os.environ["FAKE_LOGIN_FILE"] = str(login)
+
+            async def scenario():
+                app = XframeApp(box.db, box.workspace)
+                async with app.run_test(size=(120, 32)) as pilot:
+                    await until(pilot, lambda: app.ws.status("claude").state == "not logged in")
+                    await until(pilot, lambda: app.ws.status("codex").usable)
+                    app.select("claude", remember=False)
+                    app.composer.set_value("Waits for sign-in [fake:bookquiet]")
+                    await pilot.press("enter")
+                    await until(pilot, lambda: app.panes["claude"].needs == "login")
+                    login.write_text("in")
+                    agents.get("claude")._account_at = 0          # the retry time has passed
+                    app.poll_setup()                              # the timer, no key pressed
+                    await until(pilot, lambda: any(c["agent"] == "claude" for c in box.turn_calls()), timeout=10)
+                    await until(pilot, lambda: not app.running, timeout=10)
+                    self.assertFalse(app.queue)
+            asyncio.run(scenario())
+
+    def test_the_same_program_put_back_brings_the_message_hint_back(self):
+        with Sandbox(agents=("codex",)) as box:
+            async def scenario():
+                app = XframeApp(box.db, box.workspace)
+                async with app.run_test(size=(100, 32)) as pilot:
+                    await until(pilot, lambda: app.ws.status("codex").usable)
+                    await until(pilot, lambda: app.composer.placeholder == "Message Codex")
+                    target = os.readlink(box.bin / "codex")
+                    (box.bin / "codex").unlink()
+                    app.composer.set_value("Anyone there?")
+                    await pilot.press("enter")
+                    await until(pilot, lambda: "Codex is not installed. /setup shows how to install it." in plain_screen(app))
+                    await until(pilot, lambda: app.composer.placeholder == "no agent installed")
+                    (box.bin / "codex").symlink_to(target)         # the very same file again
+                    app.poll_setup()
+                    await until(pilot, lambda: app.composer.placeholder == "Message Codex", timeout=8)
+            asyncio.run(scenario())
+
+    def test_setup_twice_leaves_one_card(self):
+        with Sandbox(agents=("claude",)) as box:
+            async def scenario():
+                app = XframeApp(box.db, box.workspace)
+                async with app.run_test(size=(110, 40)) as pilot:
+                    await until(pilot, lambda: app.ws.status("claude").usable)
+                    for words in ("/setup", "/help", "/setup"):
+                        app.composer.set_value(words)
+                        await pilot.press("enter")
+                        await pilot.pause(0.3)
+                    await until(pilot, lambda: plain_screen(app).count("Agent setup") >= 1)
+                    self.assertEqual(sum(str(getattr(w, "text", "")).startswith("Agent setup")
+                                         for w in app.transcript.children), 1)
+            asyncio.run(scenario())
+
+    def test_a_program_removed_during_its_check_is_never_ready(self):
+        with Sandbox(agents=("claude",)) as box:
+            adapter = agents.get("claude")
+            real = type(adapter).check
+            seen = []
+
+            def check(self, workspace=None):
+                first = not seen
+                seen.append(1)
+                result = real(self, workspace)
+                if first:
+                    (box.bin / "claude").unlink()                  # gone while its first check ran
+                return result
+            with patch.object(type(adapter), "check", check):
+                adapter.check_once(str(box.workspace), again=True)
+            self.assertIsNone(adapter.program)                     # what the screen reads until the next check
+            self.assertEqual(adapter.capabilities(probe=False).installed.reason,
+                             "not found in PATH or the usual install folders")
+
+    def test_the_start_error_on_the_card_hides_a_key(self):
+        from agents import setup
+        with Sandbox(agents=("claude",)) as box:
+            os.environ["FAKE_CLAUDE_START_ERROR"] = "cannot load: ANTHROPIC_API_KEY=sk-ant-api03-GENERATEDGENERATEDGENERATED1234 rejected"
+            from workspace import Workspace
+            card = setup.text(setup.inspect(Workspace(box.db)))
+            self.assertIn("found but cannot start", card)
+            self.assertNotIn("GENERATEDGENERATED", card)
+            self.assertNotIn("F2", card)                           # the shell and plain mode have no F2
+            self.assertIn("xframe provider add", card)
+
     def test_focus_adds_second_agent_without_a_card_or_a_switch(self):
         with Sandbox(agents=("claude",)) as box:
             async def scenario():

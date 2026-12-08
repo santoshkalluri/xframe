@@ -292,6 +292,8 @@ class Capabilities:
         if capability.reason == NOT_CHECKED:       # unknown yet is never "not supported"
             return f"{self.name} is still being checked; try again in a moment."
         if what == "installed":
+            if self.id in ("claude", "codex") and capability.reason.startswith("not found"):
+                return f"{self.name} is not installed. /setup shows how to install it."
             return f"{self.name} is not installed ({capability.reason})."
         return f"{self.WORDS[what].capitalize()} is not supported by {self.name}: {capability.reason}."
 
@@ -534,6 +536,10 @@ class AgentAdapter:
             changed = program != getattr(self, "_checked_program", None)
             if again or changed or not getattr(self, "_checked", False) or (program and program.path not in self._facts):
                 self.check(workspace)
+                if program and not self.still_installed():
+                    self.detect()                  # removed while it was being checked: never "ready"
+                    if self.program != program:
+                        self.check(workspace)
                 return True
             if refresh_account and program and not self._facts.get(program.path, {}).get("error"):
                 self.read_account(workspace)
