@@ -1,5 +1,6 @@
 """A short record of what happened since an entry last heard from this chat."""
 
+import dataclasses
 from dataclasses import dataclass
 import sqlite3
 
@@ -16,6 +17,10 @@ LIMIT = 1200
 CUE = ('xframe keeps a searchable record of earlier work in this folder by both agents: '
        'run xframe find "words" when earlier work matters.')
 CUE_ROW = "lookup cue sent"
+RECALL = ('This chat was compacted, so details of its earlier turns may be missing from your context. xframe kept '
+          'every turn in full{turns}. Before you rely on an earlier decision, command, result or instruction that '
+          'you cannot see, run xframe find "words", or xframe find --turn N to read one turn.')
+RECALL_ROW = "lookup cue sent again (chat compacted)"
 
 
 def enabled(db):
@@ -38,27 +43,56 @@ def session_needs_cue(db, native_id):
            LIMIT 1""", (native_id,)).fetchone()
 
 
+def compacted_since_cue(db, native_id):
+    """True when this agent session was compacted after the last lookup line it was given."""
+    compacted, told = db.execute(
+        """SELECT max(CASE WHEN e.kind='notice' AND json_extract(e.payload, '$.compaction.boundary_id') IS NOT NULL
+                           THEN e.id END),
+                  max(CASE WHEN e.kind='user' AND json_extract(e.payload, '$.aware_cue') THEN e.id END)
+           FROM turns t JOIN turn_events e ON e.turn_id=t.id
+           WHERE t.native_id=? AND e.kind IN ('notice', 'user') AND json_valid(e.payload)""", (native_id,)).fetchone()
+    return compacted is not None and (told is None or compacted > told)
+
+
+def recall_line(db, native_id):
+    first, last = db.execute("SELECT min(id), max(id) FROM turns WHERE native_id=?", (native_id,)).fetchone()
+    turns = "" if first is None else (f" (its turn here is number {first})" if first == last else
+                                      f" (its turns here have numbers from {first} to {last})")
+    return RECALL.format(turns=turns)
+
+
 @dataclass(frozen=True)
 class Added:
     block: str
     ids: tuple
     row: str
     cue: bool
+    recall: str = ""        # the lookup line for a compacted chat; it takes the place of the first-message line
+
+    @property
+    def line(self):
+        return self.recall or (CUE if self.cue else "")
 
     def append(self, prompt):
-        return "\n\n".join(part for part in (str(prompt), self.block, CUE if self.cue else "") if part)
+        return "\n\n".join(part for part in (str(prompt), self.block, self.line) if part)
 
     def saved(self):
         return {**({"aware_turns": self.ids, "aware_row": self.row} if self.ids else {}),
-                **({"aware_cue": True} if self.cue else {})}
+                **({"aware_cue": True} if self.cue else {}),
+                **({"aware_recall": True} if self.recall else {})}
 
     @property
     def shown(self):
+        if self.recall:
+            return f"{self.row} · {RECALL_ROW}" if self.row else RECALL_ROW
         return self.row or CUE_ROW
 
 
 def saved_row(asked):
-    return asked.get("aware_row") or (CUE_ROW if asked.get("aware_cue") else "")
+    row = asked.get("aware_row") or ""
+    if asked.get("aware_recall"):
+        return f"{row} · {RECALL_ROW}" if row else RECALL_ROW
+    return row or (CUE_ROW if asked.get("aware_cue") else "")
 
 
 class EchoFilter:
@@ -69,7 +103,7 @@ class EchoFilter:
         self.pending = ""
 
     def add(self, addition):
-        for part in (addition.block, CUE if addition.cue else ""):
+        for part in (addition.block, addition.line):
             self.add_block(part)
 
     def add_block(self, part):
@@ -223,9 +257,11 @@ def prepare(db, conversation, native_id, name, *, cue=True, already=()):
         return None
     try:
         add_cue = cue and session_needs_cue(db, native_id)
+        recall = recall_line(db, native_id) if cue and not add_cue and compacted_since_cue(db, native_id) else ""
         if not conversation:
-            return Added("", (), "", True) if add_cue else None
-        return _prepare(db, conversation, native_id, name, add_cue, already)
+            return Added("", (), "", True, recall) if add_cue or recall else None
+        added = _prepare(db, conversation, native_id, name, add_cue or bool(recall), already)
+        return dataclasses.replace(added, recall=recall) if recall and added is not None else added
     except sqlite3.OperationalError as exc:
         # A busy history reader must not keep the owner's message from the agent.
         if not any(word in str(exc).lower() for word in ("locked", "busy")):

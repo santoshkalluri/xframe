@@ -44,6 +44,19 @@ matching saved turns from that folder. Run `xframe find --turn 42` to read the
 saved message, reply, commands, changed files and verdict. Use `/aware` to
 check the setting. Use `/aware off` or `/aware on` to change it.
 
+When an agent compacts a chat it works from a summary, and exact details of
+earlier turns (a command, an error line, a number) can be gone. XFRAME keeps
+every turn in full, so the first message after a compaction ends with one
+line: the chat was compacted, its turns have numbers from A to B, and
+`xframe find "words"` or `xframe find --turn N` reads them. The row under your
+message says `lookup cue sent again (chat compacted)`. It is sent once per
+compaction.
+
+XFRAME marks a compaction when the agent reports one. It also marks one when a
+large context (60,000 tokens or more) loses 40% or more between two readings
+without a report: `Chat compacted here by Claude Code · about 357,000 → about
+89,000 tokens (seen from the context size)`.
+
 ## Skill hints
 
 XFrame can add one short block after your words and the chat awareness record.

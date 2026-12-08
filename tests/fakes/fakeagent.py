@@ -1023,7 +1023,8 @@ def claude_turn(native_id, mode, prompt=""):
         stream_text(BOOK_REPLY)
         result(BOOK_REPLY)
         return
-    if mode in ("compactauto", "compactmanual", "compactbad", "fill", "low", "near"):
+    if mode in ("compactauto", "compactmanual", "compactbad", "fill", "low", "near", "steady"):
+        # "steady": a reply in a chat that stays the size compactauto left it (no compaction).
         def system(subtype, **data):
             emit({"type": "system", "subtype": subtype, "session_id": native_id,
                   "uuid": str(uuid.uuid4()), **data}, 0)

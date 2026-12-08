@@ -534,6 +534,28 @@ def compaction_window(db, agent, model):
     return reported_context_window(db, agent, model) or UNKNOWN_CONTEXT_WINDOW
 
 
+COMPACTION_DROP_FROM = 60_000
+
+
+def last_context_used(db, native_id):
+    """The newest context reading saved for this agent session, or None."""
+    try:
+        row = db.execute(
+            """SELECT json_extract(e.payload, '$.used') FROM turns t JOIN turn_events e ON e.turn_id=t.id
+               WHERE t.native_id=? AND e.kind='context' AND json_valid(e.payload)
+               ORDER BY e.id DESC LIMIT 1""", (native_id,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row and type(row[0]) is int and row[0] > 0 else None
+
+
+def compaction_drop(before, after):
+    """A large context that lost 40% or more between two readings was compacted, reported or not.
+    (Real Claude Code compactions have gone unreported: 25 in one long chat, none saved.)"""
+    return (type(before) is int and type(after) is int
+            and before >= COMPACTION_DROP_FROM and 0 < after * 10 <= before * 6)
+
+
 def compaction_seen(db, native_id, agent, boundary_id):
     if not boundary_id:
         return False

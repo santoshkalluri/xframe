@@ -868,6 +868,8 @@ class Workspace:
         not_sent = False
         context_seen = False
         reported_model = ""
+        last_used = history.last_context_used(self.db, native_id)
+        compaction_reported = False
         try:
             self.turn_agent = self.agent
             if observe:
@@ -990,11 +992,23 @@ class Workspace:
                 if isinstance(event, events.ContextWindow):
                     history.observe_context_window(self.db, self.agent, event.model, event.size)
                 if isinstance(event, events.Compacted):
+                    compaction_reported = True
                     if history.compaction_seen(self.db, native_id, self.agent, event.boundary_id):
                         continue
                     window = history.compaction_window(self.db, self.agent, reported_model)
                     event = compaction_notice(self.name, reported_model, event, window)
                 if isinstance(event, events.Context):
+                    if not compaction_reported and history.compaction_drop(last_used, event.used):
+                        # The agent did not say it compacted, but the context it works from shrank.
+                        seen = events.Notice(
+                            f"Chat compacted here by {self.name} · about {last_used:,} → about {event.used:,} "
+                            "tokens (seen from the context size)", "xframe",
+                            {"trigger": "seen", "pre_tokens": last_used, "post_tokens": event.used,
+                             "boundary_id": f"seen:{log.turn_id}:{event.used}", "model": reported_model,
+                             "learn": False})
+                        recorder.add(seen)
+                        yield seen
+                    last_used, compaction_reported = event.used, False
                     point = history.compaction_point(self.db, self.agent, reported_model)
                     if history.compaction_warning_due(self.db, native_id, event.used, point):
                         notice = events.Notice(
