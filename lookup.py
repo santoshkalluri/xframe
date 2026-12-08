@@ -6,6 +6,7 @@ import re
 import sqlite3
 
 import aware
+import chat_memory
 import chat_evidence
 import history
 from quoted_text import quote
@@ -56,12 +57,14 @@ def _connect(path):
 
 
 def read(path, folder, words, turn):
+    rule = (re.fullmatch(r"rule:([1-9][0-9]{0,17})", words[0])
+            if turn is None and len(words) == 1 else None)
     if turn is not None:
         if words or not re.fullmatch(r"[0-9]{1,19}", turn) or not 0 < int(turn) < 2**63:
             raise ValueError(USAGE)
-    else:
+    elif not rule:
         query = query_for(words)
-    if turn is None:
+    if turn is None and not rule:
         results = saved_find.scan(_connect(path), query, None, Event(), workspace=folder)
         lines = [HEADER]
         for index, hit in enumerate(results.hits[:DISPLAY_LIMIT], 1):
@@ -79,7 +82,20 @@ def read(path, folder, words, turn):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        _, eligible = saved_find.folder_entries(db, folder)
+        chats, eligible = saved_find.folder_entries(db, folder)
+        if rule:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='chat_rules'").fetchone():
+                row = db.execute("SELECT chat,turn,words,manual,active,replaced FROM chat_rules WHERE id=?",
+                                 (int(rule[1]),)).fetchone()
+                if row and row["chat"] in chats:
+                    origin = "manual" if row["manual"] else f"turn {row['turn']}"
+                    state = "active" if row["active"] and not row["replaced"] else "retired"
+                    active = db.execute("SELECT id FROM chat_rules WHERE chat=? AND active=1 AND replaced IS NULL "
+                                        "ORDER BY id DESC", (row["chat"],))
+                    ids = ", ".join(str(number) for number, in active) or "none"
+                    return (f"{HEADER}\nActive rule IDs in this chat: {ids}\nOwner rule #{rule[1]} · {origin} · {state}\n"
+                            + reply_pack.safe(row["words"]))
+            raise TurnNotFound(saved_find.NO_MATCH)
         turn_id = int(turn)
         row = db.execute("SELECT native_id, task_id FROM turns WHERE id=?", (turn_id,)).fetchone()
         if not row or row["native_id"] not in eligible or row["task_id"]:
@@ -92,6 +108,7 @@ def read_turn(db, turn_id):
     owners, answers, tools, verdicts = [], [], [], []
     files, commands, source = [], None, None
     damaged = False
+    final_question = ""
     # Decode each payload here so SQLite cannot abort the scan on damaged UTF-8.
     for kind, stamp, raw in db.execute("SELECT kind, stamp, CAST(payload AS BLOB) FROM turn_events "
                                        "WHERE turn_id=? ORDER BY seq", (turn_id,)):
@@ -111,6 +128,8 @@ def read_turn(db, turn_id):
                 owners.append(words)
             elif kind == "text" and data["text"].strip():
                 answers.append(reply_pack.answer_text(data))
+                if not data.get("partial"):
+                    final_question = chat_memory.final_question(data)
             elif kind == "chat_evidence" and commands is None:
                 names = [quote(path, inline=True, filename=True) for path in aware.file_names(data)]
                 saved_commands = data.get("commands")
@@ -143,11 +162,30 @@ def read_turn(db, turn_id):
     lines = [HEADER, f"Turn {turn_id}"]
     if damaged:
         lines.append(UNREADABLE_PART)
-    lines.extend(["Owner's message", quote(owner) if owner else "None saved.",
-                  "Reply", quote(answer, limit=6000) if answer else "None saved."])
+    shown_reply = quote(answer, limit=6000) if answer else "None saved."
+    lines.extend(["Owner's message", quote(owner) if owner else "None saved.", "Reply", shown_reply])
+    if final_question and final_question not in shown_reply:
+        # A question may close between delivery of its address and the agent's lookup.
+        lines.extend(["Final question", reply_pack.safe(final_question)])
     for title, values in (("Commands", commands), ("Changed files", files), ("Verdict", verdicts)):
         lines.append(title)
         lines.extend(values or ["None saved."])
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='chat_questions'").fetchone():
+        chat, = db.execute("SELECT COALESCE(conversation,native_id) FROM turns WHERE id=?", (turn_id,)).fetchone()
+        active = db.execute("SELECT id FROM chat_rules WHERE chat=? AND active=1 AND replaced IS NULL ORDER BY id",
+                            (chat,))
+        if rules := ", ".join(str(number) for number, in active):
+            lines.append("Active rule IDs (xframe find rule:N): " + rules)
+        pending = db.execute("""SELECT DISTINCT q.turn FROM chat_questions q JOIN turns t ON t.id=q.turn
+                                WHERE q.chat=? AND (q.speaker='agent' OR t.outcome IN ('failed','crashed','interrupted'))
+                                ORDER BY q.turn""", (chat,))
+        if turns := ", ".join(str(number) for number, in pending):
+            lines.append("Open question turns (xframe find --turn N): " + turns)
+        for speaker, words in db.execute("SELECT q.speaker,q.words FROM chat_questions q JOIN turns t ON t.id=q.turn "
+                                         "WHERE q.turn=? AND (q.speaker='agent' OR t.outcome IN "
+                                         "('failed','crashed','interrupted'))", (turn_id,)):
+            if speaker != "agent" or words != final_question:
+                lines.extend([f"Question from {speaker}", reply_pack.safe(words)])
     return "\n".join(lines)
 
 

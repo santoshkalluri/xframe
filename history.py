@@ -19,6 +19,7 @@ import sqlite3
 import time
 from weakref import WeakValueDictionary
 
+import chat_memory
 import redact
 import sessions
 import textsafe
@@ -44,6 +45,8 @@ def initialize(db):
             seq INTEGER NOT NULL, stamp REAL NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS turn_events_turn ON turn_events(turn_id, seq);
     """)
+    if db.execute("SELECT 1 FROM pragma_table_info('turns') WHERE name='conversation'").fetchone():
+        chat_memory.initialize(db)
     # When this database started keeping turns: a conversation last used before that comes
     # from an XFRAME that kept no history (0.2.0), which is said instead of a wrong reason.
     try:
@@ -82,6 +85,7 @@ class TurnLog:
         self.db = db
         self.turn_id = None
         self.seq = 0
+        self.deferred_memory = False
         self.error = None
         self.on_save = on_save
         self.pending = {}
@@ -203,8 +207,8 @@ class TurnLog:
         if kind in ("tool_start", "tool_end") and saved.get("summary") and (shell := saved.get("shell")):
             # The whole command still has the line breaks that delimit headers.
             saved["summary"] = textsafe.one_line(redact.command(shell), 400)
-        data = json.dumps(textsafe.stored(saved))   # no secrets, no control bytes stored
-        return self._event(kind, data, replace_seq, for_turn)
+        fields = textsafe.stored(saved)   # no secrets, no control bytes stored
+        return self._event(kind, json.dumps(fields), replace_seq, for_turn, fields)
 
     def text_event(self, data, replace_seq):
         """Write a reply payload already cleaned and encoded by the recorder."""
@@ -212,19 +216,29 @@ class TurnLog:
             return
         self._event("text", data, replace_seq, None)
 
-    def _event(self, kind, data, replace_seq, for_turn):
+    def _event(self, kind, data, replace_seq, for_turn, fields=None):
         seq = self.next_seq() if replace_seq is None else replace_seq
         stamp = time.time()
 
         def write():
             with self.db:
+                if kind == "user" and (boundary := fields.get("memory_boundary")):
+                    self.db.execute("DELETE FROM memory_boundary WHERE session=(SELECT native_id FROM turns WHERE id=?) "
+                                    "AND event=?", (self.turn_id, boundary))
                 if for_turn is None:
                     if replace_seq is not None and self.db.execute(
                             "UPDATE turn_events SET payload=? WHERE turn_id=? AND seq=?",
                             (data, self.turn_id, seq)).rowcount:
                         return
-                    self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
-                                    "VALUES (?, ?, ?, ?, ?)", (self.turn_id, seq, stamp, kind, data))
+                    inserted = self.db.execute(
+                        "INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) VALUES (?, ?, ?, ?, ?)",
+                        (self.turn_id, seq, stamp, kind, data))
+                    if kind == "user":
+                        if chat_memory.user_event(self.db, self.turn_id, fields, inserted.lastrowid):
+                            self.deferred_memory = True
+                    elif kind == "notice" and (fields.get("compaction") or {}).get("boundary_id"):
+                        self.db.execute("INSERT OR REPLACE INTO memory_boundary SELECT native_id,? FROM turns WHERE id=?",
+                                        (inserted.lastrowid, self.turn_id))
                 else:
                     self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
                                     "SELECT ?, COALESCE(MAX(seq), 0)+1, ?, ?, ? FROM turn_events WHERE turn_id=?",
@@ -242,7 +256,10 @@ class TurnLog:
 
         def write():
             self._active.pop((self.db, self.turn_id), None)
-            self._update("finished=?, exit_code=?, outcome=?", finished, code, result)
+            with self.db:
+                self.db.execute("UPDATE turns SET finished=?, exit_code=?, outcome=? WHERE id=?",
+                                (finished, code, result, self.turn_id))
+                chat_memory.finished(self.db, self.turn_id, result)
 
         if immediate:
             self.retry(drain=True)
@@ -261,8 +278,11 @@ class TurnLog:
 def interrupt_running_turn(db, turn_id, finished):
     """Close a linked turn during recovery, inside the caller's transaction."""
     if turn_id is not None:
-        return db.execute("UPDATE turns SET outcome='interrupted', finished=? WHERE id=? AND outcome='running'",
-                          (finished, turn_id)).rowcount
+        changed = db.execute("UPDATE turns SET outcome='interrupted', finished=? WHERE id=? AND outcome='running'",
+                             (finished, turn_id)).rowcount
+        if changed:
+            chat_memory.finished(db, turn_id, "interrupted")
+        return changed
     return 0
 
 

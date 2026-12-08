@@ -20,6 +20,7 @@ import agents
 from agents import base as events
 import aware
 import catchup
+import chat_memory
 import chat_evidence
 import folder_snapshot
 import fresh
@@ -215,6 +216,20 @@ class Workspace:
             model = model or shown_model
             effort = effort or shown_effort
         return TurnSettings(model, effort, (shown_model, shown_effort))
+
+    async def constraints(self, argument):
+        if self.task is not None or catchup.team_active(self.db, self.thread.id):
+            return "/constraints is for chat."
+        if argument.strip().startswith("add ") and not self.session and not self.db.execute(
+                "SELECT 1 FROM agent_sessions WHERE conversation=? LIMIT 1", (self.thread.id,)).fetchone():
+            # A rule can start a chat. Reserve its normal entry so /sessions can reopen it
+            # even if the owner closes the window before sending the first message.
+            try:
+                self.session = await self._start_session("Chat rules")
+            except (OSError, ProtocolError) as exc:
+                return f"Could not open the chat to save its rule: {exc}"
+            self.fresh = True
+        return chat_memory.command(self.db, self.thread.id, argument)
 
     def compact_limit(self, kind):
         return token_limit(sessions.setting(self.db, f"compact_at:{kind}"), 100_000, 1_000_000)
@@ -735,7 +750,7 @@ class Workspace:
             ordinary = ordinary and not catchup.team_active(self.db, self.thread.id)
             # "//compact" reaches the agent as its own slash command: text added after it would break it.
             native_command = str(prompt).lstrip().startswith("/")
-            addition = (aware.prepare(self.db, self.thread.id, native_id, self.name)
+            addition = (aware.prepare(self.db, self.thread.id, native_id, self.name, starting=starting)
                         if ordinary and not native_command else None)
             folder = self._session_workspace()
             hint, hint_why = (None, "")
@@ -808,8 +823,11 @@ class Workspace:
         delivery = None
         user = dict(text=prompt.shown if pack_request or plan or reviewing or earlier_turn else str(prompt),
                     **({"earlier_turn": earlier_turn} if earlier_turn else {}),
+                    **({"automatic": True} if getattr(prompt, "automatic", False) else {}),
                     **({"review_turn": prompt.source_id} if reviewing else {}),
                     **({"pack_summary": prompt.summary} if pack_request else {}),
+                    **({"memory_owner_words": prompt.original_words}
+                       if pack_request and prompt.original_words != prompt.words else {}),
                     **({"catchup_turns": prompt.included, "catchup_left_out": prompt.left_out,
                         "catchup_prompt": str(prompt), "catchup_words": prompt.words} if catching_up else {}),
                     **({"fresh_divider": prompt.divider, "fresh_prompt": str(prompt), "fresh_words": prompt.words,
@@ -832,7 +850,7 @@ class Workspace:
             delivery = delivered
             line = catchup.request_line(prompt, delivered, refreshing=bool(fresh_from))
             log.event("user", replace_seq=user_seq, **{**user, "text": line, "pack_delivered": delivered})
-            return catchup.Delivery(line)
+            return catchup.Delivery(line, aware.saved_row({"pack_summary": prompt.summary, "pack_delivered": delivered}))
 
         sent = prompt if prepared_quote is None else prepared_quote
         if style:
@@ -902,6 +920,16 @@ class Workspace:
                 recorder.add(notice)
                 yield notice
             async for event in adapter.stream_events(self.turn):
+                if log.deferred_memory and self.turn.sent:
+                    log.deferred_memory = False
+                    path = self.db.execute("PRAGMA database_list").fetchone()[2]
+                    if path:
+                        try:
+                            await asyncio.to_thread(chat_memory.drain_file, path, self.thread.id)
+                        except sqlite3.OperationalError:
+                            pass  # The source event and its address are durable. Finish or the next read retries it.
+                    else:
+                        chat_memory.drain(self.db, self.thread.id)
                 reached_on_stop = None
                 if addition or hint and not hint_delivered:
                     if isinstance(event, events.Exit):
@@ -1194,7 +1222,7 @@ class Workspace:
         style = simple_line(self.db)
         recorder = self._recorder
         addition = None
-        if (recorder is not None and recorder.command_details and aware.enabled(self.db)
+        if (recorder is not None and recorder.command_details
                 and not getattr(text, "automatic", False) and not catchup.team_active(self.db, self.thread.id)):
             additions = [added for _, added in recorder.steers.values() if added]
             ids = recorder.aware_ids.union(*(added.ids for added in additions))
@@ -1430,6 +1458,7 @@ class Recorder:
     def text_payload(text, limit, partial=False):
         text = redact.terminal(text)
         truncated = len(text) > limit
+        final_question = chat_memory.question(text) if truncated and not partial else ""
         if truncated:
             newline = text.rfind("\n", max(0, limit - 200), limit)
             end = newline + 1 if newline >= 0 else limit
@@ -1437,6 +1466,8 @@ class Recorder:
             separator = "" if kept.endswith("\n") else "\n"
             text = f"{kept}{separator}cut here: {len(text) - end} more characters were not saved"
         payload = dict(text=text, truncated=truncated)
+        if final_question:
+            payload["final_question"] = final_question
         if partial:
             payload["partial"] = True
         return json.dumps(payload)
@@ -1550,6 +1581,8 @@ class Recorder:
                 event.awareness = addition.shown
             if relay := getattr(sent, "relay", None):
                 fields.update(shown=sent.shown, relay=relay)
+            if getattr(sent, "automatic", False):
+                fields["automatic"] = True
             if event.style:
                 fields["style"] = event.style
             log.event("user", text=event.text, mid=True, **fields)

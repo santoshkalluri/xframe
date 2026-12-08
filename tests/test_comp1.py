@@ -105,7 +105,7 @@ class Recall(unittest.TestCase):
         self.assertTrue(prompt.endswith(self.line(first, third - 1)), prompt)
         self.assertIn('run xframe find "words", or xframe find --turn N', prompt)
         self.assertNotIn(aware.CUE, prompt, "the two lines never come together")
-        self.assertEqual(user_rows(self.box)[-1], aware.RECALL_ROW)
+        self.assertEqual(user_rows(self.box)[-1], "kept: 0 of your rules · " + aware.RECALL_ROW)
         talk(self.ws, "And the next thing? [fake:steady]")
         self.assertNotIn("This chat was compacted", last_prompt(self.box), "said once per compaction")
 

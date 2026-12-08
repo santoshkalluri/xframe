@@ -54,6 +54,7 @@ class Request(str):
         request.words = words
         request.included, request.left_out = pack.included, pack.left_out
         request.summary = catchup.summary_fields(pack)
+        request.original_words = original_words
         if words != original_words:
             request.summary["cut"] = True
         request.shown = catchup.request_line(request, None, refreshing=True)
@@ -124,29 +125,29 @@ def _build(preview, waiting):
     open_work = [*preview.unfinished, *preview.unfinished_reviews, *waiting]
     unfinished = reply_pack.bounded_owner("\n".join(open_work), catchup.RUNNING_LIMIT, on_cut=mark_cut)
     after_files = [
-        "Commands xframe saw\n" + commands,
-        "Review verdicts xframe recorded\n" + (reviews or "No review verdicts recorded."),
-        "The agents' accounts (not checked)\n" + _accounts(preview, mark_cut),
-        "What is unfinished\n" + (unfinished or "No unfinished work was recorded."),
+        "Seen · Commands xframe saw\n" + commands,
+        "Interpretation · Review verdicts xframe recorded\n" + (reviews or "No review verdicts recorded."),
+        "Claim · The agents' accounts (not checked)\n" + _accounts(preview, mark_cut),
+        "Open · What is unfinished\n" + (unfinished or "No unfinished work was recorded."),
     ]
-    introduction = INTRO
+    introduction = "\n".join(filter(None, (INTRO, preview.memory.text)))
     if preview.left_out:
         introduction += f"\n{catchup.left_out_line(len(preview.left_out))}. A completed hand-over closes those turns."
     turns = sorted(preview.turns, key=lambda turn: turn[:2])
     turns_text = reply_pack.bounded("\n".join(line for _, _, line in turns), catchup.TURNS_LIMIT, on_cut=mark_cut)
     before_files = [
         introduction,
-        "Turns in this hand-over\n" + (turns_text or "No finished turns were saved."),
-        "The owner's messages\n" + owner,
-        "What xframe saw",
+        "Seen · Turns in this hand-over\n" + (turns_text or "No finished turns were saved."),
+        "Owner · The owner's messages\n" + owner,
+        "Seen · What xframe saw",
     ]
     # Leave room for headings and an ending even when every section reaches its limit.
-    used = len("\n\n".join(before_files + ["Files xframe saw change\n", *after_files]))
+    used = len("\n\n".join(before_files + ["Seen · Files xframe saw change\n", *after_files]))
     limit = min(catchup.FILES_LIMIT, catchup.PACK_LIMIT - used - 1000)
     files, file_count = catchup._files(preview, mark_cut, limit, whole=True)
-    parts = [*before_files, "Files xframe saw change\n" + (files or "No saved file evidence."), *after_files]
+    parts = [*before_files, "Seen · Files xframe saw change\n" + (files or "No saved file evidence."), *after_files]
     return catchup.Pack("\n\n".join(parts), preview.focus, tuple(preview.included), tuple(preview.left_out),
-                        tuple(preview.running), (len(preview.included), file_count, command_count), cut)
+                        tuple(preview.running), (len(preview.included), file_count, command_count), cut, preview.memory)
 
 
 async def read(db, conversation, session, name, *, names=None, pending=(), waiting=()):

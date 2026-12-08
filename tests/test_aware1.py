@@ -81,7 +81,7 @@ class Awareness(unittest.TestCase):
         prompt = last_prompt(self.box)
         for piece in (f"turn {log.turn_id}", "Codex", "Changed the pane", "ui/app.py", "1 command, 1 failed",
                       "git diff --check", "exit 3", "ended before the last change", "Pane reviewer",
-                      "accepted", "own account, xframe did not check", "Saved pane result", "xframe find --turn"):
+                      "accepted", "Claim · ", "Saved pane result", "xframe find --turn"):
             self.assertIn(piece, prompt)
 
     def test_budget_newest_first_to_keep_oldest_first_to_read_and_no_repeat(self):
@@ -159,7 +159,7 @@ class Awareness(unittest.TestCase):
         self.assertIn("turn 991", history.final_answer(self.db, self.codex.turn_id)["text"])
         talk(self.partner(), "Read the record.")
         prompt = last_prompt(self.box)
-        self.assertIn("own account, xframe did not check", prompt)
+        self.assertIn("Claim · ", prompt)
         self.assertEqual(sum(line.startswith(HEADER) for line in prompt.splitlines()), 1)
         self.assertNotIn("\nturn 991", prompt)
         result = self.lookup("--turn", str(self.codex.turn_id))

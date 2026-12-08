@@ -6,6 +6,7 @@ import sqlite3
 
 import agents
 import catchup
+import chat_memory
 import chat_evidence
 import history
 from quoted_text import quote
@@ -69,30 +70,39 @@ class Added:
     cue: bool
     recall: str = ""        # the lookup line for a compacted chat; it takes the place of the first-message line
 
+    memory: chat_memory.Block = chat_memory.Block()
+    boundary: int = 0
+
     @property
     def line(self):
         return self.recall or (CUE if self.cue else "")
 
     def append(self, prompt):
-        return "\n\n".join(part for part in (str(prompt), self.block, self.line) if part)
+        return "\n\n".join(part for part in (str(prompt), self.block, self.memory.text, self.line) if part)
 
     def saved(self):
         return {**({"aware_turns": self.ids, "aware_row": self.row} if self.ids else {}),
                 **({"aware_cue": True} if self.cue else {}),
-                **({"aware_recall": True} if self.recall else {})}
+                **({"aware_recall": True} if self.recall else {}),
+                **({"memory_kept": self.memory.kept} if self.memory.text or self.boundary or self.ids else {}),
+                **({"memory_text": self.memory.text} if self.memory.text else {}),
+                **({"memory_boundary": self.boundary} if self.boundary else {})}
 
     @property
     def shown(self):
-        if self.recall:
-            return f"{self.row} · {RECALL_ROW}" if self.row else RECALL_ROW
-        return self.row or CUE_ROW
+        return saved_row(self.saved())
 
 
 def saved_row(asked):
     row = asked.get("aware_row") or ""
     if asked.get("aware_recall"):
-        return f"{row} · {RECALL_ROW}" if row else RECALL_ROW
-    return row or (CUE_ROW if asked.get("aware_cue") else "")
+        row = f"{row} · {RECALL_ROW}" if row else RECALL_ROW
+    elif not row and asked.get("aware_cue"):
+        row = CUE_ROW
+    kept = asked.get("memory_kept")
+    if asked.get("pack_delivered"):
+        kept = asked.get("pack_summary", {}).get("memory_kept", kept)
+    return " · ".join(filter(None, (f"kept: {kept} of your rules" if kept is not None else "", row)))
 
 
 class EchoFilter:
@@ -103,7 +113,7 @@ class EchoFilter:
         self.pending = ""
 
     def add(self, addition):
-        for part in (addition.block, addition.line):
+        for part in (addition.block, addition.memory.text, addition.line):
             self.add_block(part)
 
     def add_block(self, part):
@@ -137,9 +147,11 @@ class EchoFilter:
 
 
 def owner_words(asked):
+    if "memory_owner_words" in asked:
+        return asked["memory_owner_words"]
     if asked.get("fresh_divider"):
         return asked.get("fresh_words", "")
-    if asked.get("catchup_turns"):
+    if "catchup_turns" in asked:
         return catchup.sent_words(asked)
     return reply_pack.owner_words(asked)
 
@@ -224,14 +236,17 @@ def path_list(files, extra):
 
 def item(turn_id, who, data, *, had_exit=False, extra=0):
     failed = sum(map(chat_evidence._failed, data.commands))
-    parts = [f"turn {turn_id}", who, "owner asked " + quote(data.owner, inline=True, limit=84)]
+    parts = [f"turn {turn_id}", who, "Owner · " + quote(data.owner, inline=True, limit=84)]
     if data.files_recorded or data.files:
-        parts.append("xframe saw " + count(len(data.files), "file") + path_list(data.files, extra))
+        parts.append("Seen · " + count(len(data.files), "file") + path_list(data.files, extra))
     if not data.files_recorded:
-        parts.append("file changes not recorded" if not data.files else "other file changes not recorded")
+        parts.append("Open · " + ("file changes not recorded" if not data.files else "other file changes not recorded"))
     if data.overlap:
         parts.append("files may be the other agent's: both worked at once")
-    parts.append(command_count(len(data.commands), failed) if data.commands_recorded else "commands not recorded")
+    counts = command_count(len(data.commands), failed) if data.commands_recorded else "commands not recorded"
+    if data.files_recorded != data.commands_recorded:
+        counts += " [Seen]" if data.commands_recorded else " [Open]"
+    parts.append(counts)
     # Older books can lack start stamps. Read those in saved order.
     checks = (cmd for cmd in reversed(data.commands) if cmd.get("check"))
     if check := max(checks, key=lambda cmd: cmd.get("start") or 0, default=None):
@@ -242,26 +257,35 @@ def item(turn_id, who, data, *, had_exit=False, extra=0):
         else:
             status = chat_evidence.command_status(check)
         stale = ", ended before the last change" if check.get("ended_before_change") else ""
-        parts.append(f"last check {text} ({status}{stale})")
+        parts.append(f"Seen · last check {text} ({status}{stale})")
     if data.verdicts:
         reviewer, verdict = verdict_text(data.verdicts[-1])
-        parts.append(f"verdict {quote(verdict, inline=True, limit=60)} by {quote(reviewer, inline=True, limit=50)}")
+        parts.append(f"Interpretation · verdict {quote(verdict, inline=True, limit=60)} by {quote(reviewer, inline=True, limit=50)}")
     if data.answer.strip():
         line = next(line for line in data.answer.splitlines() if line.strip())
-        parts.append("own account, xframe did not check " + quote(line, inline=True, limit=104))
+        parts.append("Claim · " + quote(line, inline=True, limit=104))
     return " · ".join(parts)
 
 
-def prepare(db, conversation, native_id, name, *, cue=True, already=()):
-    if not enabled(db):
-        return None
+def prepare(db, conversation, native_id, name, *, cue=True, already=(), starting=False):
     try:
-        add_cue = cue and session_needs_cue(db, native_id)
-        recall = recall_line(db, native_id) if cue and not add_cue and compacted_since_cue(db, native_id) else ""
-        if not conversation:
-            return Added("", (), "", True, recall) if add_cue or recall else None
-        added = _prepare(db, conversation, native_id, name, add_cue or bool(recall), already)
-        return dataclasses.replace(added, recall=recall) if recall and added is not None else added
+        added = None
+        if enabled(db):
+            add_cue = cue and session_needs_cue(db, native_id)
+            recall = recall_line(db, native_id) if cue and not add_cue and compacted_since_cue(db, native_id) else ""
+            if conversation:
+                added = _prepare(db, conversation, native_id, name, add_cue or bool(recall), already)
+            elif add_cue or recall:
+                added = Added("", (), "", True)
+            if recall and added is not None:
+                added = dataclasses.replace(added, recall=recall)
+        boundary = db.execute("SELECT event FROM memory_boundary WHERE session=?", (native_id,)).fetchone()
+        if conversation and (starting or boundary or not history.has_turns(db, native_id) or (added and added.ids)):
+            memory = chat_memory.block(db, conversation)
+            if memory.text or boundary:
+                return dataclasses.replace(added or Added("", (), "", False), memory=memory,
+                                           boundary=boundary[0] if boundary else 0)
+        return added
     except sqlite3.OperationalError as exc:
         # A busy history reader must not keep the owner's message from the agent.
         if not any(word in str(exc).lower() for word in ("locked", "busy")):

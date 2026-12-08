@@ -32,8 +32,8 @@ from workspace import Recorder, Workspace
 INTRO = ("xframe catch-up: what happened in this chat that xframe has not sent you. Built by xframe from its "
          "own records. The other agent's own words are marked as its account.")
 ENDING = "Read this catch-up and answer in two or three lines about what you understood. Change nothing."
-HEADINGS = ("Turns you missed", "The owner's messages", "Files xframe saw change", "Commands xframe saw",
-            "Reviews", "The other agent's last answer (its account, not evidence)")
+HEADINGS = ("Seen · Turns you missed", "Owner · The owner's messages", "Seen · Files xframe saw change", "Seen · Commands xframe saw",
+            "Interpretation · Reviews", "Claim · The other agent's last answer (its account, not evidence)")
 NOTHING = "Nothing to catch up: xframe has sent Codex every finished turn of this chat."
 OVERLAP = "Another agent was also working during this reply; some of these changes may be its."
 

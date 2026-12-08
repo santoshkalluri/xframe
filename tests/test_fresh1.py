@@ -90,8 +90,8 @@ class FreshSession(unittest.TestCase):
                 line_mode(box, f"/resume {codex.session}", "/review claude")
             (box.workspace / "note.txt").write_text("current note\n")
             preview = fresh_show(box, codex)
-            headings = ("The owner's messages", "What xframe saw", "The agents' accounts (not checked)",
-                        "What is unfinished")
+            headings = ("Owner · The owner's messages", "Seen · What xframe saw", "Claim · The agents' accounts (not checked)",
+                        "Open · What is unfinished")
             sections = [preview.index("\n\n" + heading + "\n") for heading in headings]
             self.assertEqual(sections, sorted(sections))
             self.assertLess(preview.index("Keep the generated note."), preview.index("Check the generated note."))
@@ -166,7 +166,7 @@ class FreshSession(unittest.TestCase):
                     await send(pilot, app, "/fresh show")
                     packs = lambda: [line.text.plain for line in app.query(Line) if line.text.plain.startswith(INTRO)]
                     await until(pilot, packs)
-                    unfinished = packs()[-1].split("\n\nWhat is unfinished\n", 1)[1]
+                    unfinished = packs()[-1].split("\n\nOpen · What is unfinished\n", 1)[1]
                     self.assertIn("Claude Code's last turn failed.", unfinished)
                     self.assertIn("Codex's last turn still replying.", unfinished)
                     self.assertIn("Waiting for Codex\nThis owner message is queued.", unfinished)
@@ -223,7 +223,7 @@ class FreshSession(unittest.TestCase):
                 book = history.reply_evidence(box.db, app.pane.ws.turn_id)
                 self.assertIn(history.OVERLAP_NOTE, book["notes"])
                 await send(pilot, app, "/catchup show")
-                await until(pilot, lambda: "Turns you missed" in plain_screen(app))
+                await until(pilot, lambda: "Seen · Turns you missed" in plain_screen(app))
                 self.assertIn("Codex: finished", plain_screen(app))
 
             run(box, scenario)
