@@ -63,7 +63,9 @@ HELP = f"""  /new               start a new chat
   /skills block|unblock|pin|unpin NAME  manage skills for this folder (up to three pins)
   /setup            check agent installation and sign-in
   /knowledge        list commands offered to the agent and their run counts
-  /knowledge add NAME | COMMAND | WHEN  register a command with QUERY for the query
+  /knowledge add NAME | COMMAND | WHEN [| CATEGORY]  register a command with QUERY for the query
+                    categories: methodology, technical, historical, session, source
+  /knowledge queries NAME  show the last five saved queries
   /knowledge remove NAME  remove a command
   /knowledge on|off [NAME]  switch cues globally or one command in this folder
                     Name a skill with /skill-name or “use the NAME skill”.

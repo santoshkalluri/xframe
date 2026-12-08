@@ -334,7 +334,7 @@ class Team:
                          f"done {report['done']}")
         if mismatch:
             facts.append(f"does not match: {mismatch}")
-        return facts, claim
+        return facts, claim, bool(mismatch)
 
     def closing_key(self, job):
         """The supervisor's entry the job's end closes, or None: only one xframe opened for the job,
@@ -419,10 +419,10 @@ class Team:
         from ui.app import Outgoing
         team = self.job_team(self.jobs.job(task["job_id"]))
         key = self.supervisor_key(team)
-        facts, words = self.advice_facts(task, attempt)
+        facts, words, conflict = self.advice_facts(task, attempt)
         outgoing = Outgoing(planning.advice_prompt(facts, words, asked=self.owner_asked(task, attempt)),
                             f"advice on task {self.position(task)} · try {attempt['number']}", None, None)
-        outgoing.plan = {"text": "", "answer": "", "stream": "", "advice": attempt["id"]}
+        outgoing.plan = {"text": "", "answer": "", "stream": "", "advice": attempt["id"], "evidence_conflict": conflict}
         self.run_worker(self.run_advice(key, outgoing, attempt["id"], task["job_id"]), group=f"advice-{attempt['id']}")
 
     def supervisor_busy(self, key):
@@ -468,6 +468,8 @@ class Team:
         """A turn xframe asks of the supervisor in its own session, run quietly (nothing of it is
         drawn): (its answer, its Done event or None, whether it ended cleanly)."""
         from agents import base as events
+        from skills import Added
+        retrieval = None
         answer, stream, done, clean = "", "", None, False
         job_id = (getattr(outgoing, "plan", None) or {}).get("job_id")
         activity = None
@@ -480,7 +482,9 @@ class Team:
         pane.auto_send_refused = False
         try:
             async for event in pane.ws.send(outgoing):
-                if isinstance(event, events.TextDelta):
+                if isinstance(event, Added) and event.offered:
+                    retrieval = event
+                elif isinstance(event, events.TextDelta):
                     stream += event.text
                 elif isinstance(event, events.Text):
                     answer, stream = event.text, ""
@@ -500,6 +504,8 @@ class Team:
             if getattr(pane, "stopping", False):
                 pane.stopping = False
                 self.refresh_status()
+        if retrieval:
+            await self.note(retrieval.shown, in_turn=pane)
         return (answer or stream).strip(), done, clean
 
     def advice_stopping(self, attempt_id):

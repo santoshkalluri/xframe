@@ -971,8 +971,9 @@ def claude_turn(native_id, mode, prompt=""):
         for index, (command, cwd) in enumerate(json.loads(os.environ["FAKE_BOOK_LITERAL"])):
             tool(str(index), "Bash", {"command": command}, "", False,
                  work=lambda: subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True))
-        stream_text(BOOK_REPLY)
-        result(BOOK_REPLY)
+        answer = os.getenv("FAKE_LITERAL_REPLY", BOOK_REPLY)
+        stream_text(answer)
+        result(answer)
         return
     if mode == "review":
         text = review_answer(
@@ -1725,9 +1726,10 @@ def appserver_turn(out, stop, thread, turn, mode):
         for index, (command, cwd) in enumerate(json.loads(os.environ["FAKE_BOOK_LITERAL"])):
             data = {"id": str(index), "command": command, "cwd": cwd}
             item("commandExecution", {**data, "status": "inProgress"}, started=True)
-            code = subprocess.run(command, shell=True, cwd=cwd).returncode
-            item("commandExecution", {**data, "exitCode": code, "status": "failed" if code else "completed"})
-        message(BOOK_REPLY)
+            run = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True)
+            item("commandExecution", {**data, "exitCode": run.returncode, "aggregatedOutput": run.stdout,
+                                      "status": "failed" if run.returncode else "completed"})
+        message(os.getenv("FAKE_LITERAL_REPLY", BOOK_REPLY))
         return completed()
 
     if mode in ("bookplaces", "bookcommand", "bookbounds", "bookcommit"):

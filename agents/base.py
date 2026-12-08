@@ -108,6 +108,7 @@ class Tool:
     read_paths: tuple[str, ...] = ()
     skill: str | None = None
     hook_blocked: bool = False
+    output_seen: bool = False
 
 
 @dataclass

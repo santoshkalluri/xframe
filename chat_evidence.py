@@ -592,7 +592,7 @@ class FolderObservation:
                 self.sent_at_ns, observed_end_ns, time.monotonic() + END_SECONDS - .015, self.tool_limit,
                 self.before_sources)
 
-    async def save(self, log):
+    async def save(self, log, *, retrieval=None):
         self.end()
         await asyncio.wait({self.after}, timeout=max(0, self.deadline - self.loop.time()))
         if self.after.done():
@@ -603,6 +603,8 @@ class FolderObservation:
                     "cutoff": _cutoff(self.before_look) or "time",
                     "notes": ["xframe ran out of time to look in the named folders."]}
         book["commands"] = commands(log.db, log.turn_id, self.tools)
+        if retrieval is not None and (sources := retrieval.sources()):
+            book["knowledge_sources"] = sources
         book["folder"] = str(self.folder)
         if start_commit := (self.before_look or {}).get("start_commit"):
             book["start_commit"] = start_commit
@@ -806,6 +808,9 @@ def details(book, *, row_limit=None):
             rows.append((file["kind"], path + note))
         return rows
 
+    if sources := book.get("knowledge_sources"):
+        from knowledge import source_line
+        sections.append(("Knowledge sources", [("source", row["name"] + " · " + source_line(row)) for row in take(sources)]))
     scoped = book.get("method") == reply_places.METHOD
     if book.get("reviewing") and (changed := sum(row["kind"] != "reported" for row in book["files"])):
         sections.append((history.review_change_line(changed), []))

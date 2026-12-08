@@ -738,17 +738,15 @@ class Workspace:
             addition = (aware.prepare(self.db, self.thread.id, native_id, self.name)
                         if ordinary and not native_command else None)
             folder = self._session_workspace()
-            hint, hint_why = (None, "")
-            runs = None
+            conflict = plan and prompt.plan.get("evidence_conflict")
             catalog = (await asyncio.to_thread(skills.INDEX.load, folder)
                        if self.observe_replies and self.task is None else None)
-            if ordinary:
-                items = knowledge.entries(self.db)
-                runs = knowledge.Runs(items)
-                commands = knowledge.active(self.db, folder, items, adapter.process_path)
-                hint, hint_why = await skills.prepare(
-                    self.db, folder, native_id, self.agent, getattr(prompt, "shown", str(prompt)),
-                    catalog=catalog, commands=commands)
+            items = knowledge.entries(self.db) if catalog is not None or conflict else ()
+            runs = knowledge.Runs(items) if items or ordinary else None
+            message = prompt.words if fresh_from else getattr(prompt, "shown", str(prompt))
+            hint, hint_why, retrieval = await skills.turn_guidance(
+                self.db, folder, fresh_from or native_id, self.agent, message, catalog, items, adapter.process_path,
+                ordinary=ordinary, handover=bool(fresh_from), conflict=conflict, native_command=native_command)
             config = None
             config_notice = ""
             if self.task is None and not plan and self.thread.id and not self.thread.id.startswith(sessions.JOB_THREAD):
@@ -812,7 +810,8 @@ class Workspace:
                     **({"pack_summary": prompt.summary} if pack_request else {}),
                     **({"catchup_turns": prompt.included, "catchup_left_out": prompt.left_out,
                         "catchup_prompt": str(prompt), "catchup_words": prompt.words} if catching_up else {}),
-                    **({"fresh_divider": prompt.divider, "fresh_prompt": str(prompt), "fresh_words": prompt.words,
+                    **({"fresh_divider": prompt.divider, "fresh_prompt": hint.append(prompt) if hint else str(prompt),
+                        "fresh_words": prompt.words,
                         "fresh_turns": prompt.included, "fresh_left_out": prompt.left_out} if fresh_from else {}),
                     **({"shown": prompt.shown, "relay": relay} if relay else {}),
                     **({"relay_turn": item["id"]} if relay and isinstance(item, dict) and "id" in item else {}),
@@ -822,6 +821,9 @@ class Workspace:
             user["skill_ordinary"] = False
         if runs is not None:
             user["knowledge"] = runs.saved()
+            if items:
+                user["knowledge_stage"] = retrieval.stage
+
         if hint_why:
             user["skill_why"] = f"delivery was not confirmed · {hint_why}" if hint else hint_why
         user_seq = log.event("user", **user)
@@ -831,7 +833,8 @@ class Workspace:
             nonlocal delivery
             delivery = delivered
             line = catchup.request_line(prompt, delivered, refreshing=bool(fresh_from))
-            log.event("user", replace_seq=user_seq, **{**user, "text": line, "pack_delivered": delivered})
+            user.update(text=line, pack_delivered=delivered)
+            save_additions()
             return catchup.Delivery(line)
 
         sent = prompt if prepared_quote is None else prepared_quote
@@ -841,7 +844,8 @@ class Workspace:
             sent = addition.append(sent)
         if hint:
             sent = hint.append(sent)
-        observe = self.observe_replies and not plan and self.task is None and log.turn_id is not None
+        observe = self.task is None and log.turn_id is not None and (
+            self.observe_replies and not plan or bool(items))
         recorder = self._recorder = Recorder(log, command_details=observe)
         if addition:
             recorder.echoes.add(addition)
@@ -953,6 +957,11 @@ class Workspace:
                         if not hint_delivered and (names := accesses.names()):
                             user["skill_used"] = list(names)
                             log.event("user", replace_seq=user_seq, **user, **awareness_fields)
+                    if runs is not None:
+                        if runs.tool(event):
+                            save_additions()
+                        if runs.matched(event.id) and event.output:
+                            event = dataclasses.replace(event, output="")
                     # Shell summaries are already masked by the adapter before folding or clipping.
                     def masked(value):
                         return redact.terminal(value) if value else value     # None and "" stay as they are
@@ -1066,9 +1075,9 @@ class Workspace:
                 if reviewing and verdict in (None, "none given") and isinstance(event, events.Text):
                     # The recorder may split this answer around a steered message.
                     verdict = review.verdict_for(event.text)
+                if runs is not None and isinstance(event, events.Text):
+                    runs.answer(event.text)
                 recorder.add(event, point)
-                if isinstance(event, events.Tool) and runs is not None and runs.tool(event):
-                    save_additions()
                 if isinstance(event, events.Done):
                     done = event
                 if isinstance(event, events.Exit):
@@ -1081,7 +1090,8 @@ class Workspace:
                         if hint.offered:
                             hint = dataclasses.replace(hint, knowledge_runs=dict(runs.counts))
                         save_additions()
-                        if hint.kind != "reminder" and (hint.used is not None or hint.used_names or hint.knowledge_runs):
+                        if (hint.kind != "reminder" or hint.offered) and (
+                                hint.used is not None or hint.used_names or hint.knowledge_runs):
                             yield hint
                     if not fresh_from:
                         log.finish(code, result)
@@ -1094,6 +1104,8 @@ class Workspace:
             raise
         finally:
             recorder.flush()
+            if runs is not None and runs.settle():
+                save_additions()
             # Saving this after the stream keeps the receive times of tool events intact.
             if config_seq is not None and self.turn is not None and self.turn.sent:
                 log.event("config_snapshot", replace_seq=config_seq, files=config)
@@ -1102,12 +1114,17 @@ class Workspace:
             if observation is not None and not log.error:
                 try:
                     observation.sent_at_ns = getattr(self.turn, "sent_at_ns", None)
-                    book = await observation.save(log)
+                    if items:
+                        book = await observation.save(log, retrieval=runs)
+                    else:
+                        book = await observation.save(log)
                 except asyncio.CancelledError:
                     if fresh_from:
                         interrupted = True
                 except sqlite3.Error:
                     pass
+            if items and not log.error:
+                retrieval.record(log, hint_delivered and hint.offered, book)
             result = history.outcome(code, interrupted, done)
             if fresh_from:
                 # Decide once the reply and its evidence are done. Never switch the pane to a

@@ -261,7 +261,7 @@ class KnowledgeCommands(unittest.TestCase):
         self.commands(ADD)
         make_skill(self.box.claude_home, "motion", "Generated animation guidance.")
         owner = TASK + " [fake:bookliteral]"
-        expected = ROW + " · ran rag ×3"
+        expected = ROW + " · ran rag ×3 · task start"
 
         async def live(pilot, app):
             await send(pilot, app, owner)
@@ -300,7 +300,7 @@ class KnowledgeTerminal(unittest.TestCase):
                 app.send(ADD)
                 app.wait_screen("Added rag.")
                 finished(app, TASK + " [fake:bookliteral]")
-                expected = ROW + " · ran rag ×3"
+                expected = ROW + " · ran rag ×3 · task start"
                 screen = app.wait_screen(expected)
                 keep("146x32-live", screen)
                 app.send("/knowledge")

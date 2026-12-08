@@ -282,7 +282,7 @@ class Parser:
             output = error.get("message", "") if isinstance(error, dict) else str(error)
         return [Tool(item.get("id", ""), self.TOOL_TYPES[kind], summary, state, clean(output),
                      exit_code=code if type(code) is int else None, cwd=cwd, command=command,
-                     file_paths=paths, read_paths=reads)]
+                     file_paths=paths, read_paths=reads, output_seen=isinstance(item.get("aggregated_output"), str))]
 
 
 def _seconds(milliseconds):
@@ -330,7 +330,7 @@ def tool_from_item(item, workspace, completed):
     else:
         state = "error" if failed else "ok"
     return Tool(item.get("id", ""), name, summary, state, clean(output),
-                cwd=cwd, command=command, file_paths=paths, read_paths=reads, **timing)
+                cwd=cwd, command=command, file_paths=paths, read_paths=reads, output_seen=isinstance(item.get("aggregatedOutput"), str), **timing)
 
 
 class AppServerTurn(Turn):
