@@ -57,6 +57,20 @@ class Drop(unittest.TestCase):
         turn = talk(self.ws, "Read this [fake:compactauto]")   # reported by the agent; the reading also drops
         self.assertEqual(compactions(self.box), [(turn, "auto")])
 
+    def test_a_report_that_comes_after_its_lower_reading_is_one_compaction(self):
+        talk(self.ws, "Fill the chat. [fake:fill]")
+        turn = talk(self.ws, "Reading first, report after. [fake:compactlate]")
+        self.assertEqual(compactions(self.box), [(turn, "seen")])
+        talk(self.ws, "The chat stays this size. [fake:steady]")
+        self.assertEqual(compactions(self.box), [(turn, "seen")])
+
+    def test_a_report_with_no_reading_explains_the_next_lower_reading(self):
+        talk(self.ws, "Fill the chat. [fake:fill]")
+        turn = talk(self.ws, "Report at the end, no reading. [fake:compactquiet]")
+        self.assertEqual(compactions(self.box), [(turn, "auto")])
+        talk(self.ws, "First reading after it. [fake:steady]")
+        self.assertEqual(compactions(self.box), [(turn, "auto")])
+
     def test_shallow_falls_and_small_chats_are_not_compactions(self):
         talk(self.ws, "Near the limit. [fake:near]")           # 300,000
         talk(self.ws, "A little lower. [fake:low]")            # 278,000: less than 40% lost
@@ -120,6 +134,14 @@ class Recall(unittest.TestCase):
         compacted = talk(ws, "Read this [fake:compactauto]")
         talk(ws, "What did we decide? [fake:steady]")
         self.assertTrue(last_prompt(self.box).endswith(self.line(first, compacted)), last_prompt(self.box))
+
+    def test_the_agents_own_slash_command_gets_no_line(self):
+        talk(self.ws, "Start the work.")
+        talk(self.ws, "Read this [fake:compactauto]")
+        talk(self.ws, "/compact")                             # what "//compact" sends to the agent
+        self.assertNotIn("This chat was compacted", last_prompt(self.box))
+        talk(self.ws, "And now an ordinary question. [fake:steady]")
+        self.assertIn("This chat was compacted", last_prompt(self.box), "the line waits for an ordinary message")
 
     def test_awareness_off_sends_nothing(self):
         talk(self.ws, "Start the work.")

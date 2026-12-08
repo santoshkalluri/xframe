@@ -17,7 +17,7 @@ from ui.items import ToolRow
 REASON = ("Blocked web shell action; use mcp__mitmproxy__send_request; "
           "override with MCP_WEB_FALLBACK=1 and state why.")
 OUTPUT = "PreToolUse:Bash hook error: " + REASON
-HOOK = f'Your hook blocked 1 command: "{REASON}" Nothing is waiting for approval.'
+HOOK = f'Your hook blocked 1 command. Nothing is waiting for approval. The hook said: "{REASON}"'
 PERMISSION = ("Interactive turns cannot ask for permission. "
               "Open the agent natively (ctrl+t) to approve tools.")
 
@@ -124,10 +124,29 @@ class HookDenials(unittest.TestCase):
                             accesses.tool(event)
             result = parser.feed({"type": "result", "permission_denials": denials})
             notice, = [event.text for event in result if isinstance(event, Notice)]
-            self.assertTrue(notice.startswith('Your hook blocked 3 commands: "Stop for a reason. '), notice)
-            self.assertTrue(notice.endswith('" and 1 more. Nothing is waiting for approval.'), notice)
+            self.assertTrue(notice.startswith('Your hook blocked 3 commands. Nothing is waiting for approval. '
+                                              'The hook said: "Stop for a reason. '), notice)
+            self.assertTrue(notice.endswith('" and 1 more'), notice)
             shown = notice.split('"')[1]
             self.assertEqual(len(shown), 160)
             self.assertNotIn("\n", shown)
             self.assertNotIn("owner1-test-token", shown)
             self.assertEqual(accesses.names(), ())
+
+
+class MaskedEnd(unittest.TestCase):
+    def test_a_secret_at_the_cut_end_keeps_the_fixed_words(self):
+        import redact
+        parser = Parser("test", "/tmp")
+        text = "MASK-START " + "a" * 137 + " API_KEY=generated_cold_boundary_secret_52GA6 " + "b" * 400
+        began = {"type": "tool_use", "id": "one", "name": "Bash", "input": {"command": "true"}}
+        ended = {"type": "tool_result", "tool_use_id": "one", "is_error": True,
+                 "content": f"PreToolUse:Bash hook error: {text}"}
+        for kind, block in (("assistant", began), ("user", ended)):
+            parser.feed({"type": kind, "message": {"content": [block]}})
+        result = parser.feed({"type": "result", "permission_denials": [
+            {"tool_name": "Bash", "tool_use_id": "one", "tool_input": {}}]})
+        notice, = [event.text for event in result if isinstance(event, Notice)]
+        shown = redact.terminal(notice)                  # what the screen and the saved chat get
+        self.assertIn("Your hook blocked 1 command. Nothing is waiting for approval.", shown)
+        self.assertNotIn("generated_cold_boundary_secret", shown)

@@ -21,7 +21,8 @@ from test_step16 import run, send, settle, to
 
 class LongReply(unittest.TestCase):
     def test_escape_takes_back_other_agents_waiting_message(self):
-        with Sandbox() as box:
+        # Two messages stay waiting only when the busy agent refuses a send into its reply.
+        with Sandbox(FAKE_NO_STEER="1") as box:
             os.environ["FAKE_GATE"] = str(box.dir / "gate")
 
             async def scenario(pilot, app):

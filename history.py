@@ -549,6 +549,20 @@ def last_context_used(db, native_id):
     return row[0] if row and type(row[0]) is int and row[0] > 0 else None
 
 
+def compacted_since_reading(db, native_id):
+    """True when this session's newest saved compaction is newer than its newest saved context reading."""
+    try:
+        row = db.execute(
+            """SELECT e.kind FROM turns t JOIN turn_events e ON e.turn_id=t.id
+               WHERE t.native_id=? AND json_valid(e.payload) AND
+                 (e.kind='context' OR
+                  (e.kind='notice' AND json_type(e.payload, '$.compaction.boundary_id')='text'))
+               ORDER BY e.id DESC LIMIT 1""", (native_id,)).fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row) and row[0] == "notice"
+
+
 def compaction_drop(before, after):
     """A large context that lost 40% or more between two readings was compacted, reported or not.
     (Real Claude Code compactions have gone unreported: 25 in one long chat, none saved.)"""

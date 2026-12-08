@@ -1023,7 +1023,19 @@ def claude_turn(native_id, mode, prompt=""):
         stream_text(BOOK_REPLY)
         result(BOOK_REPLY)
         return
-    if mode in ("compactauto", "compactmanual", "compactbad", "fill", "low", "near", "steady"):
+    if mode in ("compactlate", "compactquiet"):
+        # Two orders seen by cold testers, both after a 320,000 reading: "compactlate" gives the lower
+        # reading first and reports the compaction after it; "compactquiet" reports it and gives no reading.
+        mark = {"type": "system", "subtype": "compact_boundary", "session_id": native_id, "uuid": str(uuid.uuid4()),
+                "compact_metadata": {"trigger": "auto", "pre_tokens": 320000, "post_tokens": 157404}}
+        reading = {"type": "assistant", "session_id": native_id, "message": {
+            "role": "assistant", "id": "msg_compaction", "usage": {"input_tokens": 157404},
+            "content": [{"type": "text", "text": "Reply after the reading."}]}}
+        for line in ((reading, mark) if mode == "compactlate" else (mark,)):
+            emit(line, 0)
+        emit({"type": "result", "subtype": "success", "is_error": False, "session_id": native_id,
+              "modelUsage": {json.loads(init)["model"]: {"contextWindow": 1000000}}}, 0)
+    elif mode in ("compactauto", "compactmanual", "compactbad", "fill", "low", "near", "steady"):
         # "steady": a reply in a chat that stays the size compactauto left it (no compaction).
         def system(subtype, **data):
             emit({"type": "system", "subtype": subtype, "session_id": native_id,

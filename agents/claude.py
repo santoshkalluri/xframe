@@ -302,9 +302,10 @@ class Parser:
             reason = quote(reasons[0], inline=True, limit=160 + 2)[1:-1].replace('"', "'")
             more = f" and {len(reasons) - 1} more" if len(reasons) > 1 else ""
             noun = "command" if len(blocked) == 1 else "commands"
-            stop = "" if not more and reason.endswith((".", "!", "?")) else "."   # no second full stop after the hook's own
-            out.append(Notice(f'Your hook blocked {len(blocked)} {noun}: "{reason}"{more}{stop} '
-                              "Nothing is waiting for approval.", "xframe"))
+            # The fixed words come first: masking a secret at the cut end of the hook's text can take
+            # everything after it on the line.
+            out.append(Notice(f"Your hook blocked {len(blocked)} {noun}. Nothing is waiting for approval. "
+                              f'The hook said: "{reason}"{more}', "xframe"))
         return out
 
     def _result(self, event):

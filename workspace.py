@@ -732,7 +732,10 @@ class Workspace:
                         and getattr(prompt, "plan", None) is None
                         and not getattr(prompt, "automatic", False))
             ordinary = ordinary and not catchup.team_active(self.db, self.thread.id)
-            addition = aware.prepare(self.db, self.thread.id, native_id, self.name) if ordinary else None
+            # "//compact" reaches the agent as its own slash command: text added after it would break it.
+            native_command = str(prompt).lstrip().startswith("/")
+            addition = (aware.prepare(self.db, self.thread.id, native_id, self.name)
+                        if ordinary and not native_command else None)
             folder = self._session_workspace()
             hint, hint_why = (None, "")
             runs = None
@@ -869,7 +872,9 @@ class Workspace:
         context_seen = False
         reported_model = ""
         last_used = history.last_context_used(self.db, native_id)
-        compaction_reported = False
+        # A compaction saved after the last saved reading explains the next lower reading.
+        compaction_reported = history.compacted_since_reading(self.db, native_id)
+        seen_fall = False
         try:
             self.turn_agent = self.agent
             if observe:
@@ -993,6 +998,9 @@ class Workspace:
                     history.observe_context_window(self.db, self.agent, event.model, event.size)
                 if isinstance(event, events.Compacted):
                     compaction_reported = True
+                    if seen_fall:               # its lower reading came first and is already marked
+                        seen_fall = False
+                        continue
                     if history.compaction_seen(self.db, native_id, self.agent, event.boundary_id):
                         continue
                     window = history.compaction_window(self.db, self.agent, reported_model)
@@ -1008,6 +1016,9 @@ class Workspace:
                              "learn": False})
                         recorder.add(seen)
                         yield seen
+                        seen_fall = True
+                    else:
+                        seen_fall = False
                     last_used, compaction_reported = event.used, False
                     point = history.compaction_point(self.db, self.agent, reported_model)
                     if history.compaction_warning_due(self.db, native_id, event.used, point):
