@@ -36,6 +36,7 @@ MAX_CUE = 900
 MAX_NAME = 64
 # A task message has this many meaningful words. Eight left out most of the owner's real task messages.
 TASK_WORDS = 5
+CUE_INTERVAL = 5
 WORD = re.compile(r"[^\W_]+", re.UNICODE)
 SLASH = re.compile(r"(?<![\w/])/(\w[\w-]*)(?![\w/-]|\.[\w])")
 PROSE_TOKEN = re.compile(r"""[^\s<>"'“”‘’`]+""")
@@ -530,6 +531,7 @@ class Added:
     skill_cue: bool = True
     offered: tuple[str, ...] = ()
     knowledge_runs: dict = field(default_factory=dict)
+    knowledge_reason: str = ""
 
     def append(self, prompt):
         return f"{prompt}\n\n{self.block}"
@@ -539,6 +541,8 @@ class Added:
         if self.item is not None:
             details.update(key=self.item.key, name=display_name(self.item.name), version=self.item.version,
                            name_key=digest(self.item.name.casefold()), used_names=list(self.used_names))
+        if self.knowledge_reason:
+            details["knowledge_reason"] = self.knowledge_reason
         if self.pins:
             details["pins"] = list(self.pins)
         if not self.skill_cue:
@@ -546,11 +550,11 @@ class Added:
         return {"skill_hint": details, "skill_used": self.used}
 
     def finished(self, accesses, completed):
-        names = accesses.names()
-        if self.kind == "cue":
+        names = accesses.names() if accesses is not None else ()
+        if self.kind in ("cue", "knowledge"):
             return replace(self, used=list(names) if names or completed else None)
         if self.kind == "reminder":
-            return replace(self, used=list(names) if names else None)
+            return replace(self, used=list(names) if names or self.offered and completed else None)
         used = accesses.used(self.item)
         return replace(self, used=(used if used or completed else None), used_names=names)
 
@@ -564,6 +568,22 @@ def display_name(name):
 
 
 def saved_row(asked):
+    row = skill_row(asked)
+    hint = asked.get("skill_hint") or {}
+    reason = hint.get("knowledge_reason")
+    if not reason or hint.get("kind") == "cue":
+        return row
+    receipt = asked.get("knowledge") or {}
+    names = receipt.get("offered", ())
+    if not names:
+        return row
+    label = "knowledge: " + ", ".join(names) + " · " + reason
+    return (row + " · " if row else "") + label + knowledge.row_status(
+        names, receipt.get("runs", {}), asked.get("skill_used") is not None)
+
+
+
+def skill_row(asked):
     hint = asked.get("skill_hint")
     if not isinstance(hint, dict):
         return ""
@@ -577,7 +597,12 @@ def saved_row(asked):
         names = receipt.get("offered", ())
         if names:
             row += (" · " if skill_cue else " ") + "knowledge: " + ", ".join(names)
+            reason = hint.get("knowledge_reason")
+            if reason and reason != "task start":
+                row += " · " + reason
             row += knowledge.row_status(names, receipt.get("runs", {}), used is not None)
+            if reason == "task start":
+                row += " · " + reason
         if pins := hint.get("pins"):
             row += " · pinned: " + ", ".join(pins)
         return row + (use_status(used) if skill_cue and (used or not names) else "")
@@ -658,6 +683,21 @@ def cue(agent, pins, commands=(), *, skill_cue=True):
     return Added("cue", block, pins=tuple(names), skill_cue=skill_cue, offered=tuple(offered))
 
 
+def retrieval_hint(hint, commands, reason):
+    """Share one prompt budget with any skill that was already selected."""
+    block = hint.block if hint else CUE_HEADER
+    lines = list(knowledge.cue_lines(commands, MAX_CUE - len(block), 0))
+    if not lines:
+        return hint
+    return replace(hint or Added("knowledge", "", skill_cue=False),
+                   block="\n".join([block, *(line for _, line in lines)]),
+                   offered=tuple(name for name, _ in lines), knowledge_reason=reason)
+
+
+def substantial(message):
+    return len(meaningful(words(prose(message)))) >= TASK_WORDS
+
+
 def reminder(files, agent):
     # Give each file room for its path before filling in headings. Cycle through
     # the files so a long instruction file doesn't take all the heading space.
@@ -719,6 +759,34 @@ class Session:
     handed_over: bool = False
 
 
+def ordinary_completed(data, outcome):
+    return outcome == "completed" and not data.get("mid") and data.get("skill_ordinary", True) and not any(
+        data.get(key) for key in ("fresh_divider", "catchup_turns", "review_turn", "plan", "advice"))
+
+
+def task_due_without_offer(db, native_id):
+    """Classify unoffered runs with at most one cue interval of ordinary messages."""
+    turns = 0
+    for kind, payload, outcome in db.execute("""
+        SELECT e.kind, e.payload, t.outcome FROM turns t JOIN turn_events e ON e.turn_id=t.id
+         WHERE t.native_id=? AND e.kind IN ('user','notice') AND json_valid(e.payload)
+         ORDER BY t.id DESC, e.seq DESC
+    """, (native_id,)):
+        data = json.loads(payload)
+        if not isinstance(data, dict):
+            continue
+        if kind == "notice":
+            if (data.get("compaction") or {}).get("boundary_id"):
+                return True
+        elif ordinary_completed(data, outcome):
+            if (data.get("skill_hint") or {}).get("kind") == "cue":
+                return False
+            turns += 1
+            if turns == CUE_INTERVAL:
+                return True
+    return True
+
+
 def session_state(db, native_id):
     state = Session()
     if not native_id:
@@ -739,8 +807,7 @@ def session_state(db, native_id):
         elif kind == "user" and not data.get("mid"):
             if data.get("fresh_divider") and data.get("pack_delivered"):
                 state.handed_over = True
-            if outcome != "completed" or not data.get("skill_ordinary", True) or any(data.get(key) for key in
-                    ("fresh_divider", "catchup_turns", "review_turn", "plan", "advice")):
+            if not ordinary_completed(data, outcome):
                 continue
             hint = data.get("skill_hint") or {}
             state.turns += 1
@@ -753,6 +820,18 @@ def session_state(db, native_id):
             elif hint.get("kind") in ("named", "skill") and hint.get("name"):
                 state.seen.add(hint.get("name_key") or digest(hint["name"].casefold()))
     return state
+
+
+def task_cadence(state):
+    since_cue = state.turns - state.last_cue if state.last_cue is not None else 0
+    cue_reason = ""
+    if state.cue_compacted:
+        cue_reason = "compaction"
+    elif state.last_cue is None:
+        cue_reason = "fresh hand-over" if state.handed_over else "first task message"
+    elif since_cue >= CUE_INTERVAL:
+        cue_reason = "five turns since the last"
+    return cue_reason, since_cue
 
 
 def select(catalog, message, agent, state, blocked, pins=(), commands=()):
@@ -788,16 +867,9 @@ def select(catalog, message, agent, state, blocked, pins=(), commands=()):
     if not (named_silence or pinned or own_skills or own_instructions or commands):
         return None, "nothing: no skill, pin or instruction file for this agent"
     # Words inside links and paths say nothing about the size of the request.
-    if len(meaningful(words(prose(message)))) < TASK_WORDS:
+    if not substantial(message):
         return None, "nothing: " + (named_silence or "short message")
-    since_cue = state.turns - state.last_cue if state.last_cue is not None else 0
-    cue_reason = ""
-    if state.cue_compacted:
-        cue_reason = "compaction"
-    elif state.last_cue is None:
-        cue_reason = "fresh hand-over" if state.handed_over else "first task message"
-    elif since_cue >= 5:
-        cue_reason = "five turns since the last"
+    cue_reason, since_cue = task_cadence(state)
     if cue_reason and (pinned or own_skills or commands):
         addition = cue(agent, pinned, commands, skill_cue=bool(pinned or own_skills))
         if addition.skill_cue or addition.offered:
@@ -821,18 +893,88 @@ def blocked_keys(db, folder):
         "SELECT key FROM settings WHERE key GLOB ? AND value='on'", (prefix + "*",))}
 
 
-async def prepare(db, folder, native_id, agent, message, *, catalog=None, commands=()):
+async def prepare(db, folder, native_id, agent, message, *, catalog=None, commands=(), state=None):
     try:
         if not enabled(db):
             if not commands:
                 return None, "off"
-            return select(Catalog(), message, agent, session_state(db, native_id), set(), commands=commands)
+            return select(Catalog(), message, agent, state or session_state(db, native_id), set(), commands=commands)
         if catalog is None:
             catalog = await asyncio.to_thread(INDEX.load, folder)
-        return select(catalog, message, agent, session_state(db, native_id),
+        return select(catalog, message, agent, state or session_state(db, native_id),
                       blocked_keys(db, folder), pin_keys(db, setting_key(folder, "pin")), commands)
     except sqlite3.OperationalError:
         return None, "saved settings unavailable"
+
+
+@dataclass
+class RetrievalStage:
+    stage: str = "other"
+    reason: str = ""
+    last_reason: str = ""
+    previous_tail: dict = field(default_factory=dict)
+
+    def record(self, log, offered, book):
+        reason = self.reason if offered or self.last_reason == self.reason else ""
+        tail = knowledge.command_tail(self.previous_tail, (book or {}).get("commands", ()))
+        log.event("knowledge_state", reason=reason, tail=tail)
+
+
+async def turn_guidance(db, folder, native_id, agent, message, catalog, items, path, *,
+                        ordinary, handover, conflict, native_command):
+    context = RetrievalStage()
+    commands = ()
+    state = None
+    if items:
+        stalled, context.last_reason, context.previous_tail = knowledge.previous(db, native_id)
+    if items and (ordinary or handover or conflict):
+        eligible = conflict or (not native_command and substantial(message))
+        if handover:
+            eligible = not message or substantial(message)
+            context.stage = "fresh"
+        elif conflict:
+            context.stage = "conflict"
+        elif stalled:
+            context.stage, context.reason = "stalled", stalled
+        context.reason = context.reason or knowledge.REASONS.get(context.stage, "")
+        if eligible:
+            fitting = [item for item in items if item.category in knowledge.STAGES[context.stage]]
+            if context.reason != context.last_reason:
+                commands = knowledge.active(db, folder, fitting, path)
+            # If a stall has no fitting offer, old entries still get their ordinary task cue when due.
+            if context.stage == "other":
+                candidates = [item for item in items if item.category in knowledge.STAGES["task"]]
+            elif context.stage == "stalled" and not commands:
+                candidates = [item for item in items if not item.category]
+            else:
+                candidates = []
+            available = knowledge.active(db, folder, candidates, path)
+            if available:
+                state = session_state(db, native_id)
+                due, _ = task_cadence(state)
+                if due:
+                    task_reason = {"compaction": "after compaction", "five turns since the last": "five turns later",
+                                   "fresh hand-over": "after hand-over"}.get(due, knowledge.REASONS["task"])
+                    if task_reason == context.last_reason:
+                        available = [item for item in available if not item.category]
+                    commands = available
+                    if commands or context.stage == "other":
+                        context.stage, context.reason = "task", task_reason
+            elif context.stage == "other" and task_due_without_offer(db, native_id):
+                context.stage = "task"
+
+    hint, why = (None, "")
+    if ordinary:
+        hint, why = await prepare(db, folder, native_id, agent, message, catalog=catalog, state=state,
+                                  commands=commands if context.stage == "task" else ())
+    if commands:
+        if hint and hint.offered:
+            hint = replace(hint, knowledge_reason=context.reason)
+        else:
+            hint = retrieval_hint(hint, commands, context.reason)
+            if hint and hint.offered:
+                why = "cue: " + context.reason
+    return hint, why, context
 
 
 def totals(db, folder, catalog):

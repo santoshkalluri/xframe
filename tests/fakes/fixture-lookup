@@ -1,0 +1,3 @@
+#!/bin/sh
+printf '%s\n' 'src/palette.py PaletteReader' 'private fixture excerpt'
+[ "${1:-}" != broken ]

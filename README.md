@@ -155,11 +155,20 @@ letters, digits, and dashes, up to 24 characters. The description can be up
 to 160 characters and the command can be up to 200 characters. You can save up
 to four commands.
 
-XFrame offers available commands in the task-start cue. The agent decides when
-to run them and checks any hits it uses. Runs are counted from the command the
-agent sent because xframe cannot see processes. `/knowledge` shows offers and
-runs in the current folder and marks commands that are too long or missing
-from the agent's PATH.
+Add a fourth field to label the collection. Choose `methodology`, `technical`,
+`historical`, `session`, or `source`. XFrame offers fitting commands at task
+start, after a stalled reply, on a team evidence conflict, or in a fresh
+hand-over. Entries without a category keep their task-start cadence.
+
+The agent decides whether to run a command. XFrame reads the shell call and
+its reported result. A written invocation can count even when a shell branch
+does not execute. Open `/evidence` to see the query, result, and visible line
+count. XFrame saves source metadata and discards the tool output.
+
+`/knowledge` and `xframe knowledge --json` show offers, runs, unoffered runs,
+and use after retrieval by stage in the current folder. “Used after” is a
+rough sign that the later answer mentions a path or code identifier from the
+output. Use `/knowledge queries NAME` for the five most recent queries.
 
 Use `/knowledge remove NAME` to delete an entry. Use `/knowledge off` and
 `/knowledge on` to switch knowledge cues for all folders. Add a name to

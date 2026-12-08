@@ -10,13 +10,16 @@ import re
 import shlex
 import shutil
 import sqlite3
+import time
 
 import history
+import redact
+from textsafe import path_key
 from quoted_text import quote
 import sessions
 
 
-USAGE = "/knowledge [add NAME | COMMAND | WHEN, remove NAME, on [NAME], off [NAME]]"
+USAGE = "/knowledge [add NAME | COMMAND | WHEN [| CATEGORY], queries NAME, remove NAME, on [NAME], off [NAME]]"
 KEY = "knowledge.commands"
 MAX_ENTRIES = 4
 MAX_COMMAND = 200
@@ -25,6 +28,16 @@ NAME = re.compile(r"[a-zA-Z0-9-]{1,24}")
 QUERY = re.compile(r"\bQUERY\b")
 TEMPLATE_PART = re.compile(r"""'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|\bQUERY\b""")
 SAVED_WARNING = "The saved knowledge list could not be read. Add the entries again."
+# Uncategorised entries keep the original task cue cadence.
+STAGES = {
+    "task": ("", "methodology", "technical", "historical", "source"),
+    "stalled": ("methodology", "technical", "historical"),
+    "conflict": ("technical", "historical", "source"),
+    "fresh": ("historical", "session"),
+    "other": (),
+}
+CATEGORIES = sorted(set().union(*STAGES.values()) - {""})
+REASONS = {"task": "task start", "conflict": "evidence conflicts", "fresh": "fresh hand-over"}
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
 ASSIGNMENT = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]*=")
 SHELL_OPERATOR = re.compile(r"""
@@ -66,6 +79,7 @@ class Entry:
     name: str
     command: str
     when: str
+    category: str = ""
 
     @property
     def program(self):
@@ -125,7 +139,7 @@ def read_entries(db):
     items = {}
     damaged = len(rows) > MAX_ENTRIES
     for row in rows[:MAX_ENTRIES]:
-        if not isinstance(row, list) or len(row) != 3 or not all(isinstance(field, str) for field in row):
+        if not isinstance(row, list) or len(row) not in (3, 4) or not all(isinstance(field, str) for field in row):
             damaged = True
             continue
         item = Entry(*row)
@@ -137,6 +151,8 @@ def read_entries(db):
 
 
 def valid_entry(item):
+    if item.category and item.category not in CATEGORIES:
+        return False
     if not (NAME.fullmatch(item.name) and QUERY.search(item.command) and item.when.strip()):
         return False
     try:
@@ -211,15 +227,64 @@ def row_status(names, runs, finished):
     return status
 
 
-def listing(db, folder, path):
-    offered, ran = Counter(), Counter()
-    for (receipt,) in history.folder_user_values(db, folder, "knowledge"):
-        recorded = json.loads(receipt)
-        offered.update(recorded["offered"])
-        ran.update(recorded["runs"])
+def quality(db, folder, items):
+    """Read receipts newest first. Old offers predate stages and came from task cues."""
+    def counters():
+        return dict(offered=0, run=0, unoffered=0, used_after=0)
+
+    result = {item.name: dict(name=item.name, category=item.category or None,
+                             totals=counters(), stages={s: counters() for s in STAGES}, queries=[])
+              for item in items}
+    if not result:
+        return result
+    rows = db.execute("""
+        SELECT json_extract(u.payload,'$.knowledge'), json_extract(u.payload,'$.knowledge_stage'),
+               json_extract(b.payload,'$.knowledge_sources'), t.started
+        FROM agent_sessions s JOIN turns t ON t.native_id=s.native_id
+        JOIN turn_events u ON u.turn_id=t.id AND u.kind='user' AND json_valid(u.payload)
+        LEFT JOIN turn_events b ON b.turn_id=t.id AND b.kind='chat_evidence' AND json_valid(b.payload)
+        WHERE s.workspace=? AND json_type(u.payload,'$.knowledge')='object'
+        ORDER BY t.id DESC, u.seq DESC
+    """, (path_key(folder),))
+    for receipt, stage, sources, started in rows:
+        saved = json.loads(receipt)
+        offers, runs = saved.get("offered", []), saved.get("runs", {})
+        stage = stage if stage in STAGES else ("task" if offers else "other")
+        for name in set(offers) | runs.keys():
+            if name not in result:
+                continue
+            row = result[name]
+            count = runs.get(name, 0)
+            for bucket in (row["totals"], row["stages"][stage]):
+                bucket["offered"] += name in offers
+                bucket["run"] += count
+                bucket["unoffered"] += count if name not in offers else 0
+        for source in reversed(json.loads(sources or "[]")):
+            if row := result.get(source["name"]):
+                if source.get("used_after"):
+                    row["totals"]["used_after"] += 1
+                    row["stages"][stage]["used_after"] += 1
+                recent = row["queries"]
+                stamp = source.get("observed_at", started)
+                if len(recent) < 5 or stamp > recent[-1]["observed_at"]:
+                    recent.append({**source, "stage": stage, "observed_at": stamp})
+                    recent.sort(key=lambda query: query["observed_at"], reverse=True)
+                    del recent[5:]
+    return result
+
+
+def counts_line(counts):
+    return (f"offered {counts['offered']} · run {counts['run']} · "
+            f"run unoffered {counts['unoffered']} · used after {counts['used_after']}")
+
+
+def listing(db, folder, path, *, as_json=False):
     items, damaged = read_entries(db)
     globally_on, bad_global = read_switch(db, "knowledge", "on")
     damaged = damaged or bad_global
+    report = quality(db, folder, items)
+    if as_json:
+        return json.dumps(dict(enabled=globally_on, entries=list(report.values())), ensure_ascii=False)
     search = path() if items else ()
     lines = [switch_label(globally_on)]
     for item in items:
@@ -230,9 +295,20 @@ def listing(db, folder, path):
             tags += " · too long"
         elif not item.found(folder, search):
             tags += " · not found"
-        command = quote(item.command, inline=True, command=True, limit=178)
+        command = quote(item.command, inline=True, command=True)
         when = quote(item.when, inline=True, limit=MAX_WHEN + 2)
-        lines.append(f"{item.name} · offered {offered[item.name]} · run {ran[item.name]}{tags}\n  {command} · {when}")
+        row = report[item.name]
+        counts = row["totals"]
+        category = f" · {item.category}" if item.category else ""
+        lines.append(f"{item.name} · offered {counts['offered']} · run {counts['run']}{tags}{category}"
+                     f" · run unoffered {counts['unoffered']} · used after {counts['used_after']}"
+                     f"\n  {command} · {when}")
+        for stage, counts in row["stages"].items():
+            if any(counts.values()):
+                lines.append(f"  {stage} · {counts_line(counts)}")
+    if items:
+        lines.append("Used after is a rough sign. The answer mentions a path or identifier from the output."
+                     "\n/knowledge queries NAME opens the last five queries. Stages with no activity are zero.")
     if damaged:
         lines.insert(0, SAVED_WARNING)
     if not items:
@@ -251,9 +327,36 @@ def command(db, folder, argument, path=os.get_exec_path):
     new = None
     if not option:
         return listing(db, folder, path), True
+    if option == "queries":
+        items = [item for item in entries(db) if item.name == value]
+        if not NAME.fullmatch(value):
+            return "Usage: /knowledge queries NAME", False
+        if not items:
+            return f"No knowledge command named {value}.", False
+        rows = quality(db, folder, items)[value]["queries"]
+        return "\n".join([f"Recent queries · {value}", *(row["stage"] + " · " + source_line(row) for row in rows)]
+                         + ([] if rows else ["No saved queries."])), True
     if option == "add":
         name, separator, fields = value.partition(" | ")
         text, last, when = fields.rpartition(" | ")
+        category = ""
+        prefix, pipe, description = text.rpartition(" | ")
+        if pipe:
+            try:
+                shlex.split(prefix)
+            except ValueError:
+                pipe = ""  # The separator is inside a quoted command argument.
+        if pipe and QUERY.search(prefix):
+            if when.strip().lower() in CATEGORIES:
+                text, category, when = prefix, when.strip().lower(), description.strip()
+            elif " " not in when.strip():
+                # A legacy command may end in a pipeline followed by a one-word WHEN.
+                try:
+                    legacy_pipe = Entry(name, description, when).found(folder, path())
+                except ValueError:
+                    legacy_pipe = False
+                if not legacy_pipe:
+                    return "Choose a category: " + ", ".join(CATEGORIES) + ".", False
         if not separator or not last or not NAME.fullmatch(name) or not text.strip() or not when.strip():
             return "Usage: " + USAGE, False
         text = text.strip()
@@ -263,7 +366,7 @@ def command(db, folder, argument, path=os.get_exec_path):
             return "Use the literal word QUERY in the command.", False
         if len(when) > MAX_WHEN:
             return f"WHEN must be at most {MAX_WHEN} characters.", False
-        new = Entry(name, text, when)
+        new = Entry(name, text, when, category)
         if not valid_entry(new):
             return "Usage: " + USAGE, False
     elif option in ("on", "off") and not value:
@@ -300,7 +403,9 @@ def command(db, folder, argument, path=os.get_exec_path):
                 else:
                     db.execute("DELETE FROM settings WHERE key=?", (key,))
                 return f"{name} is {option} in this folder.", True
-            value = json.dumps([(item.name, item.command, item.when) for item in current.values()])
+            rows = [[item.name, item.command, item.when] + ([item.category] if item.category else [])
+                    for item in current.values()]
+            value = json.dumps(rows)
             db.execute("UPDATE settings SET value=? WHERE key=?", (value, KEY))
         return result, True
     except sqlite3.Error:
@@ -309,7 +414,7 @@ def command(db, folder, argument, path=os.get_exec_path):
 
 def shell_programs(command, depth=0):
     """Read literal invocations from the command text without running or expanding it."""
-    return shell_list(command, 0, depth)[1]
+    return [os.path.basename(args[0]) for args in shell_list(command, 0, depth)[1]]
 
 
 def shell_list(command, pos, depth):
@@ -368,7 +473,7 @@ def shell_word(command, pos, depth, quoted=False):
                 programs.extend(nested)
             part = "\0"
         elif match["backtick"]:
-            programs.extend(shell_programs(part[1:-1], depth + 1))
+            programs.extend(shell_list(part[1:-1], 0, depth + 1)[1])
             part = "\0"
         if part != "\\\n":
             parts.append(part)
@@ -401,14 +506,14 @@ def invocation(args, depth):
         program = os.path.basename(args[0])
         if not program or "\0" in args[0]:
             return
-        yield program
+        yield args
         args = args[1:]
         if program in SHELLS:
             for index, arg in enumerate(args):
                 if arg in ("--", "-") or not arg.startswith("-"):
                     break
                 if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg) and index + 1 < len(args):
-                    yield from shell_programs(args[index + 1], depth + 1)
+                    yield from shell_list(args[index + 1], 0, depth + 1)[1]
                     break
             return
         if program not in WRAPPER_OPTIONS:
@@ -424,49 +529,223 @@ def invocation(args, depth):
         args = args[index:]
 
 
+# Match a complete path, dotted name or code-shaped identifier. Plain prose is deliberately excluded.
+REFERENCE = re.compile(r"[A-Za-z0-9_./-]+")
+IDENTIFIER = re.compile(r"(?:[A-Za-z_][\w]*_[\w]+|[A-Za-z]+[A-Z][a-zA-Z0-9]*|[A-Z]{2,}[0-9]*)$")
+
+
+def references(text):
+    tokens = (m[0].rstrip(".") for m in REFERENCE.finditer(text))
+    return {t for t in tokens if len(t) >= 3 and
+            (IDENTIFIER.fullmatch(t) or re.search(r"(?:/|\.[a-zA-Z])[^/]*[a-zA-Z0-9_]", t))}
+
+
+def source_line(row):
+    lines = row["lines"]
+    size = "output unavailable" if lines is None else f"{lines} line{'s' if lines != 1 else ''}"
+    outcome = row.get("shell_status") or row["status"]
+    return f"{row['query']} · {outcome} · {size}"
+
+
+def query_match(item, args):
+    """Compare fixed arguments either side of QUERY, including an embedded --option=QUERY."""
+    template = shlex.split(item.command)[1:]
+    for index, token in enumerate(template):
+        match = QUERY.search(token)
+        if match is None:
+            continue
+        ending = template[index + 1:]
+        if args[:index] != template[:index] or ending and args[-len(ending):] != ending:
+            return None
+        value = " ".join(args[index:len(args) - len(ending)])
+        prefix, suffix = token[:match.start()], token[match.end():]
+        if value.startswith(prefix) and value.endswith(suffix) and len(value) >= len(prefix) + len(suffix):
+            return value[len(prefix):len(value) - len(suffix)]
+    return None
+
+
+def source_queries(items, args):
+    # Multiple collections can be subcommands of the same executable.
+    if not items:
+        return
+    arguments = args[1:]
+    matches = [(item, query_match(item, arguments)) for item in items]
+    exact = [(item, query) for item, query in matches if query is not None]
+    raw = shlex.join(arguments)
+    masked = redact.command(raw)
+    if len(exact) > 1:
+        # Prefer the more specific template to a catch-all PROGRAM QUERY alias.
+        shortest = min(len(query) for _, query in exact)
+        exact = [(item, query) for item, query in exact if len(query) == shortest]
+    for item, query in exact or (matches if len(matches) == 1 else []):
+        if masked != raw:
+            # Preserve flag/value context and quoting when masking the whole argument list.
+            query = masked
+        elif query is None:
+            query = " ".join(arguments)
+        yield item.name, quote(query.replace("\0", "(shell expansion)"), inline=True, command=True)[1:-1]
+
+
+def single_invocation(command, calls):
+    """A literal call (possibly wrapped) has its own result. A shell list has only a combined result."""
+    if not calls:
+        return False
+    for index, args in enumerate(calls[:-1]):
+        program = os.path.basename(args[0])
+        if program in SHELLS:
+            script = next((word for flag, word in zip(args[1:], args[2:])
+                           if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", flag)), None)
+            if not script or not single_invocation(script, calls[index + 1:]):
+                return False
+            break
+        if program not in WRAPPER_OPTIONS or program == "xargs":
+            return False
+    pos = 0
+    while pos < len(command):
+        if op := SHELL_OPERATOR.match(command, pos):
+            if op["separator"] or op["group"] or op["redirect"]:
+                return False
+            pos = op.end()
+        else:
+            pos, word, nested = shell_word(command, pos, 0)
+            if word is None or nested:
+                return False
+    return True
+
+
+def previous(db, native_id):
+    """A single indexed previous-turn lookup. Read only the short fields needed to choose a cue."""
+    row = db.execute("""
+        SELECT id, outcome,
+               (SELECT e.payload FROM turn_events e WHERE e.turn_id=t.id AND e.kind='knowledge_state'
+                 ORDER BY e.seq DESC LIMIT 1),
+               CASE WHEN outcome='interrupted' THEN EXISTS(
+                   SELECT 1 FROM turn_events e WHERE e.turn_id=t.id AND e.kind='error') END
+          FROM turns t WHERE t.native_id=? ORDER BY id DESC LIMIT 1
+    """, (native_id,)).fetchone()
+    if not row:
+        return "", "", {}
+    turn, outcome, summary, error = row
+    if summary:
+        saved = json.loads(summary)
+        last, tail = saved.get("reason"), saved.get("tail", {})
+    else:
+        # Two adjacent saved replies can each supply one failure on the first send after an upgrade.
+        last, tail = "", {}
+        books = db.execute("""
+            SELECT json_extract(e.payload,'$.commands') FROM turn_events e
+             WHERE e.turn_id IN (SELECT id FROM turns WHERE native_id=? AND id<=? ORDER BY id DESC LIMIT 2)
+               AND e.kind='chat_evidence' AND json_valid(e.payload) ORDER BY e.turn_id
+        """, (native_id, turn))
+        for (commands,) in books:
+            if commands:
+                tail = command_tail(tail, json.loads(commands))
+    if outcome in ("failed", "crashed") or outcome == "interrupted" and error:
+        return "last reply failed", last, tail
+    for key, reason in (("checks", "last check failed twice"), ("commands", "command failed twice")):
+        pair = tail.get(key, [])
+        if len(pair) == 2 and pair[0] and pair[0] == pair[1]:
+            return reason, last, tail
+    return "", last, tail
+
+
+def command_tail(previous_tail, commands):
+    tails = {kind: list(previous_tail.get(kind, ())) for kind in ("commands", "checks")}
+    for cmd in sorted(commands, key=lambda c: c.get("start") or 0):
+        shell = cmd.get("shell")
+        failed = cmd.get("state") == "error" or cmd.get("exit_code") not in (0, None)
+        signature = None
+        if failed and shell and "[redacted:" not in shell:
+            signature = sha256(os.fsencode((cmd.get("cwd") or "") + "\0" + shell)).hexdigest()
+        tails["commands"].append(signature)
+        if cmd.get("check"):
+            tails["checks"].append(signature)
+    return {kind: tail[-2:] for kind, tail in tails.items()}
+
+
 class Runs:
-    """Match shell calls once per tool ID, using its start and end events."""
+    """Watch the adapter's tool calls. Keep only source metadata after each reply."""
 
     def __init__(self, items):
-        self.items = {item.name: os.path.basename(item.program) for item in items}
+        self.items = {}
+        for item in items:
+            self.items.setdefault(os.path.basename(item.program), []).append(item)
         self.pending = {}
         self.ended = {}
+        self.tokens = {}
+        self.private_calls = {}
         self.counts = Counter()
 
     def tool(self, event):
         if not self.items:
             return False
         if event.state == "denied" or event.hook_blocked:
-            # The tool never ran. A denial can arrive after an error event for the call.
+            # This is the denial diagnostic. No lookup produced it.
+            self.private_calls.pop(event.id, None)
             self.pending.pop(event.id, None)
-            prior = self.ended.get(event.id, {})
-            self.ended[event.id] = {}
-            if prior:
-                self.counts.subtract(prior)
-                self.counts = +self.counts
+            prior = self.ended.pop(event.id, ())
+            self.counts.subtract(row["name"] for row in prior)
+            self.counts = +self.counts
+            self.ended[event.id] = []
+            self.tokens.pop(event.id, None)
             return bool(prior)
         if event.id in self.ended:
             return False
         if event.command:
-            found = Counter(shell_programs(event.command))
-            self.pending[event.id] = {name: found[program] for name, program in self.items.items() if found[program]}
+            calls = shell_list(event.command, 0, 0)[1]
+            rows = []
+            for args in calls:
+                candidates = self.items.get(os.path.basename(args[0]))
+                if candidates:
+                    self.private_calls.setdefault(event.id, time.time())
+                for name, query in source_queries(candidates, args):
+                    rows.append(dict(name=name, query=query, status="end unknown",
+                                     observed_at=self.private_calls[event.id], lines=None, used_after=None))
+            if rows:
+                # A compound shell's output and status belong to the entire shell call.
+                direct = single_invocation(event.command, calls)
+                self.pending[event.id] = rows, direct
         if event.state == "running":
             return False
-        hits = self.pending.pop(event.id, {})
-        self.ended[event.id] = hits
-        self.counts.update(hits)
-        return bool(hits)
+        if event.id not in self.pending:
+            return False
+        rows, direct = self.pending.pop(event.id)
+        status = "failed" if event.state == "error" or event.exit_code not in (None, 0) else "ok"
+        if direct:
+            for row in rows:
+                row["status"] = status
+                if event.output or event.output_seen:
+                    row["lines"] = len(event.output.splitlines())
+                    row["used_after"] = False
+            if event.output:
+                self.tokens[event.id] = references(redact.terminal(event.output))
+        else:
+            for row in rows:
+                row["shell_status"] = f"shell {status}, individual result unknown"
+        self.ended[event.id] = rows
+        self.counts.update(row["name"] for row in rows)
+        return True
+
+    def matched(self, tool_id):
+        return tool_id in self.private_calls
+
+    def answer(self, text):
+        if self.tokens:
+            named = references(text)
+            for tool_id, tokens in self.tokens.items():
+                for row in self.ended[tool_id]:
+                    row["used_after"] = bool(named & tokens)
 
     def settle(self):
-        """The turn is over. A call that started and never reported an end still ran: real Codex
-        sends no end event for some commands (seen with a slow retrieval command)."""
-        changed = False
-        for tool_id, hits in list(self.pending.items()):
-            self.pending.pop(tool_id)
-            self.ended[tool_id] = hits
-            self.counts.update(hits)
-            changed = changed or bool(hits)
+        for tool_id, (rows, _) in self.pending.items():
+            self.ended[tool_id] = rows
+            self.counts.update(row["name"] for row in rows)
+        changed = bool(self.pending)
+        self.pending.clear()
         return changed
+
+    def sources(self):
+        return [row for tool_id in self.private_calls for row in self.ended.get(tool_id, ())]
 
     def saved(self, offered=()):
         return {"offered": list(offered), "runs": dict(self.counts)}

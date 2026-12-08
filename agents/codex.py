@@ -281,7 +281,8 @@ class Parser:
         output = "" if mcp else item.get("aggregated_output") or ""
         return [Tool(item.get("id", ""), self.TOOL_TYPES[kind], summary, state, clean(output),
                      exit_code=code if type(code) is int else None, cwd=cwd, command=command,
-                     file_paths=paths, read_paths=reads, mcp=mcp)]
+                     file_paths=paths, read_paths=reads, mcp=mcp,
+                     output_seen=isinstance(item.get("aggregated_output"), str))]
 
 
 def _seconds(milliseconds):
@@ -333,7 +334,8 @@ def tool_from_item(item, workspace, completed):
     else:
         state = "error" if failed else "ok"
     return Tool(item.get("id", ""), name, summary, state, clean(output),
-                cwd=cwd, command=command, file_paths=paths, read_paths=reads, mcp=mcp, **timing)
+                cwd=cwd, command=command, file_paths=paths, read_paths=reads, mcp=mcp,
+                output_seen=isinstance(item.get("aggregatedOutput"), str), **timing)
 
 
 def hook_from_run(run, *, started=False):

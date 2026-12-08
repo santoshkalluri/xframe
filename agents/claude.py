@@ -380,7 +380,8 @@ class Parser:
                 skill = self.tool_skills.pop(tool_id, None)
                 out.append(Tool(tool_id, event_label(self.tools.get(tool_id), None),
                                 state="error" if failed else "ok", output="" if mcp else output, mcp=mcp,
-                                skill=None if failed else skill, hook_blocked=hook_blocked))
+                                skill=None if failed else skill, hook_blocked=hook_blocked,
+                                output_seen=block.get("content") is not None))
         return out
 
     @staticmethod

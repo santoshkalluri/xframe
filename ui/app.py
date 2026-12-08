@@ -4009,8 +4009,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 rows.append(("", Text("Name a skill with /skill-name or “use the NAME skill”. "
                                       "Task messages can get a skill cue or an instruction reminder.", style=DIM)))
             if name == "/knowledge":
-                rows.append(("", Text("Add with add NAME | COMMAND | WHEN. Put QUERY in the command. "
-                                      "Use remove NAME, or on and off with an optional name for this folder.",
+                rows.append(("", Text("Add with add NAME | COMMAND | WHEN [| CATEGORY]. Put QUERY in the command. "
+                                      "Categories: methodology, technical, historical, session, source. Open recent queries with queries NAME.",
                                       style=DIM)))
             if name == "/find":
                 rows.extend(("", Text(line, style=DIM)) for line in saved_find.HELP[1:])

@@ -109,6 +109,7 @@ class Tool:
     skill: str | None = None
     hook_blocked: bool = False
     mcp: dict | None = None
+    output_seen: bool = False
 
 
 @dataclass

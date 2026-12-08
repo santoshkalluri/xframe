@@ -297,6 +297,8 @@ def main():
     find.add_argument("--turn", nargs="?", const="", metavar="ID", help="Read one saved turn")
     find.add_argument("words", nargs="*", metavar="WORDS")
     knowledge_parser = cmds.add_parser("knowledge", help="List or manage saved knowledge commands")
+    knowledge_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                                  help="Show saved retrieval quality by stage")
     knowledge_parser.add_argument("words", nargs=argparse.REMAINDER, metavar="WORDS")
     metrics_parser = cmds.add_parser("metrics", help="Summarize saved chat activity")
     metrics_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
@@ -368,13 +370,16 @@ def main():
         return
     if args.action == "knowledge":
         import knowledge
-        if extra:
+        if extra or args.json and args.words:
             parser.exit(2, "Usage: " + knowledge.USAGE.replace("/knowledge", "xframe knowledge") + "\n")
         path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
         db, problem = open_workspace_db(path)
         if problem:
             parser.exit(1, problem + "\n")
         with closing(db):
+            if args.json:
+                out(knowledge.listing(db, Path.cwd(), os.get_exec_path, as_json=True))
+                return
             text, ok = knowledge.command(db, Path.cwd(), " ".join(args.words))
         if not ok:
             parser.exit(2, text.replace("Usage: /knowledge", "Usage: xframe knowledge") + "\n")
