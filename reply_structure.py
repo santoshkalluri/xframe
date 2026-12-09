@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import signal
 import sqlite3
 import stat
@@ -22,6 +21,7 @@ import history
 import redact
 import reply_pack
 import reply_places
+import structure_map
 import structure_scratch
 import structure_symbols
 import structure_timing
@@ -68,11 +68,9 @@ def _inside(folder, name):
 
 
 def _map_files(folder):
-    source = folder / ".engram" / "engram.db"
-    if source.parent.is_symlink():
-        raise ValueError("map directory unavailable")
-    paths = (source, source.with_name(source.name + "-wal"), source.with_name(source.name + "-journal"))
-    files = tuple((path, folder_snapshot._stat(path, strict=True)) for path in paths)
+    source, info = structure_map.map_file(folder)
+    paths = (source.with_name(source.name + "-wal"), source.with_name(source.name + "-journal"))
+    files = ((source, info),) + tuple((path, folder_snapshot._stat(path, strict=True)) for path in paths)
     if files[0][1] is None or any(info is not None and not stat.S_ISREG(info[4]) for _, info in files):
         raise ValueError("map file unavailable")
     return files
@@ -121,7 +119,7 @@ def _map_stamp(db_path, folder):
 
 def _impact(executable, db, folder, name, deadline, cancelled):
     _check_time(deadline, cancelled)
-    args = [executable, "--db", str(db), "impact", "--depth", "3", "--", name]
+    args = structure_map.lookup_command(executable, db, "impact", name)
     with private_files.temporary_file(dir=db.parent) as output, subprocess.Popen(
             structure_scratch.map_command(args),
             cwd=folder, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
@@ -226,8 +224,10 @@ def _located_leads(leads, folder, lengths, past_end, deadline, cancelled):
 
 def _nearest_map(folder, directory):
     while directory.is_relative_to(folder):
-        map_dir = directory / ".engram"
-        if map_dir.is_symlink() or folder_snapshot._stat(map_dir / "engram.db", strict=True) is not None:
+        try:
+            if structure_map.map_file(directory)[1] is not None:
+                return directory
+        except ValueError:
             return directory
         if directory == folder:
             break
@@ -383,7 +383,7 @@ def _lookup(folder, scratch, map_files, queries, past_end, deadline, cancelled):
     label, built = "", None
     try:
         _check_time(deadline, cancelled)
-        executable = shutil.which("engram")
+        executable = structure_map.executable()
         if not executable:
             return results, "", None, f"engram is not on PATH. {BUILD}"
         executable = os.path.abspath(executable)

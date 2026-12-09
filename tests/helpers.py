@@ -33,6 +33,7 @@ class Sandbox:
         (self.workspace / "note.txt").write_text("PLUM-204\n")
         self.bin = self.dir / "bin"
         self.bin.mkdir()
+        shutil.copy2(FAKES / "engram", self.bin / "engram")
         for agent in self.agents:
             (self.bin / agent).symlink_to(FAKES / agent)
         self.log = self.dir / "fake.log"
