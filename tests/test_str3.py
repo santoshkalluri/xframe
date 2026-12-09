@@ -239,7 +239,8 @@ class MapOffers(unittest.TestCase):
                     items = knowledge.folder_entries((), str(child), os.get_exec_path)
                     extras = [knowledge.Entry("docs" + str(i), "cat QUERY", "z" * 160) for i in range(4)]
                     cue = skills.cue("claude", (), [*items, *extras])
-                    self.assertIn("Map age unchecked", cue.block)
+                    self.assertIn("Map age not checked.", cue.block)
+                    self.assertNotIn("may be behind", cue.block)     # no claim and no push to rebuild
             finally:
                 release.set()
                 if project:
@@ -321,3 +322,76 @@ print(next(line for row in reversed(rows) for arg in reversed(row["argv"])
                     app.send("/knowledge")
                     screen = app.wait_screen(f"code map · offered {i + 1} · run {1 if i == 0 else i + 2}")
                     save(label + "-counts", screen)
+
+
+class LargeAndChangingFolders(unittest.TestCase):
+    """What a cold tester found: a false "behind" warning in a large folder, and an offer for a removed map."""
+
+    def setUp(self):
+        import tempfile
+        self.scratch = tempfile.TemporaryDirectory(prefix="xframe-map-")
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name) / "repo"
+        (self.root / ".engram").mkdir(parents=True)
+        (self.root / ".engram/engram.db").write_bytes(b"map")
+        self.files = []
+        for number in range(40):
+            path = self.root / f"module{number}.py"
+            path.write_text("x = 1\n")
+            self.files.append(str(path))
+        self.index = self.root / "index"
+        self.index.write_bytes(b"index")
+
+    def project(self):
+        import structure_map
+        from concurrent.futures import Future
+        import folder_snapshot
+        listed = Future()
+        listed.set_result(tuple(self.files))
+        made = structure_map.ProjectMap(self.root, self.index)
+        made.listing = folder_snapshot._stat(self.index, strict=True), listed
+        made.scan = structure_map._git_reader.submit(structure_map._newest_change, listed)
+        made.scan.result(timeout=3)
+        return made
+
+    def note_when_the_send_budget_is_spent(self, project):
+        import structure_map
+        clock = iter(range(0, 10_000, 1))            # every look at the clock is a second later
+        with patch.object(structure_map.time, "monotonic", side_effect=lambda: next(clock)):
+            return project.age_note("engram build .")
+
+    def test_large_folder_is_dated_from_the_background_scan(self):
+        old = 1_700_000_000
+        for path in self.files:
+            os.utime(path, (old, old))
+        os.utime(self.root / ".engram/engram.db", (old + 50, old + 50))
+        self.assertEqual(self.note_when_the_send_budget_is_spent(self.project()), "")
+        os.utime(self.files[-1], (old + 90, old + 90))      # the last tracked file changes after the map
+        self.assertIn("The map may be behind.", self.note_when_the_send_budget_is_spent(self.project()))
+        unscanned = self.project()
+        unscanned.scan = None
+        self.assertEqual(self.note_when_the_send_budget_is_spent(unscanned), " Map age not checked.")
+
+    def test_removed_or_unreadable_map_is_not_offered_again(self):
+        import structure_map
+        engram = self.root / "bin/engram"
+        engram.parent.mkdir()
+        engram.write_text("#!/bin/sh\n")
+        engram.chmod(0o755)
+        key = str(self.root), (str(engram.parent),)
+        structure_map._folders.pop(key, None)
+        with patch.object(structure_map.trust, "git_root", return_value=None):
+            self.assertIsNotNone(structure_map.discover(*key))
+            self.assertIsNotNone(structure_map.discover(*key))
+            (self.root / ".engram/engram.db").chmod(0)
+            if os.geteuid():
+                self.assertIsNone(structure_map.discover(*key))
+            (self.root / ".engram/engram.db").chmod(0o644)
+            self.assertIsNotNone(structure_map.discover(*key, refresh=True))
+            engram.unlink()
+            self.assertIsNone(structure_map.discover(*key))
+            engram.write_text("#!/bin/sh\n")
+            engram.chmod(0o755)
+            self.assertIsNotNone(structure_map.discover(*key, refresh=True))
+            (self.root / ".engram/engram.db").unlink()
+            self.assertIsNone(structure_map.discover(*key))

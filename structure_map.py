@@ -55,6 +55,13 @@ class ProjectMap:
     root: Path
     index: Path | None
     listing: tuple = (None, None)  # Index stamp and its pending or completed list of tracked names.
+    program: str | None = None     # The executable found when the map was discovered.
+    scan: object = None            # Pending or completed newest change time of the tracked files.
+
+    def present(self):
+        """Both parts are still there: one look at each, cheap enough for every message."""
+        return os.access(database(self.root), os.R_OK) and (
+            self.program is None or os.access(self.program, os.X_OK))
 
     def prepare(self):
         """Prime Git's tracked names off the UI thread, outside turn guidance."""
@@ -62,13 +69,23 @@ class ProjectMap:
             stamp = folder_snapshot._stat(self.index, strict=True)
             if stamp != self.listing[0]:
                 self.listing = stamp, _git_reader.submit(_tracked_paths, self.root) if stamp else None
+            if self.listing[1] is not None:
+                # A large folder cannot be dated inside a send. Date it here, for the next sends.
+                self.scan = _git_reader.submit(_newest_change, self.listing[1])
+
+    def _dated_earlier(self, newest, behind):
+        scan = self.scan
+        if newest and scan is not None and scan.done() and (changed := scan.result()) is not None:
+            return behind if changed > newest else ""
+        return " Map age not checked."
 
     def age_note(self, refresh):
         if self.index is None:
             return ""
         # On the send path only inspect timestamps. If the budget expires, say so.
         deadline = time.monotonic() + .002
-        unknown = f" Map age unchecked. The map may be behind. Refresh with “{refresh}”."
+        behind = f" The map may be behind. Refresh with “{refresh}”."
+        unknown = " Map age not checked."      # no claim either way, and no push to rebuild
         stamp, pending = self.listing
         if stamp != folder_snapshot._stat(self.index, strict=True) or pending and not pending.done():
             return unknown
@@ -78,23 +95,38 @@ class ProjectMap:
         newest = 0
         try:
             with os.scandir(database(self.root).parent) as files:
-                for file in files:
-                    if time.monotonic() >= deadline:
+                for seen, file in enumerate(files):
+                    if seen >= 64:      # the map folder holds a few files; anything else is not dated here
                         return unknown
                     if file.is_file(follow_symlinks=False):
                         newest = max(newest, file.stat(follow_symlinks=False).st_mtime_ns)
             for path in tracked:
                 if time.monotonic() >= deadline:
-                    return unknown
+                    return self._dated_earlier(newest, behind)
                 try:
                     stamp = os.lstat(path)
                 except FileNotFoundError:
                     continue
                 if not stat.S_ISDIR(stamp.st_mode) and stamp.st_mtime_ns > newest:
-                    return f" The map may be behind. Refresh with “{refresh}”."
+                    return behind
         except OSError:
             return unknown
         return ""
+
+
+def _newest_change(pending):
+    tracked = pending.result()
+    if tracked is None:
+        return None
+    newest = 0
+    for path in tracked:
+        try:
+            stamp = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(stamp.st_mode):
+            newest = max(newest, stamp.st_mtime_ns)
+    return newest
 
 
 def _find(folder, path):
@@ -109,9 +141,9 @@ def _find(folder, path):
         except ValueError:
             continue
         search = os.pathsep.join(os.path.join(folder, part) for part in path)
-        if executable(search):
+        if (program := executable(search)) and os.access(database(root), os.R_OK):
             gitdir = trust._gitdir(repo) if repo else None
-            return ProjectMap(root, gitdir / "index" if gitdir else None)
+            return ProjectMap(root, gitdir / "index" if gitdir else None, program=program)
         break
 
 
@@ -121,9 +153,9 @@ _folders = OrderedDict()
 def discover(folder, path, *, refresh=False):
     """Turns use the session cache. An explicit listing checks this folder again."""
     key = (os.fspath(folder), path)
-    if not refresh and key in _folders:
+    if not refresh and key in _folders and ((known := _folders[key]) is None or known.present()):
         _folders.move_to_end(key)
-        return _folders[key]
+        return known
     project = _find(*key)
     previous = _folders.get(key)
     if project and previous and (project.root, project.index) == (previous.root, previous.index):
