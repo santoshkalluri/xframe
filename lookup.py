@@ -71,7 +71,8 @@ def read(path, folder, words, turn):
             label = " · ".join(quote(value, inline=True, limit=90)
                                for value in (hit.chat_name, hit.date, hit.speaker))
             snippet = quote(hit.snippet, inline=True, limit=172)
-            lines.append(f"{index}. turn {hit.turn_id} · {label} · {snippet}")
+            replaced = " · replaced by an edit" if hit.replaced else ""
+            lines.append(f"{index}. turn {hit.turn_id} · {label}{replaced} · {snippet}")
         if not results.total:
             lines.append(saved_find.NO_MATCH)
         elif results.total > DISPLAY_LIMIT:
@@ -159,7 +160,8 @@ def read_turn(db, turn_id):
         commands = command_lines(chat_evidence.commands_from_events(tools, {}))
     owner = "\n".join(filter(None, owners))
     answer = "\n\n".join(answers)
-    lines = [HEADER, f"Turn {turn_id}"]
+    replaced = " · replaced by an edit" if history.is_replaced(db, turn_id) else ""
+    lines = [HEADER, f"Turn {turn_id}{replaced}"]
     if damaged:
         lines.append(UNREADABLE_PART)
     shown_reply = quote(answer, limit=6000) if answer else "None saved."

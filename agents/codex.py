@@ -508,6 +508,7 @@ class AppServerTurn(Turn):
                 self.sent_at_ns = time.time_ns()
                 self.sent = True             # an interrupt now checks the agent’s own record
                 turn_id = ((await rpc.call("turn/start", params)).get("turn") or {}).get("id")
+                self.checkpoint = turn_id
                 self.notify_delivery()
                 self._rpc, self._turn_id = rpc, turn_id      # steer() may add a message now
             except _RpcError as exc:
@@ -1155,6 +1156,22 @@ class Codex(AgentAdapter):
             native_id = str(uuid.UUID(thread))
             server.request("thread/name/set", {"threadId": native_id, "name": title})
             return native_id
+
+    def fork_session(self, native_id, checkpoint, workspace, title):
+        if not checkpoint:
+            return self.start_session(workspace, title)
+        try:
+            with AppServer(workspace, adapter=self) as server:
+                result = server.request("thread/fork", {"threadId": native_id,
+                                                        "lastTurnId": checkpoint,
+                                                        "cwd": workspace,
+                                                        "excludeTurns": True})
+                thread = (result or {}).get("thread") or {}
+                forked = str(uuid.UUID(thread.get("id", "")))
+                server.request("thread/name/set", {"threadId": forked, "name": title})
+                return forked
+        except (ProtocolError, OSError, ValueError, KeyError, TypeError) as exc:
+            raise ProtocolError(f"Codex cannot go back: {one_line(exc, 180)}") from None
 
     def send_message(self, native_id, fresh, prompt, workspace, lock_fds=(), model=None, effort=None):
         return super().send_message(native_id, fresh, prompt, workspace, lock_fds, model, effort)

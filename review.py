@@ -132,7 +132,7 @@ def _select(db, conversation, native_id, *, include_unfinished=False):
     if not conversation or not native_id:
         return None
     entry = sessions.entry_sessions(db, conversation, native_id)
-    rows = db.execute("""
+    rows = db.execute(f"""
         SELECT t.id, t.native_id, t.agent, t.outcome, u.payload
         FROM turns t JOIN turn_events u ON u.id=(
           SELECT id FROM turn_events WHERE turn_id=t.id AND kind='user' ORDER BY seq LIMIT 1)
@@ -147,6 +147,7 @@ def _select(db, conversation, native_id, *, include_unfinished=False):
                AND json_extract(u.payload, '$.fresh_words') IS NULL))
           AND json_extract(u.payload, '$.plan') IS NOT TRUE
           AND json_extract(u.payload, '$.advice') IS NOT TRUE
+          AND {history.present_turn_sql('t.id')}
         ORDER BY t.finished DESC, t.id DESC
         """, (conversation, conversation, json.dumps(entry), include_unfinished))
     skipped = ""

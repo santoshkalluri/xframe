@@ -77,7 +77,8 @@ class Find:
             self.find_draft = self.composer.snapshot(), self.composer.text
             self.composer.set_value("")
             self.open_chooser(Picker("find", results.heading, [
-                Choice(hit, [(hit.chat_name, PLAIN), (hit.date, DIM), (hit.speaker, PLAIN)],
+                Choice(hit, [(hit.chat_name, PLAIN), (hit.date, DIM),
+                             (hit.speaker + (" · replaced by an edit" if hit.replaced else ""), PLAIN)],
                        detail=hit.snippet)
                 for hit in results.hits
             ]))

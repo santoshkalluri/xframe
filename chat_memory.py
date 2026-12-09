@@ -237,7 +237,9 @@ def _owner(data):
     return data.get("text", "")
 
 
-def user_event(db, turn, data, event_id=None, *, include_rules=True):
+def user_event(db, turn, data, event_id=None, *, include_rules=True, committed_edit=False):
+    if isinstance(data, dict) and data.get("edit_original") is not None and not committed_edit:
+        return False
     words = _owner(data) if isinstance(data, dict) else ""
     if not isinstance(words, str) or not words or words.startswith("/"):
         return False
@@ -332,7 +334,7 @@ def _fields(raw):
     return data if isinstance(data, dict) else {}
 
 
-def finished(db, turn, outcome):
+def finished(db, turn, outcome, *, committed_edit=False):
     if outcome not in ("completed", "failed", "interrupted", "crashed") or not (place := _place(db, turn)):
         return
     chat, sid = place
@@ -343,6 +345,8 @@ def finished(db, turn, outcome):
         return
     data = _fields(prompt[0])
     if not data or any(data.get(k) for k in ("plan", "advice", "review_turn", "automatic")):
+        return
+    if data.get("edit_original") is not None and not committed_edit:
         return
     answer = db.execute("""
         SELECT CAST(payload AS BLOB) FROM turn_events WHERE turn_id=? AND kind='text' AND json_valid(payload)
@@ -367,6 +371,20 @@ def finished(db, turn, outcome):
             db.execute("DELETE FROM chat_questions WHERE chat=? AND session=? AND speaker='agent' AND words=?",
                        (chat, entry, asked))
         _save_question(db, chat, sid, turn, "agent", asked)
+
+
+def commit_edit(db, turn):
+    """Add a replacement to present-state memory only after its fork committed."""
+    row = db.execute("SELECT outcome FROM turns WHERE id=?", (turn,)).fetchone()
+    prompt = db.execute("SELECT CAST(payload AS BLOB) FROM turn_events WHERE turn_id=? AND kind='user' "
+                        "ORDER BY seq LIMIT 1", (turn,)).fetchone()
+    if not row or row[0] != "completed" or not prompt:
+        return
+    data = _fields(prompt[0])
+    if data.get("edit_original") is None:
+        return
+    user_event(db, turn, data, committed_edit=True)
+    finished(db, turn, row[0], committed_edit=True)
 
 
 def _install_index(db):
@@ -547,11 +565,13 @@ def _questions(db, chat, names=None, limit=LIMIT, *, reviewer=False):
     # Only the newest three bodies are used. Older questions need just a turn address.
     # A reviewer's question is for the owner's screen; a hand-over to an agent leaves it out.
     speakers = "('agent','reviewer')" if reviewer else "('agent')"
+    from history import present_turn_sql
     rows = db.execute(f"""
         SELECT q.turn,q.speaker,CASE WHEN row_number() OVER (ORDER BY q.turn DESC,q.rowid DESC)<=3
                     THEN substr(q.words,1,?) END,t.agent,q.session
         FROM chat_questions q JOIN turns t ON t.id=q.turn WHERE q.chat=? AND
              (q.speaker IN {speakers} OR q.speaker='owner' AND t.outcome IN ('failed','crashed','interrupted'))
+             AND {present_turn_sql('t.id')}
         ORDER BY q.turn DESC,q.rowid DESC""", (limit + 1, chat))
     newest, older = [], []
     for turn, speaker, words, agent, sid in rows:
@@ -637,7 +657,9 @@ class Block:
 
 def block(db, chat, names=None):
     drain(db, chat)
-    active = "FROM chat_rules WHERE chat=:chat AND active=1 AND replaced IS NULL"
+    from history import present_turn_sql
+    active = ("FROM chat_rules WHERE chat=:chat AND active=1 AND replaced IS NULL AND "
+              f"(manual=1 OR ({present_turn_sql('chat_rules.turn')}))")
     rules = db.execute(f"""SELECT id,turn,substr(words,1,:chars),manual,
                         (SELECT min(id) {active}), (SELECT count(*) {active})
                         {active} ORDER BY id DESC LIMIT :rows""",

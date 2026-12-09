@@ -40,6 +40,7 @@ import skills
 import knowledge
 import catchup
 import fresh
+import edit
 import chat_memory
 import chat_evidence
 import reply_structure
@@ -90,6 +91,7 @@ COMMANDS = [
     ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
      "missed turns preview"),
     ("/fresh", "Start a fresh session with /fresh [message]. Preview its hand-over with /fresh show.", "fresh session"),
+    ("/edit", "Edit your last sent message to the selected entry", "replace typo message"),
     ("/providers", "API providers (F2)", "endpoint key model silk"),
     ("/model", "Which model the agent uses", "models alias"),
     ("/effort", "How much effort the agent puts in (thinking level)", "reasoning thinking"),
@@ -437,6 +439,11 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
     shown in this conversation (one repeated word for word is shown once). label: the entry's
     name on the band when it is more than the agent's ("Codex gpt-6.2-sol")."""
     seen = set() if seen is None else seen
+    if any(kind == "replaced" for kind, _ in logged):
+        rows = [Line("", edit.fold_text(logged), style=DIM, single=True)]
+        if changes := edit.replaced_changes_row(logged):
+            rows.append(Line("", changes, style=DIM, single=True))
+        return rows
     name = agents.name(row["agent"])
     if row["outcome"] == "native":
         visit = next((data for kind, data in logged if kind == "native"), {})
@@ -1202,6 +1209,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.voice_restarted = False     # a session that died is started again once
         self.voice_since = 0.0
         self.attachment = None           # Ctrl+R: another agent's finished reply for the next message
+        self.editing = None              # (entry key, edit.Target, stopped reply), while words are in the input
         self.review_build = None
         self.voice_failed_said = False
         self.setup_card = None
@@ -2981,6 +2989,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def action_escape(self):
         self.finish_intro()
+        if self.editing is not None:
+            self.editing = None
+            self.composer.set_value("")
+            self.show_relay()
+            self.update_placeholder()
+            return
         if self.switch_mode:
             self.end_switch_mode()                  # Esc finishes the Tab gesture
             return
@@ -3819,6 +3833,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if hit is not None and row["id"] == hit.turn_id:
                 text = Text("Find match", style=ACCENT_BOLD)
                 text.append(f" · {hit.speaker} · {hit.snippet}", style=PLAIN)
+                if hit.replaced:
+                    text.append(" · replaced by an edit", style=DIM)
                 mark = item_row(Line(g.select, text, glyph_style=ACCENT_BOLD, single=True))
                 asked.insert(0, mark)
             pieces.append((row["finished"] or row["started"], asked))
@@ -3904,6 +3920,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.note(text)
         elif name == "/fresh":
             await self.fresh_command(argument, recipient or self.current, typed=typed)
+        elif name == "/edit":
+            await self.start_edit(recipient or self.current)
         elif switch:
             await self.switch_agent(switch)
         elif name == "/native":
@@ -4244,6 +4262,34 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         return status.state + (f" {self.glyphs.dash} {status.reason}" if status.reason else "")
 
     # -- sending --------------------------------------------------------------
+    async def start_edit(self, key):
+        pane = self.panes.get(key)
+        if pane is None or pane.ws.task is not None:
+            await self.note("/edit is only available in an open chat.")
+            return
+        stopped = False
+        previous = self.editing
+        if pane.replying:
+            stopped = True
+            self.stop_reply(pane)
+            deadline = time.monotonic() + 8
+            while pane.replying and time.monotonic() < deadline:
+                await asyncio.sleep(.05)
+            if pane.replying:
+                await self.note(f"Could not stop {self.entry_name(key)}. Nothing was sent.")
+                return
+        try:
+            target = edit.latest(pane.ws.db, pane.ws.thread.id, pane.ws.session)
+        except edit.CannotGoBack as exc:
+            await self.note(str(exc))
+            return
+        if previous is not None and previous[0] == key and previous[1].turn_id == target.turn_id:
+            stopped = stopped or previous[2]
+        self.editing = key, target, stopped
+        self.composer.set_value(target.words)
+        self.show_relay()
+        self.update_placeholder()
+
     def submit_composer(self):
         """Decide what Enter took before the composer can handle another key."""
         timer = getattr(self, "esc_timer", None)
@@ -4275,6 +4321,19 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 self.composer.set_value("")
             self.update_placeholder()
             self.call_later(self.submit_answer, ask, stripped)
+            return
+        if self.editing is not None:
+            key, target, _ = self.editing
+            if text == target.words:
+                self.editing = None
+                self.composer.set_value("")
+                self.show_relay()
+                self.run_worker(self.note("Your message is unchanged. Nothing was sent."))
+                return
+            self.editing = None
+            self.composer.set_value("")
+            self.show_relay()
+            self.call_later(self.route, edit.Send(text, target), key)
             return
         if self.recovered and not self.terminal_mode and not stripped.startswith("/"):
             self.call_later(self.send_recovered)
@@ -4478,6 +4537,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.panes.get(agent) is not pane:
             self.give_back(text, agent)
             return
+        # An edit has already stopped the old reply. Its fork must run before the entry's
+        # existing line, while that line keeps its order and paused state.
+        if (isinstance(text, edit.Send) and not (pane.replying or pane.ws.busy or agent in self.windows
+                                                 or pane.needs or pane.closing is not None)):
+            await self.start_turn(text, agent)
+            return
         if self.needs_queue(agent):
             # A queued or steered message must not interrupt a still-running process
             # whose executable has just been removed.
@@ -4593,6 +4658,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         ended_turn = None
         clean_end = False
         empty_catchup = False
+        edited = False
         stopped = False
         stop_notice = None
         turn_model, turn_context = "", None      # what this reply's own stream said
@@ -4647,6 +4713,16 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     clean_end = event.active
                     if not clean_end:
                         await self.note(fresh.previous(prompt.name), in_turn=pane)
+                    continue
+                if isinstance(event, edit.Finished):
+                    edited = event.active
+                    clean_end = event.active
+                    if event.ordinary:
+                        self.drop_user_band(pane)
+                        self.return_to_input(str(prompt))
+                        await self.note(event.reason, in_turn=pane)
+                    elif not event.active:
+                        await self.note("The edited session was not kept. Your old message is unchanged.", in_turn=pane)
                     continue
                 if isinstance(event, catchup.NothingToSend):
                     self.drop_user_band(pane)
@@ -4843,6 +4919,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     await self.note(str(exc), in_turn=pane)
                 if str(exc) != fresh.TEAM_ONLY:
                     await self.note(fresh.previous(prompt.name), in_turn=pane)
+            elif isinstance(prompt, edit.Send) and isinstance(exc, edit.CannotGoBack):
+                await self.note(str(exc), in_turn=pane)
             elif isinstance(prompt, (review.Request, review.Revision)):
                 name = "Revision" if isinstance(prompt, review.Revision) else "Review"
                 message = f"{name} stopped before it was sent." if isinstance(exc, StoppedBeforeStart) else str(exc)
@@ -4933,6 +5011,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             plan["done"] = done                          # its tokens (team advice shows them)
             await self.plan_answered(pane, plan, clean_end)
         await self.after_turn(clean_end, pane)
+        if edited and self.thread.id:
+            await self.resume_conversation(self.thread.id)
 
     def looked_line(self, pane, exit_event):
         """The end of a team plan turn: "● the supervisor looked at the folder for 14 s · 9 steps"."""
@@ -6074,6 +6154,15 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         try:
             line = self.query_one("#relay", RelayLine)
         except NoMatches:
+            return
+        if self.editing is not None:
+            key, _, stopped = self.editing
+            detail = (" · its reply was stopped · enter sends the new text · esc keeps the old message"
+                      if stopped else " · enter sends the new text · esc keeps the old one")
+            line.update(Text(f"  editing your last message to {self.entry_name(key)}{detail}",
+                             style=DIM, no_wrap=True, overflow="ellipsis"))
+            line.display = True
+            self.refresh_status()
             return
         item = self.attachment
         if item is None:
