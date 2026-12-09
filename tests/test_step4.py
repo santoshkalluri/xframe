@@ -194,7 +194,7 @@ class TurnKeepsItsAgent(unittest.TestCase):
             said, during, model, panes = run_app(box, (140, 40), scenario)
             self.assertEqual(during, ("codex", True))              # selected; Claude's reply ran on
             # Part 3: /model changes the model of the chat you are in (Tab+arrows makes another entry).
-            self.assertIn("Model for this chat with Claude Code: sonnet, from your next message (same session: "
+            self.assertIn("Model for this chat with Claude Code: sonnet 5.5, from your next message (same session: "
                           "it remembers the chat).", said)
             self.assertIn("Effort for Claude Code: high, from your next message.", said)
             for command in ("/new", "/sessions"):

@@ -791,6 +791,42 @@ def claude(argv):
         if os.environ.get("FAKE_CLAUDE_OLD_HELP") or not argv[1:2] or not argv[1].isdecimal():
             fail(f"bad --autocompact option: {argv!r}")
         argv = argv[2:]
+    initialize = ["-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                  "--verbose", "--no-session-persistence"]
+    if argv == initialize:
+        log("claude", argv)
+        line = sys.stdin.readline()
+        rest = sys.stdin.read()
+        mode = os.environ.get("FAKE_CLAUDE_INITIALIZE", "answer")
+        if mode == "old":
+            fail("broken stream-json message", 1)
+        try:
+            request = json.loads(line)
+        except ValueError:
+            fail("bad initialize request", 1)
+        expected = {"type": "control_request", "request_id": "init-1",
+                    "request": {"subtype": "initialize"}}
+        if request != expected or rest:
+            fail(f"bad initialize request: {line!r}", 1)
+        if mode == "nothing":
+            time.sleep(60)
+            return
+        if mode == "garbage":
+            print("this is not json")
+            return
+        if mode == "nonzero":
+            fail("initialize failed", 7)
+        if mode == "no-models":
+            print(json.dumps({"type": "control_response", "response": {
+                "subtype": "success", "request_id": "init-1", "response": {}}}))
+            return
+        if mode != "answer":
+            fail(f"unknown initialize mode: {mode}", 2)
+        fixture = Path(os.environ.get("FAKE_CLAUDE_INITIALIZE_FILE") or
+                       FIXTURES / "claude_initialize_models.json")
+        print(json.dumps(json.loads(fixture.read_text()),
+                         separators=(",", ":")))
+        return
     if argv[:1] == ["-p"]:
         argv = StreamIn.start(argv)
     log("claude", argv)

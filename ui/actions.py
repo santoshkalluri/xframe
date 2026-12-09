@@ -504,21 +504,26 @@ class Actions(ProviderMenu):
     # -- model and effort -----------------------------------------------------
     def model_picker(self):
         info = self.ws.agent_info()
-        current = self.ws.model() or ""
+        current = (self.ws.entry_model if self.ws.entry_model is not None else self.ws.model()) or ""
         default = self.default_choice("model")
         adapter = self.ws.adapter
+        selected = 0
         rows = [Choice("", [("Default", PLAIN), (adapter.model_label(default), DIM),
                             ("current" if not current else "", DIMMER)])]
-        values = adapter.model_rows(info.model_aliases)          # the aliases, then the versions in use
+        values = adapter.model_rows(info.model_aliases)          # the adapter's ordered models
         for value in values:
+            here = value == current or adapter.same_model(value, current)
             rows.append(Choice(value, [(adapter.model_label(value), PLAIN), ("", DIM),
-                                       ("current" if value == current else "", DIMMER)],
+                                       ("current" if here else "", DIMMER)],
                                search=value))
-        if current and current not in values:
+            if here:
+                selected = len(rows) - 1
+        if current and not any(value == current or adapter.same_model(value, current) for value in values):
             rows.append(Choice(current, [(adapter.model_label(current), PLAIN), ("", DIM), ("current", DIMMER)],
                                search=current))
+            selected = len(rows) - 1
         rows.append(Choice(None, [("other" + self.glyphs.ellipsis, PLAIN), ("type a model name", DIM), ("", DIMMER)]))
-        return Picker("model", f"model for {info.name}", rows)
+        return Picker("model", f"model for {info.name}", rows, initial=selected)
 
     def default_choice(self, what):
         """What "Default" means when XFRAME can read it (the agent's own setting), else plainly

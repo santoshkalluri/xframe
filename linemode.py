@@ -45,6 +45,7 @@ from workspace import SessionStarted, Workspace, relative_time, tilde
 
 HELP = f"""  /new               start a new chat
   /AGENT             switch agent: {{agents}}
+  /model [NAME]      list models, or choose one by its shown name or value
   /sessions          list saved chats
   /find WORDS        search saved turns. Quote a phrase to match its punctuation.
   /find "Q317: pane is busy"
@@ -104,7 +105,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/machine", "/workers", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/edit", "/aware", "/skills", "/knowledge", "/resume",
+LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/model", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/machine", "/workers", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/edit", "/aware", "/skills", "/knowledge", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -484,6 +485,83 @@ def check_agents(ws):
         out(f"  {status.name} {status.version}  {status.state}{location}"
               + (f": {status.reason}" if status.reason and status.state != "ready" else ""))
     return True
+
+
+def _line_model_rows(ws):
+    adapter = ws.adapter
+    database = ws.db.execute("PRAGMA database_list").fetchone()[2]
+    source = adapter.executable, os.environ.get("CLAUDE_CONFIG_DIR"), database
+    if getattr(adapter, "_line_models_source", None) != source:
+        if hasattr(adapter, "alias_seen"):
+            rows = ws.db.execute("SELECT key, value FROM settings WHERE key LIKE ?",
+                                 (f"alias-model:{adapter.id}:%",)).fetchall()
+            adapter.alias_seen = {key.split(":", 2)[2]: value for key, value in rows}
+        if hasattr(adapter, "scan_versions"):
+            adapter.known_versions = adapter.scan_versions()
+        adapter._line_models_source = source
+    info = ws.agent_info()
+    values = adapter.model_rows(info.model_aliases)
+    current = (ws.entry_model if ws.entry_model is not None
+               else sessions.setting(ws.db, f"model:{ws.agent}")) or ""
+    rows = [("", "Default")]
+    rows.extend((value, adapter.model_label(value)) for value in values)
+    if current and not any(value == current or adapter.same_model(value, current) for value in values):
+        rows.append((current, adapter.model_label(current)))
+    return rows, current
+
+
+def _line_model_score(query, label, value):
+    query = query.casefold().lstrip("/")
+    name = label.casefold()
+    search = str(value).casefold()
+    if query == search:
+        return 600
+    if search.startswith(query):
+        return 500
+    if name.startswith(query):
+        return 500
+    if query in name:
+        return 400 - name.index(query)
+    words = (name + " " + search).replace("/", " ").replace("-", " ").replace("_", " ").split()
+    if any(word.startswith(query) for word in words):
+        return 300
+    if " " in query and query in " ".join(words):
+        return 250
+    position = 0
+    for char in query:
+        position = name.find(char, position)
+        if position < 0:
+            return None
+        position += 1
+    return 100 - position
+
+
+def model_command(ws, argument):
+    caps = ws.agent_info()
+    if not caps.model:
+        out("  " + caps.refusal("model"))
+        return
+    rows, current = _line_model_rows(ws)
+    if not argument:
+        default, _, _ = ws.model_defaults()
+        for value, label in rows:
+            detail = ("  " + (ws.adapter.model_label(default) if default else
+                               f"your {ws.name} setting")) if not value else ""
+            here = not current if not value else value == current or ws.adapter.same_model(value, current)
+            out(f"  {label}{detail}" + ("  current" if here else ""))
+        out("  other...  type a model name")
+        return
+    matches = [(-score, order, value) for order, (value, label) in enumerate(rows)
+               if (score := _line_model_score(argument, label, value)) is not None]
+    if not matches:
+        out(f"  No model matches {argument!r}; unchanged.")
+        return
+    _, _, value = min(matches)
+    ws.set_model(value)
+    save_selection(ws)
+    label = ws.adapter.model_label(value) if value else "default"
+    out(f"  Model for this chat with {ws.name}: {label}, from your next message "
+        f"(same session: it remembers the chat).")
 
 
 async def show_usage(ws):
@@ -1006,6 +1084,8 @@ def _run_lines(db, reader, window):
                 return
             if command == "/help":
                 out(HELP.replace("{agents}", "  ".join(agents.commands(LINE_COMMANDS))))
+            elif command == "/model":
+                model_command(ws, argument)
             elif command == "/setup":
                 facts = setup.inspect(ws)
                 out(setup.text(facts))

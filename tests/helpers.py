@@ -104,7 +104,9 @@ class Sandbox:
 
     def turn_calls(self):
         """One entry per interactive turn: claude -p, codex exec (fallback), or a codex app-server turn."""
-        return [c for c in self.calls() if c["argv"][:1] in (["-p"], ["app-server:turn/start"])
+        return [c for c in self.calls() if (c["argv"][:1] == ["-p"]
+                and "--no-session-persistence" not in c["argv"])
+                or c["argv"][:1] == ["app-server:turn/start"]
                 or c["argv"][:3] == ["exec", "resume", "--json"]]
 
 

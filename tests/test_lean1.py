@@ -96,7 +96,9 @@ class CompactAt(unittest.TestCase):
                     self.assertIn(["--help"], probes)
                     self.assertIn(["--version"], probes)
                     allowed = [["--version"], ["--help"], ["auth", "status"], ["app-server"],
-                               ["exec", "resume", "--help"]]
+                               ["exec", "resume", "--help"],
+                               ["-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                                "--verbose", "--no-session-persistence"]]
                     self.assertTrue(all(p in allowed for p in probes), probes)
 
     def test_codex_exec_fallback(self):

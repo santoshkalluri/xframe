@@ -70,6 +70,10 @@ class WelcomeStaysPut(unittest.TestCase):
 
 HIS_MODELS = ["claude-opus-4-8", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-5-5", "claude-mythos-5-2",
               "claude-mythos-5-1", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-fable-5-1"]
+PICKER_MODELS = ["opus", "fable", "sonnet", "haiku", "claude-fable-5-1",
+                 "claude-haiku-4-5-20251001", "claude-sonnet-5", "claude-opus-5", "claude-fable-5",
+                 "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6",
+                 "claude-mythos-5-2", "claude-mythos-5-1"]
 
 
 def claude_records(box, models=HIS_MODELS, age_days=1, project="-home-someone-work"):
@@ -123,14 +127,14 @@ class ClaudeModelNames(unittest.TestCase):
                 rows = [c.cells[0][0] for c in app.chooser.matches]
                 return values, rows
             values, rows = run(box, scenario, size=(146, 40))
-        self.assertEqual(values, ["", "fable", "opus", "sonnet", "haiku", "claude-fable-5-1", "claude-opus-4-8",
-                                  "claude-opus-4-7", "claude-opus-4-6", "claude-mythos-5-2", "claude-mythos-5-1"])
-        self.assertEqual(rows[:11], ["Default", "fable 5.2", "opus 5.5", "sonnet 5.5", "haiku 5.5", "fable 5.1",
-                                     "opus 4.8", "opus 4.7", "opus 4.6", "mythos 5.2", "mythos 5.1"])
+        self.assertEqual(values, ["", *PICKER_MODELS])
+        self.assertEqual(rows[:16], ["Default", "opus 5.5", "fable 5.2", "sonnet 5.5", "haiku 5.5",
+                                     "fable 5.1", "haiku 4.5", "sonnet 5", "opus 5", "fable 5", "opus 4.8",
+                                     "opus 4.7", "opus 4.6", "sonnet 4.6", "mythos 5.2", "mythos 5.1"])
         self.assertNotIn("old 1.1", rows)
         self.assertEqual(len(rows), len(set(rows)))                       # no twins
 
-    def test_until_the_records_are_read_the_list_has_the_aliases_only_and_nothing_is_written_there(self):
+    def test_program_list_is_ready_before_records_are_read_and_nothing_is_written_there(self):
         import agents
         with Sandbox() as box:
             folder = claude_records(box)
@@ -160,7 +164,7 @@ class ClaudeModelNames(unittest.TestCase):
                 await versions_loaded(pilot, app)
                 return app.model_choices()[0]
             second = run(box, again)
-        self.assertEqual(early, ["", "fable", "opus", "sonnet", "haiku"])  # the start did not wait
+        self.assertEqual(early, ["", *PICKER_MODELS])                         # record scan did not delay it
         self.assertIn("claude-opus-4-8", later)
         self.assertEqual(sorted(cache["models"]), sorted(HIS_MODELS))
         self.assertNotIn("claude-zeta-9-9", second)                        # once a day at most

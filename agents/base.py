@@ -42,7 +42,7 @@ import usage
 
 LINE_LIMIT = 64 * 1024 * 1024
 STDERR_KEEP = 16 * 1024
-PROBE_VERSION = 3
+PROBE_VERSION = 5
 PROBE_RETRY_SECONDS = 30
 
 
@@ -512,6 +512,13 @@ class AgentAdapter:
         path = program.path if program else None
         if not path:
             return Capabilities(self.id, self.name, no("not found in PATH or the usual install folders"))
+        if db is not None:
+            try:
+                database = db.execute("PRAGMA database_list").fetchone()[2]
+            except Exception:
+                database = ""
+            if database:
+                self.__dict__.setdefault("_probe_databases", {})[path] = database
         facts = self._facts.get(path)
         if facts is None and probe:
             facts = self.probe_now(path)            # in the neutral folder
@@ -525,6 +532,8 @@ class AgentAdapter:
                 facts = None
             if facts and facts.get("probe") != PROBE_VERSION:
                 facts = None
+            if facts:
+                self.__dict__.setdefault("_cached_probe_facts", {})[path] = facts
         if facts is None:
             return None
         if facts.get("error"):
@@ -558,6 +567,17 @@ class AgentAdapter:
                      "probe": PROBE_VERSION}
         self._facts[path] = facts
         return facts
+
+    def _cache_probe_facts(self, path, facts):
+        """Keep background probe additions with the ordinary path-specific facts."""
+        database = self.__dict__.get("_probe_databases", {}).get(path)
+        if not database or facts.get("error"):
+            return
+        try:
+            with private_files.connect(database, timeout=.2) as db:
+                sessions.set_setting(db, f"probe:{self.id}:{path}", json.dumps(facts))
+        except Exception:
+            pass
 
     def check_once(self, workspace=None, again=False, refresh_account=False):
         """check(), once per run unless `again`: a second caller (a message sent while the

@@ -209,11 +209,14 @@ class Workspace:
         caps = self.agent_info()
         chosen = model if caps.model else None
         chosen_effort = effort if caps.effort else None
-        if chosen and chosen_effort:
-            return TurnSettings(model, effort, (chosen, chosen_effort))
         default_model, default_effort, _ = self.model_defaults()
         shown_model = chosen or default_model
-        if default_effort and caps.effort and default_effort not in self.adapter.effort_levels_for(shown_model or None, caps):
+        levels = self.adapter.effort_levels_for(shown_model or None, caps)
+        if chosen_effort and chosen_effort not in levels:
+            chosen_effort = effort = None
+        if chosen and chosen_effort:
+            return TurnSettings(model, effort, (chosen, chosen_effort))
+        if default_effort and caps.effort and default_effort not in levels:
             default_effort = ""
         shown_effort = chosen_effort or default_effort
         # A resumed Codex thread can carry different defaults. Apply the settings we show.
