@@ -311,6 +311,10 @@ def main():
     knowledge_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                                   help="Show saved retrieval quality by stage")
     knowledge_parser.add_argument("words", nargs=argparse.REMAINDER, metavar="WORDS")
+    workers_parser = cmds.add_parser("workers", help="Worker runs outside the chats: what each ran, what changed, who looked at whom")
+    workers_parser.add_argument("name", nargs="?", default="", help="One worker (unit, folder name or session); 'all' lists every worker")
+    workers_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    workers_parser.add_argument("--days", type=int, default=1, metavar="N", help="Days back besides today")
     metrics_parser = cmds.add_parser("metrics", help="Summarize saved chat activity")
     metrics_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     metrics_parser.add_argument("--days", type=int, default=7, metavar="N", help="Calendar days including today")
@@ -368,6 +372,24 @@ def main():
             parser.exit(2, one_line(str(exc)) + "\n")
         except (sqlite3.Error, OSError, KeyboardInterrupt, *lookup.BAD_EVENT):
             parser.exit(1, "xframe cannot read the saved record.\n")
+        return
+    if args.action == "workers":
+        import worker_book
+        if extra:
+            parser.error("unrecognized arguments: " + " ".join(extra))
+        path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
+        try:
+            if getattr(args, "json", False):
+                book = worker_book.open_book(worker_book.book_path(path))
+                try:
+                    worker_book.refresh(book, days=max(0, args.days), seconds=120.0)
+                    out(json.dumps(worker_book.summary(book, path, days=max(0, args.days)), indent=2, default=str))
+                finally:
+                    book.close()
+            else:
+                out(worker_book.show(path, args.name, seconds=120.0, days=max(0, args.days)))
+        except (OSError, sqlite3.Error):
+            parser.exit(1, "xframe cannot read the worker book.\n")
         return
     if args.action == "metrics":
         import metrics

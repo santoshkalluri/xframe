@@ -447,12 +447,30 @@ they are sent: a crash loses them.
     /machine            free disk and memory now, which programs hold the most memory and which wrote
                         the most to disk since this window opened. xframe also says it by itself, as a
                         yellow row with a bell and a desktop notice: when the free space fell by a tenth
-                        (at least 10 GB) since the last time it said so, counted over the last day even if
-                        no window was open ("disk: 41 GB gone since 20:10 · 132 GB free · wrote most since
-                        20:55: build-docs-01 (Codex) 28 GB"); in red when under 20, 10, 5 and 2 GB are
-                        free; when under a tenth of the memory is left, in red under a twentieth. A program
-                        is named by the systemd unit it runs in (a worker job), else by its agent and that
-                        agent's folder, else by its own name. Linux only.
+                        (at least 10 GB, at most 50 GB) below the highest level since it last said so.
+                        That level is kept without a time limit, so a slow leak and a fall while no window
+                        was open are said too ("disk: 41 GB gone since 20:10 · 132 GB free · wrote most
+                        since 20:55: build-docs-01 (Codex) 28 GB"). In red when under 20, 10, 5 and 2 GB
+                        are free; when under a tenth of the memory is left, in red under a twentieth (the
+                        same memory row at most every ten minutes). The disk of the chat's folder, of
+                        your home folder and of the system are watched. A program is named by the systemd
+                        unit it runs in (a worker job), else by its agent and that agent's folder, else by
+                        its own name. "Wrote" is bytes written, not space kept, and programs of other
+                        users are not counted. Plain mode rings the bell and sends the notice at once and
+                        prints the row before the next prompt. Linux only.
+    /workers [NAME|all] the worker book: runs of agents outside the chats (`codex exec` jobs, for example
+                        systemd units), from today and yesterday. Per worker: its state (running, ended,
+                        cut off), how many commands it ran and how many failed, how many files in its
+                        folder changed during the run, which other worker's folder its commands worked in
+                        or named, the verdict line of its last message, and its tokens. /workers NAME
+                        shows one worker: failed commands with the end of their output, the last
+                        commands, changed and patched files, its sub-agents, who looked at it, and what
+                        it said last. Nothing changes in how you start workers: xframe reads the record
+                        Codex keeps of each session (in CODEX_HOME) into its own small database
+                        (workers.db next to the main one), finds a running worker by its process and
+                        names it by its systemd unit. A look that ran no command is not seen; two workers
+                        in one folder share its changed files; only Codex workers are read for now.
+                        The shell has `xframe workers [NAME] [--days N] [--json]`.
     /metrics            counts for this folder and all folders, today and the last 7 days: replies, stops,
                         times, tool calls, MCP calls, blocked hooks, checks, files, compactions, tokens.
                         A dash means not recorded. The shell has `xframe metrics [--days N] [--json]`.

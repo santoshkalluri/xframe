@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -39,7 +40,7 @@ class Machine(watch.Probe):
         return dict(self.held)
 
 
-class Watch(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.file = self.folder / "state/machine.json"
@@ -55,6 +56,7 @@ class Watch(unittest.TestCase):
             self.machine.free = free * GB
         return [alert.text for alert in window.tick()]
 
+class Watch(Base):
     def test_a_fall_is_said_once_per_step_with_who_wrote(self):
         window = self.window()
         worker = Process(10, 1, 5, "codex", 2 * GB, "build-docs-01 (Codex)")
@@ -144,6 +146,8 @@ class Watch(unittest.TestCase):
         self.machine.mem["available"] = 20 * GB
         self.assertEqual(window.tick(), [])
         self.machine.mem["available"] = 5 * GB
+        self.assertEqual(window.tick(), [])                           # it was said less than ten minutes ago
+        self.at += 601
         self.assertEqual(len(window.tick()), 1)
 
     def test_a_count_that_moved_to_the_parent_of_an_ended_program_is_not_counted_twice(self):
@@ -202,6 +206,179 @@ class Watch(unittest.TestCase):
             "  holding memory now     java 5.6 GB · demo-P4 (Codex) 3.0 GB",
             "  wrote to disk since 09:00   demo-P4 (Codex) 7.0 GB",
         ])
+
+
+class ColdRound(Base):
+    """What the cold tester of this feature broke (2026-12-08). Each one failed before its fix."""
+
+    def test_a_fall_that_cannot_be_saved_is_still_said_once(self):
+        window = self.window()
+        self.after(0, window)
+        self.file.parent.chmod(0o500)                                # as on a full disk: nothing can be written
+        self.addCleanup(self.file.parent.chmod, 0o700)
+        self.assertEqual(len(self.after(10, window, 360)), 1)
+        for _ in range(5):
+            self.assertEqual(self.after(1, window), [])
+        self.assertEqual(len(self.after(10, window, 320)), 1)        # and the next step is still said
+        self.assertFalse(list(self.file.parent.glob("*.tmp")))
+
+    def test_a_damaged_readings_file_never_stops_the_watch_and_heals(self):
+        bad = ['{"disks":{"/":{"samples":[[1]]}}}', '{"disks":{"/":[]}}', '{"disks":{"/":{"samples":"abc"}}}',
+               '{"disks":{"/":{"fall":{"at":5}}}}', '{"disks":{"/":{"samples":[["now",null]],"mark":{"at":"x","free":null}}}}',
+               '{"disks":[1,2]}', '[]', 'null', '{"disks":{"/":{"samples":[[1e999,5]],"fall":{"n":"1"}}}}']
+        self.file.parent.mkdir(parents=True)
+        for text in bad:
+            with self.subTest(text=text):
+                self.file.write_text(text)
+                window = self.window()
+                self.machine.free = 400 * GB
+                self.machine.mem["available"] = 3 * GB
+                said = self.after(0, window)
+                self.assertEqual(len(said), 1, said)                 # the memory warning is not lost
+                self.assertIn("disk      400 GB free", window.report())
+                self.machine.mem["available"] = 40 * GB
+                self.assertEqual(len(self.after(10, window, 340)), 1)
+                self.assertEqual(watch.load(self.file)["disks"]["/"]["fall"]["free"], 340 * GB)
+
+    def test_a_slow_leak_and_a_long_closed_weekend_are_falls(self):
+        window = self.window()
+        self.after(0, window)
+        said = []
+        for hour in range(1, 60):                                    # 1 GB an hour
+            said += self.after(60, window, 410 - hour)
+            if said:
+                break
+        self.assertEqual((hour, said[0][:21]), (41, "disk: 41 GB gone sinc"))
+        self.at += 80 * 3600                                         # closed over a long weekend
+        self.machine.free = 250 * GB
+        said = [alert.text for alert in self.window().tick()]
+        self.assertEqual(len(said), 1)
+        self.assertRegex(said[0], r"^disk: 119 GB gone since \w{3} \d\d:\d\d · 250 GB free$")
+
+    def test_a_clock_set_back_or_a_time_in_the_future_does_not_silence_falls(self):
+        window = self.window()
+        self.after(0, window)
+        self.assertEqual(len(self.after(10, window, 360)), 1)
+        self.at -= 7200                                              # the clock went back two hours
+        said = []
+        for minute in range(110):
+            said += self.after(1, window, 360 - 3 * minute)
+        self.assertGreaterEqual(len([row for row in said if "gone since" in row]), 5)
+        data = watch.load(self.file)
+        data["disks"]["/"]["fall"]["at"] = self.at + 10 * 86400      # a record timed ten days ahead
+        watch.save(self.file, data)
+        fresh = self.window()
+        self.assertEqual([a.text for a in fresh.tick()][:0], [])
+        self.machine.free = 5 * GB
+        self.at += 60
+        self.assertTrue(any("gone since" in alert.text for alert in fresh.tick()))
+
+    def test_windows_that_look_at_the_same_moment_find_one_fall_together(self):
+        import threading
+        windows = [self.window() for _ in range(12)]
+        for window in windows:
+            window.tick()
+        self.at += 600
+        self.machine.free = 350 * GB
+        found = []
+        threads = [threading.Thread(target=lambda window=window: found.extend(window.tick())) for window in windows]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((len(found), sum(alert.mine for alert in found)), (12, 1))
+
+    def test_memory_that_swings_is_not_said_every_time(self):
+        window = self.window()
+        said = []
+        for step in range(30):                                       # five minutes between 9% and 16%
+            self.machine.mem["available"] = (5.8 if step % 2 else 10.3) * GB
+            said += self.after(1 / 6, window)
+        self.assertEqual(len(said), 1)
+        self.machine.mem["available"] = 2 * GB                       # worse is still said at once
+        self.assertEqual(len(self.after(1 / 6, window)), 1)
+
+    def test_small_and_huge_disks_and_a_second_disk(self):
+        self.machine.size, self.machine.free = 3 * GB, 2 * GB
+        window = self.window()
+        self.after(0, window)
+        self.machine.free = 0.2 * GB
+        self.at += 60
+        self.assertEqual([a.text for a in window.tick()], ["disk almost full: 200 MB free"])
+        self.assertEqual(watch.fall_step(30000 * GB), 50 * GB)
+        both = Machine()
+        both.disk = lambda folder: ("/", 500 * GB, 400 * GB) if folder != "/" else ("/data", 900 * GB, both.free)
+        both.free = 800 * GB
+        window = watch.Monitor(str(self.folder), self.folder / "two/machine.json", probe=both, now=lambda: self.at)
+        window.folders = ["/chat", "/"]
+        self.assertEqual(window.tick(), [])
+        both.free = 700 * GB
+        self.at += 60
+        self.assertEqual([a.text for a in window.tick()], ["disk /data: 100 GB gone since " + watch.clock(self.at - 60, self.at)
+                                                           + " · 700 GB free"])
+        self.assertIn("  disk      700 GB free of 900 GB · /data", window.report())
+
+    def test_a_program_name_cannot_break_the_row(self):
+        window = self.window()
+        self.machine.held = {"evil\nLINE2\x1b[31m": 11 * GB}
+        self.machine.mem["available"] = 5 * GB
+        said = self.after(0, window)
+        self.assertEqual(len(said[0].splitlines()), 1)
+        self.assertNotIn("\x1b", said[0])
+
+
+class Naming(unittest.TestCase):
+    """Which program a row blames."""
+
+    def probe(self, me=100):
+        probe = watch.Probe()
+        probe.me = me
+        self.units = {}
+        self.enterContext(patch.object(watch, "unit_of", side_effect=lambda pid: self.units.get(int(pid), "")))
+        self.enterContext(patch.object(watch.os, "readlink", side_effect=lambda path: "/work/lane"))
+        return probe
+
+    def labels(self, probe, rows):
+        found = {row.pid: row for row in rows}
+        known, agents = {}, {}
+        for row in rows:
+            unit = probe.about(row, known)[0]
+            if unit and row.name in watch.AGENTS:
+                agents.setdefault(unit, watch.AGENTS[row.name])
+        return {row.pid: probe.label(row, found, known, agents) for row in rows}
+
+    def test_what_is_above_this_window_does_not_name_what_it_started(self):
+        probe = self.probe(me=100)
+        rows = [Process(1, 0, 1, "claude"), Process(50, 1, 2, "bash"), Process(100, 50, 3, "python"),
+                Process(200, 100, 4, "codex"), Process(300, 200, 5, "cargo"), Process(60, 1, 6, "rg")]
+        self.assertEqual(self.labels(probe, rows), {1: "Claude Code in /work/lane", 50: "Claude Code in /work/lane",
+                                                    100: "python", 200: "Codex (this window)", 300: "Codex (this window)",
+                                                    60: "Claude Code in /work/lane"})
+
+    def test_a_job_has_one_name(self):
+        probe = self.probe()
+        self.units = {10: "build-docs-01", 11: "build-docs-01", 12: "build-docs-01", 13: "build-docs-01", 20: "doc-sched"}
+        rows = [Process(10, 1, 1, "bash"), Process(11, 10, 2, "codex"), Process(12, 11, 3, "cargo"), Process(13, 10, 4, "tee"),
+                Process(20, 1, 5, "bash")]
+        labels = self.labels(probe, rows)
+        self.assertEqual(set(labels[pid] for pid in (10, 11, 12, 13)), {"build-docs-01 (Codex)"})
+        self.assertEqual(labels[20], "doc-sched")
+
+    def test_counts_when_a_child_is_collected_elsewhere_and_when_a_pid_is_used_again(self):
+        window = watch.Monitor("/", "/nonexistent/machine.json", probe=Machine(), now=lambda: 0)
+        agent = Process(10, 1, 5, "codex", 0, "agent")
+        child = Process(20, 10, 6, "dd", 0, "agent")
+        window.count_writes([agent, child], 0)
+        child.wrote = 5 * GB
+        window.count_writes([agent, child], 60)
+        agent.wrote = 3 * GB                                          # its own writes; the child went to someone else
+        window.count_writes([agent], 120)
+        self.assertEqual(window.wrote, {"agent": 8 * GB})
+        old = Process(30, 10, 7, "old", 4 * GB, "agent")
+        window.count_writes([agent, old], 180)                        # first seen: all it wrote counts
+        again = Process(30, 1, 99, "rsync", 6 * GB, "rsync")          # the same pid, another program
+        window.count_writes([agent, again], 240)
+        self.assertEqual(window.wrote, {"agent": 12 * GB, "rsync": 6 * GB})
 
 
 class RealMachine(unittest.TestCase):

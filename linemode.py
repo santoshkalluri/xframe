@@ -53,6 +53,7 @@ HELP = f"""  /new               start a new chat
   /tool-cap          show or set the Codex tool-result cap (500 to 10,000 tokens, or off)
   /usage             show plan usage and credits
   /machine           show free disk and memory, and which program is using them
+  /workers [NAME]    worker runs outside the chats: what each ran, what changed, who looked at whom
   /metrics           show saved chat metrics for this folder and all folders
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /evidence structure [N]  show changed code and check timing for this entry's reply
@@ -100,7 +101,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/machine", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
+LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/machine", "/workers", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -872,16 +873,41 @@ def _run_lines(db, reader, window):
     import machine_watch
     machine = machine_watch.monitor(ws.path)
 
-    def machine_words():
-        """The machine watch speaks before the next prompt (plain mode has no timer)."""
+    waiting_alerts = []
+
+    def machine_look():
         try:
-            alerts = machine.tick() if machine else ()
+            alerts = machine.tick()
         except Exception:
-            alerts = ()
+            alerts = []
         for alert in alerts:
-            out(f"! {alert.text}")
+            waiting_alerts.append(alert)
             if alert.mine:
                 machine_watch.notice(alert)
+        return alerts
+
+    def machine_watcher():
+        # Plain mode cannot write into a line that is being typed. While it waits at the prompt (or a
+        # reply runs) a warning rings the bell and sends the desktop notice at once; its row is printed
+        # before the next prompt.
+        while True:
+            time.sleep(10)
+            if machine_look():
+                try:
+                    sys.stderr.write("\a")
+                    sys.stderr.flush()
+                except OSError:
+                    pass
+
+    def machine_words():
+        """The rows the machine watch has to say, before the next prompt."""
+        if machine:
+            machine_look()
+        while waiting_alerts:
+            out(f"! {waiting_alerts.pop(0).text}")
+
+    if machine:
+        threading.Thread(target=machine_watcher, daemon=True, name="machine-watch").start()
 
     while True:
         try:
@@ -1006,6 +1032,12 @@ def _run_lines(db, reader, window):
                 out(metrics.render(metrics.report(db, ws.run_folder())))
             elif command == "/machine":
                 out(machine.report() if machine else "No machine readings here.")
+            elif command == "/workers":
+                import worker_book
+                try:
+                    out(worker_book.show(db.execute("PRAGMA database_list").fetchone()[2], argument, seconds=8.0))
+                except (OSError, sqlite3.Error):
+                    out("xframe cannot read the worker book.")
             elif command == "/usage":
                 run_async(show_usage(ws))
             elif command == "/resume":
