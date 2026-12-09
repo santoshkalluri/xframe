@@ -756,8 +756,8 @@ def render_one(book, data, name):
                 f", one line for the {how['together']} workers it looked at" if how["together"] > 1 else "")
             pieces.append(f"{other} ({how['commands']} commands since this run started; {verdict})")
         lines.append("  looked at by " + "; ".join(pieces))
-        lines.append("    (a look is a command in or naming this folder: reading, but also copying into it or removing it."
-                     " The verdict line is the looker's own last word.)")
+        lines.append("    (a look is a command in or naming this folder, also one that copies into it or removes it;"
+                     " the verdict is the looker's own last line)")
     elif run["kind"] == "worker":
         lines.append("  no look by another worker was seen" + (" yet" if run["state"] == "running" else "")
                      + " (a look is a command in or naming this folder)")
