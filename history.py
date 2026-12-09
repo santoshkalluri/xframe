@@ -183,7 +183,7 @@ class TurnLog:
         self.seq += 1
         return self.seq
 
-    def event(self, kind, *, for_turn=None, replace_seq=None, **payload):
+    def event(self, kind, *, for_turn=None, replace_seq=None, waiting_id=None, **payload):
         if self.on_save is None and (self.turn_id is None or self.error):
             return
 
@@ -208,7 +208,7 @@ class TurnLog:
             # The whole command still has the line breaks that delimit headers.
             saved["summary"] = textsafe.one_line(redact.command(shell), 400)
         fields = textsafe.stored(saved)   # no secrets, no control bytes stored
-        return self._event(kind, json.dumps(fields), replace_seq, for_turn, fields)
+        return self._event(kind, json.dumps(fields), replace_seq, for_turn, fields, waiting_id)
 
     def text_event(self, data, replace_seq):
         """Write a reply payload already cleaned and encoded by the recorder."""
@@ -216,12 +216,14 @@ class TurnLog:
             return
         self._event("text", data, replace_seq, None)
 
-    def _event(self, kind, data, replace_seq, for_turn, fields=None):
+    def _event(self, kind, data, replace_seq, for_turn, fields=None, waiting_id=None):
         seq = self.next_seq() if replace_seq is None else replace_seq
         stamp = time.time()
 
         def write():
             with self.db:
+                if waiting_id:
+                    self.db.execute("DELETE FROM waiting_messages WHERE id=?", (waiting_id,))
                 if kind == "user" and (boundary := fields.get("memory_boundary")):
                     self.db.execute("DELETE FROM memory_boundary WHERE session=(SELECT native_id FROM turns WHERE id=?) "
                                     "AND event=?", (self.turn_id, boundary))
@@ -243,7 +245,7 @@ class TurnLog:
                     self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
                                     "SELECT ?, COALESCE(MAX(seq), 0)+1, ?, ?, ? FROM turn_events WHERE turn_id=?",
                                     (for_turn, stamp, kind, data, for_turn))
-        self._submit(write, replace_seq)
+        self._submit(write, None if waiting_id else replace_seq)
         return seq
 
     def model(self, name):

@@ -44,6 +44,17 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS context (
             native_id TEXT PRIMARY KEY, agent TEXT NOT NULL, used INTEGER NOT NULL,
             size INTEGER NOT NULL, observed REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS draft_originals (
+            slot TEXT PRIMARY KEY, display_value TEXT NOT NULL, original TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS draft_original_updated AFTER UPDATE OF value ON settings
+            WHEN OLD.key LIKE 'draft:%' BEGIN DELETE FROM draft_originals WHERE slot=OLD.key; END;
+        CREATE TRIGGER IF NOT EXISTS draft_original_deleted AFTER DELETE ON settings
+            WHEN OLD.key LIKE 'draft:%' BEGIN DELETE FROM draft_originals WHERE slot=OLD.key; END;
+        CREATE TABLE IF NOT EXISTS waiting_messages (
+            id TEXT PRIMARY KEY, conversation TEXT NOT NULL, folder TEXT NOT NULL, owner TEXT NOT NULL,
+            target TEXT NOT NULL, message TEXT NOT NULL, created REAL NOT NULL, position INTEGER NOT NULL,
+            send_now INTEGER NOT NULL, receipt TEXT);
+        CREATE INDEX IF NOT EXISTS waiting_chat ON waiting_messages(conversation, position);
         CREATE TABLE IF NOT EXISTS input_history (
             id INTEGER PRIMARY KEY, workspace TEXT NOT NULL, text TEXT NOT NULL,
             stamp REAL NOT NULL);
@@ -238,6 +249,17 @@ def list_conversations(db, workspace=None, limit=None):
                     "updated": max(r["updated"] for r in members), "workspace": members[0]["workspace"],
                     "task_id": next((r["task_id"] for r in members if r["task_id"]), None),
                     "last_agent": last["agent"]})
+    # A follow-up can arrive before the first native session has been created.
+    query = "SELECT conversation,folder,target,created FROM waiting_messages"
+    if workspace is not None:
+        query += " WHERE folder=?"
+    for chat, folder, target, created in db.execute(query + " ORDER BY created", params):
+        if chat in groups:
+            continue
+        groups[chat] = []
+        agent = json.loads(target)[2]
+        out.append(dict(id=chat, workspace=folder, title="Waiting messages", updated=created,
+                        agents=[agent], entries=[], sessions={}, task_id=None, last_agent=agent, last_session=None))
     out.sort(key=lambda c: -c["updated"])
     return out[:limit] if limit is not None else out
 
@@ -347,18 +369,34 @@ def _put_settings(db, pairs):
                    (stored(pair) for pair in pairs))
 
 
-def write_draft(db, key, value, moved_from=None, *, settings=()):
+def draft_original(db, key, value):
+    if value is None:
+        return None
+    row = db.execute("SELECT original FROM draft_originals WHERE slot=? AND display_value=?", (key, value)).fetchone()
+    return row[0] if row else value
+
+
+def put_draft(db, key, value, original=None):
+    """Inside the caller's transaction. Older windows continue to see their masked draft."""
+    if value is None:
+        db.execute("DELETE FROM settings WHERE key=?", (key,))
+    else:
+        db.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   (key, value))
+        if original is not None and original != value:
+            db.execute("INSERT OR REPLACE INTO draft_originals VALUES (?,?,?)", (key, value, original))
+
+
+def write_draft(db, key, value, moved_from=None, *, settings=(), returned=(), original=None):
     """Write or clear a draft and its related settings in one transaction.
 
     When a draft moves, clear the old slot if nobody else saved there.
     """
     try:
         with db:
-            if value is None:
-                db.execute("DELETE FROM settings WHERE key=?", (key,))
-            else:
-                db.execute("INSERT INTO settings(key, value) VALUES (?, ?) "
-                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+            put_draft(db, key, value, original)
+            if returned:
+                db.executemany("DELETE FROM waiting_messages WHERE id=?", ((key,) for key in returned))
             if moved_from is not None:
                 db.execute("DELETE FROM settings WHERE key=? AND value=?", moved_from)
             if settings:
@@ -374,12 +412,16 @@ def history(db, workspace, limit=200):
     return [row[0] for row in reversed(rows)]
 
 
-def remember_input(db, workspace, text):
+def append_input(db, workspace, text):
     import redact
+    db.execute("INSERT INTO input_history(workspace, text, stamp) VALUES (?, ?, ?)",
+               stored((path_key(workspace), redact.text(text), time.time())))
+
+
+def remember_input(db, workspace, text):
     try:
         with db:
-            db.execute("INSERT INTO input_history(workspace, text, stamp) VALUES (?, ?, ?)",
-                       stored((path_key(workspace), redact.text(text), time.time())))
+            append_input(db, workspace, text)
     except sqlite3.Error:
         pass     # input history is a convenience; never block a message on it
 
@@ -451,6 +493,8 @@ def create_session(db, agent, workspace, title, task_id=None, native_id=None, co
                    stored((native_id, agent, path_key(workspace), title, task_id, time.time(),
                            conversation or native_id, model or "", effort or "")))
         if entry_choice:
+            db.execute("UPDATE waiting_messages SET target=json_set(target,'$[0]',?) WHERE conversation=? "
+                       "AND json_extract(target,'$[1]')=?", (native_id, conversation, entry_choice))
             db.execute("DELETE FROM settings WHERE key=?", (entry_choice,))
         if fresh_from:
             db.execute("INSERT INTO settings(key, value) VALUES (?, ?)",
