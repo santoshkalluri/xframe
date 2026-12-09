@@ -458,6 +458,11 @@ they are sent: a crash loses them.
                         its own name. "Wrote" is bytes written, not space kept, and programs of other
                         users are not counted. Plain mode rings the bell and sends the notice at once and
                         prints the row before the next prompt. Linux only.
+                        With no window open: `xframe watch` in a terminal, or as a service that starts
+                        with your session:
+                          systemd-run --user --unit=xframe-watch --collect -p Restart=always xframe watch
+                        (stop it with `systemctl --user stop xframe-watch`). It prints each warning, sends
+                        the desktop notice and keeps the worker book's unit names.
     /workers [NAME|all] the worker book: runs of agents outside the chats (`codex exec` jobs, for example
                         systemd units), from today and yesterday. Per worker: its state (running, ended,
                         cut off), how many commands it ran and how many failed, how many files in its

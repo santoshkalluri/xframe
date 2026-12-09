@@ -311,6 +311,8 @@ def main():
     knowledge_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                                   help="Show saved retrieval quality by stage")
     knowledge_parser.add_argument("words", nargs=argparse.REMAINDER, metavar="WORDS")
+    watch_parser = cmds.add_parser("watch", help="Watch free disk and memory with no window open: prints each warning and sends a desktop notice")
+    watch_parser.add_argument("--once", action="store_true", help="Look once and leave (exit 3 when it had something to say)")
     workers_parser = cmds.add_parser("workers", help="Worker runs outside the chats: what each ran, what changed, who looked at whom")
     workers_parser.add_argument("name", nargs="?", default="", help="One worker (unit, folder name or session); 'all' lists every worker")
     workers_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
@@ -373,6 +375,34 @@ def main():
         except (sqlite3.Error, OSError, KeyboardInterrupt, *lookup.BAD_EVENT):
             parser.exit(1, "xframe cannot read the saved record.\n")
         return
+    if args.action == "watch":
+        # The machine watch without a window (machine_watch.py). It shares the readings file with the
+        # windows, so a fall is found once: whoever finds it sends the notice, every window shows the row.
+        import time as clock
+        import machine_watch
+        import worker_book
+        if extra:
+            parser.error("unrecognized arguments: " + " ".join(extra))
+        path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
+        fake = os.environ.get("XFRAME_MACHINE_READINGS")
+        monitor = machine_watch.Monitor(str(Path.home()), sessions.state_dir() / "machine.json",
+                                        probe=machine_watch.FileProbe(fake) if fake else None)
+        said, book_at = False, 0.0
+        try:
+            while True:
+                for alert in monitor.tick():
+                    said = True
+                    out(clock.strftime("%H:%M ") + alert.text, flush=True)
+                    if alert.mine:
+                        machine_watch.notice(alert)
+                if args.once:
+                    parser.exit(3 if said else 0)
+                if clock.monotonic() >= book_at:          # the worker book keeps its unit names with no window open
+                    book_at = clock.monotonic() + 60
+                    worker_book.note_running(path, seconds=2.0)
+                clock.sleep(10)
+        except KeyboardInterrupt:
+            return
     if args.action == "workers":
         import worker_book
         if extra:

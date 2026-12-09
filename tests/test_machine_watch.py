@@ -450,6 +450,24 @@ class OnTheScreen(unittest.TestCase):
                     app.send("/machine")
                     visible(app, "memory    40 GB of 64 GB left")
 
+    def test_watch_without_a_window(self):
+        import subprocess
+        from helpers import ROOT, Sandbox
+        with tempfile.TemporaryDirectory() as folder:
+            readings = Path(folder) / "readings.json"
+            with Sandbox(XFRAME_MACHINE_READINGS=str(readings)) as box:
+                self.machine(box, 135, 40)
+                run = lambda: subprocess.run([str(ROOT / "xframe"), "--db", str(box.db_path), "watch", "--once"],  # noqa: E731
+                                             capture_output=True, text=True, timeout=60)
+                first = run()
+                self.assertEqual(first.returncode, 3, first.stderr)
+                self.assertRegex(first.stdout, r"^\d\d:\d\d disk: 275 GB gone since .* · 135 GB free")
+                again = run()                                         # the fall was said: a second look is silent
+                self.assertEqual((again.returncode, again.stdout), (0, ""))
+                with __import__("test_revfix").window(box, "main") as app:      # and a window opened later does not repeat it
+                    app.send("/machine")
+                    self.assertNotIn("! disk:", __import__("test_revfix").visible(app, "holding memory now"))
+
     def test_switched_off_readings_mean_no_watch(self):
         from helpers import Sandbox
         with Sandbox():
