@@ -434,8 +434,14 @@ def sync_turn(db, turn, event=None, data=None):
 
 
 def drain(db, chat):
-    _sync(db, chat)
-    _drain_pastes(db, chat)
+    # Every reader calls this. Another window may hold the write lock at that moment: what is not
+    # indexed now stays in memory_changes for the next look. A reader never fails because of it.
+    try:
+        _sync(db, chat)
+        _drain_pastes(db, chat)
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc) and "busy" not in str(exc):
+            raise
 
 
 def _replay(db, indexed):

@@ -34,6 +34,31 @@ class MemoryFix(unittest.TestCase):
         log.finish(0 if outcome == "completed" else 1, outcome)
         return log.turn_id
 
+    def test_reader_does_not_fail_while_another_window_writes(self):
+        # Found by tester round 13: three windows on one chat, and the screen stopped with
+        # "database is locked" raised from the open-question row.
+        old = sqlite3.connect(self.box.db_path)
+        with old:
+            stamp = time.time()
+            turn = old.execute("INSERT INTO turns(native_id,agent,started,conversation) VALUES(?,?,?,?)",
+                               (self.ws.session, "codex", stamp, self.chat)).lastrowid
+            for seq, (kind, words) in enumerate((("user", "Always save the violet slip."), ("text", "Which slip?")), 1):
+                old.execute("INSERT INTO turn_events(turn_id,seq,stamp,kind,payload) VALUES(?,?,?,?,?)",
+                            (turn, seq, stamp, kind, json.dumps({"text": words})))
+            old.execute("UPDATE turns SET finished=?,outcome='completed' WHERE id=?", (time.time(), turn))
+        holder = sqlite3.connect(self.box.db_path, isolation_level=None)
+        self.addCleanup(holder.close)
+        self.addCleanup(old.close)
+        wait = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.db.execute("PRAGMA busy_timeout=20")
+        self.addCleanup(lambda: self.db.execute(f"PRAGMA busy_timeout={wait}"))
+        holder.execute("BEGIN IMMEDIATE")
+        self.assertNotIn("Which slip?", " ".join(memory.question_lines(self.db, self.chat)))
+        memory.block(self.db, self.chat)
+        holder.execute("ROLLBACK")
+        self.assertIn("open question from Codex: Which slip?", memory.question_lines(self.db, self.chat))
+        self.assertIn("Always save the violet slip.", memory.command(self.db, self.chat, ""))
+
     def test_reused_compaction(self):
         rule = "Keep the folding table."
         memory.command(self.db, self.chat, "add " + rule)

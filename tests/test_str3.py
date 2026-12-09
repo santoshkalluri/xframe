@@ -391,6 +391,46 @@ class LargeAndChangingFolders(unittest.TestCase):
                 self.assertIsNotNone(structure_map.discover(*key))
             self.assertIsNotNone(structure_map.discover(*key))
 
+    def test_a_folder_named_like_the_map_is_not_a_map(self):
+        import structure_map
+        engram = self.root / "bin/engram"
+        engram.parent.mkdir()
+        engram.write_text("#!/bin/sh\n")
+        engram.chmod(0o755)
+        key = str(self.root), (str(engram.parent),)
+        structure_map._folders.pop(key, None)
+        getattr(structure_map, "_missing", {}).pop(key, None)
+        with patch.object(structure_map.trust, "git_root", return_value=None):
+            known = structure_map.discover(*key)
+            self.assertIsNotNone(known)
+            (self.root / ".engram/engram.db").unlink()
+            (self.root / ".engram/engram.db").mkdir()
+            self.assertFalse(known.present())
+            self.assertIsNone(structure_map.discover(*key, refresh=True))
+
+    def test_a_listing_that_timed_out_is_asked_for_again(self):
+        import structure_map
+        from concurrent.futures import Future
+        index = self.root / "index"
+        index.write_bytes(b"i")
+        stamp = structure_map.folder_snapshot._stat(index, strict=True)
+        empty = Future()
+        empty.set_result(None)
+        known = structure_map.ProjectMap(self.root, index, listing=(stamp, empty))
+        asked = []
+
+        class Reader:
+            def submit(self, work, *args):
+                asked.append(work)
+                done = Future()
+                done.set_result(("tracked.py",) if work is structure_map._tracked_paths else 0)
+                return done
+
+        with patch.object(structure_map, "_git_reader", Reader()):
+            known.prepare()
+        self.assertIn(structure_map._tracked_paths, asked)
+        self.assertEqual(known.listing[1].result(), ("tracked.py",))
+
     def test_removed_or_unreadable_map_is_not_offered_again(self):
         import structure_map
         engram = self.root / "bin/engram"

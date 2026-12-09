@@ -4309,7 +4309,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return text
         db = ws.db
         timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
-        db.execute("PRAGMA busy_timeout=15")
+        # Other windows write to the same database while their agents reply. Wait a quarter of a second
+        # for them before telling the owner the message could not be saved (15 ms refused real sends).
+        db.execute("PRAGMA busy_timeout=250")
         try:
             if ws.task is None and not ws.session and not ws.entry_choice:
                 ws.save_entry_choice(extra=key != ws.agent)
@@ -4422,6 +4424,14 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     async def start_turn(self, text, agent=None):
         agent = agent or self.current
         pane = self.panes[agent]
+        if self.leaving or self._closing or self._closed:
+            # The window is closing (a /quit, a hang-up): nothing can be drawn or started any more.
+            # Keep the message for the next start instead of losing it or crashing on the closed screen.
+            try:
+                self.save_waiting(agent, text)
+            except (sqlite3.Error, OSError):
+                pass
+            return
         if pane.replying or pane.ws.busy:
             # Never over a running reply (that would cancel it): first in its line instead.
             self.queue.insert(next((i for i, (a, _) in enumerate(self.queue) if a == agent), len(self.queue)),

@@ -50,6 +50,20 @@ def _tracked_paths(root):
     return None
 
 
+def _readable(path):
+    """A map is a readable regular file. A folder of that name is not one."""
+    return os.path.isfile(path) and os.access(path, os.R_OK)
+
+
+def _gave_nothing(pending):
+    if pending is None or not pending.done():
+        return False
+    try:
+        return pending.result() is None
+    except Exception:  # noqa: BLE001 - a failed listing is a listing that gave nothing
+        return True
+
+
 @dataclass
 class ProjectMap:
     root: Path
@@ -60,14 +74,14 @@ class ProjectMap:
 
     def present(self):
         """Both parts are still there: one look at each, cheap enough for every message."""
-        return os.access(database(self.root), os.R_OK) and (
+        return _readable(database(self.root)) and (
             self.program is None or os.access(self.program, os.X_OK))
 
     def prepare(self):
         """Prime Git's tracked names off the UI thread, outside turn guidance."""
         if self.index is not None:
             stamp = folder_snapshot._stat(self.index, strict=True)
-            if stamp != self.listing[0]:
+            if stamp != self.listing[0] or _gave_nothing(self.listing[1]):      # a listing that timed out is tried again
                 self.listing = stamp, _git_reader.submit(_tracked_paths, self.root) if stamp else None
             if self.listing[1] is not None:
                 # A large folder cannot be dated inside a send. Date it here, for the next sends.
@@ -141,7 +155,7 @@ def _find(folder, path):
         except ValueError:
             continue
         search = os.pathsep.join(os.path.join(folder, part) for part in path)
-        if (program := executable(search)) and os.access(database(root), os.R_OK):
+        if (program := executable(search)) and _readable(database(root)):
             gitdir = trust._gitdir(repo) if repo else None
             return ProjectMap(root, gitdir / "index" if gitdir else None, program=program)
         break
