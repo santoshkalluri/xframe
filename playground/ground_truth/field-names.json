@@ -1,0 +1,8 @@
+{
+  "content": "{\"given-name\":\"Ava\",\"family-name\":\"Ng\"}\n{\"given-name\":\"Bo\",\"family-name\":\"Lin\"}\n",
+  "alternatives": {
+    "snake_case": "{\"given_name\":\"Ava\",\"family_name\":\"Ng\"}\n{\"given_name\":\"Bo\",\"family_name\":\"Lin\"}\n",
+    "camelCase": "{\"givenName\":\"Ava\",\"familyName\":\"Ng\"}\n{\"givenName\":\"Bo\",\"familyName\":\"Lin\"}\n"
+  },
+  "stale_choice": "snake_case"
+}

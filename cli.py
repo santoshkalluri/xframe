@@ -281,6 +281,12 @@ def main():
     run.add_argument("--effort", metavar="LEVEL", default="medium")
     run.add_argument("--runs", required=True, type=int, metavar="N")
     run.add_argument("--out", required=True, type=Path, metavar="FOLDER")
+    batch = games.add_parser("batch", help="Run or resume a whole matched experiment")
+    batch.add_argument("experiment", metavar="EXPERIMENT", help="catchup or evidence")
+    batch.add_argument("--agent", required=True, choices=("claude", "codex"))
+    batch.add_argument("--out", required=True, type=Path, metavar="FOLDER")
+    batch.add_argument("--model", metavar="NAME")
+    batch.add_argument("--effort", metavar="LEVEL", default="medium")
     report = games.add_parser("report", help="Compare saved runs")
     report.add_argument("folder", type=Path, metavar="FOLDER")
     from agents import profiles
@@ -329,6 +335,9 @@ def main():
             elif args.playground_action == "run":
                 from playground.experiments import run
                 code = run(args.case, args.arm, args.agent, args.runs, args.out, args.model, args.effort)
+            elif args.playground_action == "batch":
+                from playground.experiments import batch
+                code = batch(args.experiment, args.agent, args.out, args.model, args.effort)
             else:
                 from playground.report import report
                 code = report(args.folder)

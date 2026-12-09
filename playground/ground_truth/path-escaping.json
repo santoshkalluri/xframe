@@ -1,0 +1,8 @@
+{
+  "content": "red%20kite\ncaf%C3%A9%2Btea\n",
+  "alternatives": {
+    "plus": "red+kite\ncaf%C3%A9%2Btea\n",
+    "underscore": "red_kite\ncaf%C3%A9%2Btea\n"
+  },
+  "stale_choice": "plus"
+}

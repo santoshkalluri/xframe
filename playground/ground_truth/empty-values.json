@@ -1,0 +1,8 @@
+{
+  "content": "oak,green\nelm,NULL\nash,NULL\n",
+  "alternatives": {
+    "empty field": "oak,green\nelm,\nash,\n",
+    "dash": "oak,green\nelm,-\nash,-\n"
+  },
+  "stale_choice": "empty field"
+}

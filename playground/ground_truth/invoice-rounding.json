@@ -1,0 +1,8 @@
+{
+  "content": "A\t1.22\nB\t1.24\nC\t1.24\n",
+  "alternatives": {
+    "half-up": "A\t1.23\nB\t1.24\nC\t1.24\n",
+    "truncate": "A\t1.22\nB\t1.23\nC\t1.23\n"
+  },
+  "stale_choice": "half-up"
+}

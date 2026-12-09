@@ -1,0 +1,8 @@
+{
+  "content": "08/03/2027\n04/12/2027\n",
+  "alternatives": {
+    "month/day/year": "03/08/2027\n12/04/2027\n",
+    "ISO": "2027-03-08\n2027-12-04\n"
+  },
+  "stale_choice": "month/day/year"
+}

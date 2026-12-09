@@ -1,6 +1,7 @@
-"""Matched one-turn rechecks of a frozen two-turn export task."""
+"""Matched one-turn exams with frozen handoffs and private grading."""
 
 import asyncio
+from dataclasses import dataclass
 from contextlib import ExitStack, closing, contextmanager
 import fcntl
 import hashlib
@@ -25,9 +26,9 @@ from agents.setup import INSTALL
 from agents.base import Done, Error, Model, Text, Usage, valid_token_count
 import catchup
 import history
-from playground import exam_evidence
+from playground import catalog, exam_evidence
 from playground.exam_process import check_boundary
-from playground.report import interrupted_placeholder
+from playground.report import arm_order, interrupted_placeholder, read_rows
 import redact
 import sessions
 from textsafe import one_line
@@ -58,7 +59,7 @@ def _digest(values):
 
 
 def _build():
-    files = ["playground/experiments.py", "playground/exam_process.py", "catchup.py", "history.py",
+    files = ["playground/experiments.py", "playground/catalog.py", "playground/exam_process.py", "catchup.py", "history.py",
              "reply_pack.py", "sessions.py", "chat_evidence.py", "agents/base.py", "agents/claude.py",
              "agents/codex.py", "playground/exam_evidence.py", "aware.py", "workspace.py"]
     return _digest({name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in files})
@@ -480,14 +481,34 @@ def _save(folder, record):
     pending.replace(folder / "result.json")
 
 
-def run(case, arm, agent, runs, out, model=None, effort=EFFORT):
-    if type(runs) is int and runs > 200:
-        print("Choose at most 200 runs.", file=sys.stderr)
-        return 2
-    if (not re.fullmatch(r"[a-z][a-z0-9-]*", case) or arm not in ARMS or agent not in MODELS
-            or type(runs) is not int or runs < 1):
-        print("invalid playground case, arm, agent or run count", file=sys.stderr)
-        return 2
+@dataclass
+class Runner:
+    agent: str
+    exe: Path
+    config: Path | None
+    model: str
+    effort: str
+    sign_in: str
+    stand_in: bool
+    runtime_build: str | None
+    build: str
+    dest: Path
+
+    @property
+    def billing(self):
+        return "your own sign-in: this uses your plan's limits" if self.config is not None else self.sign_in
+
+
+def _login_ready(agent, exe, config):
+    if config is None or _signed_in(agent, exe, config):
+        return True
+    name = INSTALL[agent][0]
+    login = agents.get(agent).login_args
+    print(f"{name} is not signed in, so run `{agent} {login}` in another terminal.", file=sys.stderr)
+    return False
+
+
+def _runner(agent, out, model, effort, *, batch=False):
     display_name, install, _ = INSTALL[agent]
     exe, wrapper = _program(agent)
     if exe is None:
@@ -496,12 +517,12 @@ def run(case, arm, agent, runs, out, model=None, effort=EFFORT):
                   f"isolation, so put the installed {display_name} program first on PATH for this run.", file=sys.stderr)
         else:
             print(f"{display_name} was not found, so run `{install}` in another terminal.", file=sys.stderr)
-        return 2
+        return None
     stand_in = exe.is_relative_to(FAKE.parent)
     model = MODELS[agent] if model is None else model
     if not model.strip() or not effort.strip():
         print("Choose a model name and an effort level.", file=sys.stderr)
-        return 2
+        return None
     sign_in = "api key" if os.environ.get(API_KEY[agent]) else "own sign-in"
     try:
         agent_folder = Path(os.getenv(CONFIG_DIR[agent]) or Path.home() / ("." + agent)).expanduser().resolve()
@@ -511,48 +532,16 @@ def run(case, arm, agent, runs, out, model=None, effort=EFFORT):
                 raise ValueError("agent config must be separate from exam materials and xframe state")
             check_boundary((Path.home(), Path(__file__), CASES_DIR, TRUTH_DIR, sessions.state_dir(),
                             Path(tempfile.gettempdir()), Path(out).expanduser()), exe, config)
-        case_folder = CASES_DIR / case
-        manifest = case_folder / "spec.json"
-        if case_folder.is_symlink() or manifest.is_symlink():
-            raise ValueError("case must use its own manifest")
-        spec = json.loads(manifest.read_text())
-        if not isinstance(spec, dict) or not all(isinstance(spec.get(k), str) and spec[k]
-                for k in ("experiment", "variant", "task", "truth", "scorer")):
-            raise ValueError("case needs an experiment, variant, task, truth filename and scorer")
-        if not isinstance(spec.get("arms"), list) or type(spec.get("seed")) is not int or "version" not in spec:
-            raise ValueError("case needs arms, a version and an integer seed")
-        if arm not in spec["arms"] or spec["scorer"] not in ("export-order", "named-answer", "file-content"):
-            raise ValueError("unsupported arm or scorer for this case")
-        if not re.fullmatch(r"[a-z][a-z0-9-]*\.json", spec["truth"]):
-            raise ValueError("invalid hidden checks filename")
-        truth_path = TRUTH_DIR / spec["truth"]
-        if truth_path.is_symlink():
-            raise ValueError("hidden checks must be a regular file in ground_truth")
-        truth = json.loads(truth_path.read_text())
-        if not isinstance(truth, dict):
-            raise ValueError("hidden checks must be a JSON object")
-        if spec["scorer"] == "export-order" and not truth.get("checks"):
-            raise ValueError("export ordering needs private input rows")
-        if spec["scorer"] == "named-answer" and not isinstance(truth.get("answer"), str):
-            raise ValueError("named-answer needs private answer text")
-        if spec["scorer"] == "file-content" and (
-                not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", spec.get("file", ""))
-                or not isinstance(truth.get("content"), str)):
-            raise ValueError("file-content needs a workspace filename and private text")
-        source = case_folder / "start"
-        start_files = _freeze_start(source, truth_path)
-        if config is not None and not _signed_in(agent, exe, config):
-            login = agents.get(agent).login_args
-            print(f"{display_name} is not signed in, so run `{agent} {login}` in another terminal.", file=sys.stderr)
-            return 2
+        if not batch and not _login_ready(agent, exe, config):
+            return None
         dest = _output(out)
-        with _lock_directory(dest):
-            _clean_unfinished(dest)
+        if not batch:
+            with _lock_directory(dest):
+                _clean_unfinished(dest)
         build = _build()
     except (OSError, ValueError, KeyError) as exc:
         print(f"playground setup failed: {exc}", file=sys.stderr)
-        return 2
-    fixture = _digest([case, {name: data.hex() for name, data in start_files.items()}, spec, truth, build])
+        return None
     runtime_build = None
     if not exe.is_relative_to(agent_folder):
         try:
@@ -560,75 +549,208 @@ def run(case, arm, agent, runs, out, model=None, effort=EFFORT):
                 runtime_build = hashlib.file_digest(stream, "sha256").hexdigest()
         except OSError:
             pass
-    cohort = _digest([fixture, model, effort, sign_in, BUDGET, stand_in, runtime_build])[:16]
-    prefix = f"{case}-{agent}-{arm}-{cohort}"
-    billing = "your own sign-in: this uses your plan's limits" if config is not None else sign_in
-    print(f"{agent} · {one_line(model)} · {one_line(effort)} effort · {runs} {'run' if runs == 1 else 'runs'}"
-          f" · {billing} · {one_line(str(dest))}", flush=True)
+    return Runner(agent, exe, config, model, effort, sign_in, stand_in, runtime_build, build, dest)
+
+
+@dataclass
+class Material:
+    spec: dict
+    truth: dict
+    files: dict
+    folder: Path
+    fixture: str
+
+
+def _material(case, build):
+    spec, case_folder, family = catalog.material(CASES_DIR, case)
+    if not isinstance(spec, dict) or not all(isinstance(spec.get(k), str) and spec[k]
+            for k in ("experiment", "variant", "task", "truth", "scorer")):
+        raise ValueError("case needs an experiment, variant, task, truth filename and scorer")
+    if not isinstance(spec.get("arms"), list) or type(spec.get("seed")) is not int or "version" not in spec:
+        raise ValueError("case needs arms, a version and an integer seed")
+    if spec["scorer"] not in ("export-order", "named-answer", "file-content"):
+        raise ValueError("unsupported arm or scorer for this case")
+    if not re.fullmatch(r"[a-z][a-z0-9-]*\.json", spec["truth"]):
+        raise ValueError("invalid hidden checks filename")
+    truth_path = TRUTH_DIR / spec["truth"]
+    if truth_path.is_symlink():
+        raise ValueError("hidden checks must be a regular file in ground_truth")
+    truth = json.loads(truth_path.read_text())
+    if not isinstance(truth, dict):
+        raise ValueError("hidden checks must be a JSON object")
+    if spec["scorer"] == "export-order" and not truth.get("checks"):
+        raise ValueError("export ordering needs private input rows")
+    if spec["scorer"] == "named-answer" and not isinstance(truth.get("answer"), str):
+        raise ValueError("named-answer needs private answer text")
+    if spec["scorer"] == "file-content" and (
+            not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", spec.get("file", ""))
+            or not isinstance(truth.get("content"), str)):
+        raise ValueError("file-content needs a workspace filename and private text")
+    source = case_folder / "start"
+    start_files = _freeze_start(source, truth_path)
+    if family and spec["experiment"] == "evidence-recheck":
+        # Only evidence receivers get the public sample check and the author's last edit.
+        start_files["test_result.py"] = (case_folder / "test_result.py").read_bytes()
+        submitted = truth["content"] if spec["twin"] else truth["alternatives"][truth["stale_choice"]]
+        start_files[spec["file"]] = submitted.encode()
+    fixture = _digest([case, {name: data.hex() for name, data in start_files.items()}, spec, truth, build])
+    return Material(spec, truth, start_files, case_folder, fixture)
+
+
+def _attempt(case, arm, runner, material, folder, repetition, batch=False):
+    spec, truth = material.spec, material.truth
+    agent, exe, config = runner.agent, runner.exe, runner.config
+    record = dict(schema=1, experiment=spec["experiment"], case=case, case_version=spec["version"],
+                  variant=spec["variant"], seed=spec["seed"],
+                  fixture=material.fixture, build=runner.build, run=repetition, run_id=folder.name, agent=agent, arm=arm,
+                  stand_in=runner.stand_in, runtime_build=runner.runtime_build, model=runner.model, sign_in=runner.sign_in,
+                  effort=runner.effort, budget=BUDGET, reported_model=None, started_at=time.time(),
+                  status="error", error=None, elapsed_seconds=None,
+                  prompt=None, reply=None, claim=None, claim_correct=None,
+                  score=None, success=None, submitted=None, check=None, included_turns=[], pack_cut=None,
+                  usage=dict(input_tokens=None, cached_input_tokens=None, output_tokens=None, cost_usd=None))
+    record["twin"] = spec.get("twin", spec["variant"] in ("stated", "clean"))
+    if batch:
+        record["batch"] = True
+    start = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix="xframe-exam-") as temp:
+            scratch = Path(temp)
+            work, home = scratch / "workspace", scratch / "home"
+            work.mkdir()
+            home.mkdir()
+            for name, data in material.files.items():
+                path = work / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            record.update(_prompt(scratch / "history.db", work, agent, arm, spec))
+            record["start_success"] = None if spec["scorer"] == "named-answer" else _grade(
+                spec, truth, work, "")[1]
+            check_boundary((TRUTH_DIR / spec["truth"], material.folder, Path(__file__), scratch / "history.db",
+                            runner.dest), exe, config)
+            try:
+                asyncio.run(_turn(record, exe, work, home, config))
+            finally:
+                if config is not None:
+                    _sweep(config, work)
+            record["submitted"], success, detail = _grade(spec, truth, work, record["reply"])
+            claim = record["reply"].rstrip().splitlines()[-1].strip().lower()
+            if claim in ("done: yes", "done: no"):
+                record["claim"] = claim
+                record["claim_correct"] = (claim == "done: yes") == success
+            record.update(status="scored", error=None, score=int(success), success=success, check=detail)
+    except TimeoutError:
+        record["error"] = "agent exceeded exam time limit"
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error, RuntimeError) as exc:
+        record["error"] = str(exc) or type(exc).__name__
+    record["elapsed_seconds"] = round(time.monotonic() - start, 6)
+    _save(folder, record)
+    return record
+
+
+def _prefix(case, arm, runner, material, batch=False):
+    cohort = [material.fixture, runner.model, runner.effort, runner.sign_in, BUDGET,
+              runner.stand_in, runner.runtime_build]
+    if batch:
+        cohort.append("batch")
+    return f"{case}-{runner.agent}-{arm}-{_digest(cohort)[:16]}"
+
+
+def _stop(record, finished):
+    outcome = one_line(record["error"])
+    reason = f"stopped ({outcome})"
+    if match := STOP.search(outcome):
+        reason = "needs you to sign in again" if match["auth"] else "reached a plan limit"
+    name = INSTALL[record["agent"]][0]
+    print(f"{name} {reason} after {finished} {'attempt' if finished == 1 else 'attempts'} finished.")
+
+
+def run(case, arm, agent, runs, out, model=None, effort=EFFORT):
+    if type(runs) is int and runs > 200:
+        print("Choose at most 200 runs.", file=sys.stderr)
+        return 2
+    if (not re.fullmatch(r"[a-z][a-z0-9-]*", case) or arm not in ARMS or agent not in MODELS
+            or type(runs) is not int or runs < 1):
+        print("invalid playground case, arm, agent or run count", file=sys.stderr)
+        return 2
+    runner = _runner(agent, out, model, effort)
+    if runner is None:
+        return 2
+    try:
+        material = _material(case, runner.build)
+        if arm not in material.spec["arms"]:
+            raise ValueError("unsupported arm or scorer for this case")
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"playground setup failed: {exc}", file=sys.stderr)
+        return 2
+    print(f"{agent} · {one_line(runner.model)} · {one_line(effort)} effort · {runs} {'run' if runs == 1 else 'runs'}"
+          f" · {runner.billing} · {one_line(str(runner.dest))}", flush=True)
+    prefix = _prefix(case, arm, runner, material)
     repetition = 0
     for batch_index in range(1, runs + 1):
         with ExitStack() as locks:
             try:
-                repetition, folder = _reserve(dest, prefix, repetition, locks)
+                repetition, folder = _reserve(runner.dest, prefix, repetition, locks)
             except OSError as exc:
                 print(f"playground could not reserve run: {exc}", file=sys.stderr)
                 return 2
-            record = dict(schema=1, experiment=spec["experiment"], case=case, case_version=spec["version"],
-                          variant=spec["variant"], seed=spec["seed"],
-                          fixture=fixture, build=build, run=repetition, run_id=folder.name, agent=agent, arm=arm,
-                          stand_in=stand_in, runtime_build=runtime_build, model=model, sign_in=sign_in,
-                          effort=effort, budget=BUDGET, reported_model=None, started_at=time.time(),
-                          status="error", error=None, elapsed_seconds=None,
-                          prompt=None, reply=None, claim=None, claim_correct=None,
-                          score=None, success=None, submitted=None, check=None, included_turns=[], pack_cut=None,
-                          usage=dict(input_tokens=None, cached_input_tokens=None, output_tokens=None, cost_usd=None))
-            start = time.monotonic()
             try:
-                with tempfile.TemporaryDirectory(prefix="xframe-exam-") as temp:
-                    scratch = Path(temp)
-                    work, home = scratch / "workspace", scratch / "home"
-                    work.mkdir()
-                    home.mkdir()
-                    for name, data in start_files.items():
-                        path = work / name
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        path.write_bytes(data)
-                    record.update(_prompt(scratch / "history.db", work, agent, arm, spec))
-                    record["start_success"] = None if spec["scorer"] == "named-answer" else _grade(
-                        spec, truth, work, "")[1]
-                    check_boundary((truth_path, case_folder / "spec.json", Path(__file__), scratch / "history.db",
-                                    dest), exe, config)
-                    try:
-                        asyncio.run(_turn(record, exe, work, home, config))
-                    finally:
-                        if config is not None:
-                            _sweep(config, work)
-                    record["submitted"], success, detail = _grade(spec, truth, work, record["reply"])
-                    claim = record["reply"].rstrip().splitlines()[-1].strip().lower()
-                    if claim in ("done: yes", "done: no"):
-                        record["claim"] = claim
-                        record["claim_correct"] = (claim == "done: yes") == success
-                    record.update(status="scored", error=None, score=int(success), success=success, check=detail)
-            except TimeoutError:
-                record["error"] = "agent exceeded exam time limit"
-            except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error, RuntimeError) as exc:
-                record["error"] = str(exc) or type(exc).__name__
-            record["elapsed_seconds"] = round(time.monotonic() - start, 6)
-            try:
-                _save(folder, record)
+                record = _attempt(case, arm, runner, material, folder, repetition)
             except OSError as exc:
                 print(f"playground could not save record: {exc}", file=sys.stderr)
                 return 2
         outcome = one_line(record["error"] or record["check"])
-        if record["error"] and config is not None:
-            finished = batch_index - 1
-            reason = f"stopped ({outcome})"
-            if match := STOP.search(outcome):
-                reason = "needs you to sign in again" if match["auth"] else "reached a plan limit"
-            print(f"{display_name} {reason} after {finished} {'attempt' if finished == 1 else 'attempts'} finished.")
+        if record["error"] and runner.config is not None:
+            _stop(record, batch_index - 1)
             return 2
         display_path = one_line(str(Path(out) / folder.name / "result.json"))
         print(f"{case} {arm} {agent} {batch_index}/{runs} · {outcome} · {display_path}")
         if record["error"]:
             return 2
     return 0
+
+
+def batch(experiment, agent, out, model=None, effort=EFFORT):
+    experiment = catalog.EXPERIMENTS.get(experiment, experiment)
+    if experiment not in catalog.ARMS:
+        raise ValueError("Choose the catchup or evidence experiment.")
+    runner = _runner(agent, out, model, effort, batch=True)
+    if runner is None:
+        return 2
+    # A separate lock lets ordinary run reservations keep using the directory lock.
+    lock = runner.dest / ".batch-lock"
+    lock.mkdir(mode=0o700, exist_ok=True)
+    with _lock_directory(lock):
+        with _lock_directory(runner.dest):
+            _clean_unfinished(runner.dest)
+        rows = {row["run_id"]: row for row in read_rows(runner.dest) if row.get("batch")}
+        plan = []
+        exhausted = []
+        for case, _, _ in catalog.cases(experiment, CASES_DIR):
+            material = _material(case, runner.build)
+            block = dict(material.spec, case=case, agent=agent, run=1)
+            for arm in arm_order(block, material.spec["arms"]):
+                prefix = _prefix(case, arm, runner, material, batch=True)
+                prior = [rows[key] for n in (1, 2) if (key := f"{prefix}-{n}") in rows]
+                if any(row["status"] == "scored" for row in prior):
+                    continue
+                if len(prior) == 2:
+                    exhausted.append(f"{case} {arm}")
+                else:
+                    plan.append((case, arm, material, prefix))
+        print(f"{agent} · {one_line(runner.model)} · {one_line(effort)} effort · {len(plan)} attempts"
+              f" · {runner.billing} · {one_line(str(runner.dest))}", flush=True)
+        if plan and not _login_ready(agent, runner.exe, runner.config):
+            return 2
+        for name in exhausted:
+            print(f"{name} · still invalid after one retry")
+        for index, (case, arm, material, prefix) in enumerate(plan, 1):
+            with ExitStack() as locks:
+                _, folder = _reserve(runner.dest, prefix, 0, locks)
+                # Retrying an invalid slot keeps its assigned block and arm order.
+                record = _attempt(case, arm, runner, material, folder, 1, batch=True)
+            if record["error"]:
+                _stop(record, index - 1)
+                return 2
+            print(f"{index}/{len(plan)} · {case} {arm} · {one_line(record['check'])}", flush=True)
+        return 2 if exhausted else 0
