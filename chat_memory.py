@@ -37,14 +37,25 @@ CHOICE = re.compile(r"use (.+?)(?:,?\s+)(?:not|instead of|rather than)\s+(.+)", 
 # ("ok cool but dont touch the old folder its legacy"). A word that only describes ("i dont know",
 # "it never adds") or asks ("dont you think") is left out.
 _NOT_AN_ORDER = (r"(?:you\b|know|underst\w*|undrest\w*|think|thik|remember|see|get|have|worry|mind|care|want|need|"
-                 r"like|feel|bother|\w+[^s\W]s\b|on\b|an?\b|the\b)")
+                 r"like|feel|bother|saw|thought|knew|heard|had|was|were|did|got|went|said|been|\w+ed\b|"
+                 r"\w+[^s\W]s\b|on\b|an?\b|the\b)")
+_A_GUESS = r"(?:broken|wrong|missing|somewhere|around|here|there|why|an?\b|the\b|some\b|joking|kidding)"
 SPOKEN = re.compile(
     r"(?<![\w'’])(?:(?P<order>do\s?n['’]?t|do not|never|always)(?!\s+" + _NOT_AN_ORDER + r")"
-    r"|make sure|from now on|going forward|under no circumstances|must(?!\s+(?:have|be an?)\b)"
-    r"|(?:has|have) to\s?be|not allowed|off limits|is legacy|out of (?:plan|scope)"
+    r"|make sure|from now on|from here on|going forward|for all future|every time|under no circumstances"
+    r"|must(?!\s+(?:have|be\s+" + _A_GUESS + r")\b)"
+    r"|(?:has|have) to\s?be(?!\s+" + _A_GUESS + r")|not allowed|off limits|is legacy|out of (?:plan|scope)"
+    r"|no more|only use|stick with|remember to|i want every|(?:pls|please) no\b|no \w+ing\b(?=.*\bwithout\b)"
     r"|(?:i|we)(?: have|['’]ve)? (?:decided|agreed)|my decision is)(?![\w'’])", re.I)
 _DESCRIBES = re.compile(r"(?:i|we|it|its|it's|that|this|they|he|she|you|u|who|which|what|why|how|if|when|is|are|was|be|"
                         r"still|just|really|can|could|would|will|did|does|do|to|not)", re.I)
+_TELLS_A_STORY = re.compile(r"(?:never|always)\s+(?:saw|thought|knew|heard|had|was|were|did|got|went|said|been|"
+                            r"wondered|wanted|liked|loved|hated)\b", re.I)
+_GUESSES = re.compile(r"\bmust be\s+" + _A_GUESS, re.I)
+_ASKS = re.compile(r"(?:why|how|what|where|who|when|which)\b", re.I)
+# A pasted log is not the owner speaking: a line that opens with a date or clock time, or carries a log level.
+_LOG_LINE = re.compile(r"^\s*\[?(?:\d{4}-\d\d-\d\d|\d\d:\d\d(?::\d\d)?|[A-Z][a-z]{2} +\d{1,2} \d\d:\d\d)"
+                       r"|\b(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL)\b")
 
 
 _QUOTED = re.compile(r'`[^`\n]*`|"[^"\n]*"|“[^”\n]*”')
@@ -53,6 +64,8 @@ _ONLY_IF = {"if", "whether", "wonder", "unless"}
 
 def _spoken_rule(words):
     bare = _QUOTED.sub(" ", words)
+    if _ASKS.match(bare) or _LOG_LINE.search(bare):
+        return False
     question = bare.rstrip().endswith("?")
     for cue in SPOKEN.finditer(bare):
         order = cue.group("order")
@@ -95,13 +108,16 @@ def _sentences(text):
 
 
 def sentences(message):
+    if sum(1 for line in message.splitlines() if _LOG_LINE.match(line)) >= 2:
+        return                                   # a pasted log: nothing in it is a rule
     for paragraph in _prose(message):
         for raw in _sentences(paragraph):
             words = re.sub(r"^[-*•]\s+", "", raw.strip())
             if not words:
                 continue
             if _spoken_rule(words) or not words.endswith("?") and (
-                    RULE.match(words) or FORGET.fullmatch(words) or PERMISSION.fullmatch(words)):
+                    RULE.match(words) and not _TELLS_A_STORY.match(words) and not _GUESSES.search(words)
+                    or FORGET.fullmatch(words) or PERMISSION.fullmatch(words)):
                 yield words
 
 

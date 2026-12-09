@@ -97,7 +97,13 @@ class Memory(unittest.TestCase):
                 "the proof shop is out of plan unless you argue for it",
                 "use the small press from now on",
                 "dont skip the last check i am not sure where we are do you remember?",
-                "i mean if this is a draft its ok otherwise don't send it"]
+                "i mean if this is a draft its ok otherwise don't send it",
+                "pls no more automatic purges",
+                "we only use the freight lift from here on",
+                "for all future runs use the pale blue ink",
+                "stick with the round corners every time",
+                "remember to keep the back door latched",
+                "no fixing the cover art without checking with me"]
         left = ["boss one sec i still dont understand what is happening",
                 "i don't know what the second point is",
                 "for one, don't worry about it",
@@ -107,7 +113,15 @@ class Memory(unittest.TestCase):
                 "is the printer always on?",
                 "there could be an always on printer",
                 "i wonder if it has to be blue or not?",
-                'he said "dont print it" and left']
+                'he said "dont print it" and left',
+                "why must all this be so slow",
+                "it has to be around here somewhere",
+                "never saw that shade before",
+                "always wondered why it smells like glue",
+                "never thought id see that again",
+                "the label printer must be broken",
+                "2026-12-08 15:44:00 INFO always open the lower vent",
+                "pasted press log\n2026-12-08 15:44:00 start\nnever empty the silver tin\n2026-12-08 15:44:09 end"]
         for words in kept:
             self.assertEqual(list(memory.sentences(words)), [words])
         for words in left:
