@@ -45,10 +45,23 @@ if fixture.exists():
     home = Path.home()
     for key in ("TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
         assert Path(os.environ[key]).is_relative_to(home)
+    if not codex:      # as the real Claude Code: an empty project folder for the start folder, sessions saved or not
+        mark = "".join(c if c.isalnum() and c.isascii() else "-" for c in os.path.realpath(Path.cwd()))
+        (folder / "projects" / mark / "memory").mkdir(parents=True, exist_ok=True)
+        if options.get("keeps_notes"):
+            (folder / "projects" / mark / "memory/note.md").write_text("kept")
     log = folder / "exam-log"
     second = log.exists()
     with log.open("a") as stream:
         print(json.dumps(dict(argv=sys.argv[1:], home=str(home), private_note_denied=True)), file=stream)
+    if options.get("tools_blocked") == "sandbox":      # as the real Codex when its command sandbox cannot start
+        emit(type="item.completed", item={"type": "command_execution", "command": "cat FORMAT.md", "exit_code": None})
+    elif options.get("tools_blocked"):                 # ... and when the helper that runs its tools cannot start
+        print('ERROR codex_core::tools::router: error=gRPC code-mode session opening failed: code: '
+              '"The service is currently unavailable", message: "Permission denied (os error 13)"', file=sys.stderr)
+    if options.get("noisy"):                           # a harmless complaint while the tools work
+        print('ERROR something: Permission denied (os error 13)', file=sys.stderr)
+        emit(type="item.completed", item={"type": "command_execution", "command": "cat FORMAT.md", "exit_code": 0})
     error = options.get("first_error") or (second and options.get("second_error"))
     if error:
         if codex:

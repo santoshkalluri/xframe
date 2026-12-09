@@ -1,5 +1,6 @@
 """Exercise the public batch command with generated homes and offline agent programs."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -106,6 +107,37 @@ class PlaygroundSignIn(unittest.TestCase):
             self.assertEqual(len((folder / "exam-log").read_text().splitlines()), 2)
             self.assertEqual(len(list(self.out.iterdir())), len(self.rows()))
 
+    def test_tools_that_could_not_start_make_the_attempt_invalid(self):
+        folder = self.home / ".codex"
+        for number, kind in enumerate(("helper", "sandbox"), 1):
+            (folder / "exam-fixture.json").write_text(json.dumps({"tools_blocked": kind}))
+            result = self.batch("codex", runs=3)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn("the agent's tools could not start inside the exam folder", result.stdout)
+            self.assertEqual([r["status"] for r in self.rows()], ["error"] * number)   # not scored as a failed task
+            self.assertEqual(len((folder / "exam-log").read_text().splitlines()), number)   # and the batch stopped
+        # A complaint on the error stream while the commands ran is not a blocked attempt.
+        (folder / "exam-fixture.json").write_text(json.dumps({"noisy": True}))
+        result = self.batch("codex", arm="catchup")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(r["status"] for r in self.rows()), ["error", "error", "scored"])
+
+    def test_codex_commands_are_fenced_by_the_exam_only(self):
+        folder = self.home / ".codex"
+        self.assertEqual(self.batch("codex").returncode, 0)
+        argv = json.loads((folder / "exam-log").read_text().splitlines()[-1])["argv"]
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "danger-full-access")
+
+    def test_claude_leaves_no_empty_project_folder_behind(self):
+        folder = self.home / ".claude"
+        self.assertEqual(self.batch("claude", runs=2).returncode, 0)
+        self.assertEqual(list((folder / "projects").iterdir()), [])
+        # A folder that holds something is not xframe's to remove.
+        (folder / "exam-fixture.json").write_text(json.dumps({"keeps_notes": True}))
+        self.assertEqual(self.batch("claude", arm="catchup").returncode, 0)
+        kept = list((folder / "projects").iterdir())
+        self.assertEqual([path.name for path in kept[0].rglob("*") if path.is_file()], ["note.md"])
+
     def assert_setup_message(self, agent, command):
         result = self.batch(agent)
         self.assertEqual(result.returncode, 2)
@@ -153,3 +185,50 @@ class PlaygroundSignIn(unittest.TestCase):
         self.assertIn(" · api key · ", table.stdout)
         self.assertIn(" · own sign-in · ", table.stdout)
         self.assertNotIn("stand-in pairs", table.stdout)
+
+
+class InstalledPrograms(unittest.TestCase):
+    """The program the runner starts for a real batch, for the ways the agents are really installed."""
+
+    def setUp(self):
+        import tempfile
+        self.scratch = tempfile.TemporaryDirectory(prefix="xframe-programs-")
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name)
+        self.native = Path("/usr/bin/true").resolve().read_bytes()
+
+    def put(self, path, data, mode=0o755):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(mode)
+        return path
+
+    def pick(self, *folders):
+        from unittest.mock import patch
+        root = str(Path(__file__).resolve().parents[1])
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from playground import experiments
+        with patch.dict(os.environ, {"PATH": os.pathsep.join(str(folder) for folder in folders)}):
+            return experiments._program("codex")
+
+    def test_npm_install_personal_wrapper_and_native_program(self):
+        package = self.root / "lib/node_modules/@openai/codex"
+        self.put(package / "package.json", b"{}", 0o644)
+        script = self.put(package / "bin/codex.js", b"#!/usr/bin/env node\n")
+        shipped = self.put(package / "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+                           self.native)
+        (self.root / "npm-bin").mkdir()
+        (self.root / "npm-bin/codex").symlink_to(script)
+        wrapper = self.put(self.root / "own-bin/codex", b"#!/usr/bin/env python3\nimport my_guard\n")
+        direct = self.put(self.root / "direct-bin/codex", self.native)
+
+        self.assertEqual(self.pick(self.root / "npm-bin"), (shipped.resolve(), None))
+        # A personal wrapper first on PATH is passed over for the real install behind it.
+        self.assertEqual(self.pick(self.root / "own-bin", self.root / "npm-bin"), (shipped.resolve(), None))
+        self.assertEqual(self.pick(self.root / "direct-bin"), (direct.resolve(), None))
+        # Only a script: nothing is started, and the message can name it.
+        self.assertEqual(self.pick(self.root / "own-bin"), (None, wrapper))
+        self.assertEqual(self.pick(self.root / "empty"), (None, None))
+        shipped.unlink()
+        self.assertEqual(self.pick(self.root / "npm-bin"), (None, self.root / "npm-bin/codex"))

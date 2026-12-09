@@ -173,6 +173,56 @@ def _child_env(home, agent, stand_in, config):
     return env
 
 
+# The real Codex when the helper that runs its tools cannot start.
+BLOCKED = re.compile(r"code-mode session opening failed", re.I)
+
+
+def _native(path):
+    try:
+        with open(path, "rb") as stream:
+            return stream.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _program(agent):
+    """The first `agent` on PATH that can run alone inside the exam boundary, and else the first script seen.
+
+    The boundary lets the program read its own file only. An npm install puts a small Node script on
+    PATH that starts the native program shipped inside the same package: use that program directly.
+    A personal wrapper script is passed over for the next install on PATH.
+    """
+    wrapper = None
+    for folder in os.get_exec_path():
+        listed = Path(folder or ".") / agent
+        if not listed.is_file() or not os.access(listed, os.X_OK):
+            continue
+        program = listed.resolve()
+        if program.is_relative_to(FAKE.parent) or _native(program):
+            return program, None
+        package = program.parent.parent
+        if (package / "package.json").is_file():
+            for pattern in (f"node_modules/*/vendor/*/bin/{agent}", f"node_modules/*/*/vendor/*/bin/{agent}"):
+                for shipped in sorted(package.glob(pattern)):
+                    if shipped.is_file() and os.access(shipped, os.X_OK) and _native(shipped):
+                        return shipped.resolve(), None
+        wrapper = wrapper or listed
+    return None, wrapper
+
+
+def _sweep(config, work):
+    """Claude Code makes an empty project folder for every folder it starts in, also when sessions are not saved.
+
+    Remove this attempt's folder when it is empty. A folder that holds anything stays.
+    """
+    left = Path(config) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(work))
+    for folder in (left / "memory", left):
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+
+
 def _launch(config, *argv):
     return [sys.executable, "-I", str(LAUNCHER), str(os.getpid()), str(config or ""), *argv]
 
@@ -209,7 +259,9 @@ def _signed_in(agent, exe, config):
 def _invocation(agent, exe, session, prompt, model, effort):
     if agent == "codex":
         return ([str(exe), "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
-                 "--skip-git-repo-check", "--sandbox", "workspace-write", "-c", "project_doc_max_bytes=0",
+                 # Codex cannot start its own command sandbox inside the exam boundary (it needs mounts
+                 # that the boundary forbids), so the boundary is the only fence around its commands.
+                 "--skip-git-repo-check", "--sandbox", "danger-full-access", "-c", "project_doc_max_bytes=0",
                  "-c", "features.hooks=false", "--disable", "plugins", "--disable", "apps",
                  "--model", model, "-c", f'model_reasoning_effort={json.dumps(effort)}', "-"], prompt.encode())
     adapter = agents.get(agent)
@@ -238,7 +290,8 @@ async def _turn(record, exe, work, home, config):
         *_launch(config, *argv), cwd=work, env=env,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         close_fds=True, start_new_session=True, limit=STREAM_LIMIT)
-    completed = False
+    completed = blocked = False
+    commands = {"tried": 0, "ran": 0}
     received = 0
     diagnostics = []
     messages = []
@@ -250,7 +303,7 @@ async def _turn(record, exe, work, home, config):
         return redact.terminal(text)
 
     async def receive(stream, stderr):
-        nonlocal completed, received
+        nonlocal completed, received, blocked
         while line := await stream.readline():
             received += len(line)
             if received > STREAM_LIMIT:
@@ -262,6 +315,7 @@ async def _turn(record, exe, work, home, config):
                 diagnostics.append(scrub(text)[:1000])
                 if match := STOP.search(text):
                     raise ValueError("agent stopped: " + match.group())
+                blocked = blocked or bool(BLOCKED.search(text))
                 continue
             event = json.loads(text)
             if not isinstance(event, dict):
@@ -297,6 +351,9 @@ async def _turn(record, exe, work, home, config):
                     if valid_token_count(cached):
                         usage["cached_input_tokens"] = cached
             diagnostic = event.get("item") if kind == "item.completed" else event
+            if kind == "item.completed" and isinstance(diagnostic, dict) and diagnostic.get("type") == "command_execution":
+                commands["tried"] += 1
+                commands["ran"] += type(diagnostic.get("exit_code")) is int
             if isinstance(diagnostic, dict) and diagnostic.get("type") == "error":
                 detail = scrub(str(diagnostic.get("message") or diagnostic.get("error") or "agent error"))
                 if STOP.search(detail):
@@ -323,6 +380,9 @@ async def _turn(record, exe, work, home, config):
         await process.wait()
     if code or not completed or not (record["reply"] or "").strip():
         raise ValueError(diagnostics[-1] if diagnostics else f"agent exited {code} without a completed reply")
+    if blocked or commands["tried"] and not commands["ran"]:
+        # An agent that could not run its tools did not fail the task: the attempt says nothing.
+        raise ValueError("the agent's tools could not start inside the exam folder")
 
 
 def _output(path):
@@ -428,12 +488,15 @@ def run(case, arm, agent, runs, out, model=None, effort=EFFORT):
             or type(runs) is not int or runs < 1):
         print("invalid playground case, arm, agent or run count", file=sys.stderr)
         return 2
-    executable = shutil.which(agent)
     display_name, install, _ = INSTALL[agent]
-    if not executable:
-        print(f"{display_name} was not found, so run `{install}` in another terminal.", file=sys.stderr)
+    exe, wrapper = _program(agent)
+    if exe is None:
+        if wrapper:
+            print(f"The {agent} command at {one_line(str(wrapper))} is a script that cannot run inside the exam's "
+                  f"isolation, so put the installed {display_name} program first on PATH for this run.", file=sys.stderr)
+        else:
+            print(f"{display_name} was not found, so run `{install}` in another terminal.", file=sys.stderr)
         return 2
-    exe = Path(executable).resolve()
     stand_in = exe.is_relative_to(FAKE.parent)
     model = MODELS[agent] if model is None else model
     if not model.strip() or not effort.strip():
@@ -535,7 +598,11 @@ def run(case, arm, agent, runs, out, model=None, effort=EFFORT):
                         spec, truth, work, "")[1]
                     check_boundary((truth_path, case_folder / "spec.json", Path(__file__), scratch / "history.db",
                                     dest), exe, config)
-                    asyncio.run(_turn(record, exe, work, home, config))
+                    try:
+                        asyncio.run(_turn(record, exe, work, home, config))
+                    finally:
+                        if config is not None:
+                            _sweep(config, work)
                     record["submitted"], success, detail = _grade(spec, truth, work, record["reply"])
                     claim = record["reply"].rstrip().splitlines()[-1].strip().lower()
                     if claim in ("done: yes", "done: no"):

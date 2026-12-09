@@ -815,6 +815,11 @@ xframe playground report ~/xframe-exam-results
 Sign in to Codex or Claude Code, then run the one-run example above with your agent.
 Without an API key, the batch uses your own sign-in and your plan's limits.
 Exam attempts stay out of your own session list. Use `playground report` to see the results.
+A normal npm install works: the runner starts the native program inside the package, and passes over
+a personal wrapper script on PATH. Each attempt is fenced by the exam itself (its own folder, a
+throw-away home and the agent's sign-in folder, nothing else of yours). Codex cannot start its own
+command sandbox inside that fence, so in an exam it runs without it; the exam tasks never ask for
+anything outside the exam folder. An attempt in which the agent's tools could not start is invalid, not a failure.
 
 `regress` is offline. It replays stand-ins against a new private database for
 each case. It compares the displayed rows, evidence, delivered prompts, session

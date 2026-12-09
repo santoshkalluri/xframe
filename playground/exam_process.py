@@ -13,10 +13,24 @@ SYSTEM_FILES = ("/etc/ld.so.cache", "/etc/resolv.conf", "/etc/hosts", "/etc/nssw
                 "/etc/gai.conf", "/etc/localtime", "/dev/urandom", "/dev/random", "/dev/null")
 
 
+def program_tree(program):
+    """The folder an npm package ships its native program in (PACKAGE/vendor/TARGET), or None.
+
+    The program starts helper programs that sit next to it, so the whole shipped folder must be runnable.
+    """
+    program = Path(program)
+    target = program.parent.parent
+    if program.parent.name == "bin" and target.parent.name == "vendor":
+        return target
+    return None
+
+
 def check_boundary(private_paths, program, config=None):
     trees = [Path(folder).resolve() for folder in SYSTEM_DIRS if os.path.isdir(folder)]
     if config is not None:
         trees.append(config)
+    if (shipped := program_tree(program.resolve())) is not None:
+        trees.append(shipped)
     files = {Path(name).resolve() for name in SYSTEM_FILES} | {program.resolve()}
     for path in private_paths:
         resolved = path.resolve()
@@ -70,6 +84,8 @@ def restrict(workspace, home, program, supervisor, config):
                 allow(name, read_file)
         allow("/dev/null", read_file | (1 << 1))
         allow(program, read_file | execute)
+        if (shipped := program_tree(program)) is not None:
+            allow(shipped, read_file | read_dir | execute, os.O_DIRECTORY | os.O_NOFOLLOW)
         allow(workspace, rights)
         allow(home, rights)
         if config:
