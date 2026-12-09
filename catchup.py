@@ -335,7 +335,9 @@ def mark_earlier_checks(commands, turn, changes):
         return
     for command in commands:
         end = command.get("end") or turn["finished"]
-        if (command.get("check") and command.get("exit_code") == 0 and command.get("foreground") is not False
+        # Claude Code reports no exit code: its saved state "ok" is the pass.
+        passed = command.get("exit_code") == 0 or command.get("exit_code") is None and command.get("state") == "ok"
+        if (command.get("check") and passed and command.get("foreground") is not False
                 and end is not None and max(turn["started"], end) < last_change):
             command["ended_before_change"] = True
 

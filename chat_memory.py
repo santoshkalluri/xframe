@@ -190,17 +190,19 @@ def question(text):
     if not isinstance(text, str):
         return ""
     text = text.strip()
-    if not text.endswith("?"):
+    if not text.rstrip("*_ \t").endswith("?"):
         return ""
     paragraph = re.split(r"\n[ \t]*\n", text)[-1].strip()
     if paragraph.startswith((">", "```", "~~~")):
         return ""
+    # Agents often put the closing question in bold or italics.
+    paragraph = re.sub(r"\*\*|__", "", paragraph).strip("*_ \t")
     # Keep the original spacing between consecutive closing questions.
     start = 0
     for boundary in BOUNDARIES.finditer(paragraph):
         if boundary.lastgroup and paragraph[boundary.start() - 1] != "?":
             start = boundary.end()
-    return paragraph[start:].strip()
+    return paragraph[start:].strip("*_ \t\n")
 
 
 def final_question(data):

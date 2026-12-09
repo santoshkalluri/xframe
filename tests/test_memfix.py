@@ -155,3 +155,26 @@ class MemoryFix(unittest.TestCase):
         self.turn("Read the report.", "All tests pass. The report is correct. Shall I file it? Which box?", "completed")
         self.assertEqual(memory.question_lines(self.db, self.chat),
                          ["open question from Codex: Shall I file it? Which box?"])
+
+class TesterRound13(unittest.TestCase):
+    """Found by a cold tester on the merged build."""
+
+    def test_closing_question_in_bold_is_kept(self):
+        self.assertEqual(memory.question("The report is correct.\n\n**Shall I file it? Which box?**"),
+                         "Shall I file it? Which box?")
+        self.assertEqual(memory.question("Done. *Ready to merge?*"), "Ready to merge?")
+        self.assertEqual(memory.question("Use **bold** here."), "")
+        self.assertEqual(memory.question("Look at `a*b?`"), "")
+
+    def test_a_pass_without_exit_code_is_marked_older_than_a_later_edit(self):
+        # Claude Code reports no exit code; its state "ok" is the pass.
+        turn = {"id": 1, "started": 100, "finished": 110}
+        for row in ({"check": True, "exit_code": None, "state": "ok", "end": 105},
+                    {"check": True, "exit_code": 0, "state": "ok", "end": 105}):
+            catchup.mark_earlier_checks([row], turn, [(2, 200)])
+            self.assertTrue(row.get("ended_before_change"))
+        for row in ({"check": True, "exit_code": None, "state": "error", "end": 105},
+                    {"check": True, "exit_code": None, "state": "ok", "end": 105, "foreground": False},
+                    {"check": False, "exit_code": None, "state": "ok", "end": 105}):
+            catchup.mark_earlier_checks([row], turn, [(2, 200)])
+            self.assertFalse(row.get("ended_before_change"))
