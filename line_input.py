@@ -9,6 +9,7 @@ import re
 import select
 import sys
 import termios
+import time
 import unicodedata
 
 import redact
@@ -98,6 +99,8 @@ class TerminalInput:
         self.closed = False
         self.editor = None
         self.lines = deque()
+        self.edit_deadline = None
+        self.edited_text = None
         self.on_parked = None
         self.on_enter = self.on_edit = self.on_escape = self.collecting = None
 
@@ -112,7 +115,11 @@ class TerminalInput:
         try:
             yield
         finally:
-            self._set_mode(not enabled)
+            try:
+                self._set_mode(not enabled)
+            except (termios.error, OSError):
+                if os.isatty(self.fd):
+                    raise
 
     def _feed(self, chunk, *, escape=None, expired=False):
         text, self.pending = self.pending + self.decoder.decode(chunk), ""
@@ -168,10 +175,22 @@ class TerminalInput:
         """Drain terminal input while a command prints, without running any of its keys."""
         loop = asyncio.get_running_loop()
         timeout = None
+        edit_timer = None
+
+        def flush():
+            nonlocal edit_timer
+            edit_timer = None
+            self.flush_edit()
+
+        def collect_lines():
+            nonlocal edit_timer
+            self._collect_lines()
+            if self.edit_deadline is not None and edit_timer is None:
+                edit_timer = loop.call_later(max(0, self.edit_deadline - time.monotonic()), flush)
 
         def expire():
             self._feed(b"", escape=escape, expired=True)
-            self._collect_lines()
+            collect_lines()
 
         def schedule_escape():
             if self._waiting_for_escape():
@@ -183,12 +202,12 @@ class TerminalInput:
             if timeout is not None:
                 timeout.cancel()
             self._take_input(escape)
-            self._collect_lines()
+            collect_lines()
             timeout = schedule_escape()
             if self.closed:
                 loop.remove_reader(self.fd)
 
-        loop.call_soon(self._collect_lines)
+        loop.call_soon(collect_lines)
         if not self.closed:
             loop.add_reader(self.fd, ready)
             timeout = schedule_escape()
@@ -196,6 +215,8 @@ class TerminalInput:
             return await operation
         finally:
             loop.remove_reader(self.fd)
+            if edit_timer is not None:
+                edit_timer.cancel()
             # A key typed while output was printing cannot accept its next review action.
             if self.keys:
                 self.keys = deque(item for item in self.keys if item[0] != "review")
@@ -236,10 +257,24 @@ class TerminalInput:
             _paint(self.fd, text, cursor)
             if self.closed:
                 raise EOFError
-            if self._waiting_for_escape() and not select.select([self.fd], [], [], _ESCAPE_WAIT)[0]:
-                self._feed(b"", escape=self.on_escape, expired=True)
-            else:
-                self._take_input(self.on_escape)
+            escape_at = time.monotonic() + _ESCAPE_WAIT if self._waiting_for_escape() else None
+            while True:
+                now = time.monotonic()
+                if self.edit_deadline is not None and now >= self.edit_deadline:
+                    self.flush_edit()
+                if escape_at is not None and now >= escape_at:
+                    self._feed(b"", escape=self.on_escape, expired=True)
+                    break
+                deadlines = [t for t in (escape_at, self.edit_deadline) if t is not None]
+                timeout = max(0, min(deadlines) - now) if deadlines else None
+                if select.select([self.fd], [], [], timeout)[0]:
+                    self._take_input(self.on_escape)
+                    break
+
+    def flush_edit(self):
+        if self.edit_deadline is not None:
+            self.on_edit(self.edited_text)
+            self.edit_deadline = self.edited_text = None
 
     def _edit(self, draft):
         from saved_find import command
@@ -247,6 +282,7 @@ class TerminalInput:
         draft = clean(draft, tab=None)
         cursor = len(draft)
         end = position = len(self.history)
+        previous = draft
         saved = draft, cursor
         while True:
             while self.keys:
@@ -257,6 +293,9 @@ class TerminalInput:
                 if key == "enter":
                     if draft.strip() and command(draft) is None:
                         self.history.append(draft)
+                    if not draft and self.on_edit and (previous or self.edit_deadline is not None):
+                        self.on_edit("")  # Enter can arrive in the same read as the final backspace.
+                    self.edit_deadline = self.edited_text = None
                     return draft
                 if key == "restore":
                     draft, cursor = words, len(words)
@@ -304,6 +343,8 @@ class TerminalInput:
                     start = len(left) - len(left.split()[-1]) if left else 0
                     draft, cursor = draft[:start] + draft[cursor:], start
 
-            if self.on_edit:
-                self.on_edit(draft)
+            if self.on_edit and draft != previous:
+                self.edited_text = previous = draft
+                if self.edit_deadline is None:
+                    self.edit_deadline = time.monotonic() + .2
             yield draft, cursor

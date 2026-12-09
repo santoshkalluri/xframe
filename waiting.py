@@ -42,8 +42,16 @@ def banner(n):
 class Window:
     def __init__(self, db):
         self.db = db
+        self._new_owner()
+
+    def leave(self):
+        """Let another window claim this chat, even if we later hold a different chat."""
+        self.lock.release()
+        self._new_owner()
+
+    def _new_owner(self):
         self.id = str(uuid.uuid4())
-        self.lock = sessions.SessionLock(db, self.id)
+        self.lock = sessions.SessionLock(self.db, self.id)
 
     def hold(self):
         if not self.lock.handles:
@@ -64,6 +72,7 @@ class Window:
                     item=getattr(prompt, "item", None), relay=getattr(prompt, "relay", None))
         if isinstance(prompt, catchup.Send):
             data.update(catchup=True, words=prompt.words, name=prompt.name)
+        deleted_draft = False
         with self.db:
             if getattr(prompt, "waiting_id", None):
                 if now:
@@ -85,8 +94,11 @@ class Window:
                     draft = json.loads(sessions.draft_original(self.db, slot, value))
                     draft.update(text="", attachment=None)
                     keep = bool(draft.get("parked"))
+                    deleted_draft = not keep
                     sessions.put_draft(self.db, slot, json.dumps(textsafe.stored(redact.deep(draft))) if keep else None,
                                        json.dumps(draft) if keep else None)
+        if deleted_draft:
+            sessions.checkpoint_after_delete(self.db)
         if not getattr(prompt, "waiting_id", None):
             prompt.waiting_id = new_id
             prompt.waiting_owner = self.id
@@ -228,6 +240,7 @@ def reconcile(db, row):
             event = db.execute("INSERT INTO turn_events(turn_id,seq,stamp,kind,payload) VALUES (?,?,?,'user',?)",
                                (attempt["turn"], attempt["seq"], attempt.get("stamp", row["created"]), json.dumps(fields)))
             chat_memory.user_event(db, attempt["turn"], fields, event.lastrowid)
+    sessions.checkpoint_after_delete(db)
     return True
 
 def recorded(adapter, session, offset, expected):

@@ -1202,6 +1202,12 @@ class Workspace:
                 while notices:
                     yield notices.pop(0)
                 yield event
+            # Plain mode closes its event loop after each reply. Let a pending
+            # receipt or finish write through while its retry timer can still run.
+            if save_status is None and log.pending:
+                log.retry(drain=True)
+                while log.pending and log.lock_wait:
+                    await asyncio.sleep(log.LOCK_RETRY_SECONDS)
         except (GeneratorExit, asyncio.CancelledError):
             interrupted = True      # XFRAME itself stopped the turn (closing, cancelled)
             raise

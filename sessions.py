@@ -4,6 +4,7 @@ Agent-neutral: everything specific to one agent CLI lives in its adapter (agents
 This module does no printing. Callers decide how to show results.
 """
 import private_files
+from contextlib import closing, contextmanager
 import fcntl
 import json
 import os
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import termios
 import time
+import threading
 
 from textsafe import path_key, stored
 import uuid
@@ -369,6 +371,54 @@ def _put_settings(db, pairs):
                    (stored(pair) for pair in pairs))
 
 
+_checkpoint_requests = {}
+
+
+@contextmanager
+def checkpoints(db):
+    """Truncate old WAL frames after committed deletes, with a separate connection."""
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    if not path:
+        yield
+        return
+    uri = Path(path).as_uri() + "?mode=rw"
+    request = threading.Event()
+    closing_window = threading.Event()
+
+    def worker():
+        while request.wait():
+            request.clear()
+            last = closing_window.is_set()
+            try:
+                with closing(sqlite3.connect(uri, uri=True, timeout=0)) as writer:
+                    # Copy the backlog without holding the writer lock. Only the final
+                    # reset needs that lock. A pinned snapshot can wait until next time.
+                    busy, frames, copied = writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                    if not busy and frames == copied:
+                        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            except sqlite3.Error:
+                pass  # A busy reader or writer can leave frames for the next attempt.
+            if last:
+                return
+
+    thread = threading.Thread(target=worker, name="xframe-wal", daemon=True)
+    thread.start()
+    _checkpoint_requests[db] = request
+    request.set()  # A hard close may have interrupted the previous window's cleanup.
+    try:
+        yield
+    finally:
+        del _checkpoint_requests[db]
+        closing_window.set()
+        request.set()
+        thread.join()
+
+
+def checkpoint_after_delete(db):
+    if request := _checkpoint_requests.get(db):
+        request.set()
+
+
 def draft_original(db, key, value):
     if value is None:
         return None
@@ -379,7 +429,7 @@ def draft_original(db, key, value):
 def put_draft(db, key, value, original=None):
     """Inside the caller's transaction. Older windows continue to see their masked draft."""
     if value is None:
-        db.execute("DELETE FROM settings WHERE key=?", (key,))
+        return db.execute("DELETE FROM settings WHERE key=?", (key,)).rowcount
     else:
         db.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                    (key, value))
@@ -394,13 +444,15 @@ def write_draft(db, key, value, moved_from=None, *, settings=(), returned=(), or
     """
     try:
         with db:
-            put_draft(db, key, value, original)
+            deleted = put_draft(db, key, value, original)
             if returned:
                 db.executemany("DELETE FROM waiting_messages WHERE id=?", ((key,) for key in returned))
             if moved_from is not None:
                 db.execute("DELETE FROM settings WHERE key=? AND value=?", moved_from)
             if settings:
                 _put_settings(db, settings)
+        if deleted or returned or moved_from:
+            checkpoint_after_delete(db)
         return True
     except sqlite3.Error:
         return False

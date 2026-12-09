@@ -3605,6 +3605,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         except ProtocolError as exc:
             await self.add(error_line(self.glyphs, str(exc)))
             return
+        if not same_chat:
+            self.waiting.leave()
         self.thread.id = conversation
         self.find_preview = hit is not None
         if hit is None or not same_chat:
@@ -3789,7 +3791,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.note(retired_hint(name))
             return
         switch = agent_commands().get(name)
-        if (self.running and name in self.BUSY_REFUSED) or (self.queue and name in self.WAITING_REFUSED):
+        if (self.running and name in self.BUSY_REFUSED) or (
+                name in self.WAITING_REFUSED and any(not getattr(msg, "waiting_id", None) for _, msg in self.queue)):
             if self.running:
                 stop = ("Press esc" if not self.queue else "Press alt+x" if self.stop_target() is not None
                         else "Select its entry and press alt+x")
@@ -3879,6 +3882,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         session the first time it is sent a message."""
         self.save_draft()
         self.find_preview = False
+        self.waiting.leave()
         self.reset_entries(self.start_entries())
         for pane in self.panes.values():
             pane.ws.new_conversation()
