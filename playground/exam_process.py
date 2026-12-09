@@ -13,8 +13,24 @@ SYSTEM_FILES = ("/etc/ld.so.cache", "/etc/resolv.conf", "/etc/hosts", "/etc/nssw
                 "/etc/gai.conf", "/etc/localtime", "/dev/urandom", "/dev/random", "/dev/null")
 
 
-def check_boundary(private_paths, program):
+def program_tree(program):
+    """The folder an npm package ships its native program in (PACKAGE/vendor/TARGET), or None.
+
+    The program starts helper programs that sit next to it, so the whole shipped folder must be runnable.
+    """
+    program = Path(program)
+    target = program.parent.parent
+    if program.parent.name == "bin" and target.parent.name == "vendor":
+        return target
+    return None
+
+
+def check_boundary(private_paths, program, config=None):
     trees = [Path(folder).resolve() for folder in SYSTEM_DIRS if os.path.isdir(folder)]
+    if config is not None:
+        trees.append(config)
+    if (shipped := program_tree(program.resolve())) is not None:
+        trees.append(shipped)
     files = {Path(name).resolve() for name in SYSTEM_FILES} | {program.resolve()}
     for path in private_paths:
         resolved = path.resolve()
@@ -22,7 +38,7 @@ def check_boundary(private_paths, program):
             raise ValueError("exam materials overlap the receiver's system runtime allowlist")
 
 
-def restrict(workspace, home, program, supervisor):
+def restrict(workspace, home, program, supervisor, config):
     # Landlock syscall numbers are shared by these Linux architectures.
     if sys.platform != "linux" or platform.machine() not in {"x86_64", "aarch64"}:
         raise OSError("exam isolation requires Linux x86_64 or aarch64")
@@ -48,8 +64,8 @@ def restrict(workspace, home, program, supervisor):
         _pack_ = 1
         _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
 
-    def allow(path, access):
-        fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    def allow(path, access, flags=0):
+        fd = os.open(path, os.O_PATH | os.O_CLOEXEC | flags)
         try:
             rule = PathRule(access, fd)
             checked(libc.syscall(445, rules_fd, 1, ctypes.byref(rule), 0))
@@ -68,8 +84,12 @@ def restrict(workspace, home, program, supervisor):
                 allow(name, read_file)
         allow("/dev/null", read_file | (1 << 1))
         allow(program, read_file | execute)
+        if (shipped := program_tree(program)) is not None:
+            allow(shipped, read_file | read_dir | execute, os.O_DIRECTORY | os.O_NOFOLLOW)
         allow(workspace, rights)
         allow(home, rights)
+        if config:
+            allow(config, rights & ~execute, os.O_DIRECTORY | os.O_NOFOLLOW)
         checked(libc.prctl(38, 1, 0, 0, 0))  # PR_SET_NO_NEW_PRIVS
         checked(libc.syscall(446, rules_fd, 0))
     finally:
@@ -78,9 +98,9 @@ def restrict(workspace, home, program, supervisor):
 
 if __name__ == "__main__":
     try:
-        program = Path(sys.argv[2]).resolve(strict=True)
-        restrict(os.getcwd(), os.environ["HOME"], program, int(sys.argv[1]))
-        os.execv(program, sys.argv[2:])
+        program = Path(sys.argv[3]).resolve(strict=True)
+        restrict(os.getcwd(), os.environ["HOME"], program, int(sys.argv[1]), sys.argv[2])
+        os.execv(program, sys.argv[3:])
     except OSError as exc:
         print(f"Exam launch failed: {exc}", file=sys.stderr)
         sys.exit(125)

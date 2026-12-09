@@ -14,12 +14,14 @@ import shutil
 import signal
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 import uuid
 
 import agents
+from agents.setup import INSTALL
 from agents.base import Done, Error, Model, Text, Usage, valid_token_count
 import catchup
 import history
@@ -36,13 +38,18 @@ FAKE = ROOT / "tests/fakes/playground-agent"
 CASES_DIR = ROOT / "playground/tasks"
 TRUTH_DIR = ROOT / "playground/ground_truth"
 ARMS = ("plain", "catchup", "chat", "evidence")
-MODELS = {"codex": "gpt-5.4", "claude": "claude-sonnet-4-6"}
+MODELS = {"codex": "gpt-6.2-astra", "claude": "claude-opus-5-5"}
+CONFIG_DIR = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR"}
+API_KEY = {"codex": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY"}
 EFFORT = "medium"
 BUDGET = {"turns": 1, "wall_seconds": 180}
-STOP = re.compile(r'\b(?:unauthenticated|authentication (?:required|failed)|login required|not logged in|'
-                  r'please (?:sign|log)[ -]?in|sign[ -]?in (?:required|failed)|out of credits|'
-                  r'invalid api key|unauthorized|rate.?limit(?:ed| exceeded| reached)?|'
-                  r'quota exceeded|usage limit|too many requests|429|401)\b', re.I)
+STOP = re.compile(
+    r'\b(?:(?P<auth>unauthenticated|unauthorized|authentication[_ ](?:required|failed|error)|'
+    r'login required|not (?:logged|signed) in|signed out|please (?:sign|log)[ -]?in|'
+    r'sign[ -]?in (?:required|failed)|invalid api key|token expired|401)|'
+    r'out of credits|rate[ _-]?limit(?:ed|[ _](?:error|exceeded|reached))?|'
+    r'(?:insufficient[_ ])?quota(?:_exceeded)?|usage[ _]limit(?:_reached)?|limit (?:reached|exceeded)|'
+    r'(?:hit|reached) (?:your|the) (?:[\w-]+ )?limit|too many requests|429)\b', re.I)
 STREAM_LIMIT = 4 * 1024 * 1024
 
 
@@ -148,15 +155,17 @@ def _grade(spec, truth, work, reply):
     return submitted, passed, detail
 
 
-def _child_env(home, agent, stand_in):
+def _child_env(home, agent, stand_in, config):
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(home / "tmp"),
            "TERM": "xterm-256color", "LANG": "C.UTF-8", "XDG_CONFIG_HOME": str(home / "config"),
            "XDG_CACHE_HOME": str(home / "cache"), "XDG_DATA_HOME": str(home / "data"),
            "CODEX_HOME": str(home / "codex"), "CLAUDE_CONFIG_DIR": str(home / "claude")}
     for name in ("tmp", "codex", "claude", "config", "cache", "data"):
         (home / name).mkdir()
-    secret = "OPENAI_API_KEY" if agent == "codex" else "ANTHROPIC_API_KEY"
-    if not stand_in and os.environ.get(secret):
+    secret = API_KEY[agent]
+    if config is not None:
+        env[CONFIG_DIR[agent]] = str(config)
+    elif not stand_in and os.environ.get(secret):
         env[secret] = os.environ[secret]
         if agent == "codex":
             # Codex reads CODEX_API_KEY for exec's API-key authentication.
@@ -164,14 +173,102 @@ def _child_env(home, agent, stand_in):
     return env
 
 
-def _invocation(agent, exe, session, prompt):
+# The real Codex when the helper that runs its tools cannot start.
+BLOCKED = re.compile(r"code-mode session opening failed", re.I)
+
+
+def _native(path):
+    try:
+        with open(path, "rb") as stream:
+            return stream.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _program(agent):
+    """The first `agent` on PATH that can run alone inside the exam boundary, and else the first script seen.
+
+    The boundary lets the program read its own file only. An npm install puts a small Node script on
+    PATH that starts the native program shipped inside the same package: use that program directly.
+    A personal wrapper script is passed over for the next install on PATH.
+    """
+    wrapper = None
+    for folder in os.get_exec_path():
+        listed = Path(folder or ".") / agent
+        if not listed.is_file() or not os.access(listed, os.X_OK):
+            continue
+        program = listed.resolve()
+        if program.is_relative_to(FAKE.parent) or _native(program):
+            return program, None
+        package = program.parent.parent
+        if (package / "package.json").is_file():
+            for pattern in (f"node_modules/*/vendor/*/bin/{agent}", f"node_modules/*/*/vendor/*/bin/{agent}"):
+                for shipped in sorted(package.glob(pattern)):
+                    if shipped.is_file() and os.access(shipped, os.X_OK) and _native(shipped):
+                        return shipped.resolve(), None
+        wrapper = wrapper or listed
+    return None, wrapper
+
+
+def _sweep(config, work):
+    """Claude Code makes an empty project folder for every folder it starts in, also when sessions are not saved.
+
+    Remove this attempt's folder when it is empty. A folder that holds anything stays.
+    """
+    left = Path(config) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(work))
+    for folder in (left / "memory", left):
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+
+
+def _launch(config, *argv):
+    return [sys.executable, "-I", str(LAUNCHER), str(os.getpid()), str(config or ""), *argv]
+
+
+def _signed_in(agent, exe, config):
+    """Ask only the CLI for status, inside the same boundary as the turn."""
+    if not config.is_dir():
+        return False
+    command = ("login", "status") if agent == "codex" else ("auth", "status")
+    unknown = f"Could not check your sign-in with {agent} {' '.join(command)}."
+    with tempfile.TemporaryDirectory(prefix="xframe-status-") as temp:
+        home = Path(temp)
+        env = _child_env(home, agent, False, config)
+        try:
+            status = subprocess.run(_launch(config, exe, *command), env=env, cwd=home, timeout=15,
+                                    stdin=subprocess.DEVNULL, capture_output=True)
+        except subprocess.TimeoutExpired:
+            raise ValueError(unknown) from None
     if agent == "codex":
-        return ([str(exe), "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write",
-                 "--model", MODELS[agent], "-c", f'model_reasoning_effort="{EFFORT}"', "-"], prompt.encode())
+        if status.returncode == 0:
+            return True
+        if b"not logged in" in (status.stderr + status.stdout).lower():
+            return False
+    else:
+        try:
+            ready = json.loads(status.stdout)["loggedIn"]
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(unknown) from None
+        if ready is False or (ready is True and status.returncode == 0):
+            return ready
+    raise ValueError(unknown)
+
+
+def _invocation(agent, exe, session, prompt, model, effort):
+    if agent == "codex":
+        return ([str(exe), "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                 # Codex cannot start its own command sandbox inside the exam boundary (it needs mounts
+                 # that the boundary forbids), so the boundary is the only fence around its commands.
+                 "--skip-git-repo-check", "--sandbox", "danger-full-access", "-c", "project_doc_max_bytes=0",
+                 "-c", "features.hooks=false", "--disable", "plugins", "--disable", "apps",
+                 "--model", model, "-c", f'model_reasoning_effort={json.dumps(effort)}', "-"], prompt.encode())
     adapter = agents.get(agent)
     # Both arms have fresh sessions and identical CLI arguments. No saved native session is resumed.
     return ([str(exe), "-p", "--verbose", "--output-format", "stream-json", "--input-format", "stream-json",
-             "--session-id", session, "--model", MODELS[agent], "--effort", EFFORT, "--tools", "Read,Edit,Write,Bash",
+             "--no-session-persistence", "--session-id", session, "--model", model, "--effort", effort,
+             "--tools", "Read,Edit,Write,Bash",
              "--allowedTools", "Read,Edit,Write,Bash", "--strict-mcp-config", "--setting-sources", ""],
             adapter.stdin_message(prompt))
 
@@ -183,17 +280,18 @@ def _observed_model(record, model):
             raise ValueError("agent reported a different model: " + one_line(str(model), 100))
 
 
-async def _turn(record, exe, work, home):
+async def _turn(record, exe, work, home, config):
     agent = record["agent"]
     session = str(uuid.uuid4())
-    argv, message = _invocation(agent, exe, session, record["prompt"])
+    argv, message = _invocation(agent, exe, session, record["prompt"], record["model"], record["effort"])
     parser = agents.get(agent).parser(session, str(work))
-    env = _child_env(home, agent, record["stand_in"])
+    env = _child_env(home, agent, record["stand_in"], config)
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", str(LAUNCHER), str(os.getpid()), *argv, cwd=work, env=env,
+        *_launch(config, *argv), cwd=work, env=env,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         close_fds=True, start_new_session=True, limit=STREAM_LIMIT)
-    completed = False
+    completed = blocked = False
+    commands = {"tried": 0, "ran": 0}
     received = 0
     diagnostics = []
     messages = []
@@ -205,7 +303,7 @@ async def _turn(record, exe, work, home):
         return redact.terminal(text)
 
     async def receive(stream, stderr):
-        nonlocal completed, received
+        nonlocal completed, received, blocked
         while line := await stream.readline():
             received += len(line)
             if received > STREAM_LIMIT:
@@ -217,13 +315,15 @@ async def _turn(record, exe, work, home):
                 diagnostics.append(scrub(text)[:1000])
                 if match := STOP.search(text):
                     raise ValueError("agent stopped: " + match.group())
+                blocked = blocked or bool(BLOCKED.search(text))
                 continue
             event = json.loads(text)
             if not isinstance(event, dict):
                 raise ValueError("invalid agent event")
             kind = event.get("type")
-            if kind == "thread.started" and agent == "codex":
-                parser.session_id = str(uuid.UUID(event["thread_id"]))
+            if kind in ("thread.started", "turn.started") and agent == "codex":
+                if kind == "thread.started":
+                    parser.session_id = str(uuid.UUID(event["thread_id"]))
                 _observed_model(record, event.get("model"))
             for item in parser.feed(event):
                 if isinstance(item, Error):
@@ -250,8 +350,12 @@ async def _turn(record, exe, work, home):
                     cached = counts.get("cached_input_tokens" if agent == "codex" else "cache_read_input_tokens")
                     if valid_token_count(cached):
                         usage["cached_input_tokens"] = cached
-            if kind == "error":
-                detail = scrub(str(event.get("message") or "agent error"))
+            diagnostic = event.get("item") if kind == "item.completed" else event
+            if kind == "item.completed" and isinstance(diagnostic, dict) and diagnostic.get("type") == "command_execution":
+                commands["tried"] += 1
+                commands["ran"] += type(diagnostic.get("exit_code")) is int
+            if isinstance(diagnostic, dict) and diagnostic.get("type") == "error":
+                detail = scrub(str(diagnostic.get("message") or diagnostic.get("error") or "agent error"))
                 if STOP.search(detail):
                     raise ValueError(detail)
             if kind == "result" and agent == "claude" and isinstance(event.get("result"), str):
@@ -276,6 +380,9 @@ async def _turn(record, exe, work, home):
         await process.wait()
     if code or not completed or not (record["reply"] or "").strip():
         raise ValueError(diagnostics[-1] if diagnostics else f"agent exited {code} without a completed reply")
+    if blocked or commands["tried"] and not commands["ran"]:
+        # An agent that could not run its tools did not fail the task: the attempt says nothing.
+        raise ValueError("the agent's tools could not start inside the exam folder")
 
 
 def _output(path):
@@ -283,6 +390,7 @@ def _output(path):
     owner = Path(pwd.getpwuid(os.getuid()).pw_dir)
     protected = [owner / "xframe", owner / ".local/share", sessions.state_dir(), ROOT / "database",
                  CASES_DIR, ROOT / "playground/ground_truth", ROOT / "playground/cases",
+                 *(Path(os.environ[key]).expanduser().resolve() for key in CONFIG_DIR.values() if os.getenv(key)),
                  *(base / folder for base in (owner, Path.home()) for folder in (
                      ".codex", ".claude", ".config/xframe", ".local/state/xframe", ".local/share/xframe"))]
     if any(dest.is_relative_to(item.absolute()) for item in protected):
@@ -372,7 +480,7 @@ def _save(folder, record):
     pending.replace(folder / "result.json")
 
 
-def run(case, arm, agent, runs, out):
+def run(case, arm, agent, runs, out, model=None, effort=EFFORT):
     if type(runs) is int and runs > 200:
         print("Choose at most 200 runs.", file=sys.stderr)
         return 2
@@ -380,7 +488,29 @@ def run(case, arm, agent, runs, out):
             or type(runs) is not int or runs < 1):
         print("invalid playground case, arm, agent or run count", file=sys.stderr)
         return 2
+    display_name, install, _ = INSTALL[agent]
+    exe, wrapper = _program(agent)
+    if exe is None:
+        if wrapper:
+            print(f"The {agent} command at {one_line(str(wrapper))} is a script that cannot run inside the exam's "
+                  f"isolation, so put the installed {display_name} program first on PATH for this run.", file=sys.stderr)
+        else:
+            print(f"{display_name} was not found, so run `{install}` in another terminal.", file=sys.stderr)
+        return 2
+    stand_in = exe.is_relative_to(FAKE.parent)
+    model = MODELS[agent] if model is None else model
+    if not model.strip() or not effort.strip():
+        print("Choose a model name and an effort level.", file=sys.stderr)
+        return 2
+    sign_in = "api key" if os.environ.get(API_KEY[agent]) else "own sign-in"
     try:
+        agent_folder = Path(os.getenv(CONFIG_DIR[agent]) or Path.home() / ("." + agent)).expanduser().resolve()
+        config = agent_folder if sign_in == "own sign-in" else None
+        if config is not None:
+            if any(config.is_relative_to(root.resolve()) for root in (CASES_DIR, TRUTH_DIR, sessions.state_dir())):
+                raise ValueError("agent config must be separate from exam materials and xframe state")
+            check_boundary((Path.home(), Path(__file__), CASES_DIR, TRUTH_DIR, sessions.state_dir(),
+                            Path(tempfile.gettempdir()), Path(out).expanduser()), exe, config)
         case_folder = CASES_DIR / case
         manifest = case_folder / "spec.json"
         if case_folder.is_symlink() or manifest.is_symlink():
@@ -411,6 +541,10 @@ def run(case, arm, agent, runs, out):
             raise ValueError("file-content needs a workspace filename and private text")
         source = case_folder / "start"
         start_files = _freeze_start(source, truth_path)
+        if config is not None and not _signed_in(agent, exe, config):
+            login = agents.get(agent).login_args
+            print(f"{display_name} is not signed in, so run `{agent} {login}` in another terminal.", file=sys.stderr)
+            return 2
         dest = _output(out)
         with _lock_directory(dest):
             _clean_unfinished(dest)
@@ -419,18 +553,18 @@ def run(case, arm, agent, runs, out):
         print(f"playground setup failed: {exc}", file=sys.stderr)
         return 2
     fixture = _digest([case, {name: data.hex() for name, data in start_files.items()}, spec, truth, build])
-    executable = shutil.which(agent)
-    exe = Path(executable).resolve() if executable else None
-    stand_in = exe is not None and exe.is_relative_to(FAKE.parent)
     runtime_build = None
-    if exe:
+    if not exe.is_relative_to(agent_folder):
         try:
             with exe.open("rb") as stream:
                 runtime_build = hashlib.file_digest(stream, "sha256").hexdigest()
         except OSError:
             pass
-    cohort = _digest([fixture, MODELS[agent], EFFORT, BUDGET, stand_in, runtime_build])[:16]
+    cohort = _digest([fixture, model, effort, sign_in, BUDGET, stand_in, runtime_build])[:16]
     prefix = f"{case}-{agent}-{arm}-{cohort}"
+    billing = "your own sign-in: this uses your plan's limits" if config is not None else sign_in
+    print(f"{agent} · {one_line(model)} · {one_line(effort)} effort · {runs} {'run' if runs == 1 else 'runs'}"
+          f" · {billing} · {one_line(str(dest))}", flush=True)
     repetition = 0
     for batch_index in range(1, runs + 1):
         with ExitStack() as locks:
@@ -442,8 +576,8 @@ def run(case, arm, agent, runs, out):
             record = dict(schema=1, experiment=spec["experiment"], case=case, case_version=spec["version"],
                           variant=spec["variant"], seed=spec["seed"],
                           fixture=fixture, build=build, run=repetition, run_id=folder.name, agent=agent, arm=arm,
-                          stand_in=stand_in, runtime_build=runtime_build, model=MODELS[agent],
-                          effort=EFFORT, budget=BUDGET, reported_model=None, started_at=time.time(),
+                          stand_in=stand_in, runtime_build=runtime_build, model=model, sign_in=sign_in,
+                          effort=effort, budget=BUDGET, reported_model=None, started_at=time.time(),
                           status="error", error=None, elapsed_seconds=None,
                           prompt=None, reply=None, claim=None, claim_correct=None,
                           score=None, success=None, submitted=None, check=None, included_turns=[], pack_cut=None,
@@ -462,11 +596,13 @@ def run(case, arm, agent, runs, out):
                     record.update(_prompt(scratch / "history.db", work, agent, arm, spec))
                     record["start_success"] = None if spec["scorer"] == "named-answer" else _grade(
                         spec, truth, work, "")[1]
-                    if exe is None:
-                        raise ValueError(f"{agent} CLI missing on PATH")
                     check_boundary((truth_path, case_folder / "spec.json", Path(__file__), scratch / "history.db",
-                                    dest), exe)
-                    asyncio.run(_turn(record, exe, work, home))
+                                    dest), exe, config)
+                    try:
+                        asyncio.run(_turn(record, exe, work, home, config))
+                    finally:
+                        if config is not None:
+                            _sweep(config, work)
                     record["submitted"], success, detail = _grade(spec, truth, work, record["reply"])
                     claim = record["reply"].rstrip().splitlines()[-1].strip().lower()
                     if claim in ("done: yes", "done: no"):
@@ -484,6 +620,13 @@ def run(case, arm, agent, runs, out):
                 print(f"playground could not save record: {exc}", file=sys.stderr)
                 return 2
         outcome = one_line(record["error"] or record["check"])
+        if record["error"] and config is not None:
+            finished = batch_index - 1
+            reason = f"stopped ({outcome})"
+            if match := STOP.search(outcome):
+                reason = "needs you to sign in again" if match["auth"] else "reached a plan limit"
+            print(f"{display_name} {reason} after {finished} {'attempt' if finished == 1 else 'attempts'} finished.")
+            return 2
         display_path = one_line(str(Path(out) / folder.name / "result.json"))
         print(f"{case} {arm} {agent} {batch_index}/{runs} · {outcome} · {display_path}")
         if record["error"]:

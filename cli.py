@@ -277,6 +277,8 @@ def main():
     run.add_argument("case", metavar="CASE")
     run.add_argument("--arm", required=True, metavar="ARM")
     run.add_argument("--agent", required=True, choices=("claude", "codex"))
+    run.add_argument("--model", metavar="NAME")
+    run.add_argument("--effort", metavar="LEVEL", default="medium")
     run.add_argument("--runs", required=True, type=int, metavar="N")
     run.add_argument("--out", required=True, type=Path, metavar="FOLDER")
     report = games.add_parser("report", help="Compare saved runs")
@@ -326,7 +328,7 @@ def main():
                 code = regress(args.update)
             elif args.playground_action == "run":
                 from playground.experiments import run
-                code = run(args.case, args.arm, args.agent, args.runs, args.out)
+                code = run(args.case, args.arm, args.agent, args.runs, args.out, args.model, args.effort)
             else:
                 from playground.report import report
                 code = report(args.folder)
