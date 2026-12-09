@@ -215,7 +215,8 @@ class Actions(ProviderMenu):
         await self.start_turn(fresh.Send(argument, name, self.fresh_context, typed=typed), key)
 
     def start_review(self, argument, *, choice=None, expected=None, key_version=None):
-        self.cancel_review()
+        # A second press while the packet is still being built starts it again. That is not a cancel:
+        # saying "nothing was sent" just before the send would be false.
         token = self.review_build = object()
 
         async def build():

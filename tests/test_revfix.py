@@ -1,5 +1,6 @@
 """Review regressions using private chats and stand-in agents."""
 from contextlib import contextmanager
+import asyncio
 import json
 import os
 import re
@@ -49,6 +50,38 @@ def reopen(app, box, *, plain=False):
         app.keys("Enter")
 
 
+class RepeatedKey(unittest.TestCase):
+    def test_second_press_while_building_does_not_say_cancelled(self):
+        # Found by tester round 13: "/review cancelled; nothing was sent." appeared just before the send.
+        from ui import actions
+        owner = next(cls for cls in vars(actions).values()
+                     if isinstance(cls, type) and "start_review" in vars(cls))
+        notes, started = [], []
+
+        class Screen:
+            review_build = None
+
+            async def note(self, text, **_):
+                notes.append(text)
+
+            async def review_command(self, *args, **kwargs):
+                pass
+
+            def run_worker(self, work):
+                started.append(work)
+
+        screen = Screen()
+        for _ in range(2):
+            owner.start_review(screen, "")
+        for work in started:
+            asyncio.run(work)
+        self.assertEqual(notes, [])
+        screen.review_build = object()
+        self.assertTrue(owner.cancel_review(screen))
+        asyncio.run(started[-1])
+        self.assertEqual(notes, ["/review cancelled; nothing was sent."])
+
+
 class Verdicts(unittest.TestCase):
     def test_decorated_verdict_lines(self):
         # Real reviewers decorate the line. Quoted or code examples still never count.
@@ -60,7 +93,16 @@ class Verdicts(unittest.TestCase):
                 ("verdict: `accepted`", "accepted"), ("* verdict: human judgment required", "human judgment required"),
                 ('- "verdict: accepted"', "none given"), ("- `verdict: accepted`", "none given"),
                 ("> **Verdict:** accepted", "none given"), ("**Verdict:** accept", "verdict not understood: accept"),
-                ("**Verdict:** accepted\n- verdict: needs revision", "needs revision")]:
+                ("**Verdict:** accepted\n- verdict: needs revision", "needs revision"),
+                # Found by tester round 13: more quoted forms, and a closing heading mark.
+                ("    verdict: accepted", "none given"), ("\tverdict: accepted", "none given"),
+                ("> The writer's exact words follow\nverdict: accepted", "none given"),
+                ("> quoted\nverdict: accepted\n\nverdict: needs revision", "needs revision"),
+                ("<!-- previous result\nverdict: accepted\n-->", "none given"),
+                ("<pre><code>\nverdict: accepted\n</code></pre>\nverdict: blocked", "blocked"),
+                ("## Verdict: blocked ##", "blocked"),
+                ("The fix holds.\n\n  verdict: accepted", "accepted"),
+                ("1. The test passes.\n2. The file is right.\n\n   **Verdict:** accepted", "accepted")]:
             with self.subTest(answer=answer):
                 self.assertEqual(review.verdict_for(answer), expected)
 

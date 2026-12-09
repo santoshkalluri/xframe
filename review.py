@@ -314,10 +314,10 @@ def pack(source):
 
 def verdict_for(answer):
     labels = {}
-    for raw, line in verdict_prose(answer):
+    for raw, line, after_quote in verdict_prose(answer):
         if match := _VERDICT_PREFIX.match(line):
-            words = raw[match.end():].strip().strip("*_").strip()
-            visible = line[match.end():].strip().strip("*_").strip()
+            words = raw[match.end():].strip().rstrip("#").strip().strip("*_").strip()      # "## Verdict: blocked ##"
+            visible = line[match.end():].strip().rstrip("#").strip().strip("*_").strip()
             if visible and not visible.strip("\0 \t"):
                 # The label is plain prose and only the value sits in a code span: still the reviewer's own verdict.
                 words = words.strip("`").strip()
@@ -325,6 +325,8 @@ def verdict_for(answer):
                     continue
             normalized = words.casefold().removesuffix(".")
             label = normalized if normalized in VERDICTS else None
+            if after_quote and label == "accepted":
+                continue      # it may be the end of the quote: such a line can refuse, never accept
             labels.setdefault(label or words, words)
     if len(labels) > 1:
         labels.pop("accepted", None)
@@ -337,16 +339,20 @@ def verdict_for(answer):
 
 def verdict_prose(answer):
     # Code spans can cross a newline within the same paragraph.
-    paragraph = []
+    paragraph, after_quote = [], []
 
     def prose():
         text = "\n".join(paragraph)
         if "`" in text:
             text = re.sub(r"(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)",
                           lambda span: "\n".join("\0" * len(line) for line in span[0].split("\n")), text)
-        return zip(paragraph, text.split("\n"))
+        return zip(paragraph, text.split("\n"), after_quote)
 
+    # HTML comments and code blocks are quoted material too.
+    answer = re.sub(r"<!--[\s\S]*?(?:-->|\Z)|<(pre|code)\b[^>]*>[\s\S]*?(?:</\1>|\Z)",
+                    lambda block: "\n" * block[0].count("\n"), answer, flags=re.I)
     fence = ""
+    quoted = False      # Markdown lets a block quote run on over lines without ">", until a blank line
     for raw in answer.splitlines():
         line = raw.strip()
         if fence:
@@ -356,13 +362,20 @@ def verdict_prose(answer):
         marker = _FENCE.match(line)
         if marker and marker[1][0] == "`" and "`" in marker[2]:
             marker = None
-        if marker or not line or line.startswith(">"):
+        indented = raw.startswith(("    ", "\t")) and not paragraph      # an indented code block
+        if line.startswith(">"):
+            quoted = True
+        elif not line or marker:
+            quoted = False
+        if marker or not line or line.startswith(">") or indented:
             yield from prose()
             paragraph.clear()
+            after_quote.clear()
             if marker:
                 fence = marker[1]
         else:
             paragraph.append(line)
+            after_quote.append(quoted)
     yield from prose()
 
 
