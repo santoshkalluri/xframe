@@ -372,6 +372,25 @@ class LargeAndChangingFolders(unittest.TestCase):
         unscanned.scan = None
         self.assertEqual(self.note_when_the_send_budget_is_spent(unscanned), " Map age not checked.")
 
+    def test_a_map_built_while_open_is_found_without_a_restart(self):
+        import structure_map
+        engram = self.root / "bin/engram"
+        engram.parent.mkdir()
+        engram.write_text("#!/bin/sh\n")
+        engram.chmod(0o755)
+        key = str(self.root), (str(engram.parent),)
+        structure_map._folders.pop(key, None)
+        getattr(structure_map, "_missing", {}).pop(key, None)
+        built = self.root / ".engram/engram.db"
+        built.unlink()
+        with patch.object(structure_map.trust, "git_root", return_value=None):
+            self.assertIsNone(structure_map.discover(*key))
+            built.write_bytes(b"map")
+            self.assertIsNone(structure_map.discover(*key))       # the same instant: no second look yet
+            with patch.object(structure_map, "RECHECK", 0, create=True):
+                self.assertIsNotNone(structure_map.discover(*key))
+            self.assertIsNotNone(structure_map.discover(*key))
+
     def test_removed_or_unreadable_map_is_not_offered_again(self):
         import structure_map
         engram = self.root / "bin/engram"

@@ -148,21 +148,29 @@ def _find(folder, path):
 
 
 _folders = OrderedDict()
+_missing = {}      # folder key -> when a look last found no map
+RECHECK = 3.0      # seconds: a map built while xframe is open is noticed on a later message, not after a restart
 
 
 def discover(folder, path, *, refresh=False):
     """Turns use the session cache. An explicit listing checks this folder again."""
     key = (os.fspath(folder), path)
-    if not refresh and key in _folders and ((known := _folders[key]) is None or known.present()):
-        _folders.move_to_end(key)
-        return known
+    if not refresh and key in _folders:
+        known = _folders[key]
+        if known.present() if known is not None else time.monotonic() - _missing.get(key, -RECHECK) < RECHECK:
+            _folders.move_to_end(key)
+            return known
     project = _find(*key)
     previous = _folders.get(key)
     if project and previous and (project.root, project.index) == (previous.root, previous.index):
         project = previous
     _folders[key] = project
+    if project is None:
+        _missing[key] = time.monotonic()
+    else:
+        _missing.pop(key, None)
     if len(_folders) > 128:
-        _folders.popitem(last=False)
+        _missing.pop(_folders.popitem(last=False)[0], None)
     return project
 
 
