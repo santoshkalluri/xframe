@@ -36,6 +36,7 @@ import trust
 import tasks
 import textsafe
 import usage
+import waiting
 from sessions import ProtocolError
 
 
@@ -714,16 +715,20 @@ class Workspace:
         await self._require_trust()
         if isinstance(prompt, review.Request) and catchup.team_active(self.db, self.thread.id):
             raise ProtocolError(review.CHAT_ONLY)
+        waiting_id = getattr(prompt, "waiting_id", None)
         if isinstance(prompt, catchup.Send):
+            waiting_owner = getattr(prompt, "waiting_owner", None)
             prompt = await prompt.prepare(self.db, self.thread.id, self.session)
             self._stopped_before_start()
             if isinstance(prompt, catchup.NothingToSend):
                 yield prompt
                 return
+            if waiting_id:
+                prompt.waiting_id, prompt.waiting_owner = waiting_id, waiting_owner
         if fresh_from:
-            names, pending, waiting = prompt.context() if prompt.context else ({}, (), ())
+            names, pending, queued = prompt.context() if prompt.context else ({}, (), ())
             pack = await fresh.read(self.db, self.thread.id, fresh_from, prompt.name,
-                                    names=names, pending=pending, waiting=waiting)
+                                    names=names, pending=pending, waiting=queued)
             if catchup.team_active(self.db, self.thread.id):
                 raise ProtocolError(fresh.TEAM_ONLY)
             prompt = fresh.Request(pack, prompt.words, sessions.context_of(self.db, fresh_from))
@@ -865,7 +870,7 @@ class Workspace:
 
         if hint_why:
             user["skill_why"] = f"delivery was not confirmed · {hint_why}" if hint else hint_why
-        user_seq = log.event("user", **user)
+        user_seq = log.next_seq() if waiting_id else log.event("user", **user)
         config_seq = log.next_seq() if config is not None else None
 
         def record_delivery(delivered):
@@ -899,6 +904,8 @@ class Workspace:
         def save_additions():
             if runs is not None:
                 user["knowledge"] = runs.saved()
+            if waiting_id:
+                return
             log.event("user", replace_seq=user_seq, **user, **awareness_fields,
                       **(hint.saved() if hint_delivered else {}))
 
@@ -932,6 +939,10 @@ class Workspace:
             # signal), and anything it leaves running in the background must not hold the lock.
             answered = False
             self.last_event_at = time.monotonic()
+            if waiting_id:
+                if log.turn_id is None:
+                    raise ProtocolError("Could not save the hand-off. Your message is still waiting.")
+                waiting.handing_over(self.db, prompt, native_id, before, sent, log.turn_id, user_seq, user)
             self.turn = adapter.send_message(native_id, starting, sent, folder, (),
                                              settings.model if caps.model else None,
                                              settings.effort if caps.effort else None)
@@ -947,6 +958,15 @@ class Workspace:
                 recorder.add(notice)
                 yield notice
             async for event in adapter.stream_events(self.turn):
+                if waiting_id and self.turn.sent:
+                    received = (isinstance(event, (events.Text, events.TextDelta, events.Tool)) or
+                                isinstance(event, events.Done) and event.ok)
+                    if isinstance(event, events.Exit):
+                        received = await asyncio.to_thread(waiting.recorded, adapter, native_id, before,
+                                                           waiting.digest(sent))
+                    if received:
+                        log.event("user", replace_seq=user_seq, waiting_id=waiting_id, **user)
+                        waiting_id = None
                 if log.deferred_memory and self.turn.sent:
                     log.deferred_memory = False
                     path = self.db.execute("PRAGMA database_list").fetchone()[2]
@@ -1286,6 +1306,21 @@ class Workspace:
             addition = aware.prepare(self.db, self.thread.id, self.session, self.name, cue=cue, already=ids)
         pending = recorder.sending_steer(text, addition) if recorder is not None else None
         sent = events.StyledSteer(str(text), style, awareness=addition) if style or addition else str(text)
+        if getattr(text, "waiting_id", None) and recorder:
+            offset = self.adapter.record_size(self.session) if self.adapter.session_record_supported else None
+            fields = dict(text=str(text), mid=True, mid_order=pending)
+            if getattr(text, "relay", None):
+                fields.update(shown=text.shown, relay=text.relay)
+            if style:
+                fields["style"] = style
+            if addition:
+                fields.update(addition.saved())
+            try:
+                waiting.handing_over(self.db, text, self.session, offset, sent, recorder.log.turn_id,
+                                     recorder.log.next_seq(), fields)
+            except (ProtocolError, sqlite3.Error) as exc:
+                recorder.steers.pop(pending, None)
+                return False, str(exc)
         if await turn.steer(sent):
             return True, ""
         if pending is not None:
@@ -1648,7 +1683,7 @@ class Recorder:
                 fields["automatic"] = True
             if event.style:
                 fields["style"] = event.style
-            log.event("user", text=event.text, mid=True, **fields)
+            log.event("user", waiting_id=getattr(sent, "waiting_id", None), text=event.text, mid=True, **fields)
         elif isinstance(event, events.Notice):
             if event.compaction is not None:
                 if not event.compaction.get("warning"):

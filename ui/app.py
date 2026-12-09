@@ -49,6 +49,8 @@ import reply_pack
 import review
 import saved_find
 import sessions
+import waiting
+from waiting import Outgoing, relay_prompt
 import tasks
 import usage as usage_mod
 from usage import tokens_short
@@ -732,30 +734,13 @@ class QueuedLine(OutsideSelection, Static):
     DEFAULT_CSS = "QueuedLine { height: auto; width: 1fr; display: none; }"
 
     def get_content_height(self, container, viewport, width):
-        return min(4, len(self.app.queue))
+        return min(4, len(self.app.queue)) + bool(self.app.recovered) + bool(self.app.waiting_elsewhere)
 
     def render(self):
         return self.app.queue_text(self.size.width or self.app.size.width)
 
 
 QUEUE_CAP = 20
-
-
-class Outgoing(str):
-    """A message with another agent's reply attached (Ctrl+R): the string is what the agent
-    gets; .shown is what the user typed, .relay the author's name, .item the attached reply."""
-
-    def __new__(cls, prompt, shown, relay, item):
-        made = super().__new__(cls, prompt)
-        made.shown, made.relay, made.item = shown, relay, item
-        return made
-
-
-def relay_prompt(text, item):
-    """The user's words, then the attached reply, framed in plain words."""
-    who = agents.name(item["agent"]) + (f" ({item['model']})" if item.get("model") else "")
-    framed = f"[Reply from {who}:]\n{item['text']}"
-    return f"{text}\n\n{framed}" if text.strip() else framed
 
 
 class RelayLine(OutsideSelection, Static):
@@ -1179,13 +1164,18 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.owner_typed_at = self.owner_sent_at = 0.0       # when he last typed / sent a chat message
         self.idle_state = "ready"
         self.failed_saves = set()
-        self.queue = []                  # waiting messages, oldest first: (agent, text), never stored
+        self.queue = []
+        self.waiting = waiting.Window(db)
+        self.recovered = set()
+        self.waiting_elsewhere = 0
+        self.returned_waiting = set()
         self.unsent = deque()            # returned messages waiting for an empty input
         self.unsent_recall_revision = None
         self.draft_timer = None
         self.draft_slot = None
         self.draft_value = None
         self.draft_snapshot = None
+        self.exact_draft = False
         self.draft_revision = None
         self.draft_recipient = None
         self.selection_writes = {}
@@ -1681,6 +1671,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.start_disk()
         self.start_jobs()
         self.start_provider_balance()
+        if not self.typeahead and (chat := self.waiting.latest(self.ws.path)):
+            self.call_later(self.resume_conversation, chat)
+
 
     def _handle_exception(self, error):
         cause = error.error if isinstance(error, WorkerFailed) else error
@@ -2176,6 +2169,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def _tick(self):
         self.frame += 1
+        if self.frame % 12 == 0 and self.thread.id:
+            elsewhere = self.waiting.elsewhere(self.thread.id)
+            if elsewhere != self.waiting_elsewhere:
+                self.waiting_elsewhere = elsewhere
+                self.show_queue()
         if self.usage_reset_at is not None and time.time() >= self.usage_reset_at:
             self.usage_reset_at = None
             self.refresh_status()
@@ -2294,6 +2292,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if self.composer.text.strip():
                 return [f"{g.enter} queues", *filter(None, [esc]), *send, *hear]
             return [*filter(None, [esc]), *send, *hear, *switch, f"tab+{g.up_down} model"]
+        if self.recovered:
+            return switch
         if self.queue:
             sendable = any(agent not in self.windows and not getattr(self.panes.get(agent), "needs", None)
                            for agent, _ in self.queue)     # not held by a window or by the owner
@@ -2334,7 +2334,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def show_queue(self):
         line = self.query_one("#queued", QueuedLine)
-        line.display = bool(self.queue)
+        line.display = bool(self.queue or self.waiting_elsewhere)
         line.refresh(layout=True)
         self.update_placeholder()
         self.refresh_status()
@@ -2344,7 +2344,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         queue = self.queue
         shown = queue if len(queue) <= 4 else queue[:3]
         text = Text(no_wrap=True, overflow="crop")
+        if self.recovered:
+            text.append(waiting.banner(len(self.recovered)) + "\n", style=WARN)
+        if self.waiting_elsewhere:
+            text.append(f"{self.waiting_elsewhere} waiting in another window\n", style=DIM)
         if not shown:
+            text.rstrip()
             return text
         arrow = "→" if self.glyphs.fancy else "->"
         told = set()
@@ -2356,12 +2361,18 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         wide = max(cell_len(label) for label in labels)
         for number, ((agent, message), label) in enumerate(zip(shown, labels)):
             said = getattr(message, "shown", message)
-            first = said.strip().splitlines()[0] if said.strip() else ""
+            masked = redact.terminal(said).strip()
+            first = masked.splitlines()[0] if masked else ""
+            if getattr(message, "uncertain", False):
+                first = "delivery unconfirmed · " + first
             if isinstance(message, saved_find.Quote):
                 first = (first + "  " if first else "") + "with an earlier turn"
             elif getattr(message, "relay", None):
                 first = (first + "  " if first else "") + f"{'↪' if self.glyphs.fancy else '->'} with {message.relay}'s reply"
-            tag = f"  {arrow} {self.entry_name(agent)}"
+            missing = getattr(message, "missing_recipient", "")
+            tag = f"  {arrow} {missing or self.entry_name(agent)}"
+            if missing:
+                first = "entry closed · " + first
             why = short = ""
             needs = getattr(self.panes.get(agent), "needs", None)
             if agent in self.windows and agent not in told:
@@ -2672,8 +2683,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             continuing_recall = (self.composer.revision == self.unsent_recall_revision
                                   and self.attachment is None and self.ask is None and not self.terminal_mode)
             if key == "up" and self.unsent and (self.input_free_for_return() or continuing_recall):
-                text, item = self.unsent.popleft()
-                self.restore_unsent(text, item)
+                message = self.unsent.popleft()
+                text, item = message[:2]
+                self.restore_unsent(*message)
                 if item is None and self.composer.recall_history_position(text):
                     self.unsent_recall_revision = self.composer.revision
                 return True
@@ -2826,7 +2838,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if text and (not text.startswith("/") or self.looks_like_path(text.split()[0])):
                 self.stamp_draft()
                 self.remember_target()
-        self.save_draft_later()
+        # A local command can open a read-only view and clear the editor in the same turn.
+        text = self.composer.text
+        if text.startswith("/") and self.is_command(text.partition(" ")[0]):
+            self.save_draft_later()
+        else:
+            self.save_draft()
         self.refresh_status()
 
     def open_chooser(self, picker):
@@ -2899,6 +2916,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.refresh_status()
             return
         if not self.queue and self.cancel_review():
+            return
+        if self.recovered and not (self.chooser.is_open or self.ask or self.terminal_mode):
+            self.recovered_to_draft()
             return
         if self.attachment is not None and self.chooser_draft is None:
             self.set_attachment(None, now=True)     # before any other meaning of Esc
@@ -2980,7 +3000,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.select(agent)
             self.composer.set_value(getattr(text, "typed", getattr(text, "shown", text)))
             if getattr(text, "item", None):
-                self.set_attachment(text.item, now=isinstance(text, saved_find.Quote))
+                self.set_attachment(text.item)
+            self.save_returned([text])
             if not any(a == agent for a, _ in self.queue):
                 self.panes[agent].paused = False
             self.show_queue()
@@ -3383,7 +3404,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             ids = " ".join(entry["session"] for entry in row["entries"])
             models = turn_models.get(row["id"], set()) | {entry["model"] for entry in row["entries"] if entry["model"]}
             display_name = one_line(sessions.conversation_name(self.ws.db, row["id"], row["title"]), 200)
-            original, *entry_titles = (one_line(redact.text(clean(entry["title"])), 200) for entry in row["entries"])
+            titles = [one_line(redact.text(clean(entry["title"])), 200) for entry in row["entries"]]
+            original, *entry_titles = titles or [display_name]
             search = " ".join((names, ids, row["workspace"], original if original != display_name else "",
                                *sorted(models),
                                *(title for title in entry_titles if title and title not in (original, display_name))))
@@ -3606,8 +3628,18 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.remember_target()
         self.previous_entry = None
         self.queue.clear()
+        self.recovered.clear()
         for pane in self.panes.values():
             pane.paused = False
+        for target, message in self.waiting.open(self.thread.id, self.catchup_context):
+            session, choice, agent, model, _ = target
+            key = self.target_entry(session or choice or target)
+            if key is None:
+                message.missing_recipient = " ".join(filter(None, (agents.name(agent), model)))
+                key = self.current
+            self.queue.append((key, message))
+            self.recovered.add(message.waiting_id)
+        self.waiting_elsewhere = self.waiting.elsewhere(self.thread.id)
         self.show_queue()
         self.seen_notices = set()
         await self.clear_transcript()
@@ -3854,6 +3886,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.composer.set_value(carry)
         self.order = []
         self.seen_notices = set()
+        self.recovered.clear()
+        self.waiting_elsewhere = 0
         self.queue.clear()
         for pane in self.panes.values():
             pane.paused = False
@@ -4149,6 +4183,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.update_placeholder()
             self.call_later(self.submit_answer, ask, stripped)
             return
+        if self.recovered and not self.terminal_mode and not stripped.startswith("/"):
+            self.call_later(self.send_recovered)
+            return
         if not stripped and self.attachment is not None and not self.terminal_mode:
             self.send_composed(text)
             return
@@ -4225,27 +4262,96 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.find_preview:
             self.remember_target()
         agent = self.current
+        text = typed.lstrip()[1:] if escape_slash else typed
+        if not self.terminal_mode:
+            if catchup_words is not None:
+                text = catchup.Send(catchup_words, self.entry_name(agent), self.catchup_context, typed=typed)
+            else:
+                text = self.attached_prompt(text, typed if escape_slash else text)
+            if self.needs_queue(agent) and len(self.queue) < QUEUE_CAP:
+                try:
+                    text = self.save_waiting(agent, text, clear=True, remember=typed if typed.strip() else None)
+                except (sqlite3.Error, ProtocolError) as exc:
+                    self.run_worker(self.note(f"Could not save your waiting message. Your draft is still here. {exc}"))
+                    return
         self.composer.set_value("")
         if typed.strip():
             self.composer.remember(typed)
-            self.ws.remember(typed)
+            if not getattr(text, "waiting_id", None):
+                self.ws.remember(typed)
         self.close_chooser()
-        text = typed.lstrip()[1:] if escape_slash else typed
         if self.terminal_mode:
-            self.call_later(self.run_command, text)      # a shell command: no agent sees it
+            self.call_later(self.run_command, text)
             return
-        self.pane.pending = False                # keep the entry if the next key switches away
-        if catchup_words is not None:
-            text = catchup.Send(catchup_words, self.entry_name(agent), self.catchup_context, typed=typed)
-        else:
-            text = self.take_attachment(text, typed if escape_slash else text)
+        self.pane.pending = False
+        if catchup_words is None and self.attachment is not None:
+            self.set_attachment(None)
         self.save_draft()
         self.call_later(self.route, text, agent)
 
+    def needs_queue(self, key):
+        pane = self.panes[key]
+        return (pane.replying or pane.ws.busy or pane.paused or key in self.windows or pane.needs
+                or pane.closing is not None or any(a == key for a, _ in self.queue))
+
+    def save_waiting(self, key, text, *, now=False, first=False, clear=False, remember=None):
+        ws = self.panes[key].ws
+        if getattr(text, "waiting_id", None) and not now:
+            return text
+        db = ws.db
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        db.execute("PRAGMA busy_timeout=15")
+        try:
+            if ws.task is None and not ws.session and not ws.entry_choice:
+                ws.save_entry_choice(extra=key != ws.agent)
+            return self.waiting.put(ws, self.entry_target(key), text, now=now, first=first, remember=remember,
+                                    clear_draft=(self.draft_slot, self.draft_value) if clear else None)
+        finally:
+            db.execute(f"PRAGMA busy_timeout={timeout}")
+
+    async def send_recovered(self):
+        if not self.queue:
+            return
+        key, text = self.queue[0]
+        if getattr(text, "missing_recipient", None):
+            await self.note("This waiting message belongs to a closed entry. Esc returns it to your draft.")
+            return
+        self.panes[key].paused = False
+        if not self.free_for_next(key) or await self.check_needs(key):
+            return
+        if not self.queue or self.queue[0][1] is not text or not self.free_for_next(key):
+            return
+        self.recovered.discard(getattr(text, "waiting_id", None))
+        self.queue.pop(0)
+        self.show_queue()
+        await self.start_turn(text, key)
+
+    def recovered_to_draft(self):
+        rows = [(self.entry_target(k), m) for k, m in self.queue if getattr(m, "waiting_id", None) in self.recovered]
+        if not rows:
+            return
+        if self.waiting.to_draft(self.draft_key(), self.current_draft(), rows) is None:
+            self.run_worker(self.note("Could not save your draft. Your messages are still waiting."))
+            return
+        self.queue = [(k, m) for k, m in self.queue if getattr(m, "waiting_id", None) not in self.recovered]
+        self.recovered.clear()
+        self.load_draft()
+        self.show_queue()
+
+    def save_returned(self, messages):
+        self.returned_waiting.update(m.waiting_id for m in messages if getattr(m, "waiting_id", None))
+        if self.returned_waiting:
+            self.save_draft()
+
     def take_attachment(self, text, shown):
+        prompt = self.attached_prompt(text, shown)
+        if self.attachment is not None:
+            self.set_attachment(None)
+        return prompt
+
+    def attached_prompt(self, text, shown):
         item = self.attachment
         if item is not None:
-            self.set_attachment(None)
             if item.get("quote"):
                 return saved_find.Quote(text, shown, item)
             return Outgoing(relay_prompt(text, item), shown, self.relay_name(item), item)
@@ -4277,9 +4383,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.panes.get(agent) is not pane:
             self.give_back(text, agent)
             return
-        if pane.replying or pane.ws.busy or pane.paused or agent in self.windows or pane.needs \
-                or pane.closing is not None \
-                or any(a == agent for a, _ in self.queue):
+        if self.needs_queue(agent):
             # A queued or steered message must not interrupt a still-running process
             # whose executable has just been removed.
             adapter = pane.ws.adapter
@@ -4293,7 +4397,13 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 self.bell()
                 await self.note(f"{QUEUE_CAP} messages are already waiting.")
                 return
-            self.queue.append((agent, text))     # never two programs on one session: the waiting
+            try:
+                queued = self.save_waiting(agent, text)
+            except (ProtocolError, sqlite3.Error) as exc:
+                self.give_back(text, agent)
+                await self.note(f"Could not save your waiting message. {exc}")
+                return
+            self.queue.append((agent, queued))
             self.show_queue()                    # row says it goes out when that window is closed
             await self.maybe_auto_send_now(pane)
             await self.send_next()               # an agent that is free starts at once
@@ -4306,7 +4416,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if pane.replying or pane.ws.busy:
             # Never over a running reply (that would cancel it): first in its line instead.
             self.queue.insert(next((i for i, (a, _) in enumerate(self.queue) if a == agent), len(self.queue)),
-                              (agent, text))
+                              (agent, self.save_waiting(agent, text, first=True)))
             self.show_queue()
             return
         if self.auto is not None and text is self.auto.get("ball") and pane.ws.session:
@@ -4442,6 +4552,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                         where = self.return_to_input(prompt.words)
                         if message != catchup.CHAT_ONLY:
                             message = f"{catchup.EMPTY_WITH_WORDS} and your message is {where}."
+                    self.save_returned([prompt])
                     await self.note(message)
                     clean_end = empty_catchup = True
                     continue
@@ -4634,7 +4745,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             elif isinstance(exc, NeedsTrust):
                 # It waits at the front of its entry's line until the owner answered the agent.
                 self.queue.insert(next((i for i, (a, _) in enumerate(self.queue) if a == pane.key),
-                                       len(self.queue)), (pane.key, prompt))
+                                       len(self.queue)), (pane.key, self.save_waiting(pane.key, prompt, first=True)))
                 pane.paused = False
                 await self.mark_needs(pane.key, "trust")
             elif isinstance(exc, StoppedBeforeStart):
@@ -4739,7 +4850,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         conversation = self.thread.id
         # A reserved session can be forgotten if its native window never sent anything.
         if conversation is not None and self.entry_db.execute(
-                "SELECT 1 FROM agent_sessions WHERE conversation=? LIMIT 1", (conversation,)).fetchone():
+                "SELECT 1 FROM agent_sessions WHERE conversation=? UNION ALL "
+                "SELECT 1 FROM waiting_messages WHERE conversation=? LIMIT 1", (conversation, conversation)).fetchone():
             return f"draft:chat:{conversation}"
         folder = sha256(os.fsencode(self.first_ws.path)).hexdigest()
         return f"draft:folder:{folder}"
@@ -4752,7 +4864,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.find_draft is not None:
             text = self.find_draft[1]
         draft = {"text": text, "attachment": self.attachment,
-                 "parked": [list(message) for message in self.unsent]}
+                 "parked": [list(message[:2]) for message in self.unsent]}
+        if any(len(message) > 2 for message in self.unsent):
+            draft["parked_targets"] = [message[2] if len(message) > 2 else None for message in self.unsent]
         if any(draft.values()) and self.draft_recipient is not None:
             draft["recipient"] = self.draft_recipient
         return draft
@@ -4776,7 +4890,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.draft_value = sessions.setting(self.entry_db, self.draft_slot)
         empty = {"text": "", "attachment": None, "parked": []}
         try:
-            saved = json.loads(self.draft_value) if self.draft_value is not None else empty
+            raw = sessions.draft_original(self.entry_db, self.draft_slot, self.draft_value)
+            self.exact_draft = raw != self.draft_value
+            saved = json.loads(raw) if raw else empty
         except ValueError:
             saved = empty
         disk_value, draft = self.find_drafts.pop(self.draft_slot, (None, None))
@@ -4786,7 +4902,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if key is not None:
             self.select(key, remember=False)
         self.draft_snapshot = saved
-        self.unsent = deque(draft["parked"])
+        targets = draft.get("parked_targets", [])
+        self.unsent = deque((*pair, targets[i]) if i < len(targets) and targets[i] else pair
+                            for i, pair in enumerate(draft["parked"]))
         self.composer.position = None
         self.composer.set_value(draft["text"])
         self.set_attachment(draft["attachment"])
@@ -4810,17 +4928,14 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.stamp_draft()
             draft = self.current_draft() if self.is_mounted_input() else self.draft_snapshot
             if draft is not None and (saved_find.command(draft["text"]) is not None
-                                      or (slot == self.draft_slot and draft == self.draft_snapshot)):
+                                      or (slot == self.draft_slot and draft == self.draft_snapshot and not self.returned_waiting)):
                 draft = None
         if draft is None and not self.selection_writes:
             return
         db = self.entry_db
         settings = self.selection_writes.items()
-        timeout = None
-        if settings:
-            # Tab still responds when another connection holds the write lock.
-            timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
-            db.execute("PRAGMA busy_timeout=0")
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        db.execute("PRAGMA busy_timeout=0")
         try:
             if draft is None:
                 saved = sessions.set_settings(db, settings)
@@ -4828,18 +4943,23 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 value = json.dumps(textsafe.stored(redact.deep(draft))) if any(draft.values()) else None
                 # A new chat gets its id on the first send. Leave another window's folder draft alone.
                 previous = (self.draft_slot, self.draft_value) if slot != self.draft_slot and self.draft_value else None
-                saved = sessions.write_draft(db, slot, value, previous, settings=settings)
+                saved = sessions.write_draft(db, slot, value, previous, settings=settings,
+                                             returned=self.returned_waiting,
+                                             original=json.dumps(draft) if self.exact_draft or self.returned_waiting else None)
         finally:
-            if timeout is not None:
-                db.execute(f"PRAGMA busy_timeout={timeout}")
+            db.execute(f"PRAGMA busy_timeout={timeout}")
         if saved:
             self.selection_writes.clear()
             if draft is not None:
+                self.exact_draft = bool(value and (self.exact_draft or self.returned_waiting))
+                self.returned_waiting.clear()
                 self.draft_slot, self.draft_value, self.draft_snapshot = slot, value, draft
         elif not (self.leaving or self._closing or self._closed):
             self.save_draft_later()
 
-    def restore_unsent(self, text, item):
+    def restore_unsent(self, text, item, target=None):
+        if target and (key := self.target_entry(target)) is not None:
+            self.select(key, remember=False)
         self.composer.position = None
         self.composer.set_value(text)
         if item is not None:
@@ -4856,7 +4976,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def give_back(self, prompt, agent=None, *, stop_notice=None):
         """Put an unsent message in the shared input or park it until Up."""
-        if isinstance(prompt, (review.Request, review.Revision)):
+        if isinstance(prompt, (review.Request, review.Revision)) or self.leaving and getattr(prompt, "waiting_id", None):
             return
         agent = agent or self.current
         pane = self.panes.get(agent)
@@ -4865,8 +4985,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return
         if isinstance(prompt, (catchup.Send, fresh.Send)):
             where = self.return_to_input(prompt.typed)
+            self.save_returned([prompt])
             self.run_worker(self.note(f"Nothing was sent and your message is {where}.", local=True))
             return
+        if waiting_id := getattr(prompt, "waiting_id", None):
+            self.returned_waiting.add(waiting_id)
         quote = isinstance(prompt, saved_find.Quote)
         item = getattr(prompt, "item", None)
         prompt = getattr(prompt, "typed", getattr(prompt, "shown", prompt))
@@ -4876,7 +4999,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if quote and agent in self.panes:
                 self.select(agent)
             self.restore_unsent(prompt, item)
-            if quote:
+            if quote or waiting_id:
                 self.save_draft()
             if stop_notice is not None:
                 self.run_worker(self.note(f"{stop_notice} Your message is back in the input."))
@@ -4914,6 +5037,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         oldest waiting message; the others keep their place in the line."""
         # One at a time: two runs at once (a reply ending while a message is queued) must never
         # both take the same entry's next message across the await below.
+        if self.leaving:
+            return
         lock = self.__dict__.setdefault("send_lock", asyncio.Lock())
         async with lock:
             for key, pane in list(self.panes.items()):
@@ -4926,6 +5051,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 # Looked up again after the await: the line may have changed meanwhile.
                 index = next((i for i, (agent, _) in enumerate(self.queue) if agent == key), None)
                 if index is None or not self.free_for_next(key):
+                    continue
+                if getattr(self.queue[index][1], "waiting_id", None) in self.recovered:
                     continue
                 agent, text = self.queue.pop(index)
                 self.show_queue()
@@ -5001,15 +5128,18 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.set_timer(self.COPIED_SECONDS + 0.05, self.refresh_status)
 
     def on_unmount(self):
-        self.cancel_structure()
-        self.cancel_find()
-        if self.ask is not None and self.ask.review_lock is not None:
-            self.ask.review_lock.close()
-        self.job_stop_now()                          # a task's try is cut off, not left running
-        self.stop_terminal()                         # also when XFRAME ends some other way
-        self.stop_voice()
-        self.close_windows_now()                     # and every window it opened
-        self.save_draft()                            # an empty native visit may have been forgotten
+        try:
+            self.cancel_structure()
+            self.cancel_find()
+            if self.ask is not None and self.ask.review_lock is not None:
+                self.ask.review_lock.close()
+            self.job_stop_now()                          # a task's try is cut off, not left running
+            self.stop_terminal()                         # also when XFRAME ends some other way
+            self.stop_voice()
+            self.close_windows_now()                     # and every window it opened
+            self.save_draft()
+        finally:
+            self.waiting.lock.release()
 
     # -- "needs you": the agent cannot go on without the owner -------------------------
     async def provider_blocked(self, pane):
@@ -5163,6 +5293,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.select_refresh()
         for prompt in back:
             self.give_back(prompt, key)
+        self.save_returned(back)
         if why and not back:
             await self.note(f"{name} closed here{window}: {why}. Its chat is kept (/sessions).")
         else:
@@ -5384,7 +5515,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 await self.maybe_auto_send_now(pane)
 
     async def maybe_auto_send_now(self, pane):
-        if (not (pane.replying or pane.ws.busy) or isinstance(pane.turn_prompt, fresh.Send) or pane.auto_send_refused
+        if (self.leaving or self.recovered or not (pane.replying or pane.ws.busy)
+                or isinstance(pane.turn_prompt, fresh.Send) or pane.auto_send_refused
                 or pane.auto_send_worker is not None or pane.manual_send_workers):
             return
         waiting = [text for key, text in self.queue if key == pane.key]
@@ -5403,7 +5535,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     async def send_waiting_now(self, pane):
         """Use Alt+S for this entry's oldest messages, one at a time."""
         try:
-            while not (pane.turn_over or pane.auto_send_refused or self.chooser.is_open or self.ask is not None):
+            while not (self.leaving or pane.turn_over or pane.auto_send_refused or self.chooser.is_open or self.ask):
                 index = next((i for i, (key, _) in enumerate(self.queue) if key == pane.key), None)
                 if index is None:
                     break
@@ -5411,6 +5543,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 # Catch-up, earlier turns, plans and Alt+R passes start their own turn.
                 if isinstance(text, (catchup.Send, saved_find.Quote)) or getattr(text, "plan", None) is not None or (
                         self.auto is not None and text is self.auto.get("ball")):
+                    break
+                try:
+                    self.save_waiting(pane.key, text, now=True)
+                except (ProtocolError, sqlite3.Error) as exc:
+                    pane.auto_send_refused = True
+                    await self.note(f"Your message is still waiting. {exc}")
                     break
                 self.queue.pop(index)
                 if not any(key == pane.key for key, _ in self.queue):
@@ -5442,7 +5580,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         next step. A menu or a question has his keys: nothing. Only a chat reply takes it."""
         self.finish_intro()
         self.end_switch_mode()
-        if self.chooser.is_open or self.ask is not None:
+        if self.chooser.is_open or self.ask is not None or self.recovered:
             return
         found = self.send_now_target()
         if found is None or found[0].job_turn:
@@ -5458,11 +5596,23 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if (text is None or pane.auto_send_worker is not None or pane.manual_send_workers
                 or (pane.replying and pane.turn_over)):
             return
+        if index is None:
+            if (self.attachment or {}).get("quote"):
+                return
+            text = self.attached_prompt(text, text)
+        try:
+            text = self.save_waiting(pane.key, text, now=True, clear=index is None)
+        except (ProtocolError, sqlite3.Error) as exc:
+            self.run_worker(self.note(f"Could not save your send-now message. {exc}"))
+            return
         if index is not None:
             self.queue.pop(index)
             self.show_queue()
         else:
-            self.composer.set_value("")           # as Enter would
+            self.composer.set_value("")
+            if self.attachment is not None:
+                self.set_attachment(None)
+            self.save_draft()
         pane.manual_send_workers.add(self.run_worker(self.send_manually_now(pane, text)))
 
     async def send_manually_now(self, pane, text):
@@ -5504,6 +5654,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         """Back into the line, first of this entry's: it goes after the reply, as before."""
         index = next((i for i, (a, _) in enumerate(self.queue) if a == key), len(self.queue))
         self.queue[index:index] = [(key, text) for text in messages]
+        self.waiting.reorder(self.thread.id, self.queue, unread=messages)
         self.show_queue()
 
     async def mid_message(self, pane, event):

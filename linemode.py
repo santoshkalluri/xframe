@@ -35,6 +35,7 @@ import saved_find
 import sessions
 import skills
 import usage
+import waiting
 from sessions import ProtocolError
 from textsafe import clean, one_line, out, stored
 from version import VERSION
@@ -269,6 +270,14 @@ def input_line(draft):
         if end > length and readline.get_history_item(end) == line:
             readline.remove_history_item(end - 1)
     return line
+
+
+def plain_prompt(wire, typed, item):
+    if not item:
+        return waiting.Outgoing(wire, typed)
+    if item.get("quote"):
+        return saved_find.Quote(wire, typed, item)
+    return waiting.Outgoing(waiting.relay_prompt(wire, item), typed, agents.name(item["agent"]), item)
 
 
 def return_catchup_words(ws, words, reason):
@@ -662,7 +671,7 @@ def find_draft(ws, *, conversation=None):
         slot = f"draft:chat:{conversation}"
     else:
         slot = "draft:folder:" + sha256(os.fsencode(ws.path)).hexdigest()
-    value = sessions.setting(ws.db, slot)
+    value = sessions.draft_original(ws.db, slot, sessions.setting(ws.db, slot))
     try:
         draft = json.loads(value) if value else {}
     except ValueError:
@@ -674,7 +683,7 @@ def save_find_attachment(ws, slot, draft, item):
     draft = {"text": "", "parked": [], **draft, "attachment": item}
     value = (json.dumps(stored(redact.deep(draft)))
              if any(draft[key] for key in ("text", "parked", "attachment")) else None)
-    if sessions.write_draft(ws.db, slot, value):
+    if sessions.write_draft(ws.db, slot, value, original=json.dumps(draft) if ws.thread.id else None):
         return True
     out("  Could not save the earlier turn attachment. Try again.")
     return False
@@ -683,11 +692,15 @@ def save_find_attachment(ws, slot, draft, item):
 def run(db):
     from line_input import TerminalInput
     reader = TerminalInput() if sys.stdin.isatty() and sys.stdout.isatty() else None
-    with reader.mode() if reader else nullcontext():
-        _run_lines(db, reader)
+    window = waiting.Window(db)
+    try:
+        with reader.mode() if reader else nullcontext():
+            _run_lines(db, reader, window)
+    finally:
+        window.lock.release()
 
 
-def _run_lines(db, reader):
+def _run_lines(db, reader, window):
     def run_async(operation):
         return asyncio.run(reader.collect(operation) if reader else operation)
 
@@ -698,6 +711,102 @@ def _run_lines(db, reader):
     out(f"XFRAME {VERSION}  {tilde(ws.path)}  agent: {ws.name}  (/help)", flush=True)
     recover_turns(db)
     waiting_for_setup = not check_agents(ws)
+    recovered = []
+    next_agent = None
+
+    def target():
+        if next_agent and next_agent != ws.agent:
+            rows = db.execute("SELECT native_id FROM agent_sessions WHERE conversation=? AND agent=? "
+                              "ORDER BY updated DESC", (ws.thread.id, next_agent))
+            return [first_open_session(db, ws.thread.id, rows), None, next_agent, "", ""]
+        return [ws.session, ws.entry_choice, ws.agent, ws.entry_model, ws.entry_effort]
+
+    def enter_line(words):
+        nonlocal next_agent
+        command = words.strip().partition(" ")[0]
+        if command in agents.commands(LINE_COMMANDS):
+            next_agent = agents.commands(LINE_COMMANDS)[command]
+        if not words.strip() or command.startswith("/") and not command.startswith("//"):
+            return words
+        slot, saved = find_draft(ws)
+        item = saved.get("attachment")
+        wire = words.lstrip()[1:] if command.startswith("//") else words
+        msg = plain_prompt(wire, words, item)
+        try:
+            return window.put(ws, target(), msg, clear_draft=(slot, sessions.setting(db, slot)))
+        except (ProtocolError, sqlite3.Error) as exc:
+            out(f"Could not save your waiting message. Your draft is still here. {exc}")
+            reader.keys.appendleft(("restore", words))
+            return None
+
+    def edit_line(words):
+        if not ws.thread.id or ws.task is not None or saved_find.command(words):
+            return
+        slot, saved = find_draft(ws)
+        if words == saved.get("text", ""):
+            return
+        saved.update(text=words, recipient=target())
+        save_find_attachment(ws, slot, saved, saved.get("attachment"))
+
+    def open_waiting():
+        nonlocal recovered
+        recovered = window.open(ws.thread.id)
+        if elsewhere := window.elsewhere(ws.thread.id):
+            out(f"  {elsewhere} waiting in another window")
+        if recovered:
+            out(waiting.banner(len(recovered)))
+            for dest, msg in recovered:
+                state = "delivery unconfirmed · " if msg.uncertain else ""
+                out(f"  {agents.name(dest[2])}  {state}{one_line(redact.terminal(msg.shown), 90)}")
+        return find_draft(ws)[1].get("text", "")
+
+    def select_target(dest):
+        if not dest:
+            return
+        if dest[0]:
+            ws.resume(dest[0])
+        else:
+            chat = ws.thread.id
+            ws.set_agent(dest[2])
+            ws.thread.id = chat
+            ws.entry_choice, ws.entry_model, ws.entry_effort = dest[1], dest[3], dest[4]
+
+    def recover_draft():
+        nonlocal recovered
+        if recovered:
+            slot, previous = find_draft(ws)
+            saved = window.to_draft(slot, previous, recovered)
+            if saved is None:
+                out("Could not save your draft. Your messages are still waiting.")
+                return
+            recovered = []
+            select_target(saved.get("recipient"))
+            return saved["text"]
+
+    def recall_parked():
+        if ws.busy:
+            return
+        slot, saved = find_draft(ws)
+        if saved.get("parked") and not saved.get("attachment"):
+            words, item = saved["parked"].pop(0)
+            dest = saved["parked_targets"].pop(0) if saved.get("parked_targets") else None
+            saved.update(text=words, attachment=item, recipient=dest)
+            if save_find_attachment(ws, slot, saved, item):
+                select_target(dest)
+                return words
+
+    if reader:
+        reader.on_parked = recall_parked
+        reader.collecting = lambda: ws.busy
+        reader.on_enter, reader.on_edit, reader.on_escape = enter_line, edit_line, recover_draft
+    if chat := window.latest(ws.path):
+        row = db.execute("SELECT native_id FROM agent_sessions WHERE conversation=? ORDER BY updated DESC LIMIT 1",
+                         (chat,)).fetchone()
+        if row:
+            ws.resume(row[0])
+        else:
+            ws.thread.id = chat
+        draft = open_waiting()
     while True:
         try:
             entry = reader.read(draft) if reader else input_line(draft)
@@ -718,6 +827,19 @@ def _run_lines(db, reader):
             verb, expected_review = action
             entry = "/review " + verb
         typed = entry
+        if recovered and not getattr(typed, "waiting_id", None) and not entry.lstrip().startswith("/"):
+            dest, msg = recovered[0]
+            try:
+                select_target(dest)
+                send(ws, msg, run_async)
+            except ProtocolError as exc:
+                out(str(exc))
+            if not db.execute("SELECT 1 FROM waiting_messages WHERE id=?", (msg.waiting_id,)).fetchone():
+                recovered.pop(0)
+            if recovered:
+                out(waiting.banner(len(recovered)))
+            draft = typed
+            continue
         entry = entry.strip()
         if search := saved_find.command(entry):
             command, argument = "/find", search[0]
@@ -725,6 +847,15 @@ def _run_lines(db, reader):
             command, _, argument = entry.partition(" ")
             argument = argument.strip()
         try:
+            if getattr(typed, "waiting_id", None):
+                send(ws, typed, run_async)
+                continue
+            if reader and (command in LINE_COMMANDS or command in agents.commands(LINE_COMMANDS)):
+                slot, saved = find_draft(ws)
+                previous = saved.get("text", "")
+                if previous.lstrip().startswith("/") and typed.startswith(previous):
+                    saved["text"] = ""
+                    save_find_attachment(ws, slot, saved, saved.get("attachment"))
             if command in ("/exit", "/quit"):
                 return
             if command == "/help":
@@ -734,6 +865,7 @@ def _run_lines(db, reader):
                 out(setup.text(facts))
             elif command == "/new":
                 ws.new_conversation()
+                recovered.clear()
                 selected.clear()
                 out(f"  new chat with {ws.name}")
             elif command in ("/agent", "/agents"):
@@ -764,6 +896,7 @@ def _run_lines(db, reader):
                                                if row[1] == key), None)
                                 if choice is not None:
                                     ws.entry_choice, _, ws.entry_model, ws.entry_effort = choice
+                    next_agent = None
                     save_selection(ws)
                     out(f"  agent: {ws.name}")
             elif command == "/sessions":
@@ -795,6 +928,7 @@ def _run_lines(db, reader):
                     previous = ws.thread.id
                     resume_selected(ws, matches[0])
                     recover_turns(db, ws.thread.id)
+                    draft = open_waiting()
                     if ws.thread.id != previous:
                         selected.clear()
                     name = sessions.conversation_name(ws.db, ws.thread.id)
@@ -915,12 +1049,16 @@ def _run_lines(db, reader):
                 slot, saved = find_draft(ws)
                 item = saved.get("attachment")
                 sent = typed.lstrip()[1:] if entry.startswith("//") else typed
-                if item and item.get("quote"):
-                    quote = saved_find.Quote(sent, typed, item)
-                    send(ws, quote, run_async)
-                    save_find_attachment(ws, slot, saved, None)
+                if item:
+                    send(ws, plain_prompt(sent, typed, item), run_async)
+                    latest_slot, latest = find_draft(ws)
+                    if latest.get("attachment") == item:
+                        if latest.get("text") == typed:
+                            latest["text"] = ""
+                        save_find_attachment(ws, latest_slot, latest, None)
                     continue
                 if entry:
+                    edit_line("")
                     send(ws, sent, run_async)
         except ProtocolError as exc:
             from workspace import NeedsTrust

@@ -756,7 +756,11 @@ class StreamIn:
             pass
         while cls.waiting and not os.environ.get("FAKE_NO_STEER"):
             text = cls.waiting.pop(0)
+            log("claude", ["stream:read", text])
             cls.got.append(text)
+            ack_gate = os.environ.get("FAKE_STEER_ACK_GATE")
+            while ack_gate and not Path(ack_gate).exists():
+                time.sleep(0.02)
             cls.echo(text, native)
         if cls.got and re.search(r'"type": ?"result"', line):
             said = " ".join(f"[got mid-run: {t}]" for t in cls.got)

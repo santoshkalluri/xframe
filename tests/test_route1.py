@@ -34,7 +34,7 @@ class Terminal:
     def screen(self):
         return self.tmux("capture-pane", "-p", "-t", "chat:0.0").stdout
 
-    def start(self):
+    def start(self, *, ready=None):
         box = self.box
         home = box.dir / "home"
         home.mkdir(exist_ok=True)
@@ -53,7 +53,7 @@ class Terminal:
                       ";", "set-option", "status", "off")
         else:
             self.tmux("respawn-pane", "-t", "chat:0.0", "-c", str(box.workspace), command)
-        self.wait_screen("\n>\n" if self.plain else "Message ")
+        self.wait_screen(ready or ("\n>\n" if self.plain else "Message "))
 
     @property
     def pid(self):

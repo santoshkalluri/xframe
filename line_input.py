@@ -96,6 +96,10 @@ class TerminalInput:
         self.pending = ""
         self.paste = None
         self.closed = False
+        self.editor = None
+        self.lines = deque()
+        self.on_parked = None
+        self.on_enter = self.on_edit = self.on_escape = self.collecting = None
 
     def _set_mode(self, enabled):
         termios.tcsetattr(self.fd, termios.TCSANOW, self.settings if enabled else self.original)
@@ -140,7 +144,9 @@ class TerminalInput:
                     self.pending = text
                     return
                 elif escape is not None:
-                    escape()
+                    replacement = escape()
+                    if isinstance(replacement, str):
+                        self.keys.append(("restore", replacement))
                 expired = False
             if sequence == _START:
                 self.paste = []
@@ -165,6 +171,7 @@ class TerminalInput:
 
         def expire():
             self._feed(b"", escape=escape, expired=True)
+            self._collect_lines()
 
         def schedule_escape():
             if self._waiting_for_escape():
@@ -176,10 +183,12 @@ class TerminalInput:
             if timeout is not None:
                 timeout.cancel()
             self._take_input(escape)
+            self._collect_lines()
             timeout = schedule_escape()
             if self.closed:
                 loop.remove_reader(self.fd)
 
+        loop.call_soon(self._collect_lines)
         if not self.closed:
             loop.add_reader(self.fd, ready)
             timeout = schedule_escape()
@@ -193,7 +202,43 @@ class TerminalInput:
             if timeout is not None:
                 timeout.cancel()
 
+    def _collect_lines(self):
+        if self.on_enter is None or not self.collecting():
+            return
+        while self.keys:
+            if self.editor is None:
+                self.editor = self._edit("")
+            try:
+                next(self.editor)
+            except StopIteration as done:
+                self.editor = None
+                line = self.on_enter(done.value)
+                if line is not None:
+                    self.lines.append(line)
+
     def read(self, draft):
+        if self.lines:
+            line = self.lines.popleft()
+            _paint(self.fd, getattr(line, "shown", line), len(line), submit=True)
+            return line
+        if self.editor is None:
+            self.editor = self._edit(draft)
+        while True:
+            try:
+                text, cursor = next(self.editor)
+            except StopIteration as done:
+                self.editor = None
+                _paint(self.fd, done.value, len(done.value), submit=True)
+                return done.value
+            _paint(self.fd, text, cursor)
+            if self.closed:
+                raise EOFError
+            if self._waiting_for_escape() and not select.select([self.fd], [], [], _ESCAPE_WAIT)[0]:
+                self._feed(b"", escape=self.on_escape, expired=True)
+            else:
+                self._take_input(self.on_escape)
+
+    def _edit(self, draft):
         from saved_find import command
 
         draft = clean(draft, tab=None)
@@ -209,12 +254,18 @@ class TerminalInput:
                 if key == "enter":
                     if draft.strip() and command(draft) is None:
                         self.history.append(draft)
-                    _paint(self.fd, draft, cursor, submit=True)
                     return draft
-                if key == "text":
+                if key == "restore":
+                    draft, cursor = words, len(words)
+                elif key == "text":
                     draft = draft[:cursor] + words + draft[cursor:]
                     cursor += len(words)
                 elif key in ("up", "down"):
+                    if key == "up" and not draft and self.on_parked:
+                        parked = self.on_parked()
+                        if parked is not None:
+                            draft, cursor = parked, len(parked)
+                            continue
                     if key == "up" and position > 0:
                         if position == end:
                             saved = draft, cursor
@@ -250,10 +301,6 @@ class TerminalInput:
                     start = len(left) - len(left.split()[-1]) if left else 0
                     draft, cursor = draft[:start] + draft[cursor:], start
 
-            _paint(self.fd, draft, cursor)
-            if self.closed:
-                raise EOFError
-            if self._waiting_for_escape() and not select.select([self.fd], [], [], _ESCAPE_WAIT)[0]:
-                self._feed(b"", expired=True)
-            else:
-                self._take_input()
+            if self.on_edit:
+                self.on_edit(draft)
+            yield draft, cursor
