@@ -105,6 +105,7 @@ COMMANDS = [
     ("/metrics", "Show saved chat metrics for this folder and all folders", "replies calls checks reviews tokens"),
     ("/usage", "Plan usage and provider balances", "limits quota weekly credits"),
     ("/machine", "Free disk and memory, and which program is using them", "disk memory ram space full swap watch"),
+    ("/workers", "Worker runs outside the chats: what each ran, what changed, who looked at whom", "jobs units exec lanes checked evidence"),
     ("/trust", "What this folder would load and whether each agent trusts it; it changes nothing",
      "hooks mcp project trusted"),
     ("/simple", "A line asking the agents for short, plain answers (ctrl+s: on/off)", "style plain short words"),
@@ -1729,6 +1730,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         import machine_watch
         self.machine = machine_watch.monitor(self.ws.path)
         self.machine_looking = False
+        self.book_database = self.ws.db.execute("PRAGMA database_list").fetchone()[2]   # worker_book.py, kept by the same look
+        self.next_worker_look = 0.0
         if self.machine is not None:
             self.next_machine()
             self.set_interval(self.MACHINE_SECONDS, self.next_machine)
@@ -1746,6 +1749,13 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         except Exception:
             logging.getLogger(__name__).debug("The machine watch failed", exc_info=True)
             alerts = []
+        if time.monotonic() >= self.next_worker_look and self.book_database:
+            self.next_worker_look = time.monotonic() + 60
+            try:
+                import worker_book
+                worker_book.note_running(self.book_database, seconds=1.0)
+            except Exception:
+                logging.getLogger(__name__).debug("The worker book failed", exc_info=True)
         try:
             self.call_from_thread(self.got_machine, alerts)
         except Exception:
@@ -1769,6 +1779,21 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.note("No machine readings here.")
             return
         text = await asyncio.to_thread(self.machine.report)
+        if not self.leaving:
+            await self.add(Line("", Text(text)))
+
+    async def show_workers(self, argument):
+        """The worker book (worker_book.py), brought up to date off the screen's thread."""
+        import worker_book
+        database = self.ws.db.execute("PRAGMA database_list").fetchone()[2]
+        reading = asyncio.create_task(asyncio.to_thread(worker_book.show, database, argument, seconds=8.0))
+        done, _ = await asyncio.wait({reading}, timeout=1.0)
+        if not done:
+            await self.note("Reading the worker records…")
+        try:
+            text = await reading
+        except (OSError, sqlite3.Error):
+            text = "xframe cannot read the worker book."
         if not self.leaving:
             await self.add(Line("", Text(text)))
 
@@ -3897,6 +3922,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.run_worker(self.show_metrics(), group="metrics", exclusive=True)
         elif name == "/machine":
             self.run_worker(self.show_machine(), group="machine-report", exclusive=True)
+        elif name == "/workers":
+            self.run_worker(self.show_workers(argument), group="workers", exclusive=True)
         elif name == "/usage":
             text, body = self.usage_report()
             await self.add(Line("", text, body=body))
