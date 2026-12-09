@@ -25,7 +25,7 @@ class Memory(unittest.TestCase):
         talk(self.ws, "Next. [fake:bookquiet]")
         self.assertNotIn("Never publish draft notes.", last_prompt(self.box, "codex"))
 
-    def test_compaction_without_rules_records_zero_once(self):
+    def test_compaction_without_rules_consumes_boundary_silently(self):
         import aware
         import json
         ws = plain_source(self.box, "Read the cover. [fake:bookquiet]")
@@ -34,7 +34,7 @@ class Memory(unittest.TestCase):
         saved = self.box.db.execute("SELECT e.payload FROM turn_events e JOIN turns t ON t.id=e.turn_id "
                                     "WHERE t.native_id=? AND e.kind='user' ORDER BY e.id DESC LIMIT 1",
                                     (ws.session,)).fetchone()
-        self.assertIn("kept: 0 of your rules", aware.saved_row(json.loads(saved[0])))
+        self.assertNotIn("kept:", aware.saved_row(json.loads(saved[0])))
         self.assertIsNone(self.box.db.execute("SELECT event FROM memory_boundary WHERE session=?",
                                               (ws.session,)).fetchone())
 
@@ -97,7 +97,13 @@ class Memory(unittest.TestCase):
                 "the proof shop is out of plan unless you argue for it",
                 "use the small press from now on",
                 "dont skip the last check i am not sure where we are do you remember?",
-                "i mean if this is a draft its ok otherwise don't send it"]
+                "i mean if this is a draft its ok otherwise don't send it",
+                "pls no more automatic purges",
+                "we only use the freight lift from here on",
+                "for all future runs use the pale blue ink",
+                "stick with the round corners every time",
+                "remember to keep the back door latched",
+                "no fixing the cover art without checking with me"]
         left = ["boss one sec i still dont understand what is happening",
                 "i don't know what the second point is",
                 "for one, don't worry about it",
@@ -107,7 +113,15 @@ class Memory(unittest.TestCase):
                 "is the printer always on?",
                 "there could be an always on printer",
                 "i wonder if it has to be blue or not?",
-                'he said "dont print it" and left']
+                'he said "dont print it" and left',
+                "why must all this be so slow",
+                "it has to be around here somewhere",
+                "never saw that shade before",
+                "always wondered why it smells like glue",
+                "never thought id see that again",
+                "the label printer must be broken",
+                "2026-12-08 15:44:00 INFO always open the lower vent",
+                "pasted press log\n2026-12-08 15:44:00 start\nnever empty the silver tin\n2026-12-08 15:44:09 end"]
         for words in kept:
             self.assertEqual(list(memory.sentences(words)), [words])
         for words in left:
@@ -122,8 +136,7 @@ class Memory(unittest.TestCase):
         asyncio.run(self.ws.constraints("add " + rule))
         kept = memory.block(self.box.db, self.chat)
         self.assertLessEqual(len(kept.text), memory.LIMIT)
-        self.assertIn("Rule #14", kept.text)
-        self.assertIn("Rule #1", kept.text)
+        self.assertIn("rules 1 to 14 are kept too", kept.text)
         self.assertIn("xframe find rule:N", kept.text)
         found = lookup.read(self.box.db_path, self.box.workspace, ["rule:14"], None)
         self.assertTrue(found.endswith(rule))

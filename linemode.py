@@ -62,7 +62,7 @@ HELP = f"""  /new               start a new chat
   /review revise    send the review points to the writer
   /review done      close the review yourself
   /review show      show the review request without sending it
-  /constraints      list chat rules, add WORDS or drop ID
+  /constraints      list rules, add WORDS, drop ID or mark a question answered TURN
   /aware [on|off]   show or set automatic chat awareness
   /skills           list skills, named and used counts, and cue totals
   /skills on|off|why  set additions or explain the last decision
@@ -938,7 +938,7 @@ def _run_lines(db, reader, window):
                     out(f"  resumed {ws.name}: {one_line(name, 60)}. {turns}")
                     if label := review.open_label(review.open_counts(db, ws.thread.id).get(ws.thread.id)):
                         out("  " + label)
-                    for line in chat_memory.question_lines(db, ws.thread.id):
+                    for line in chat_memory.question_lines(db, ws.thread.id, actions=True):
                         out(line)
                     if sessions.fresh_was_cut(db, ws.thread.id, ws.session):
                         out(fresh.previous(ws.name))

@@ -84,7 +84,8 @@ class Added:
         return {**({"aware_turns": self.ids, "aware_row": self.row} if self.ids else {}),
                 **({"aware_cue": True} if self.cue else {}),
                 **({"aware_recall": True} if self.recall else {}),
-                **({"memory_kept": self.memory.kept} if self.memory.text or self.boundary or self.ids else {}),
+                **({"memory_kept": self.memory.kept} if self.memory.kept is not None else {}),
+                **({"memory_questions": True} if self.memory.questions_only else {}),
                 **({"memory_text": self.memory.text} if self.memory.text else {}),
                 **({"memory_boundary": self.boundary} if self.boundary else {})}
 
@@ -99,10 +100,21 @@ def saved_row(asked):
         row = f"{row} · {RECALL_ROW}" if row else RECALL_ROW
     elif not row and asked.get("aware_cue"):
         row = CUE_ROW
-    kept = asked.get("memory_kept")
-    if asked.get("pack_delivered"):
-        kept = asked.get("pack_summary", {}).get("memory_kept", kept)
-    return " · ".join(filter(None, (f"kept: {kept} of your rules" if kept is not None else "", row)))
+    delivered = asked.get("pack_summary", {}) if asked.get("pack_delivered") else asked
+    kept = delivered.get("memory_kept")
+    question_row = delivered.get("memory_questions")
+    if kept == 0 and "memory_questions" not in delivered:
+        # Older builds also saved zero for empty deliveries. Recover what was sent.
+        block = asked.get("memory_text", "")
+        if asked.get("pack_delivered"):
+            block = asked.get("fresh_prompt") or asked.get("catchup_prompt", block)
+        if "Active owner rules, newest first." not in block:
+            question_row = question_row or "Open · " in block and "question from" in block
+            kept = None
+    memory_row = "kept: your open questions" if question_row else ""
+    if kept is not None:
+        memory_row = f"kept: {kept} of your rules"
+    return " · ".join(filter(None, (memory_row, row)))
 
 
 class EchoFilter:
@@ -256,7 +268,7 @@ def item(turn_id, who, data, *, had_exit=False, extra=0):
             status = "stopped" if state == "stopped" or had_exit else "did not finish"
         else:
             status = chat_evidence.command_status(check)
-        stale = ", ended before the last change" if check.get("ended_before_change") else ""
+        stale = ", " + chat_evidence.ORDER_MARK if check.get("ended_before_change") else ""
         parts.append(f"Seen · last check {text} ({status}{stale})")
     if data.verdicts:
         reviewer, verdict = verdict_text(data.verdicts[-1])
@@ -325,6 +337,7 @@ def _prepare(db, conversation, native_id, name, cue, already):
     recorded_files = recorded_commands = False
     length = len(header) + len(lookup) + 1
     older = ""
+    changes = catchup.recent_changes(db, conversation)
     for row in missed:
         turn_id = row["id"]
         agent = row["agent"]
@@ -333,6 +346,7 @@ def _prepare(db, conversation, native_id, name, cue, already):
         if model:
             label += " " + (agents.get(agent).display_model(model) if agents.known(agent) else model)
         data = facts(db, turn_id)
+        catchup.mark_earlier_checks(data.commands, row, changes)
         who = quote(label, inline=True, limit=60)
         had_exit = history.exit_recorded(db, turn_id)
         line = item(turn_id, who, data, had_exit=had_exit)

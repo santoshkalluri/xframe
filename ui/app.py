@@ -83,7 +83,7 @@ COMMANDS = [
     ("/evidence structure", reply_structure.HELP, "files structure callers tests check timing"),
     ("/review", "Ask another agent to review the selected entry's last completed ordinary reply. "
                 "/review show previews it. /review revise sends the points back. /review done closes it.", "verdict second opinion"),
-    ("/constraints", "List this chat’s rules, add WORDS or drop ID", "owner decisions memory"),
+    ("/constraints", "List chat rules, add WORDS, drop ID or use answered TURN", "owner decisions memory"),
     ("/aware", "Show or set automatic chat awareness (on/off)", "history automatic lookup"),
     ("/skills", "List skills, named and used counts, and cue totals", "guidance instructions"),
     ("/knowledge", "List knowledge commands and how often they were offered and run", "retrieval rag"),
@@ -1109,7 +1109,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         background: ansi_default;
     }
     #chooser { display: none; }
-    #open-questions { height: auto; max-height: 5; overflow-y: auto; display: none; }
+    #open-questions { height: auto; overflow-y: hidden; display: none; }
     #input-row { height: auto; width: 1fr; }
     #prompt { width: 2; }
     """
@@ -1274,6 +1274,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             welcome.refresh(layout=True)
         try:
             self.transcript.call_after_refresh(self.transcript.follow)
+            if self.query_one("#open-questions").display:
+                self.show_open_questions()
         except NoMatches:
             pass
 
@@ -3570,7 +3572,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             for old, current in sessions.fresh_sessions(self.ws.db, self.thread.id).items():
                 if current in names:
                     names[old] = names[current]
-        lines = chat_memory.question_lines(self.ws.db, self.thread.id, names) if self.thread.id else []
+        lines = chat_memory.question_lines(self.ws.db, self.thread.id, names, width=self.size.width,
+                                           actions=True) if self.thread.id else []
         widget = self.query_one("#open-questions", Static)
         widget.update(Text("\n".join(lines), style=WARN))
         widget.display = bool(lines)
@@ -3807,6 +3810,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.evidence_command(argument)
         elif name == "/constraints":
             await self.note(await self.ws.constraints(argument))
+            self.show_open_questions()
         elif name == "/aware":
             await self.note(aware.command(self.ws.db, argument))
         elif name == "/skills":

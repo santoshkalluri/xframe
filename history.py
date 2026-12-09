@@ -239,7 +239,7 @@ class TurnLog:
                         "INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) VALUES (?, ?, ?, ?, ?)",
                         (self.turn_id, seq, stamp, kind, data))
                     if kind == "user":
-                        if chat_memory.user_event(self.db, self.turn_id, fields, inserted.lastrowid):
+                        if chat_memory.sync_turn(self.db, self.turn_id, inserted.lastrowid, fields):
                             self.deferred_memory = True
                     elif kind == "notice" and (fields.get("compaction") or {}).get("boundary_id"):
                         self.db.execute("INSERT OR REPLACE INTO memory_boundary SELECT native_id,? FROM turns WHERE id=?",
@@ -266,7 +266,7 @@ class TurnLog:
             with self.db:
                 self.db.execute("UPDATE turns SET finished=?, exit_code=?, outcome=? WHERE id=?",
                                 (finished, code, result, self.turn_id))
-                chat_memory.finished(self.db, self.turn_id, result)
+                chat_memory.sync_turn(self.db, self.turn_id)
 
         if immediate:
             self.retry(drain=True)
@@ -288,7 +288,7 @@ def interrupt_running_turn(db, turn_id, finished):
         changed = db.execute("UPDATE turns SET outcome='interrupted', finished=? WHERE id=? AND outcome='running'",
                              (finished, turn_id)).rowcount
         if changed:
-            chat_memory.finished(db, turn_id, "interrupted")
+            chat_memory.sync_turn(db, turn_id)
         return changed
     return 0
 
@@ -641,19 +641,6 @@ def compaction_drop(before, after):
     (Real Claude Code compactions have gone unreported: 25 in one long chat, none saved.)"""
     return (type(before) is int and type(after) is int
             and before >= COMPACTION_DROP_FROM and 0 < after * 10 <= before * 6)
-
-
-def compaction_seen(db, native_id, agent, boundary_id):
-    if not boundary_id:
-        return False
-    try:
-        return db.execute(
-            """SELECT 1 FROM turns t JOIN turn_events e ON e.turn_id=t.id
-               WHERE t.native_id=? AND t.agent=? AND e.kind='notice'
-                 AND json_extract(e.payload, '$.compaction.boundary_id')=? LIMIT 1""",
-            (native_id, agent, boundary_id)).fetchone() is not None
-    except sqlite3.Error:
-        return False
 
 
 def compaction_point(db, agent, model):

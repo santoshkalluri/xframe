@@ -14,7 +14,7 @@ import textsafe
 # Quotes share a small envelope with stable references to anything that does not fit.
 LIMIT = 768
 MAX_ROWS = 6
-USAGE = "/constraints · /constraints add WORDS · /constraints drop ID"
+USAGE = "/constraints · /constraints add WORDS · /constraints drop ID · /constraints answered TURN"
 RULE = re.compile(
     r"^(?:(?:for (?:this|the) [^,:\n]{1,64})[,:]\s+)?(?:please\s+)?"
     r"(?:never(?!\s+mind\b)|always(?!\s+an?\b)|do not|don['’]t|must|"
@@ -37,14 +37,25 @@ CHOICE = re.compile(r"use (.+?)(?:,?\s+)(?:not|instead of|rather than)\s+(.+)", 
 # ("ok cool but dont touch the old folder its legacy"). A word that only describes ("i dont know",
 # "it never adds") or asks ("dont you think") is left out.
 _NOT_AN_ORDER = (r"(?:you\b|know|underst\w*|undrest\w*|think|thik|remember|see|get|have|worry|mind|care|want|need|"
-                 r"like|feel|bother|\w+[^s\W]s\b|on\b|an?\b|the\b)")
+                 r"like|feel|bother|saw|thought|knew|heard|had|was|were|did|got|went|said|been|\w+ed\b|"
+                 r"\w+[^s\W]s\b|on\b|an?\b|the\b)")
+_A_GUESS = r"(?:broken|wrong|missing|somewhere|around|here|there|why|an?\b|the\b|some\b|joking|kidding)"
 SPOKEN = re.compile(
     r"(?<![\w'’])(?:(?P<order>do\s?n['’]?t|do not|never|always)(?!\s+" + _NOT_AN_ORDER + r")"
-    r"|make sure|from now on|going forward|under no circumstances|must(?!\s+(?:have|be an?)\b)"
-    r"|(?:has|have) to\s?be|not allowed|off limits|is legacy|out of (?:plan|scope)"
+    r"|make sure|from now on|from here on|going forward|for all future|every time|under no circumstances"
+    r"|must(?!\s+(?:have|be\s+" + _A_GUESS + r")\b)"
+    r"|(?:has|have) to\s?be(?!\s+" + _A_GUESS + r")|not allowed|off limits|is legacy|out of (?:plan|scope)"
+    r"|no more|only use|stick with|remember to|i want every|(?:pls|please) no\b|no \w+ing\b(?=.*\bwithout\b)"
     r"|(?:i|we)(?: have|['’]ve)? (?:decided|agreed)|my decision is)(?![\w'’])", re.I)
 _DESCRIBES = re.compile(r"(?:i|we|it|its|it's|that|this|they|he|she|you|u|who|which|what|why|how|if|when|is|are|was|be|"
                         r"still|just|really|can|could|would|will|did|does|do|to|not)", re.I)
+_TELLS_A_STORY = re.compile(r"(?:never|always)\s+(?:saw|thought|knew|heard|had|was|were|did|got|went|said|been|"
+                            r"wondered|wanted|liked|loved|hated)\b", re.I)
+_GUESSES = re.compile(r"\bmust be\s+" + _A_GUESS, re.I)
+_ASKS = re.compile(r"(?:why|how|what|where|who|when|which)\b", re.I)
+# A pasted log is not the owner speaking: a line that opens with a date or clock time, or carries a log level.
+_LOG_LINE = re.compile(r"^\s*\[?(?:\d{4}-\d\d-\d\d|\d\d:\d\d(?::\d\d)?|[A-Z][a-z]{2} +\d{1,2} \d\d:\d\d)"
+                       r"|\b(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL)\b")
 
 
 _QUOTED = re.compile(r'`[^`\n]*`|"[^"\n]*"|“[^”\n]*”')
@@ -53,6 +64,8 @@ _ONLY_IF = {"if", "whether", "wonder", "unless"}
 
 def _spoken_rule(words):
     bare = _QUOTED.sub(" ", words)
+    if _ASKS.match(bare) or _LOG_LINE.search(bare):
+        return False
     question = bare.rstrip().endswith("?")
     for cue in SPOKEN.finditer(bare):
         order = cue.group("order")
@@ -95,13 +108,16 @@ def _sentences(text):
 
 
 def sentences(message):
+    if sum(1 for line in message.splitlines() if _LOG_LINE.match(line)) >= 2:
+        return                                   # a pasted log: nothing in it is a rule
     for paragraph in _prose(message):
         for raw in _sentences(paragraph):
             words = re.sub(r"^[-*•]\s+", "", raw.strip())
             if not words:
                 continue
             if _spoken_rule(words) or not words.endswith("?") and (
-                    RULE.match(words) or FORGET.fullmatch(words) or PERMISSION.fullmatch(words)):
+                    RULE.match(words) and not _TELLS_A_STORY.match(words) and not _GUESSES.search(words)
+                    or FORGET.fullmatch(words) or PERMISSION.fullmatch(words)):
                 yield words
 
 
@@ -179,7 +195,12 @@ def question(text):
     paragraph = re.split(r"\n[ \t]*\n", text)[-1].strip()
     if paragraph.startswith((">", "```", "~~~")):
         return ""
-    return paragraph
+    # Keep the original spacing between consecutive closing questions.
+    start = 0
+    for boundary in BOUNDARIES.finditer(paragraph):
+        if boundary.lastgroup and paragraph[boundary.start() - 1] != "?":
+            start = boundary.end()
+    return paragraph[start:].strip()
 
 
 def final_question(data):
@@ -214,7 +235,7 @@ def _owner(data):
     return data.get("text", "")
 
 
-def user_event(db, turn, data, event_id=None):
+def user_event(db, turn, data, event_id=None, *, include_rules=True):
     words = _owner(data) if isinstance(data, dict) else ""
     if not isinstance(words, str) or not words or words.startswith("/"):
         return False
@@ -225,11 +246,11 @@ def user_event(db, turn, data, event_id=None):
     # A big paste (or a list of many short instructions) is already safely in
     # history. Save its address now and parse it once the agent has the prompt.
     if event_id is not None and (len(words) > 2048 or sum(words.count(c) for c in ".!?\n") > 12
-                                 or pending(db, chat)):
+                                 or _pending_paste(db, chat)):
         db.execute("INSERT INTO memory_pending(event,chat) VALUES(?,?)", (event_id, chat))
         return True
     if words.strip() and not words.lstrip().startswith("/"):
-        _apply_words(db, turn, chat, sid, sentences(words), owner_questions(words))
+        _apply_words(db, turn, chat, sid, sentences(words) if include_rules else (), owner_questions(words))
     return False
 
 
@@ -246,11 +267,11 @@ def _apply_words(db, turn, chat, sid, rules, questions):
         _save_question(db, chat, sid, turn, "owner", asked)
 
 
-def pending(db, chat):
+def _pending_paste(db, chat):
     return db.execute("SELECT 1 FROM memory_pending WHERE chat=? LIMIT 1", (chat,)).fetchone() is not None
 
 
-def drain(db, chat):
+def _drain_pastes(db, chat):
     # Two windows may reach the same event. Parse outside the writer lock,
     # then claim its address and apply the derived rows in one transaction.
     while row := db.execute("""
@@ -313,7 +334,7 @@ def finished(db, turn, outcome):
     if outcome not in ("completed", "failed", "interrupted", "crashed") or not (place := _place(db, turn)):
         return
     chat, sid = place
-    drain(db, chat)
+    _drain_pastes(db, chat)
     prompt = db.execute("SELECT CAST(payload AS BLOB) FROM turn_events WHERE turn_id=? AND kind='user' AND json_valid(payload) "
                         "ORDER BY seq LIMIT 1", (turn,)).fetchone()
     if not prompt:
@@ -332,6 +353,9 @@ def finished(db, turn, outcome):
         return
     pending = db.execute("SELECT turn FROM chat_questions WHERE chat=? AND speaker='owner'", (chat,))
     if outcome == "completed" and any(_owner(data) or row[0] == turn for row in pending):
+        # The same agent has now answered the owner in the same session, with the earlier question in
+        # front of it: older unanswered questions to it stop being shown. Nothing for the owner to tidy.
+        # `/constraints answered TURN` clears one by hand before that.
         for entry in _related(db, chat, sid):
             db.execute("DELETE FROM chat_questions WHERE chat=? AND session=? AND speaker='owner' AND turn<=?",
                        (chat, entry, turn))
@@ -343,13 +367,113 @@ def finished(db, turn, outcome):
         _save_question(db, chat, sid, turn, "agent", asked)
 
 
+def _install_index(db):
+    # Both builds write these source tables. Record completion separately because
+    # a running turn can finish after another entry has sent a newer message.
+    db.execute("CREATE TABLE memory_cursor(chat TEXT PRIMARY KEY, sequence INTEGER NOT NULL)")
+    db.execute("""CREATE TABLE memory_changes(sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+               chat TEXT, turn INTEGER, event INTEGER, outcome TEXT)""")
+    db.execute("CREATE INDEX changes_chat ON memory_changes(chat,sequence)")
+    chat = """coalesce(nullif(t.conversation,''),(SELECT conversation FROM agent_sessions
+              WHERE native_id=t.native_id),t.native_id)"""
+    eligible = "t.task_id IS NULL AND coalesce(t.conversation,'') NOT LIKE 'job:%'"
+    db.execute(f"""CREATE TRIGGER memory_after_turn_events AFTER INSERT ON turn_events
+               WHEN NEW.kind IN ('user','text')
+               BEGIN INSERT INTO memory_changes(chat,turn,event,outcome)
+               SELECT {chat},t.id,NEW.id,CASE WHEN NEW.kind='text' THEN t.outcome END
+               FROM turns t WHERE t.id=NEW.turn_id AND {eligible}
+               AND (NEW.kind='user' OR t.finished IS NOT NULL); END""")
+    db.execute(f"""CREATE TRIGGER memory_after_turns AFTER UPDATE OF finished ON turns
+               WHEN NEW.finished IS NOT NULL AND OLD.finished IS NULL
+               BEGIN INSERT INTO memory_changes(chat,turn,outcome)
+               SELECT {chat},t.id,t.outcome FROM turns t WHERE t.id=NEW.id AND {eligible}; END""")
+
+
+def _changes(db, chat):
+    return db.execute("SELECT 1 FROM memory_changes WHERE chat=? LIMIT 1", (chat,)).fetchone() is not None
+
+
+def pending(db, chat):
+    return _changes(db, chat) or _pending_paste(db, chat)
+
+
+def _sync(db, chat, event=None, data=None):
+    deferred = False
+    if not _changes(db, chat):
+        return deferred
+    with (nullcontext() if db.in_transaction else db):
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("""SELECT sequence,turn,event,outcome FROM memory_changes WHERE chat=?
+                          AND sequence>coalesce((SELECT sequence FROM memory_cursor WHERE chat=?),0)
+                          ORDER BY sequence""", (chat, chat)).fetchall()
+        for sequence, turn, source, outcome in rows:
+            if outcome is not None:
+                finished(db, turn, outcome)
+            else:
+                fields = data
+                if source != event:
+                    raw = db.execute("SELECT CAST(payload AS BLOB) FROM turn_events WHERE id=?", (source,)).fetchone()
+                    if not raw:
+                        continue
+                    fields = textsafe.stored(redact.deep(_fields(raw[0])))
+                if user_event(db, turn, fields, source):
+                    deferred = True
+        if rows:
+            last = rows[-1][0]
+            db.execute("INSERT OR REPLACE INTO memory_cursor VALUES(?,?)", (chat, last))
+            db.execute("DELETE FROM memory_changes WHERE chat=? AND sequence<=?", (chat, last))
+    return deferred
+
+
+def sync_turn(db, turn, event=None, data=None):
+    place = _place(db, turn)
+    return bool(place and _sync(db, place[0], event, data))
+
+
+def drain(db, chat):
+    _sync(db, chat)
+    _drain_pastes(db, chat)
+
+
+def _replay(db, indexed):
+    # A steer on an older running turn may arrive after another entry's newer turn.
+    # Replay the two timelines in observed order, reading only the payload being indexed.
+    timeline = db.execute("""
+        SELECT e.stamp,e.id,e.turn_id,NULL FROM turn_events e JOIN turns t ON t.id=e.turn_id
+        WHERE e.kind='user' AND t.task_id IS NULL
+        UNION ALL
+        SELECT finished,9223372036854775807,id,outcome FROM turns
+        WHERE finished IS NOT NULL AND task_id IS NULL ORDER BY 1,2,3""")
+    for _, event_id, turn, outcome in timeline:
+        if outcome:
+            finished(db, turn, outcome)
+            continue
+        raw = db.execute("SELECT CAST(payload AS BLOB) FROM turn_events WHERE id=?", (event_id,)).fetchone()[0]
+        prior = _place(db, turn) if indexed else None
+        user_event(db, turn, textsafe.stored(redact.deep(_fields(raw))),
+                   include_rules=not prior or event_id > indexed.get(prior[0], 0))
+
+
 def initialize(db):
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='chat_rules'").fetchone():
+    def exists(table):
+        return db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone()
+    if exists("memory_cursor") and exists("chat_rules"):
         return
-    # DDL and the one-time replay commit together. A second opener waits for the first.
     db.execute("BEGIN IMMEDIATE")
     with db:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='chat_rules'").fetchone():
+        if not exists("memory_cursor"):
+            _install_index(db)
+            if exists("chat_rules"):
+                # The preceding build kept source turns but had no cursor. Preserve
+                # its rule IDs and manual changes, and recover any later old-writer tail.
+                for chat, in db.execute("SELECT DISTINCT chat FROM memory_pending").fetchall():
+                    _drain_pastes(db, chat)
+                indexed = dict(db.execute("""SELECT r.chat,max(e.id) FROM chat_rules r
+                                          JOIN turn_events e ON e.turn_id=r.turn AND e.kind='user'
+                                          GROUP BY r.chat"""))
+                _replay(db, indexed)
+        if exists("chat_rules"):
             return
         db.execute("""CREATE TABLE chat_rules(id INTEGER PRIMARY KEY, chat TEXT NOT NULL, turn INTEGER,
                    words TEXT NOT NULL, subject TEXT NOT NULL, preferred TEXT, excluded TEXT, permission INTEGER NOT NULL,
@@ -371,20 +495,7 @@ def initialize(db):
         db.execute("""INSERT INTO memory_boundary SELECT t.native_id,max(e.id) FROM turns t JOIN turn_events e
                    ON e.turn_id=t.id WHERE e.kind='notice' AND json_valid(e.payload) AND
                    json_extract(e.payload,'$.compaction.boundary_id') IS NOT NULL GROUP BY t.native_id""")
-        # A steer on an older running turn may arrive after another entry's newer turn.
-        # Replay the two timelines in observed order, reading only the payload being indexed.
-        timeline = db.execute("""
-            SELECT e.stamp,e.id,e.turn_id,NULL FROM turn_events e JOIN turns t ON t.id=e.turn_id
-            WHERE e.kind='user' AND t.task_id IS NULL
-            UNION ALL
-            SELECT finished,9223372036854775807,id,outcome FROM turns
-            WHERE finished IS NOT NULL AND task_id IS NULL ORDER BY 1,2,3""")
-        for _, event_id, turn, outcome in timeline:
-            if outcome:
-                finished(db, turn, outcome)
-                continue
-            raw = db.execute("SELECT CAST(payload AS BLOB) FROM turn_events WHERE id=?", (event_id,)).fetchone()[0]
-            user_event(db, turn, textsafe.stored(redact.deep(_fields(raw))))
+        _replay(db, {})
 
 
 def command(db, chat, argument):
@@ -406,6 +517,12 @@ def command(db, chat, argument):
         if not db.in_transaction:
             db.execute("BEGIN IMMEDIATE")
         drain(db, chat)
+        if verb == "answered" and re.fullmatch(r"[0-9]{1,18}", rest.strip()):
+            turn = int(rest)
+            removed = db.execute("""DELETE FROM chat_questions WHERE chat=? AND turn=? AND
+                                 (speaker='agent' OR turn IN (SELECT id FROM turns WHERE id=?
+                                  AND outcome IN ('failed','crashed','interrupted')))""", (chat, turn, turn)).rowcount
+            return f"Marked turn {turn} answered." if removed else "No open question at that turn."
         if verb == "add" and rest.strip():
             turn = db.execute("SELECT max(id) FROM turns WHERE conversation=?", (chat,)).fetchone()[0]
             number = _record(db, chat, turn, redact.terminal(rest.strip()), manual=True)
@@ -418,93 +535,153 @@ def command(db, chat, argument):
     return USAGE
 
 
-def _questions(db, chat, names=None, *, bounded=False):
-    column = "substr(q.words,1,?)" if bounded else "q.words"
-    args = (LIMIT + 1, chat) if bounded else (chat,)
-    speakers = "('agent')" if bounded else "('agent','reviewer')"
-    query = f"""SELECT q.turn,q.speaker,{column},t.agent,q.session FROM chat_questions q
-                JOIN turns t ON t.id=q.turn WHERE q.chat=? AND
-                (q.speaker IN {speakers} OR t.outcome IN ('failed','crashed','interrupted'))
-                ORDER BY q.turn DESC"""
-    if bounded:
-        query += " LIMIT ?"
-        args += (MAX_ROWS + 1,)
-    for turn, speaker, words, agent, sid in db.execute(query, args):
+def _questions(db, chat, names=None, limit=LIMIT, *, reviewer=False):
+    # Only the newest three bodies are used. Older questions need just a turn address.
+    # A reviewer's question is for the owner's screen; a hand-over to an agent leaves it out.
+    speakers = "('agent','reviewer')" if reviewer else "('agent')"
+    rows = db.execute(f"""
+        SELECT q.turn,q.speaker,CASE WHEN row_number() OVER (ORDER BY q.turn DESC,q.rowid DESC)<=3
+                    THEN substr(q.words,1,?) END,t.agent,q.session
+        FROM chat_questions q JOIN turns t ON t.id=q.turn WHERE q.chat=? AND
+             (q.speaker IN {speakers} OR q.speaker='owner' AND t.outcome IN ('failed','crashed','interrupted'))
+        ORDER BY q.turn DESC,q.rowid DESC""", (limit + 1, chat))
+    newest, older = [], []
+    for turn, speaker, words, agent, sid in rows:
+        if words is None:
+            older.append(turn)
+            continue
         name = (None if speaker == "reviewer" else (names or {}).get(sid)) or agents.name(agent)
         origin = name if speaker != "owner" else f"owner to {name}"
-        yield turn, origin, redact.terminal(words)
+        newest.append((turn, origin, redact.terminal(words)))
+    return newest, older
 
 
-def question_lines(db, chat, names=None):
+def _question_summary(older, room):
+    if not older:
+        return ""
+    turns = sorted(set(older))
+    spans = []
+    start = end = turns[0]
+    for turn in turns[1:]:
+        if turn == end + 1:
+            end = turn
+        else:
+            spans.append(str(start) if start == end else f"{start}–{end}")
+            start = end = turn
+    spans.append(str(start) if start == end else f"{start}–{end}")
+    prefix = f"{len(older)} more open questions: xframe find --turn N"
+    summary = prefix + " · " + ", ".join(spans)
+    if len(summary) > room:
+        # A turn lookup also lists every open question number in its chat.
+        return f"{len(older)} more open questions: xframe find --turn {turns[0]} lists their turns"
+    return summary
+
+
+def question_lines(db, chat, names=None, *, width=None, actions=False):
+    import shutil
+    import textwrap
+
     drain(db, chat)
-    return [f"open question from {origin}: {words}" for _, origin, words in _questions(db, chat, names)]
+    width = max(1, width or shutil.get_terminal_size().columns)
+    limit = max(LIMIT, 2 * width)
+    newest, older = _questions(db, chat, names, limit, reviewer=True)
+    if not newest:
+        return []
+    try:
+        from rich.console import Console
+        from rich.text import Text
+    except ImportError:  # Plain mode also runs without Textual or Rich.
+        console = None
+    else:
+        console = Console(width=width)
+    lines = []
+    for turn, origin, words in newest:
+        prefix = f"open question from {origin}: "
+        action = f" · /constraints answered {turn}" if actions and origin.startswith("owner to ") else ""
+        line = prefix + " ".join(words.splitlines()) + action
+        wrapped = ([part.plain.rstrip() for part in Text(line).wrap(console, width)]
+                   if console else textwrap.wrap(line, width))
+        if len(words) > limit or len(wrapped) > 2:
+            excerpt = wrapped[0]
+            if console:
+                first_line = Text(excerpt)
+                first_line.truncate(width - 1)
+                excerpt = first_line.plain
+            else:
+                excerpt = excerpt[:width - 1]
+            address = f"xframe find --turn {turn}"
+            if action and len(action + address) <= width:
+                address = f"/constraints answered {turn} · {address}"
+            lines.append(f"{excerpt}…\n{address}")
+        else:
+            lines.append("\n".join(wrapped))
+    if older:
+        lines.append(_question_summary(older, width))
+    return lines
 
 
 @dataclass(frozen=True)
 class Block:
     text: str = ""
-    kept: int = 0
+    kept: int | None = None
+    questions_only: bool = False
 
 
 def block(db, chat, names=None):
     drain(db, chat)
-    active = "FROM chat_rules WHERE chat=? AND active=1 AND replaced IS NULL"
-    rules = db.execute("SELECT id,turn,substr(words,1,?),manual " + active + " ORDER BY id DESC LIMIT ?",
-                       (LIMIT + 1, chat, MAX_ROWS + 1)).fetchall()
-    rows = []
-    kept = 0
-    footer = "Exact words: xframe find rule:N or xframe find --turn N. All rules: /constraints."
-    room = LIMIT - len(footer) - 1
-    used_lines = 0
-    omitted = False
-
-    def add(line, reserve=0):
-        nonlocal room, used_lines
-        size = len(line) + bool(rows)
-        height = 1 + line.count("\n")
-        if used_lines + height > MAX_ROWS or size + reserve > room:
-            return False
-        rows.append(line)
-        room -= size
-        used_lines += height
-        return True
-
-    # Reserve space for the newest rule even if several agents left questions.
-    for turn, origin, words in _questions(db, chat, names, bounded=True):
-        if rules and used_lines >= MAX_ROWS - 2:
-            omitted = True
-            break
-        reserve = 180 if rules else 0
-        line = f"Open · turn {turn} · open question from {origin}: {words}"
-        if (rules and used_lines + 1 + line.count("\n") > MAX_ROWS - 2) or not add(line, reserve):
-            omitted = True
-            if not add(f"Open · question from {origin} · xframe find --turn {turn}", reserve):
-                break
-
+    active = "FROM chat_rules WHERE chat=:chat AND active=1 AND replaced IS NULL"
+    rules = db.execute(f"""SELECT id,turn,substr(words,1,:chars),manual,
+                        (SELECT min(id) {active}), (SELECT count(*) {active})
+                        {active} ORDER BY id DESC LIMIT :rows""",
+                       dict(chat=chat, chars=LIMIT + 1, rows=MAX_ROWS + 1)).fetchall()
+    newest, older = _questions(db, chat, names)
+    questions = [f"Open · question from {origin} · xframe find --turn {turn}" for turn, origin, _ in newest]
+    # A user-defined entry label must not crowd out a turn address.
+    questions = [line if len(line) <= 96 else f"Open · xframe find --turn {turn}"
+                 for line, (turn, _, _) in zip(questions, newest)]
+    if older:
+        questions.append(_question_summary(older, 160))
+    header = []
     if rules:
-        add("Active owner rules, newest first. On conflict, use the newest owner instruction.")
+        header.append("Active owner rules, newest first. On conflict, use the newest owner instruction.")
+        first, total = rules[0][4:]
     elif db.execute("SELECT 1 FROM chat_rules WHERE chat=? LIMIT 1", (chat,)).fetchone():
-        add("No earlier owner rules are active.")
-    for index, (number, turn, words, manual) in enumerate(rules):
+        header.append("No earlier owner rules are active.")
+    quotes = []
+
+    def render():
+        rows = [*questions, *header, *quotes]
+        if len(quotes) < len(rules):
+            last = rules[len(quotes)][0]
+            if last - first + 1 == total - len(quotes):
+                rows.append(f"rules {first} to {last} are kept too: xframe find rule:N reads one")
+            else:
+                rows.append(f"other active rule IDs are in {first} to {last}: xframe find rule:N reads one")
+        return "\n".join(rows)
+
+    def fits():
+        text = render()
+        return len(text) <= LIMIT and len(text.splitlines()) <= MAX_ROWS + (len(quotes) < len(rules))
+
+    def quote_rule(row):
+        number, turn, words, manual = row[:4]
         origin = f"manual #{number}" if manual else f"turn {turn}"
-        reserve = 45 if index + 1 < len(rules) else 0
-        if (used_lines < MAX_ROWS - bool(reserve)) and add(f"{origin} · {words}", reserve):
-            kept += 1
-            continue
-        omitted = True
-        # Keep a stable address for a long newest rule, then list the oldest
-        # remaining rules individually while their short references fit.
-        if index == 0:
-            add(f"Rule #{number} · {origin}")
-        older = db.execute("SELECT id,turn,manual " + active + " AND id<=? ORDER BY id LIMIT ?",
-                           (chat, number, MAX_ROWS))
-        for rule_id, source, by_hand in older:
-            if rule_id == number and index == 0:
-                continue
-            origin = "manual" if by_hand else f"turn {source}"
-            if not add(f"Rule #{rule_id} · {origin}"):
+        return f"{origin} · {words}"
+
+    # Reserve the newest full rule first, while every question still has an address.
+    if rules:
+        quotes.append(quote_rule(rules[0]))
+        if not fits():
+            quotes.clear()
+    for index, (turn, origin, words) in enumerate(newest):
+        address = questions[index]
+        questions[index] = f"Open · turn {turn} · open question from {origin}: {words}"
+        if not fits():
+            questions[index] = address
+    if quotes:
+        for rule in rules[1:MAX_ROWS - 1]:
+            quotes.append(quote_rule(rule))
+            if not fits():
+                quotes.pop()
                 break
-        break
-    if omitted:
-        rows.append(footer)
-    return Block("\n".join(rows), kept)
+    return Block(render(), len(quotes) if rules else None, bool(newest and not rules))

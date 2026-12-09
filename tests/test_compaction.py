@@ -100,7 +100,7 @@ class CompactionTests(unittest.TestCase):
             self.assertIn(CODEX, saved(box, "notice"))
             self.assertNotIn(ACTIVE, output)
 
-    def test_codex_boundary_id_is_remembered_when_resuming_a_chat(self):
+    def test_codex_boundary_id_can_repeat_when_resuming_a_chat(self):
         with Sandbox() as box:
             ws = Workspace(box.db, box.workspace)
             ws.set_agent("codex")
@@ -109,11 +109,11 @@ class CompactionTests(unittest.TestCase):
             ws = Workspace(box.db, box.workspace)
             ws.set_agent("codex")
             ws.resume(native_id)
-            self.assertNotIn(CODEX, plain_turn(ws, "compactend"))
+            self.assertIn(CODEX, plain_turn(ws, "compactend"))
             other = Workspace(box.db, box.workspace)
             other.set_agent("codex")
             self.assertIn(CODEX, plain_turn(other, "compactend"))
-            self.assertEqual(saved(box, "notice").count(CODEX), 2)
+            self.assertEqual(saved(box, "notice").count(CODEX), 3)
 
     def test_claude_labels_its_manual_slash_command(self):
         with Sandbox() as box:
