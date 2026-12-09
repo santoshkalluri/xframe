@@ -265,12 +265,17 @@ class PlainRecovery(unittest.TestCase):
             with self.subTest(how=how), Sandbox(FAKE_DELAY="0.2") as box, terminal(box, plain=True) as app:
                 row = self.start_turn(app, "route one cut turn")
                 app.stop(how)
-                self.assertEqual(self.state(box, row), ("running", None))
+                if how == signal.SIGKILL:
+                    self.assertEqual(self.state(box, row), ("running", None))
                 app.start()
                 outcome, finished = self.state(box, row)
                 self.assertEqual(outcome, "interrupted")
                 self.assertGreaterEqual(finished, row["started"])
-                app.wait_screen(STOPPED)
+                if how == signal.SIGKILL:
+                    app.wait_screen(STOPPED)
+                # A hang-up: since WAITFIX plain mode leaves in order, as the full screen does. It files the
+                # reply as stopped itself (and clears its bytes from the database's side files), so the next
+                # start has nothing to recover and prints no notice.
                 app.send("/resume " + row["native_id"][:8])
                 app.wait_screen("resumed Codex")
 
