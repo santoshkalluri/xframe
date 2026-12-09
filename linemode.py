@@ -59,7 +59,7 @@ HELP = f"""  /new               start a new chat
                      {reply_structure.PROOF}
   /review AGENT     ask another agent to review the selected agent's last finished ordinary reply
   /review show      show the review request without sending it
-  /constraints      list chat rules, add WORDS or drop ID
+  /constraints      list rules, add WORDS, drop ID or mark a question answered TURN
   /aware [on|off]   show or set automatic chat awareness
   /skills           list skills, named and used counts, and cue totals
   /skills on|off|why  set additions or explain the last decision
@@ -742,7 +742,7 @@ def _run_lines(db, reader):
                     turns = "1 saved turn. The full screen shows it." if count == 1 else (
                         f"{count} saved turns. The full screen shows them.")
                     out(f"  resumed {ws.name}: {one_line(name, 60)}. {turns}")
-                    for line in chat_memory.question_lines(db, ws.thread.id):
+                    for line in chat_memory.question_lines(db, ws.thread.id, actions=True):
                         out(line)
                     if sessions.fresh_was_cut(db, ws.thread.id, ws.session):
                         out(fresh.previous(ws.name))

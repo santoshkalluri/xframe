@@ -25,7 +25,7 @@ class Memory(unittest.TestCase):
         talk(self.ws, "Next. [fake:bookquiet]")
         self.assertNotIn("Never publish draft notes.", last_prompt(self.box, "codex"))
 
-    def test_compaction_without_rules_records_zero_once(self):
+    def test_compaction_without_rules_consumes_boundary_silently(self):
         import aware
         import json
         ws = plain_source(self.box, "Read the cover. [fake:bookquiet]")
@@ -34,7 +34,7 @@ class Memory(unittest.TestCase):
         saved = self.box.db.execute("SELECT e.payload FROM turn_events e JOIN turns t ON t.id=e.turn_id "
                                     "WHERE t.native_id=? AND e.kind='user' ORDER BY e.id DESC LIMIT 1",
                                     (ws.session,)).fetchone()
-        self.assertIn("kept: 0 of your rules", aware.saved_row(json.loads(saved[0])))
+        self.assertNotIn("kept:", aware.saved_row(json.loads(saved[0])))
         self.assertIsNone(self.box.db.execute("SELECT event FROM memory_boundary WHERE session=?",
                                               (ws.session,)).fetchone())
 
@@ -136,8 +136,7 @@ class Memory(unittest.TestCase):
         asyncio.run(self.ws.constraints("add " + rule))
         kept = memory.block(self.box.db, self.chat)
         self.assertLessEqual(len(kept.text), memory.LIMIT)
-        self.assertIn("Rule #14", kept.text)
-        self.assertIn("Rule #1", kept.text)
+        self.assertIn("rules 1 to 14 are kept too", kept.text)
         self.assertIn("xframe find rule:N", kept.text)
         found = lookup.read(self.box.db_path, self.box.workspace, ["rule:14"], None)
         self.assertTrue(found.endswith(rule))

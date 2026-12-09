@@ -171,7 +171,8 @@ def left_out_line(count):
 
 def summary_fields(pack):
     return dict(focus=pack.focus, counts=pack.counts, older=len(pack.left_out),
-                cut=pack.cut, running=pack.running, memory_kept=pack.memory.kept)
+                cut=pack.cut, running=pack.running, memory_kept=pack.memory.kept,
+                memory_questions=pack.memory.questions_only)
 
 
 class ShortLine(str):
@@ -314,6 +315,31 @@ def entry_names(entries, aliases, turns, names=None):
     return entry_name
 
 
+def recent_changes(db, conversation):
+    """Lower bounds on observed changes. A command needs a change outside its own reply."""
+    return db.execute("""
+        SELECT t.id, max(t.started, coalesce(max(CASE WHEN json_extract(f.value,'$.kind')!='removed'
+               THEN json_extract(f.value,'$.ctime_ns') / 1000000000 END), t.started)) AS changed
+        FROM turns t JOIN turn_events e ON e.turn_id=t.id, json_each(e.payload,'$.files') f
+        WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
+               (SELECT native_id FROM agent_sessions WHERE conversation=?)))
+        AND t.task_id IS NULL AND e.kind='chat_evidence' AND json_valid(e.payload)
+        AND json_extract(f.value,'$.kind') NOT IN ('reported','')
+        GROUP BY t.id ORDER BY changed DESC LIMIT 2
+        """, (conversation, conversation)).fetchall()
+
+
+def mark_earlier_checks(commands, turn, changes):
+    last_change = next((stamp for source, stamp in changes if source != turn["id"]), None)
+    if last_change is None:
+        return
+    for command in commands:
+        end = command.get("end") or turn["finished"]
+        if (command.get("check") and command.get("exit_code") == 0 and command.get("foreground") is not False
+                and end is not None and max(turn["started"], end) < last_change):
+            command["ended_before_change"] = True
+
+
 def load(db, conversation, native_id, name, *, names=None, pending=(), whole=False, show_awareness=False):
     """Read the saved records on the caller's SQLite thread. The file look happens in pack()."""
     preview = Preview(reply_pack.safe(name))
@@ -403,6 +429,7 @@ def load(db, conversation, native_id, name, *, names=None, pending=(), whole=Fal
             break
     preview.left_out = [row["id"] for row in missed[len(kept):]]
 
+    changes = recent_changes(db, conversation)
     newest_ordinary = None
     review_sources = {}
     for row, prompts, who, request, verdict, lines in reversed(kept):
@@ -435,6 +462,7 @@ def load(db, conversation, native_id, name, *, names=None, pending=(), whole=Fal
             entry = entries.get(session)
             folder = Path(path_from_key(entry["workspace"])) if entry else None
             preview.books.append((folder, book))
+        mark_earlier_checks(book["commands"], row, changes)
         outputs = reply_pack.failed_output(db, turn_id, book)
         for index, command in enumerate(book["commands"]):
             stamp = command.get("start")

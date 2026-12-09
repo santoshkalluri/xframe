@@ -372,6 +372,7 @@ class Workspace:
         self.session = agents.get(row["agent"]).resume_session(native_id)
         self.entry_choice = None
         self.thread.id = row["conversation"] or native_id
+        chat_memory.drain(self.db, self.thread.id)
         self.fresh = False
         self.task = row["task_id"]
         self.agent = row["agent"]
@@ -898,6 +899,7 @@ class Workspace:
         # A compaction saved after the last saved reading explains the next lower reading.
         compaction_reported = history.compacted_since_reading(self.db, native_id)
         seen_fall = False
+        compacted_ids = set()
         try:
             self.turn_agent = self.agent
             if observe:
@@ -1041,8 +1043,10 @@ class Workspace:
                     if seen_fall:               # its lower reading came first and is already marked
                         seen_fall = False
                         continue
-                    if history.compaction_seen(self.db, native_id, self.agent, event.boundary_id):
+                    if event.boundary_id in compacted_ids:
                         continue
+                    if event.boundary_id:
+                        compacted_ids.add(event.boundary_id)
                     window = history.compaction_window(self.db, self.agent, reported_model)
                     event = compaction_notice(self.name, reported_model, event, window)
                 if isinstance(event, events.Context):
