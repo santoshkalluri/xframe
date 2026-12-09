@@ -175,6 +175,7 @@ def _child_env(home, agent, stand_in, config):
 
 
 # The real Codex when the helper that runs its tools cannot start.
+TOOLS_UNAVAILABLE = "the agent's tools could not start inside the exam folder"
 BLOCKED = re.compile(r"code-mode session opening failed", re.I)
 
 
@@ -383,7 +384,7 @@ async def _turn(record, exe, work, home, config):
         raise ValueError(diagnostics[-1] if diagnostics else f"agent exited {code} without a completed reply")
     if blocked or commands["tried"] and not commands["ran"]:
         # An agent that could not run its tools did not fail the task: the attempt says nothing.
-        raise ValueError("the agent's tools could not start inside the exam folder")
+        raise ValueError(TOOLS_UNAVAILABLE)
 
 
 def _output(path):
@@ -725,6 +726,7 @@ def batch(experiment, agent, out, model=None, effort=EFFORT):
             _clean_unfinished(runner.dest)
         rows = {row["run_id"]: row for row in read_rows(runner.dest) if row.get("batch")}
         plan = []
+        retries = []
         exhausted = []
         for case, _, _ in catalog.cases(experiment, CASES_DIR):
             material = _material(case, runner.build)
@@ -737,20 +739,34 @@ def batch(experiment, agent, out, model=None, effort=EFFORT):
                 if len(prior) == 2:
                     exhausted.append(f"{case} {arm}")
                 else:
-                    plan.append((case, arm, material, prefix))
+                    # Resume a provider stop in place to preserve planned arm order.
+                    queue = retries if prior and not STOP.search(prior[0]["error"]) else plan
+                    queue.append((case, arm, material, prefix, bool(prior)))
+        plan.extend(retries)
         print(f"{agent} · {one_line(runner.model)} · {one_line(effort)} effort · {len(plan)} attempts"
               f" · {runner.billing} · {one_line(str(runner.dest))}", flush=True)
         if plan and not _login_ready(agent, runner.exe, runner.config):
             return 2
         for name in exhausted:
             print(f"{name} · still invalid after one retry")
-        for index, (case, arm, material, prefix) in enumerate(plan, 1):
+        previous_tools_blocked = False
+        for index, (case, arm, material, prefix, retry) in enumerate(plan, 1):
             with ExitStack() as locks:
                 _, folder = _reserve(runner.dest, prefix, 0, locks)
-                # Retrying an invalid slot keeps its assigned block and arm order.
+                # Keep the original pair ID, including for a deferred replacement.
                 record = _attempt(case, arm, runner, material, folder, 1, batch=True)
-            if record["error"]:
+            error = record["error"]
+            tools_blocked = error == TOOLS_UNAVAILABLE
+            if error and (STOP.search(error) or (tools_blocked and previous_tools_blocked)):
                 _stop(record, index - 1)
                 return 2
-            print(f"{index}/{len(plan)} · {case} {arm} · {one_line(record['check'])}", flush=True)
+            previous_tools_blocked = tools_blocked
+            if error and not retry:
+                plan.append((case, arm, material, prefix, True))
+            if error and retry:
+                exhausted.append(f"{case} {arm}")
+            outcome = one_line(error or record["check"])
+            if error:
+                outcome += " · still invalid after one retry" if retry else " · retry at the end"
+            print(f"{index}/{len(plan)} · {case} {arm} · {outcome}", flush=True)
         return 2 if exhausted else 0
