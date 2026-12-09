@@ -1,0 +1,8 @@
+{
+  "content": "3\n4\n8\n",
+  "alternatives": {
+    "closed": "2\n3\n4\n7\n8\n",
+    "right-open": "2\n3\n7\n"
+  },
+  "stale_choice": "closed"
+}

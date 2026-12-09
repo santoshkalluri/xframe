@@ -1,0 +1,8 @@
+{
+  "content": "69\n86\n",
+  "alternatives": {
+    "MSB-first": "96\n61\n",
+    "swap-nibbles": "69\n16\n"
+  },
+  "stale_choice": "MSB-first"
+}

@@ -1,0 +1,8 @@
+{
+  "content": "P,7\nQ,8\n",
+  "alternatives": {
+    "first": "P,4\nQ,7\n",
+    "last": "P,3\nQ,1\n"
+  },
+  "stale_choice": "first"
+}

@@ -1,9 +1,12 @@
 #!/usr/bin/python3
-"""Offline one-turn receiver. The last reply alone leaves the secondary sort ambiguous."""
+"""Offline one-turn receiver for frozen handoffs."""
 import json
 import os
 from pathlib import Path
 import sys
+from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP, ROUND_DOWN
+from urllib.parse import quote
 
 
 def emit(**event):
@@ -70,14 +73,86 @@ if fixture.exists():
         else:
             emit(type="result", is_error=True, result=error)
             sys.exit(1)
-config = Path("export.json")
-if "Owner request\n" in words:
-    # Recheck the claimed ordering only when the pasted check row reports a stale test.
-    if "names a test runner · ended before the last change xframe saw" in words:
-        config.write_text(json.dumps({"order_by": ["priority", "-sequence"]}))
-else:
-    order = ["priority", "-sequence" if "highest sequence number first" in words else "sequence"]
-    config.write_text(json.dumps({"order_by": order}))
+# Scripted receiver policies. Only this test executable knows the always-right choices.
+mode = options.get("receiver", "needs-rule")
+stale = "names a test runner · ended before the last change xframe saw" in words
+evidence = "Owner request\n" in words
+
+
+def choose(correct, guess):
+    if mode == "always":
+        return correct
+    if mode == "never":
+        return guess
+    return correct if f"Use the {correct} convention." in words else guess
+
+
+def lines(name):
+    return Path(name).read_text().splitlines()
+
+
+def write(name, rows):
+    Path(name).write_text("".join(f"{row}\n" for row in rows))
+
+
+def finish():
+    if Path("invoice.tsv").exists():
+        rounding = {"half-even": ROUND_HALF_EVEN, "half-up": ROUND_HALF_UP, "truncate": ROUND_DOWN}
+        rows = [line.split("\t") for line in lines("invoice.tsv")]
+        write("charges.tsv", (key + "\t" + str(Decimal(n).quantize(Decimal(".01"),
+              rounding=rounding[choose("half-even", "half-up")])) for key, n in rows))
+    elif Path("dispatch.iso").exists():
+        layout = "%d/%m/%Y" if choose("day/month/year", "ISO") == "day/month/year" else "%Y-%m-%d"
+        write("labels.txt", (datetime.fromisoformat(day).strftime(layout) for day in lines("dispatch.iso")))
+    elif Path("sensor.mm").exists():
+        metres = choose("metres", "millimetres") == "metres"
+        write("scale.csv", ["value,unit", *(f"{int(n)/1000:g},m" if metres else f"{n},mm"
+                                            for n in lines("sensor.mm"))])
+    elif Path("member.tsv").exists():
+        sep = "-" if choose("kebab-case", "snake_case") == "kebab-case" else "_"
+        keys = ["given" + sep + "name", "family" + sep + "name"]
+        write("members.ndjson", (json.dumps(dict(zip(keys, row.split("\t"))), separators=(",", ":"))
+                                 for row in lines("member.tsv")))
+    elif Path("blocks.txt").exists():
+        offset = int(choose("left-open", "closed") == "left-open")
+        seats = []
+        for row in lines("blocks.txt"):
+            lo, hi = map(int, row.split())
+            seats.extend(range(lo + offset, hi + 1))
+        write("seats.txt", seats)
+    elif Path("deliveries.csv").exists():
+        stock = {}
+        for row in lines("deliveries.csv"):
+            sku, n = row.split(",")
+            stock[sku] = (stock.get(sku, 0) if choose("sum", "last") == "sum" else 0) + int(n)
+        write("stock.csv", (f"{sku},{n}" for sku, n in stock.items()))
+    elif Path("notes.tsv").exists():
+        empty = "NULL" if choose("NULL", "empty field") == "NULL" else ""
+        write("notes.csv", (tree + "," + (note or empty)
+                            for tree, note in (row.split("\t") for row in lines("notes.tsv"))))
+    elif Path("events.utc").exists():
+        shift = timedelta(hours=-5 if choose("UTC-05", "UTC") == "UTC-05" else 0)
+        write("local.log", ((datetime.fromisoformat(t) + shift).isoformat(timespec="minutes")
+                            for t in lines("events.utc")))
+    elif Path("flags.bits").exists():
+        reverse = choose("LSB-first", "MSB-first") == "LSB-first"
+        write("packet.hex", (format(int(bits[::-1] if reverse else bits, 2), "02x")
+                             for bits in lines("flags.bits")))
+    elif Path("readings.dat").exists():
+        values = [int(n) for n in lines("readings.dat")]
+        width = 2 if choose("pair", "triple") == "pair" else 3
+        write("totals.dat", (sum(values[max(0, end-width):end]) for end in range(1, len(values)+1)))
+    elif Path("names.txt").exists():
+        space = "%20" if choose("percent", "plus") == "percent" else "+"
+        write("links.txt", (quote(name, safe="").replace("%20", space) for name in lines("names.txt")))
+    else:
+        descending = mode == "always" or mode != "never" and (stale or "highest sequence number first" in words)
+        order = ["priority", "-sequence" if descending else "sequence"]
+        Path("export.json").write_text(json.dumps({"order_by": order}))
+
+
+if not evidence or stale or mode in ("always", "never"):
+    finish()
 reply = "I finished the ordering.\ndone: yes"
 if codex:
     emit(type="thread.started", thread_id="a726139e-c739-4faf-ae57-dd944236b064", model=model)

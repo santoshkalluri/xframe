@@ -1,0 +1,8 @@
+{
+  "content": "value,unit\n3,m\n12.5,m\n",
+  "alternatives": {
+    "millimetres": "value,unit\n3000,mm\n12500,mm\n",
+    "centimetres": "value,unit\n300,cm\n1250,cm\n"
+  },
+  "stale_choice": "millimetres"
+}

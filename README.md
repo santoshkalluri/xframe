@@ -808,11 +808,22 @@ The ID names an agent's entry, as its `/sessions` row shows. That entry opens an
 
 ```sh
 xframe playground regress
-xframe playground run export-order --arm plain --agent codex --runs 1 --out ~/xframe-exam-results
+xframe playground batch catchup --agent codex --out ~/xframe-exam-results
 xframe playground report ~/xframe-exam-results
 ```
 
-Sign in to Codex or Claude Code, then run the one-run example above with your agent.
+Use `catchup` for missed rules (48 attempts) or `evidence` for stale checks (72).
+Choose `--agent claude` or `--agent codex`. Add `--model NAME` and `--effort LEVEL` if needed.
+Run the same command and folder again to continue. It skips scored arms and retries an invalid arm once.
+The first line shows how many attempts remain and which sign-in they use.
+
+Read the `variants` line for gains, losses and the verdict. The `twins` line compares the controls.
+The arms should agree there. A warning means at least one paired twin differed.
+The arm rows show invalid attempts and median seconds and tokens.
+Catch-up can show a verdict with twelve variants. Evidence has three comparisons and needs
+at least fourteen independent variants for a verdict under the same 95% rule.
+Stand-in batches show a labelled rehearsal of the verdict.
+
 Without an API key, the batch uses your own sign-in and your plan's limits.
 Exam attempts stay out of your own session list. Use `playground report` to see the results.
 A normal npm install works: the runner starts the native program inside the package, and passes over
@@ -837,14 +848,14 @@ author's check predates the final edit. Each run gets a fresh work folder and
 home. An API key in `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` takes precedence for its agent. Replay needs
 Linux x86-64 or arm64. Batches also need Landlock ABI 3 for filesystem isolation.
 
-To add an experiment, copy a case in `playground/tasks/`. Put public files in
+To add a single-run case, copy a case in `playground/tasks/`. Put public files in
 `start/`, set the task, prior turns, arms and scorer in `spec.json`, and keep
 the private checks in `playground/ground_truth/`. Use `export-order` for
 private ordering checks, `named-answer` for a private `answer` string, or
 `file-content` for a workspace filename in `file` and exact private `content`.
-The table shows attempts, successes, invalid
-runs and median cost in time and tokens. Stand-ins and small pilots get
-the verdict `no difference shown`.
+The shared batch families live in `playground/tasks/variants/`. Each family supplies public
+source files, a format, a handoff rule and a public evidence check. The private reference
+and alternate outputs live in `playground/ground_truth/`.
 
 ## Benchmark
 

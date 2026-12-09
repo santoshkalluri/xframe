@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from statistics import mean, median
 
+from playground.catalog import ARMS
 from textsafe import one_line, out
 
 
@@ -26,6 +27,10 @@ def arm_order(row, arms):
 
 def comparison(rows, arm, control_arm="plain", comparisons=1):
     """Give each independent variant equal weight, including when it was repeated."""
+    return _comparison(rows, arm, control_arm, comparisons, replay=False)
+
+
+def _comparison(rows, arm, control_arm, comparisons, *, replay, twin=False):
     if len({(r["model"], r["effort"], r.get("sign_in")) for r in rows}) > 1:
         return "no difference shown · model, effort or sign-in differed"
     pairs = defaultdict(list)
@@ -33,12 +38,16 @@ def comparison(rows, arm, control_arm="plain", comparisons=1):
         if row["arm"] not in (control_arm, arm):
             continue
         key = tuple(row[k] for k in ("case", "variant", "fixture", "seed", "run"))
-        pairs[key].append(row)
+        pairs[key + (bool(row.get("batch")),)].append(row)
 
     variants = defaultdict(list)
     gains = losses = incomplete = 0
     ordered = live = pinned = True
     for attempts in pairs.values():
+        # An invalid batch slot may have one replacement. Keep the error in the cost table.
+        if attempts[0].get("batch"):
+            replaced = {r["arm"] for r in attempts if r["status"] == "scored"}
+            attempts = [r for r in attempts if r["status"] == "scored" or r["arm"] not in replaced]
         block = {r["arm"]: r for r in attempts}
         if len(attempts) != 2 or len(block) != 2 or any(r["status"] != "scored" for r in attempts):
             incomplete += len(attempts)
@@ -56,6 +65,8 @@ def comparison(rows, arm, control_arm="plain", comparisons=1):
     gain_label = "gain" if gains == 1 else "gains"
     loss_label = "loss" if losses == 1 else "losses"
     counts = f"{gains} {gain_label}, {losses} {loss_label}"
+    if twin and (gains or losses):
+        counts += " · warning: check the twins for a task leak"
     unit = "attempt" if incomplete == 1 else "attempts"
     skipped = f"\n{arm} vs {control_arm} · {incomplete} unmatched or invalid {unit}" if incomplete else ""
     if not variants:
@@ -66,11 +77,12 @@ def comparison(rows, arm, control_arm="plain", comparisons=1):
     radius = math.sqrt(2 * math.log(40 * comparisons) / len(variants))
     low, high = max(-1, effect - radius), min(1, effect + radius)
     verdict = "no difference shown"
-    if live and ordered and pinned and low > 0.15:
+    eligible = live or (replay and all(r["stand_in"] for r in rows))
+    if eligible and ordered and pinned and low > 0.15:
         verdict = f"{arm} improved"
-    elif live and ordered and pinned and high < -0.15:
+    elif eligible and ordered and pinned and high < -0.15:
         verdict = f"{arm} declined"
-    if not live:
+    if not eligible:
         return f"{verdict} · stand-in pairs · {counts}{skipped}"
     order_note = "" if ordered else " · arm order differed from plan"
     return (f"{verdict} · {counts} · "
@@ -150,14 +162,16 @@ def report(folder):
             f" · build {build[:12]} · runtime {runtime[:12]}")
         cells = defaultdict(list)
         for row in block:
-            cells[row["case"], row["arm"]].append(row)
+            cells[row["arm"]].append(row)
         arms = sorted({row["arm"] for row in block} - {"plain"})
+        if experiment in ARMS and any(r.get("batch") for r in block):
+            arms = [arm for arm in ARMS[experiment] if arm != "plain"]
         contrasts = [(arm, "plain") for arm in arms]
         if {"chat", "evidence"}.issubset(arms):
             contrasts.append(("evidence", "chat"))
-        table = [["case", "arm", "runs", "successes", "invalid", "median seconds", "median tokens",
-                  "in", "cached in", "out", "verdict vs plain"]]
-        for (case, arm), attempts in sorted(cells.items()):
+        table = [["experiment", "arm", "runs", "successes", "invalid", "median seconds", "median tokens",
+                  "in", "cached in", "out"]]
+        for arm, attempts in sorted(cells.items()):
             scored = [r for r in attempts if r["status"] == "scored"]
             tokens = []
             for row in scored:
@@ -166,29 +180,31 @@ def report(folder):
                 tokens.append(None if ins is None or outs is None else ins + outs)
             medians = [median_text([r["usage"].get(k) for r in scored]) for k in
                        ("input_tokens", "cached_input_tokens", "output_tokens")]
-            verdict = "baseline"
-            if arm != "plain":
-                pair = attempts + cells.get((case, "plain"), [])
-                verdict = comparison(pair, arm, comparisons=len(contrasts)).splitlines()[0].split(" · ", 1)[0]
-            table.append([one_line(case), one_line(arm), str(len(attempts)),
+            table.append([one_line(experiment), one_line(arm), str(len(attempts)),
                           str(sum(r["success"] for r in scored)), str(len(attempts) - len(scored)),
-                          median_text([r["elapsed_seconds"] for r in scored]), median_text(tokens), *medians, verdict])
+                          median_text([r["elapsed_seconds"] for r in scored]), median_text(tokens), *medians])
         widths = [max(map(len, column)) for column in zip(*table)]
         for fields in table:
             out("  ".join(value.ljust(width) for value, width in zip(fields, widths)).rstrip())
-        for (case, arm), attempts in sorted(cells.items()):
+        for arm, attempts in sorted(cells.items()):
             claims = Counter()
             for r in attempts:
                 if r["status"] == "scored":
                     claims[CLAIMS.get((r.get("claim"), r["success"]), "missing claim")] += 1
             if claims:
-                out(f"{case} / {arm} · " + ", ".join(f"{n} {key}" for key, n in sorted(claims.items())))
+                out(f"{experiment} / {arm} · " + ", ".join(f"{n} {key}" for key, n in sorted(claims.items())))
         reasons = Counter((r["case"], r["arm"], one_line(r["error"])) for r in block if r["status"] == "error")
         for (case, arm, reason), n in sorted(reasons.items()):
             out(f"{case} / {arm} · {n} invalid · {reason}")
         if not arms:
             out("no difference shown")
         for arm, control in contrasts:
-            verdict = comparison(block, arm, control, len(contrasts))
-            out(f"{arm} vs {control} · {verdict}")
+            for twin, label in ((False, "variants"), (True, "twins")):
+                subset = [r for r in block if r.get("twin", r["variant"] in ("stated", "clean")) == twin]
+                replay = simulated and any(r.get("batch") for r in subset)
+                verdict = _comparison(subset, arm, control, len(contrasts), replay=replay, twin=twin)
+                prefix = "stand-in replay · " if replay else ""
+                out(f"{prefix}{label} · {arm} vs {control} · {verdict}")
+        if simulated and any(r.get("batch") for r in block):
+            out("Live verdict · no difference shown · stand-ins only")
     return 0
