@@ -35,6 +35,7 @@ class Picker:
     keys: dict = field(default_factory=dict)   # one-letter shortcuts {key: value} (an empty input only)
     on_escape: object = None         # Esc picks this value (a card's "leave it" or "drop")
     separate_filter: bool = False    # hold the chat draft while this list uses the composer
+    initial: int = 0                 # selected row when the unfiltered list opens
 
 
 def score(query, choice, *, match_dashes=False):
@@ -105,6 +106,10 @@ class Chooser(Widget):
         self.index = 0
         self.top = 0
         self.filter(query)
+        if not query.strip() and self.matches:
+            self.index = min(picker.initial, len(self.matches) - 1)
+            self._skip_disabled(1)
+            self.show_selection()
         self.display = True
 
     def close(self):
@@ -124,9 +129,15 @@ class Chooser(Widget):
                 value = 0 if literal in text else None
             else:
                 value = score(query.strip(), choice, match_dashes=self.picker.kind == "sessions")
+                if self.picker.kind == "model" and literal:
+                    search = str(choice.search).casefold()
+                    if literal == search:
+                        value = 600
+                    elif search.startswith(literal):
+                        value = 500
                 if self.picker.kind == "palette" and literal == "se" and choice.value == "/sessions":
                     value = 500  # keep /se + Enter opening saved chats now that /setup also matches
-                if self.picker.kind == "model" and value is not None and value > 400:
+                if self.picker.kind == "model" and value is not None and 400 < value < 600:
                     # Every name that begins with the typed words ranks alike, so the list's own order
                     # decides: "sonnet" + Enter picks the newest sonnet, not the one with the shortest name.
                     value = 500

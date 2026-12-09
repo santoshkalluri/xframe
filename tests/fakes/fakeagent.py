@@ -812,7 +812,9 @@ def claude(argv):
             return
         if mode != "answer":
             fail(f"unknown initialize mode: {mode}", 2)
-        print(json.dumps(json.loads((FIXTURES / "claude_initialize_models.json").read_text()),
+        fixture = Path(os.environ.get("FAKE_CLAUDE_INITIALIZE_FILE") or
+                       FIXTURES / "claude_initialize_models.json")
+        print(json.dumps(json.loads(fixture.read_text()),
                          separators=(",", ":")))
         return
     if argv[:1] == ["-p"]:

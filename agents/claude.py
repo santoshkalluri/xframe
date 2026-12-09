@@ -17,15 +17,17 @@ CLI's own schema); known only after a turn.
 """
 
 from collections import deque
+from concurrent.futures import Future
 import json
 import os
 import re
 from pathlib import Path
 import stat
 import subprocess
+import threading
 import uuid
 
-from agents.base import (AgentAdapter, Capabilities, Compacted, Compacting, Context, ContextWindow, Done, Error, Hook, Model, Notice, ProtocolMismatch, Steered,
+from agents.base import (PROBE_VERSION, AgentAdapter, Capabilities, Compacted, Compacting, Context, ContextWindow, Done, Error, Hook, Model, Notice, ProtocolMismatch, Steered,
                          Text, TextDelta, Tool, Usage, event_label, first_error_line, mcp_metadata, model_options, neutral_folder, no, short_path,
                          option_help, token_counts, token_total, tool_path, tool_reads, valid_token_count, yes)
 from quoted_text import quote
@@ -477,6 +479,8 @@ class Claude(AgentAdapter):
     SCAN_SECONDS = 15                # then it stops and keeps what it found
     SCAN_CHUNK = 1 << 20             # a big record is read a piece at a time, never whole
     MODEL_PROBE_TIMEOUT = 3
+    MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-:\[\]]{0,99}\Z")
+    MODEL_ROWS = 200
 
     def __init__(self):
         super().__init__()
@@ -643,6 +647,11 @@ class Claude(AgentAdapter):
         return sorted(names)
 
     def probe(self, path, cwd):
+        cached = self.__dict__.get("_cached_probe_facts", {}).get(path, {})
+        skip_models = (cached.get("probe") == PROBE_VERSION
+                       and cached.get("models_unavailable") == cached.get("version"))
+        models = None if skip_models else self._start_model_probe(path, cwd)
+
         def output(*args):
             return self.clean_output(subprocess.check_output(
                 [path, *args], stderr=subprocess.STDOUT, cwd=cwd, env=self.process_env(),
@@ -657,9 +666,62 @@ class Claude(AgentAdapter):
                                                               "--print", "--input-format",
                                                               "--replay-user-messages")),
                  **model_options(help_text)}
-        models = self.initialize_models(path, cwd)
+        if skip_models and facts["version"] == cached.get("version"):
+            facts["models_unavailable"] = facts["version"]
+        else:
+            models = models or self._start_model_probe(path, cwd)
+            if models.done():
+                self._apply_model_result(facts, facts["version"], self._model_result(models))
+            else:
+                self._pending_model_probe = path, facts["version"], models
+        return facts
+
+    def _start_model_probe(self, path, cwd):
+        future = Future()
+
+        def run():
+            try:
+                future.set_result(self.initialize_models(path, cwd))
+            except Exception as exc:
+                future.set_exception(exc)
+
+        threading.Thread(target=run, name="claude-models", daemon=True).start()
+        return future
+
+    @staticmethod
+    def _model_result(future):
+        try:
+            return future.result()
+        except Exception:
+            return []
+
+    @staticmethod
+    def _apply_model_result(facts, version, models):
+        facts.pop("models", None)
+        facts.pop("models_unavailable", None)
         if models:
             facts["models"] = models
+        else:
+            facts["models_unavailable"] = version
+
+    def probe_now(self, path=None, near=None):
+        facts = super().probe_now(path, near)
+        pending = self.__dict__.pop("_pending_model_probe", None)
+        if pending is not None:
+            pending_path, version, future = pending
+
+            def finished(answer):
+                models = self._model_result(answer)
+                current = self._facts.get(pending_path)
+                if current is not None and current.get("version") == version:
+                    self._apply_model_result(current, version, models)
+                    self._cache_probe_facts(pending_path, current)
+
+            future.add_done_callback(finished)
+        elif not facts.get("error"):
+            threading.Thread(target=self._cache_probe_facts,
+                             args=((path or self.executable), facts),
+                             name="claude-model-cache", daemon=True).start()
         return facts
 
     def initialize_models(self, path, cwd):
@@ -687,18 +749,22 @@ class Claude(AgentAdapter):
                 return []
             compact = []
             for model in models:
+                if len(compact) >= self.MODEL_ROWS:
+                    break
                 if not isinstance(model, dict):
-                    return []
+                    continue
                 value, resolved = model.get("value"), model.get("resolvedModel")
-                if not isinstance(value, str) or not value or not isinstance(resolved, str) or not resolved:
-                    return []
+                if (not isinstance(value, str) or self.MODEL_NAME.fullmatch(value) is None
+                        or not isinstance(resolved, str) or self.MODEL_NAME.fullmatch(resolved) is None):
+                    continue
                 row = {"value": value, "resolvedModel": resolved}
                 if "supportedEffortLevels" in model:
                     levels = model["supportedEffortLevels"]
-                    if (not isinstance(levels, list) or not levels
-                            or not all(isinstance(level, str) and level for level in levels)):
-                        return []
-                    row["supportedEffortLevels"] = levels
+                    if isinstance(levels, list):
+                        accepted = [level for level in levels
+                                    if isinstance(level, str) and self.MODEL_NAME.fullmatch(level)]
+                        if accepted:
+                            row["supportedEffortLevels"] = accepted
                 compact.append(row)
             return compact
         except (OSError, subprocess.SubprocessError, TypeError, ValueError):
