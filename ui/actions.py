@@ -509,12 +509,12 @@ class Actions(ProviderMenu):
         adapter = self.ws.adapter
         rows = [Choice("", [("Default", PLAIN), (adapter.model_label(default), DIM),
                             ("current" if not current else "", DIMMER)])]
-        values = adapter.model_rows(info.model_aliases)          # the aliases, then the versions in use
+        values = adapter.model_rows(info.model_aliases)          # the adapter's ordered models
         for value in values:
             rows.append(Choice(value, [(adapter.model_label(value), PLAIN), ("", DIM),
-                                       ("current" if value == current else "", DIMMER)],
+                                       ("current" if value == current or adapter.same_model(value, current) else "", DIMMER)],
                                search=value))
-        if current and current not in values:
+        if current and not any(value == current or adapter.same_model(value, current) for value in values):
             rows.append(Choice(current, [(adapter.model_label(current), PLAIN), ("", DIM), ("current", DIMMER)],
                                search=current))
         rows.append(Choice(None, [("other" + self.glyphs.ellipsis, PLAIN), ("type a model name", DIM), ("", DIMMER)]))

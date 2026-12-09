@@ -126,6 +126,10 @@ class Chooser(Widget):
                 value = score(query.strip(), choice, match_dashes=self.picker.kind == "sessions")
                 if self.picker.kind == "palette" and literal == "se" and choice.value == "/sessions":
                     value = 500  # keep /se + Enter opening saved chats now that /setup also matches
+                if self.picker.kind == "model" and value is not None and value > 400:
+                    # Every name that begins with the typed words ranks alike, so the list's own order
+                    # decides: "sonnet" + Enter picks the newest sonnet, not the one with the shortest name.
+                    value = 500
             if value is not None:
                 ranked.append((-value if query.strip() else 0, order, choice))
         ranked.sort(key=lambda item: (item[0], item[1]))

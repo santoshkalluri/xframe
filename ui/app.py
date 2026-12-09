@@ -3351,7 +3351,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         info = self.ws.agent_info()
         current = self.ws.model() or ""
         values = ["", *self.ws.adapter.model_rows(info.model_aliases)]   # its versions too
-        if current and current not in values:
+        if current and not any(value == current or self.ws.adapter.same_model(value, current) for value in values):
             values.append(current)
         return values, current
 

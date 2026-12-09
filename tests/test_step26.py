@@ -235,15 +235,18 @@ class HeldTabBrowsesTheModels(unittest.TestCase):
                 up = await gesture(pilot, app, hold_tab() + [(0.05, "up"), (0.5, "up"), (0.7, "up")])
                 return values, down, up, list(app.panes)
             values, down, up, panes = run(box, scenario, size=(146, 32))
-        # The fake's list; its default reports "claude-haiku-5-5": "haiku" IS that entry's model.
-        self.assertEqual(values, ["", "fable", "opus", "sonnet", "haiku"])
+        # The program's list; its default reports "claude-haiku-5-5": "haiku" IS that entry's model.
+        self.assertEqual(values[:5], ["", "opus", "fable", "sonnet", "haiku"])
+        self.assertIn("claude-opus-4-7", values)
+        self.assertEqual(len(values), len(set(values)))
         models = [m for _, m, _ in down]
-        self.assertEqual(models, ["fable", "opus", "sonnet", "", "fable", "opus"])   # in order, round
+        self.assertEqual(models, ["opus", "fable", "sonnet", "", "claude-fable-5-1",
+                                  "claude-haiku-4-5-20251001"])
         at_default = models.index("")
         self.assertEqual(down[at_default][0], "claude")                   # its own entry, no twin "haiku"
         self.assertEqual(down[at_default][2], 0)
         self.assertTrue(all(pending <= 1 for _, _, pending in down + up))
-        self.assertEqual([m for _, m, _ in up], ["fable", "", "sonnet"])  # back again
+        self.assertEqual([m for _, m, _ in up], ["claude-fable-5-1", "", "sonnet"])  # back again
         self.assertLessEqual(len(panes), 3)
 
     def test_the_same_model_under_its_alias_selects_the_entry_that_runs_it(self):
@@ -272,12 +275,13 @@ class HeldTabBrowsesTheModels(unittest.TestCase):
                     key_event(app, key, "\t" if key == "tab" else None)
                     if key == "down":
                         await asyncio.sleep(0.05)
-                        placeholders.append((app.composer.placeholder, app.ws.entry_model))
+                        placeholders.append((app.composer.placeholder, app.ws.entry_model,
+                                             app.ws.adapter.model_label(app.ws.entry_model)))
                 return placeholders
             import asyncio
             seen = run(box, scenario)
-        for placeholder, model in seen:
-            self.assertEqual(placeholder, f"Message Claude Code {model}")
+        for placeholder, model, label in seen:
+            self.assertEqual(placeholder, f"Message Claude Code {label}")
 
     def test_an_arrow_long_after_is_input_history_again(self):
         with Sandbox() as box:
@@ -455,7 +459,7 @@ class AgentsLineFits(unittest.TestCase):
                 app.voice_chip = ""
                 return [[r.plain for r in rows] for rows in (full, wide, narrow, selected)]
             full, wide, narrow, selected = run(box, scenario)
-        self.assertIn("opus high", full[0])                               # room enough: everything
+        self.assertIn("opus 5.5 high", full[0])                           # room enough: everything
         for rows, width in ((wide, 146), (narrow, 90), (selected, 70)):
             self.assertEqual(len(rows), 1)                                # never a second line
             self.assertLessEqual(len(rows[0]), width)

@@ -235,7 +235,10 @@ class ModelTest(unittest.TestCase):
                 self.assertEqual(app.current, "codex")
                 return labels, default_status, codex_effort, codex_status
             labels, default_status, codex_effort, codex_status = run_app(box, (130, 40), scenario)
-            self.assertEqual(labels, ["Default", "fable", "opus", "sonnet", "haiku", "other…"])
+            self.assertEqual(labels, ["Default", "opus 5.5", "fable 5.2", "sonnet 5.5", "haiku 5.5",
+                                      "fable 5.1", "haiku 4.5", "sonnet 5", "opus 5", "fable 5", "opus 4.8",
+                                      "opus 4.7", "opus 4.6", "sonnet 4.6", "mythos 5.2", "mythos 5.1",
+                                      "other…"])
             # The default, once Claude has said which model it is, is shown by that name (step 20).
             self.assertIn("●  Claude Code default · haiku 5.5", default_status)   # step 29
             self.assertNotIn("last seen", default_status)

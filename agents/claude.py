@@ -468,6 +468,7 @@ class Claude(AgentAdapter):
     login_args = "auth login"
     worker_usage = "Claude: checked at the end of each model message and when the try ends"
     short_name = "Claude"
+    models_from = "initialize"
 
     # -- model names: "claude-opus-4-8" is shown as "opus 4.8" ------------------------
     shows_default = True             # its Default entry is shown as "default · opus 5.5"
@@ -475,6 +476,7 @@ class Claude(AgentAdapter):
     SCAN_DAYS = 30
     SCAN_SECONDS = 15                # then it stops and keeps what it found
     SCAN_CHUNK = 1 << 20             # a big record is read a piece at a time, never whole
+    MODEL_PROBE_TIMEOUT = 3
 
     def __init__(self):
         super().__init__()
@@ -483,7 +485,7 @@ class Claude(AgentAdapter):
 
     @staticmethod
     def parse_model(name):
-        """("opus", 4, 8, "[1m]") for "claude-opus-4-8[1m]" (a trailing date is dropped), else None."""
+        """("opus", 4, 8, "[1m]") for a full model name; a snapshot date is dropped."""
         match = re.fullmatch(r"claude-([a-z]+)-(\d+)-(\d+)(?:-\d{8})?(\[[^\]]*\])?", name or "")
         if not match:
             return None
@@ -500,6 +502,9 @@ class Claude(AgentAdapter):
         """Family and version: "claude-opus-4-8" -> "opus 4.8"; an alias or an unknown shape as it is."""
         parsed = self.parse_model(name)
         if parsed is None:
+            single = re.fullmatch(r"claude-([a-z]+)-(\d+)(\[[^\]]*\])?", name or "")
+            if single:
+                return f"{single.group(1)} {single.group(2)}" + (f" {single.group(3)}" if single.group(3) else "")
             return name
         family, major, minor, extra = parsed
         return f"{family} {major}.{minor}" + (f" {extra}" if extra else "")
@@ -515,11 +520,22 @@ class Claude(AgentAdapter):
             names.sort(key=lambda n: self.parse_model(n)[1:3], reverse=True)
         return out
 
+    def program_models(self):
+        """The compact ordered model facts from initialize, or () when that request failed."""
+        try:
+            rows = self._facts.get(self.executable, {}).get("models") or ()
+        except (FileNotFoundError, AttributeError):
+            return ()
+        return tuple(row for row in rows if isinstance(row, dict))
+
     def alias_version(self, alias):
         """The full name an alias stands for: what Claude Code reported for it when XFRAME used
         it, else the newest version of that family in its records; None when not known."""
         if alias in self.alias_seen:
             return self.canonical(self.alias_seen[alias])
+        for row in self.program_models():
+            if row.get("value") == alias:
+                return self.canonical(row.get("resolvedModel"))
         found = self.versions_by_family().get(alias)
         return found[0] if found else None
 
@@ -531,9 +547,31 @@ class Claude(AgentAdapter):
         return self.display_model(value)
 
     def model_rows(self, aliases):
-        """The list after Default: the aliases, then every other version found in the records,
-        grouped by family (the aliases' families first), newest first. No twins: a version an
-        alias already stands for is not listed again."""
+        """The list after Default: initialize order, then every record-only version. Without
+        initialize facts, retain the help aliases plus record versions. Never return twins."""
+        program = self.program_models()
+        if program:
+            rows = []
+            taken = set()
+            for row in program:
+                value = row.get("value")
+                if value == "default":
+                    continue
+                identity = self.canonical(row.get("resolvedModel") or value)
+                if identity in taken:
+                    continue
+                rows.append(value)
+                taken.add(identity)
+            families = self.versions_by_family()
+            order = [a for a in aliases if a in families] + sorted(f for f in families if f not in aliases)
+            for family in order:
+                for name in families[family]:
+                    identity = self.canonical(name)
+                    if identity not in taken:
+                        rows.append(name)
+                        taken.add(identity)
+            return rows
+
         rows = list(aliases)
         taken = {self.alias_version(a) for a in aliases} - {None}
         families = self.versions_by_family()
@@ -611,19 +649,69 @@ class Claude(AgentAdapter):
                 stdin=subprocess.DEVNULL, text=True, timeout=self.probe_timeout))
         version = output("--version").strip().splitlines()[-1]
         help_text = output("--help")
-        return {"version": version.removesuffix(" (Claude Code)").strip(),
-                "hook_events": bool(option_help(help_text, "--include-hook-events")),
-                "autocompact": bool(re.search(r"(?m)^[ \t]*(?:-\w, )?--autocompact(?=[\s=]|$)", help_text)),
-                "sessions": "--session-id" in help_text and "--resume" in help_text,
-                "stream": all(flag in help_text for flag in ("stream-json", "--include-partial-messages",
-                                                             "--print", "--input-format",
-                                                             "--replay-user-messages")),
-                **model_options(help_text)}
+        facts = {"version": version.removesuffix(" (Claude Code)").strip(),
+                 "hook_events": bool(option_help(help_text, "--include-hook-events")),
+                 "autocompact": bool(re.search(r"(?m)^[ \t]*(?:-\w, )?--autocompact(?=[\s=]|$)", help_text)),
+                 "sessions": "--session-id" in help_text and "--resume" in help_text,
+                 "stream": all(flag in help_text for flag in ("stream-json", "--include-partial-messages",
+                                                              "--print", "--input-format",
+                                                              "--replay-user-messages")),
+                 **model_options(help_text)}
+        models = self.initialize_models(path, cwd)
+        if models:
+            facts["models"] = models
+        return facts
+
+    def initialize_models(self, path, cwd):
+        """Ask Claude Code's local controller for its picker rows. This is optional probe data:
+        old builds and every malformed, failed, or slow answer silently leave it absent."""
+        request = json.dumps({"type": "control_request", "request_id": "init-1",
+                              "request": {"subtype": "initialize"}}, separators=(",", ":")) + "\n"
+        try:
+            result = subprocess.run(
+                [path, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                 "--verbose", "--no-session-persistence"],
+                input=request, capture_output=True, cwd=cwd, env=self.process_env(), text=True,
+                timeout=self.MODEL_PROBE_TIMEOUT)
+            lines = [line for line in result.stdout.splitlines() if line.strip()]
+            if result.returncode or len(lines) != 1:
+                return []
+            packet = json.loads(lines[0])
+            response = packet.get("response")
+            if (packet.get("type") != "control_response" or not isinstance(response, dict)
+                    or response.get("subtype") != "success" or response.get("request_id") != "init-1"
+                    or not isinstance(response.get("response"), dict)):
+                return []
+            models = response["response"].get("models")
+            if not isinstance(models, list) or not models:
+                return []
+            compact = []
+            for model in models:
+                if not isinstance(model, dict):
+                    return []
+                value, resolved = model.get("value"), model.get("resolvedModel")
+                if not isinstance(value, str) or not value or not isinstance(resolved, str) or not resolved:
+                    return []
+                row = {"value": value, "resolvedModel": resolved}
+                if "supportedEffortLevels" in model:
+                    levels = model["supportedEffortLevels"]
+                    if (not isinstance(levels, list) or not levels
+                            or not all(isinstance(level, str) and level for level in levels)):
+                        return []
+                    row["supportedEffortLevels"] = levels
+                compact.append(row)
+            return compact
+        except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+            return []
 
     @staticmethod
     def aliases(facts):
-        """The aliases its --help quotes (fable, opus, sonnet), and haiku, which Claude Code
-        accepts too but the help text does not name."""
+        """The initialize aliases in program order. Fall back to help aliases plus haiku."""
+        models = facts.get("models") or ()
+        if models:
+            found = [row["value"] for row in models
+                     if row.get("value") != "default" and not row.get("value", "").startswith("claude-")]
+            return tuple(found)
         found = list(facts.get("model_aliases") or ())
         if facts.get("model_flag") and found and "haiku" not in found:
             found.append("haiku")
@@ -647,6 +735,18 @@ class Claude(AgentAdapter):
     def compact_options(self, limit):
         return ("--autocompact", str(limit)) if limit else ()
 
+    def _program_effort_levels(self, model):
+        value = model or "default"
+        canonical = self.canonical(value)
+        for row in self.program_models():
+            if row.get("value") == value or self.canonical(row.get("resolvedModel")) == canonical:
+                return tuple(row.get("supportedEffortLevels") or ())
+        return None
+
+    def effort_levels_for(self, model, caps):
+        levels = self._program_effort_levels(model)
+        return caps.effort_levels if levels is None else levels
+
     def start_session(self, workspace, title):
         """Claude takes the id we give it on the first turn (--session-id)."""
         return str(uuid.uuid4())
@@ -658,6 +758,9 @@ class Claude(AgentAdapter):
             argv.append("--include-hook-events")
         if model:
             argv += ["--model", model]
+        levels = self._program_effort_levels(model)
+        if levels is not None and effort not in levels:
+            effort = None
         if effort:
             argv += ["--effort", effort]
         argv += ["--session-id" if fresh else "--resume", native_id]
