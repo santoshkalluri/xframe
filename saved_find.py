@@ -71,7 +71,7 @@ class Hit:
 
     @property
     def label(self):
-        mark = " · replaced" if self.replaced else ""
+        mark = " · replaced by an edit" if self.replaced else ""
         return f"{self.chat_name} · {self.date} · {self.speaker}{mark}"
 
 

@@ -1340,7 +1340,7 @@ class Workspace:
                           or "fork-session" in text for text in error_texts)
             reason = (f"{self.name} cannot go back. Enter sends your new text as an ordinary message."
                       if refused else "")
-            yield edit.Finished(active, edit.changes_row(self.db, prompt.target.turn_id) if active else "",
+            yield edit.Finished(active, edit.target_changes_row(prompt.target) if active else "",
                                 reason, refused,
                                 edit.fold_text(history.turn_events(self.db, prompt.target.turn_id)) if active else "")
 

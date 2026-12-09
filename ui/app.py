@@ -440,7 +440,10 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
     name on the band when it is more than the agent's ("Codex gpt-6.2-sol")."""
     seen = set() if seen is None else seen
     if any(kind == "replaced" for kind, _ in logged):
-        return [Line("", edit.fold_text(logged), style=DIM, single=True)]
+        rows = [Line("", edit.fold_text(logged), style=DIM, single=True)]
+        if changes := edit.replaced_changes_row(logged):
+            rows.append(Line("", changes, style=DIM, single=True))
+        return rows
     name = agents.name(row["agent"])
     if row["outcome"] == "native":
         visit = next((data for kind, data in logged if kind == "native"), {})
@@ -1206,7 +1209,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.voice_restarted = False     # a session that died is started again once
         self.voice_since = 0.0
         self.attachment = None           # Ctrl+R: another agent's finished reply for the next message
-        self.editing = None              # (entry key, edit.Target), while its words are in the input
+        self.editing = None              # (entry key, edit.Target, stopped reply), while words are in the input
         self.review_build = None
         self.voice_failed_said = False
         self.setup_card = None
@@ -3830,6 +3833,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if hit is not None and row["id"] == hit.turn_id:
                 text = Text("Find match", style=ACCENT_BOLD)
                 text.append(f" · {hit.speaker} · {hit.snippet}", style=PLAIN)
+                if hit.replaced:
+                    text.append(" · replaced by an edit", style=DIM)
                 mark = item_row(Line(g.select, text, glyph_style=ACCENT_BOLD, single=True))
                 asked.insert(0, mark)
             pieces.append((row["finished"] or row["started"], asked))
@@ -4262,7 +4267,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if pane is None or pane.ws.task is not None:
             await self.note("/edit is only available in an open chat.")
             return
+        stopped = False
+        previous = self.editing
         if pane.replying:
+            stopped = True
             self.stop_reply(pane)
             deadline = time.monotonic() + 8
             while pane.replying and time.monotonic() < deadline:
@@ -4275,7 +4283,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         except edit.CannotGoBack as exc:
             await self.note(str(exc))
             return
-        self.editing = key, target
+        if previous is not None and previous[0] == key and previous[1].turn_id == target.turn_id:
+            stopped = stopped or previous[2]
+        self.editing = key, target, stopped
         self.composer.set_value(target.words)
         self.show_relay()
         self.update_placeholder()
@@ -4313,7 +4323,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.call_later(self.submit_answer, ask, stripped)
             return
         if self.editing is not None:
-            key, target = self.editing
+            key, target, _ = self.editing
             if text == target.words:
                 self.editing = None
                 self.composer.set_value("")
@@ -4527,6 +4537,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.panes.get(agent) is not pane:
             self.give_back(text, agent)
             return
+        # An edit has already stopped the old reply. Its fork must run before the entry's
+        # existing line, while that line keeps its order and paused state.
+        if (isinstance(text, edit.Send) and not (pane.replying or pane.ws.busy or agent in self.windows
+                                                 or pane.needs or pane.closing is not None)):
+            await self.start_turn(text, agent)
+            return
         if self.needs_queue(agent):
             # A queued or steered message must not interrupt a still-running process
             # whose executable has just been removed.
@@ -4701,8 +4717,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 if isinstance(event, edit.Finished):
                     edited = event.active
                     clean_end = event.active
-                    if event.row:
-                        await self.note(event.row, in_turn=pane)
                     if event.ordinary:
                         self.drop_user_band(pane)
                         self.return_to_input(str(prompt))
@@ -6142,9 +6156,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         except NoMatches:
             return
         if self.editing is not None:
-            key, _ = self.editing
-            line.update(Text(f"  editing your last message to {self.entry_name(key)} · enter sends the new text · "
-                             "esc keeps the old one", style=DIM, no_wrap=True, overflow="ellipsis"))
+            key, _, stopped = self.editing
+            detail = (" · its reply was stopped · enter sends the new text · esc keeps the old message"
+                      if stopped else " · enter sends the new text · esc keeps the old one")
+            line.update(Text(f"  editing your last message to {self.entry_name(key)}{detail}",
+                             style=DIM, no_wrap=True, overflow="ellipsis"))
             line.display = True
             self.refresh_status()
             return

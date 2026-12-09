@@ -460,6 +460,25 @@ def is_replaced(db, turn_id):
                       (turn_id,)).fetchone() is not None
 
 
+def present_turn_sql(turn_id="t.id"):
+    """SQL predicate for a turn in the chat's current state.
+
+    Replaced source turns and edit-fork turns that never committed stay in the record, but
+    hand-overs and memory do not treat them as current chat history.
+    """
+    return f"""NOT EXISTS (
+        SELECT 1 FROM turn_events replaced
+        WHERE replaced.turn_id={turn_id} AND replaced.kind='replaced')
+      AND NOT (
+        EXISTS (SELECT 1 FROM turn_events attempt
+                WHERE attempt.turn_id={turn_id} AND attempt.kind='user'
+                  AND json_valid(attempt.payload)
+                  AND json_extract(attempt.payload,'$.edit_original') IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM turn_events source
+                        WHERE source.kind='replaced' AND json_valid(source.payload)
+                          AND json_extract(source.payload,'$.by')={turn_id}))"""
+
+
 def user_messages(db, turn_id):
     """Owner and xframe prompts in a turn, including messages read mid-reply."""
     for stamp, payload in db.execute("SELECT stamp, payload FROM turn_events WHERE turn_id=? "
@@ -728,7 +747,7 @@ def conversation_turns(db, conversation, max_turns=None):
 
 def catchup_headers(db, conversation, native_ids):
     """Read turn headers newest first without loading the saved prompts or evidence."""
-    return db.execute("""
+    return db.execute(f"""
         WITH focus AS (SELECT value FROM json_each(?))
         SELECT t.*,
                (json_extract(e.payload, '$.plan') OR json_extract(e.payload, '$.advice')) AS job_prompt,
@@ -747,7 +766,7 @@ def catchup_headers(db, conversation, native_ids):
             SELECT id FROM turn_events WHERE turn_id = t.id AND kind = 'user' ORDER BY seq LIMIT 1)
         WHERE t.task_id IS NULL AND (t.conversation = ? OR (t.conversation IS NULL AND t.native_id IN
             (SELECT native_id FROM agent_sessions WHERE conversation = ?)))
-          AND NOT EXISTS (SELECT 1 FROM turn_events r WHERE r.turn_id=t.id AND r.kind='replaced')
+          AND {present_turn_sql('t.id')}
         ORDER BY COALESCE(t.finished, t.started) DESC, t.id DESC
         """, (json.dumps(native_ids), conversation, conversation))
 
@@ -823,7 +842,7 @@ def _finished_replies(db, conversation, limit, chat_only, session=None):
         params += (session,)
     try:
         rows = db.execute(f"SELECT * FROM turns WHERE {where} AND outcome='completed' "
-                          "AND NOT EXISTS (SELECT 1 FROM turn_events r WHERE r.turn_id=turns.id AND r.kind='replaced') "
+                          f"AND {present_turn_sql('turns.id')} "
                           "ORDER BY COALESCE(finished, started) DESC, id DESC LIMIT ?",
                           (*params, limit))
     except sqlite3.Error:

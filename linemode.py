@@ -693,6 +693,8 @@ def find_command(ws, argument, hits):
         model = f" {ws.entry_model}" if ws.entry_model else ""
         out(f"  Opened {hit.chat_name} · {hit.date} · agent: {ws.name}{model}")
         out(f"  Find match · {hit.speaker} · {hit.snippet}")
+        if hit.replaced:
+            out("  replaced by an edit")
         label = saved_find.entry_labels(ws.db, chat, {hit.native_id: (row["agent"], row["model"])})
         for source in saved_find.sources(ws.db, hit.turn_id, label[hit.native_id], show_attachment=True):
             if source.speaker:
@@ -955,7 +957,14 @@ def _run_lines(db, reader, window):
             expected_review, key_version = row.turn, row.version
             entry = "/review " + row.action
         typed = entry
-        if editing is not None:
+        entry = entry.strip()
+        if search := saved_find.command(entry):
+            command, argument = "/find", search[0]
+        else:
+            command, _, argument = entry.partition(" ")
+            argument = argument.strip()
+        known_command = command in LINE_COMMANDS or command in agents.commands(LINE_COMMANDS)
+        if editing is not None and not known_command:
             target_edit = editing
             editing = None
             if typed == target_edit.words:
@@ -983,12 +992,6 @@ def _run_lines(db, reader, window):
                 out(waiting.banner(len(recovered)))
             draft = typed
             continue
-        entry = entry.strip()
-        if search := saved_find.command(entry):
-            command, argument = "/find", search[0]
-        else:
-            command, _, argument = entry.partition(" ")
-            argument = argument.strip()
         try:
             if getattr(typed, "waiting_id", None):
                 send(ws, typed, run_async)

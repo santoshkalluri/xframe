@@ -2,7 +2,9 @@
 from dataclasses import dataclass
 import json
 
+import agents
 import chat_evidence
+import chat_memory
 import history
 import reply_pack
 import sessions
@@ -52,7 +54,7 @@ class Send(str):
 
 def _ordinary(payload):
     return not any(payload.get(key) for key in
-                   ("automatic", "plan", "advice", "review_turn", "revision_of", "mid"))
+                   ("automatic", "plan", "advice", "review_turn", "revision_of"))
 
 
 def latest(db, conversation, native_id):
@@ -62,11 +64,10 @@ def latest(db, conversation, native_id):
     entry = sessions.entry_sessions(db, conversation, native_id)
     placeholders = ",".join("?" for _ in entry)
     rows = db.execute(f"""
-        SELECT t.*,u.payload FROM turns t JOIN turn_events u ON u.id=(
-          SELECT id FROM turn_events WHERE turn_id=t.id AND kind='user' ORDER BY seq LIMIT 1)
+        SELECT t.*,u.payload FROM turns t JOIN turn_events u ON u.turn_id=t.id AND u.kind='user'
         WHERE t.native_id IN ({placeholders}) AND t.task_id IS NULL
           AND NOT EXISTS (SELECT 1 FROM turn_events r WHERE r.turn_id=t.id AND r.kind='replaced')
-        ORDER BY t.started DESC,t.id DESC
+        ORDER BY t.started DESC,t.id DESC,u.seq DESC,u.id DESC
         """, entry).fetchall()
     chosen = None
     for row in rows:
@@ -76,6 +77,10 @@ def latest(db, conversation, native_id):
             continue
         words = reply_pack.owner_words(data)
         if _ordinary(data) and isinstance(words, str) and words.strip():
+            if data.get("mid"):
+                name = agents.name(row["agent"])
+                raise CannotGoBack(f"Your newest message to {name} went into a running reply (alt+s). "
+                                   "It cannot be edited on its own.")
             chosen = row, words
             break
     if chosen is None:
@@ -121,6 +126,18 @@ def changes_row(db, turn_id):
     return ""
 
 
+def target_changes_row(target):
+    if target.files:
+        return f"its changes stay on disk: {len(target.files)} file{'s' if len(target.files) != 1 else ''}"
+    if target.commands:
+        return "its commands already ran"
+    return ""
+
+
+def replaced_changes_row(logged):
+    return next((data.get("changes", "") for kind, data in logged if kind == "replaced"), "")
+
+
 def changes_background(target):
     files = getattr(target, "files", ())
     commands = getattr(target, "commands", False)
@@ -143,17 +160,24 @@ def with_changes(db, target):
 
 def mark_replaced(db, conversation, turn_ids, replacement):
     """Keep old events, adding one durable replacement marker to each old turn."""
+    inserted = False
     with db:
         for turn_id in turn_ids:
             if db.execute("SELECT 1 FROM turn_events WHERE turn_id=? AND kind='replaced'", (turn_id,)).fetchone():
                 continue
+            payload = {"by": replacement}
+            if row := changes_row(db, turn_id):
+                payload["changes"] = row
             db.execute("""INSERT INTO turn_events(turn_id,seq,stamp,kind,payload)
                         SELECT ?,coalesce(max(seq),0)+1,strftime('%s','now'),'replaced',?
                         FROM turn_events WHERE turn_id=?""",
-                       (turn_id, json.dumps({"by": replacement}), turn_id))
+                       (turn_id, json.dumps(payload), turn_id))
+            inserted = True
         # Derived memory readers filter source turns. Remove already-derived rows from old turns.
         marks = ",".join("?" for _ in turn_ids) or "NULL"
         db.execute(f"DELETE FROM chat_questions WHERE chat=? AND turn IN ({marks})", (conversation, *turn_ids))
+        if inserted:
+            chat_memory.commit_edit(db, replacement)
 
 
 def fold_text(logged):
