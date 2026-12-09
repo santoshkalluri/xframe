@@ -541,7 +541,7 @@ class Store:
             self._move(task["id"], target, "xframe")
 
     # -- jobs and tasks --------------------------------------------------------------------
-    def create_job(self, description, workspace, tasks, constraints="", criteria="", by="user", team=None):
+    def create_job(self, description, workspace, tasks, constraints="", criteria="", by="user", team=None, conversation=None):
         """A job (draft) with its tasks (pending). tasks: dicts with description, agent, and
         optionally after (positions, 0-based), check, criteria, priority. All or nothing."""
         if not tasks:
@@ -554,7 +554,8 @@ class Store:
                 stored((description, path_key(workspace), constraints, criteria, now, now))).lastrowid
             if team:
                 self.db.execute("UPDATE jobs SET team=? WHERE id=?", (json.dumps(team), job_id))
-            self._event("job.created", "user", job_id, by=by, **({"team": team} if team else {}))
+            self._event("job.created", "user", job_id, by=by, **({"team": team} if team else {}),
+                        **({"conversation": conversation} if conversation else {}))
             ids = [self._add_task(job_id, t["description"], t["agent"], t.get("check"), t.get("criteria", ""),
                                   t.get("priority", 0), by, t.get("model"), t.get("why")) for t in tasks]
             for index, task in enumerate(tasks):

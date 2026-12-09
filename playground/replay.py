@@ -29,22 +29,32 @@ def case_names():
     return sorted(names)
 
 
-def lines(box, *commands):
+def lines(box, *commands, before_command=None):
     """Type scripted input through plain xframe and collect the text it displayed."""
     import linemode
     output = io.StringIO()
-    with chdir(box.workspace), patch("builtins.input", side_effect=(*commands, "/exit")), redirect_stdout(output):
+    inputs = iter((*commands, "/exit"))
+
+    def read(prompt):
+        command = next(inputs)
+        if before_command:
+            before_command(command, output.tell())
+        return command
+
+    with chdir(box.workspace), patch("builtins.input", side_effect=read), redirect_stdout(output):
         linemode.run(box.db)
     return output.getvalue()
 
 
 def evidence(box, case):
     import history
-    output = lines(box, "/codex", case["owner"], "/evidence")
+    offsets = {}
+    output = lines(box, "/codex", case["owner"], "/evidence", before_command=offsets.__setitem__)
     book = history.reply_evidence(box.db, 1)
     # Keep every displayed evidence row. Only the fingerprint of the disposable
     # folder varies, since it incorporates its absolute path and metadata.
-    _, start, tail = output.partition("  " + book["text"] + "\n")
+    _, start, _ = output[:offsets["/evidence"]].partition("  " + book["text"] + "\n")
+    tail = output[offsets["/evidence"]:offsets["/exit"]]
     evidence_lines = [re.sub(r"(folder snapshot )[0-9a-f]{64}$", r"\1$SNAPSHOT", s.strip())
                       for s in (start + tail).splitlines() if s.strip()]
     return {"visible": evidence_lines, "saved_line": book["text"],

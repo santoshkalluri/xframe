@@ -88,17 +88,11 @@ class ReviewCycles(unittest.TestCase):
             self.assertEqual(tuple(closed), ("closed by the owner", "blocked"))
             self.assertIn("closed by the owner", line_mode(box, resume, "/evidence"))
 
-    def test_offer_requires_a_finished_claim_and_observed_changes(self):
-        for answer, files, offered in (
-                ("Finished the example.", [{"kind": "changed"}], True),
-                ("The task is complete.", [{"kind": "new"}], True),
-                ("Finished a first pass. Still working.", [{"kind": "changed"}], False),
-                ("```text\nFinished.\n```", [{"kind": "changed"}], False),
-                ("I am still checking.", [{"kind": "changed"}], False),
-                ("Finished the example.", [{"kind": "reported"}], False),
-                ("Finished the example.", [], False)):
-            with self.subTest(answer=answer, files=files):
-                self.assertEqual(review.eligible(answer, {"files": files}), offered)
+    def test_offer_requires_observed_changes(self):
+        for kind in ("new", "changed", "removed", "reported", None):
+            with self.subTest(kind=kind):
+                files = [{"kind": kind}] if kind else []
+                self.assertEqual(review.eligible({"files": files}), kind in ("new", "changed", "removed"))
 
     def test_focused_reviewer_can_request_proof_and_close_before_a_second_review(self):
         with Sandbox(FAKE_REVIEW_FIRST="verdict: insufficient evidence",

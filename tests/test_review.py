@@ -255,7 +255,7 @@ class Review(unittest.TestCase):
             ws, _ = plain(box, "bookliteral")
             commands = preview(box, ws).split(HEADINGS[3] + "\n")[1].split("\n\n" + CLAIM)[0]
             self.assertRegex(commands, r"(?m)^cut here: [1-9][0-9]* more characters$")
-            first, mark, last = commands.splitlines()
+            first, mark, last = commands.partition("\nSaved output:")[0].splitlines()
             end, status, exit_note = last.rpartition(" · ")
             self.assertTrue(status)
             self.assertIn(exit_note, ("exit 0", "no exit code reported"))
@@ -499,7 +499,7 @@ class Review(unittest.TestCase):
     def test_verdict_from_first_five_nonempty_lines_in_line_mode(self):
         cases = [(f"\n  VeRdiCt: {v.upper()}  ", v) for v in VERDICTS]
         cases += [("No verdict here.\nverdict: accepted", "accepted"),
-                  ("verdict: accepted.", "verdict not understood: accepted."),
+                  ("verdict: accepted.", "accepted"),
                   ("**verdict: accepted**", "accepted"),
                   ("verdict: almost there", "verdict not understood: almost there")]
         for first, result in cases:

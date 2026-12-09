@@ -384,7 +384,11 @@ def _mask_cookie(match):
     return (match["outer"] or "") + match["head"] + MARK.format("cookie")
 
 
+_OUTPUT_KEYS = []
+
+
 def _provider_pattern(prefix, body, kind):
+    _OUTPUT_KEYS.append((re.compile(prefix + body), MARK.format(kind)))
     # Put the fixed-width check after the prefix so the regex can search for the prefix directly.
     return re.compile(rf"{prefix}(?<![A-Za-z0-9](?:{prefix})){body}"), lambda m: MARK.format(kind)
 
@@ -481,6 +485,14 @@ def terminal(value):
     masked = text(value)
     cleaned = clean(masked, tab=None)
     return masked if cleaned == masked else text(cleaned)
+
+
+def saved_output(value):
+    # Shell commands like printf can join a key to the preceding word.
+    value = terminal(value)
+    for pattern, mark in _OUTPUT_KEYS:
+        value = pattern.sub(mark, value)
+    return value
 
 
 def command(value):
