@@ -352,13 +352,17 @@ def main():
         parser.exit(code)
     if args.action == "setup":
         from agents import setup
+        import watch_service
         from workspace import Workspace
         if extra:
             parser.error("unrecognized arguments: " + " ".join(extra))
         with closing(sqlite3.connect(":memory:")) as db:
             db.row_factory = sqlite3.Row
             facts = setup.inspect(Workspace(db))
+        watch_row = watch_service.setup()
         out(json.dumps(facts) if args.json else setup.text(facts))
+        if watch_row and not args.json:
+            out(watch_row)
         parser.exit(0 if any(row["state"] == "ready" for row in facts) else 1)
     if args.action == "find":
         import lookup

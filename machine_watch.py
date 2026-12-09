@@ -615,9 +615,15 @@ def notice(warning):
     if os.environ.get("XFRAME_MACHINE_READINGS") or os.environ.get("XFRAME_NO_NOTICE"):
         return
     program = shutil.which("notify-send")
-    if not program or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+    if not program:
         return
     try:
+        # A user service can start before the desktop exports display variables.
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+                or os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+                or (runtime and (Path(runtime) / "bus").is_socket())):
+            return
         subprocess.Popen([program, "-a", "xframe", "-u", "critical" if warning.critical else "normal",
                           "xframe", warning.text], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)

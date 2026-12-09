@@ -1736,6 +1736,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         """Looked at now and about every 10 s on a thread of its own. Where nothing can be read
         there is no watch and nothing is ever said."""
         import machine_watch
+        import watch_service
+        watch_service.start_in_background()
         self.machine = machine_watch.monitor(self.ws.path)
         self.machine_looking = False
         self.book_database = self.ws.db.execute("PRAGMA database_list").fetchone()[2]   # worker_book.py, kept by the same look

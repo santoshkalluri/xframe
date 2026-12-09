@@ -834,6 +834,8 @@ def save_find_attachment(ws, slot, draft, item):
 
 def run(db):
     from line_input import TerminalInput
+    import watch_service
+    watch_service.start_in_background()
     reader = TerminalInput() if sys.stdin.isatty() and sys.stdout.isatty() else None
     window = waiting.Window(db)
 
