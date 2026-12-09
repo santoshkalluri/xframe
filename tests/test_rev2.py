@@ -24,6 +24,8 @@ class ReviewCycles(unittest.TestCase):
         reader.decoder = codecs.getincrementaldecoder("utf-8")()
         reader.fd, reader.pending, reader.paste = 0, "", None
         reader.keys, reader.history = deque(), []
+        reader.lines, reader.closed, reader.editor = deque(), False, None
+        reader.on_parked = reader.on_enter = reader.on_edit = reader.on_escape = reader.collecting = None
         with patch("line_input._paint"):
             reader._feed(b"\x12")
             self.assertIs(reader.read(""), reader.REVIEW)

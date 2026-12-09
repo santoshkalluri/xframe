@@ -107,6 +107,9 @@ def open_workspace_db(path):
         usage.initialize(db)
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=FULL")  # Flush committed drafts and selections before returning.
+        # A waiting message is kept as typed until it is delivered; once deleted, its bytes are
+        # overwritten in the file instead of staying in a free page.
+        db.execute("PRAGMA secure_delete=ON")
         db.commit()
         # A real write, rolled back: BEGIN IMMEDIATE alone passes on a WAL database whose
         # files are read-only, and the first message would fail instead.

@@ -212,6 +212,8 @@ class TerminalInput:
                 next(self.editor)
             except StopIteration as done:
                 self.editor = None
+                if done.value is self.REVIEW:    # a review key cannot be accepted while a reply prints
+                    continue
                 line = self.on_enter(done.value)
                 if line is not None:
                     self.lines.append(line)
@@ -228,7 +230,8 @@ class TerminalInput:
                 text, cursor = next(self.editor)
             except StopIteration as done:
                 self.editor = None
-                _paint(self.fd, done.value, len(done.value), submit=True)
+                if done.value is not self.REVIEW:    # the editor already painted the empty line
+                    _paint(self.fd, done.value, len(done.value), submit=True)
                 return done.value
             _paint(self.fd, text, cursor)
             if self.closed:
