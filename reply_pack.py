@@ -76,18 +76,23 @@ def attached_text(asked):
 
 
 def failed_output(db, turn_id, book):
+    return command_output(db, turn_id, book, include_success=False)
+
+
+def command_output(db, turn_id, book, *, include_success):
     commands = book.get("commands", ())
-    if not any(chat_evidence._failed(row) for row in commands):
+    if not commands or not include_success and not any(chat_evidence._failed(row) for row in commands):
         return {}
     old_rows = None
     if any("id" not in row for row in commands):
         old_rows = chat_evidence.commands(db, turn_id, {})
-    failed = {row.get("id") if old_rows is None else old_rows[index]["id"]: index
+    wanted = {row.get("id") if old_rows is None else old_rows[index]["id"]: index
               for index, row in enumerate(commands)
-              if chat_evidence._failed(row) and (old_rows is None or index < len(old_rows))}
-    return {failed[data["id"]]: (data.get("output", ""), data.get("output_cut") is True)
-            for kind, data in history.turn_events(db, turn_id)
-            if kind == "tool_end" and data.get("id") in failed}
+              if (include_success or chat_evidence._failed(row)) and (old_rows is None or index < len(old_rows))}
+    rows = db.execute("""SELECT json_extract(payload,'$.id'),json_extract(payload,'$.output'),
+                                json_extract(payload,'$.output_cut')
+                         FROM turn_events WHERE turn_id=? AND kind='tool_end' ORDER BY seq""", (turn_id,))
+    return {wanted[key]: (output or "", bool(cut)) for key, output, cut in rows if key in wanted}
 
 
 def safe(text):
@@ -541,11 +546,25 @@ def file_summaries(entries, *, on_cut=None, change_limit=None, current_fingerpri
     return listed, changes
 
 
-def command_lines(index, cmd, output="", output_cut=False, *, on_cut=None):
+def success_tail(output, cut, limit):
+    """Keep the last saved characters, even when the last complete line is short."""
+    output = redact.saved_output(output).rstrip("\n")
+    if not output and not cut:
+        return ""
+    suffix = "\n" + OUTPUT_CUT if cut else ""
+    room = limit - len(suffix)
+    if len(output) > room:
+        if room <= len(f"cut here: {len(output)} more characters\n"):
+            return None
+        output = _cut_line(output, room, tail=True)
+    return output + suffix
+
+
+def command_lines(index, cmd, output="", output_cut=False, *, on_cut=None, status=None):
     label = chat_evidence.command_label(cmd, on_cut=on_cut)
     if not label:
         return ""
-    line = " · ".join([f"{index + 1}. {label}", chat_evidence.command_status(cmd),
+    line = " · ".join([f"{index + 1}. {label}", status or chat_evidence.command_status(cmd),
                        *chat_evidence.command_marks(cmd)])
     output = safe(output).rstrip("\n")
     if output or output_cut:

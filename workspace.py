@@ -75,6 +75,7 @@ class Thread:
     """The conversation id shared by a window's workspaces, allocated when first needed."""
     def __init__(self):
         self.id = None
+        self.shown_reviews = {}
 
 
 class Workspace:
@@ -683,6 +684,10 @@ class Workspace:
                     lock.release()
             elif isinstance(prompt, (review.Request, review.Revision)):
                 with review.cycle_lock(self.db, self.thread.id, prompt.root):
+                    if getattr(prompt, "key_version", None) is not None:
+                        current = review.KeyRow(prompt.source_id, review.last_result(self.db, prompt.source_id))
+                        if current.version != prompt.key_version:
+                            raise review.RowChanged(review.ROW_CHANGED)
                     if reason := review.stop_reason(self.db, self.thread.id, prompt.root):
                         raise ProtocolError(reason)
                     async with aclosing(self._send(prompt, permission_handler, token_usage, save_status, settings)) as stream:
@@ -714,7 +719,7 @@ class Workspace:
         if status.state == "not logged in":
             raise ProtocolError(status.reason)
         await self._require_trust()
-        if isinstance(prompt, review.Request) and catchup.team_active(self.db, self.thread.id):
+        if isinstance(prompt, review.Request) and review.job_active(self.db, self.thread.id):
             raise ProtocolError(review.CHAT_ONLY)
         waiting_id = getattr(prompt, "waiting_id", None)
         if isinstance(prompt, catchup.Send):
@@ -759,7 +764,7 @@ class Workspace:
                       if adapter.session_record_supported else None)
             self._stopped_before_start()
             if isinstance(prompt, (review.Revision, review.Request)):
-                if self.task is not None or catchup.team_active(self.db, self.thread.id):
+                if self.task is not None or review.job_active(self.db, self.thread.id):
                     raise ProtocolError(review.CHAT_ONLY)
                 previous = review.last_result(self.db, prompt.source_id)
                 if isinstance(prompt, review.Revision) and (
@@ -925,9 +930,7 @@ class Workspace:
         observation = None
         book = None
         code, interrupted, done = None, False, None
-        verdict = None
-        answer = ""
-        review_answer = ""
+        review_segments = []
         finished = False
         errors = 0
         stream = redact.Stream(adapter.output_secret(), already_clean=True)
@@ -1168,12 +1171,9 @@ class Workspace:
                     if limit:
                         recorder.add(events.Error(limit))
                         yield events.Error(limit)
-                if isinstance(event, events.Text):
-                    answer = event.text
-                if reviewing and verdict in (None, "none given") and isinstance(event, events.Text):
+                if reviewing and isinstance(event, events.Text):
                     # The recorder may split this answer around a steered message.
-                    verdict = review.verdict_for(event.text)
-                    review_answer = event.text
+                    review_segments.append(event.text)
                 if runs is not None and isinstance(event, events.Text):
                     runs.answer(event.text)
                 recorder.add(event, point)
@@ -1261,14 +1261,15 @@ class Workspace:
         if reviewing and result == "completed" and log.turn_id is not None and not log.error:
             try:
                 model = (reported_model or settings.shown[0]).partition(" · ")[0]
-                verdict_result = review.record(log, prompt, self.agent, model, book, verdict or "none given", review_answer)
+                answer = "\n\n".join(review_segments)
+                verdict_result = review.record(log, prompt, self.agent, model, book, review.verdict_for(answer), answer)
             except sqlite3.Error as exc:
                 yield events.Notice(f"History is not being saved: {exc}")
         if book and book["text"] and not log.error:
             yield chat_evidence.Recorded(book["text"])
         if ordinary and result == "completed" and not log.error:
             revised = isinstance(prompt, review.Revision)
-            if revised or review.eligible(answer, book):
+            if (revised or review.eligible(book)) and not review.job_active(self.db, self.thread.id):
                 root = prompt.root if revised else log.turn_id
                 log.event("chat_review_offer", revision=revised, root=root)
                 yield review.Offer(root, revised)

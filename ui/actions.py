@@ -214,14 +214,15 @@ class Actions(ProviderMenu):
         pane.last_used = time.monotonic()
         await self.start_turn(fresh.Send(argument, name, self.fresh_context, typed=typed), key)
 
-    def start_review(self, argument, *, choice=None, expected=None):
+    def start_review(self, argument, *, choice=None, expected=None, key_version=None):
         self.cancel_review()
         token = self.review_build = object()
 
         async def build():
             try:
                 if self.review_build is token:
-                    await self.review_command(argument, choice=choice, expected=expected, token=token)
+                    await self.review_command(argument, choice=choice, expected=expected, token=token,
+                                              key_version=key_version)
             finally:
                 if self.review_build is token:
                     self.review_build = None
@@ -240,14 +241,17 @@ class Actions(ProviderMenu):
         if message == review.CLOSED:
             self.drop_review_hints(("review-step", root), ("review-offer", root))
             closed = review.chain_row(self.ws.db, self.thread.id, root)
-            await self.mark_review_closed(json.loads(closed[1]))
+            await self.mark_review_closed(closed[2], json.loads(closed[1]))
             self.refresh_review_count()
             self.show_open_questions()
         await self.note(message, tight=True)
 
-    async def review_command(self, argument, *, token, choice=None, expected=None):
-        if self.terminal_mode or self.ws.task is not None or catchup.team_active(self.ws.db, self.thread.id):
+    async def review_command(self, argument, *, token, choice=None, expected=None, key_version=None):
+        if self.terminal_mode or self.ws.task is not None or review.job_active(self.ws.db, self.thread.id):
             await self.note(review.CHAT_ONLY)
+            return
+        if argument.casefold() == "done" and isinstance(self.pane.turn_prompt, review.Request) and self.pane.replying:
+            await self.note(review.REVIEW_WORKING, tight=True)
             return
         if root := review.close_target(argument):
             await self.close_chat_review(root)
@@ -287,6 +291,7 @@ class Actions(ProviderMenu):
                     await self.note(f"{source_name} is busy.")
                     return
                 self.review_build = None
+                message.key_version = key_version
                 await self.start_turn(message, source_key)
             else:
                 await self.note("No revision is waiting on this reply.")
@@ -298,7 +303,7 @@ class Actions(ProviderMenu):
             text = await asyncio.to_thread(review.pack, source)
             if self.review_build is token and self.thread.id == conversation and self.panes.get(source_key) is writer:
                 self.review_build = None
-                if catchup.team_active(writer.ws.db, conversation):
+                if review.job_active(writer.ws.db, conversation):
                     await self.note(review.CHAT_ONLY)
                 else:
                     await self.add(Line("", Text(text)))
@@ -364,7 +369,7 @@ class Actions(ProviderMenu):
         if (self.review_build is not token or self.thread.id != conversation
                 or self.current != source_key or self.panes.get(source_key) is not writer):
             return
-        if catchup.team_active(writer.ws.db, conversation):
+        if review.job_active(writer.ws.db, conversation):
             await self.note(review.CHAT_ONLY)
             return
         if self.panes.get(target) is not pane:
@@ -385,7 +390,9 @@ class Actions(ProviderMenu):
         self.review_build = None
         if source.skipped:
             await self.note(source.skipped)
-        await self.start_turn(review.Request(pack, source, source_name, reviewer_name), target)
+        request = review.Request(pack, source, source_name, reviewer_name)
+        request.key_version = key_version
+        await self.start_turn(request, target)
 
     # -- tasks ----------------------------------------------------------------
     async def create_task(self, objective):

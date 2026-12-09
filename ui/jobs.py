@@ -430,6 +430,7 @@ class Jobs:
             self.transcript.archive(reply, item_row(reply))
             return
         self.plan_wait = {"text": plan["text"], "tasks": tasks, "answer": answer, "agent": pane.agent,
+                          "conversation": pane.ws.thread.id,
                           "team": dict(team["team"], session=pane.ws.session,
                                        conversation=pane.ws.thread.id) if team else None,
                           "workers": team["workers"] if team else None}
@@ -1473,7 +1474,7 @@ class Jobs:
                 try:
                     with self.jobs._tx():
                         job_id = self.jobs.create_job(wait["text"], self.ws.path, wait["tasks"],
-                                                      by=BY, team=wait.get("team"))
+                                                      by=BY, team=wait.get("team"), conversation=wait.get("conversation"))
                         self.jobs.approve_job(job_id, by=BY)
                 except FolderOccupied as exc:
                     await self.add(Line("", Text(str(exc), style=PLAIN)))

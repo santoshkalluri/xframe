@@ -190,9 +190,11 @@ async def _show_turn(ws, prompt):
                 continue
             if isinstance(event, review.Offer):
                 agent = review.reviewer_for(ws.agent, [key for key in agents.ids() if review.available(ws, key)])
+                ws.thread.shown_reviews[ws.turn_id] = review.KeyRow(ws.turn_id).version
                 out("  " + review.offer_text(ws.agent, agent, event.revision, plain=commands_only))
                 continue
             if isinstance(event, review.Recorded):
+                ws.thread.shown_reviews[event.source_id] = review.KeyRow(event.source_id, event.result).version
                 show(event)
                 if line := review.next_step(event.result, plain=commands_only):
                     out("  " + line)
@@ -312,8 +314,28 @@ def return_catchup_words(ws, words, reason):
     return ""
 
 
-async def review_command(ws, argument, *, expected=None):
-    if ws.task is not None or catchup.team_active(ws.db, ws.thread.id):
+def show_review_row(ws, row, *, plain):
+    if row.result:
+        out("  " + review.display_line(row.result))
+        if step := review.next_step(row.result, plain=plain):
+            out("  " + step)
+    else:
+        agent = review.reviewer_for(ws.agent, [key for key in agents.ids() if review.available(ws, key)])
+        out("  " + review.offer_text(ws.agent, agent, row.offer.get("revision"), plain=plain))
+    ws.thread.shown_reviews[row.turn] = row.version
+
+
+def close_review(ws, root):
+    message = review.close(ws.db, ws.thread.id, root)
+    if message == review.CLOSED:
+        _, payload, source = review.chain_row(ws.db, ws.thread.id, root)
+        result = json.loads(payload)
+        ws.thread.shown_reviews[source] = review.KeyRow(source, result).version
+    out("  " + message)
+
+
+async def review_command(ws, argument, *, expected=None, key_version=None):
+    if ws.task is not None or review.job_active(ws.db, ws.thread.id):
         out("  " + review.CHAT_ONLY)
         return
     if not ws.thread.id:
@@ -323,31 +345,33 @@ async def review_command(ws, argument, *, expected=None):
         out(f"  {ws.name} is still replying.")
         return
     if root := review.close_target(argument):
-        out("  " + review.close(ws.db, ws.thread.id, root))
+        close_review(ws, root)
         return
     if argument.casefold() in ("revise", "done") and (followed := review.reviewer_source(ws.db, ws.session)):
         expected, writer_session, result = followed
         if argument.casefold() == "done":
-            out("  " + review.close(ws.db, ws.thread.id, result.get("root", expected)))
+            close_review(ws, result.get("root", expected))
             return
         if sessions.setting(ws.db, f"closed:{writer_session}"):
             out("  The writer's entry is closed.")
             return
         writer = Workspace(ws.db, ws.run_folder())
         writer.resume(writer_session)
+        writer.thread = ws.thread
         ws = writer
     source = review.latest(ws.db, ws.thread.id, ws.run_folder(), ws.session)
     if source is None:
         out("  " + review.NO_REPLY)
         return
     if argument.casefold() == "done":
-        out("  " + review.close(ws.db, ws.thread.id, source.root))
+        close_review(ws, source.root)
         return
     if expected is not None and expected != source.id:
         out("  The writer has a newer reply.")
         return
     if argument.casefold() == "revise":
         if message := review.revision(ws.db, source):
+            message.key_version = key_version
             await turn(ws, message)
         else:
             out("  No revision is waiting on this reply.")
@@ -357,7 +381,7 @@ async def review_command(ws, argument, *, expected=None):
         return
     if argument.casefold() == "show":
         pack = await asyncio.to_thread(review.pack, source)
-        if catchup.team_active(ws.db, ws.thread.id):
+        if review.job_active(ws.db, ws.thread.id):
             out("  " + review.CHAT_ONLY)
         else:
             out(pack, tab=None)
@@ -383,7 +407,7 @@ async def review_command(ws, argument, *, expected=None):
         out(f"  No open agent named {one_line(redact.terminal(argument), 60)}.")
         return
     pack = await asyncio.to_thread(review.pack, source)
-    if catchup.team_active(ws.db, ws.thread.id):
+    if review.job_active(ws.db, ws.thread.id):
         out("  " + review.CHAT_ONLY)
         return
     if session and sessions.setting(ws.db, f"closed:{session}"):
@@ -396,6 +420,7 @@ async def review_command(ws, argument, *, expected=None):
         reviewer.agent = agent
     reviewer.thread = ws.thread
     request = review.Request(pack, source, agents.name(source.agent), reviewer.name)
+    request.key_version = key_version
     if source.skipped:
         out("  " + source.skipped)
     try:
@@ -838,15 +863,19 @@ def _run_lines(db, reader, window):
         if not reader and sys.stdin.isatty() and len(entry.encode(
                 sys.stdin.encoding or "utf-8", sys.stdin.errors or "replace")) == 4095:
             out("  Warning: this line may have been cut by the terminal.")
-        expected_review = None
+        expected_review = key_version = None
         if reader and entry is reader.REVIEW:
-            action = (review.key_action(db, ws.thread.id, ws.session)
-                      if ws.session and ws.task is None and not catchup.team_active(db, ws.thread.id) else None)
-            if not action:
+            row = (review.key_row(db, ws.thread.id, ws.session)
+                   if ws.session and ws.task is None and not review.job_active(db, ws.thread.id) else None)
+            if row and ws.thread.shown_reviews.get(row.turn) != row.version:
+                show_review_row(ws, row, plain=False)
+                out("  " + review.ROW_CHANGED)
+                continue
+            if not row or row.action is None:
                 out("  No review action is waiting on this reply.")
                 continue
-            verb, expected_review = action
-            entry = "/review " + verb
+            expected_review, key_version = row.turn, row.version
+            entry = "/review " + row.action
         typed = entry
         if recovered and not getattr(typed, "waiting_id", None) and not entry.lstrip().startswith("/"):
             dest, msg = recovered[0]
@@ -957,8 +986,18 @@ def _run_lines(db, reader, window):
                     turns = "1 saved turn. The full screen shows it." if count == 1 else (
                         f"{count} saved turns. The full screen shows them.")
                     out(f"  resumed {ws.name}: {one_line(name, 60)}. {turns}")
-                    if label := review.open_label(review.open_counts(db, ws.thread.id).get(ws.thread.id)):
+                    opened = list(review.open_reviews(db, ws.thread.id))
+                    if label := review.open_label(len(opened)):
                         out("  " + label)
+                    shown = set()
+                    for _, root, _ in opened:
+                        _, payload, source = review.chain_row(db, ws.thread.id, root)
+                        result = json.loads(payload)
+                        show_review_row(ws, review.KeyRow(source, result), plain=not reader)
+                        shown.add(source)
+                    selected_row = review.key_row(db, ws.thread.id, ws.session)
+                    if selected_row and selected_row.turn not in shown and not review.job_active(db, ws.thread.id):
+                        show_review_row(ws, selected_row, plain=not reader)
                     for line in chat_memory.question_lines(db, ws.thread.id, actions=True):
                         out(line)
                     if sessions.fresh_was_cut(db, ws.thread.id, ws.session):
@@ -998,7 +1037,10 @@ def _run_lines(db, reader, window):
                             out(f"  {number}  {prompt}" + (f" · {label}" if label else ""))
             elif command == "/review":
                 try:
-                    run_async(review_command(ws, argument, expected=expected_review))
+                    run_async(review_command(ws, argument, expected=expected_review, key_version=key_version))
+                except review.RowChanged:
+                    show_review_row(ws, review.key_row(db, ws.thread.id, ws.session), plain=not reader)
+                    out("  " + review.ROW_CHANGED)
                 except KeyboardInterrupt:
                     out("\n  interrupted")
             elif command == "/constraints":

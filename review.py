@@ -26,16 +26,12 @@ COMMANDS_LIMIT = 12_000
 FILES_LIMIT = PACK_LIMIT - OWNER_LIMIT - CLAIM_LIMIT - COMMANDS_LIMIT - 2_000
 
 CHAT_ONLY = "/review is for chat replies."
-VERDICTS = {
-    "accepted": ("accepted", "accept", "approve", "approved", "lgtm", "looks good"),
-    "needs revision": ("needs revision", "needs changes", "revise", "reject", "rejected", "changes requested"),
-    "insufficient evidence": ("insufficient evidence",),
-    "incorrect conclusion": ("incorrect conclusion",),
-    "blocked": ("blocked",),
-    "human judgment required": ("human judgment required",),
-}
-_VERDICT_PREFIX = re.compile(r"""^\s*(?:(?:[>*_+\-•"'“‘]|\d+[.)])\s*)*verdict[*_]*:""", re.I)
-_VERDICT_EDGES = " \t*_\"'“”‘’"
+VERDICTS = ("accepted", "needs revision", "insufficient evidence", "incorrect conclusion",
+            "blocked", "human judgment required")
+# Reviewers often decorate the line: a list mark, a heading, bold on the label or on the value.
+# Quoted and code text never reaches this pattern, and the value must still be an exact label.
+_VERDICT_PREFIX = re.compile(r"^\s*(?:(?:#{1,6}|[-+*•]|\d+[.)])\s+)*[*_]*verdict[*_]*\s*:[*_]*", re.I)
+_FENCE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 INSTRUCTIONS = (
     "Look only. Do not change any file of the project. You may read files and run commands; anything you need "
     "to write goes in a NEW folder that you make with `mktemp -d`; never use or remove a folder with a fixed "
@@ -63,6 +59,9 @@ INSTRUCTIONS = (
     + "\n".join(f"verdict: {verdict}" for verdict in VERDICTS)
 )
 
+REVIEW_WORKING = "The reviewer is still working, so close the review when it finishes or stop it with Esc."
+ROW_CHANGED = "The saved review changed. The review rows have been refreshed."
+
 NO_REPLY = "No finished reply to review."
 NO_AGENT = "No second agent is open for review."
 SAME_SESSION = "Choose a different agent session to review this reply."
@@ -76,7 +75,7 @@ class Source:
     owner: str
     claim: dict
     book: dict
-    failed_output: dict
+    command_output: dict
     attachment_note: str = ""
     attached: str = ""
     skipped: str = ""
@@ -212,7 +211,7 @@ def latest(db, conversation, folder, native_id):
             attached_id = first.get("relay_turn")
             attached = reply_pack.attached_text(first) if note and type(attached_id) is int and attached_id != root else ""
     return Source(turn_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
-                  owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached, skipped,
+                  owner, claim, book, reply_pack.command_output(db, turn_id, book, include_success=True), note, attached, skipped,
                   aware_row=asked.get("aware_row") or "", root=root, round=asked.get("review_round", 1),
                   followup=followup)
 
@@ -253,9 +252,26 @@ def _commands(source):
         return "No saved command evidence for this reply."
     if not source.book["commands"]:
         return "No commands observed."
-    lines = [reply_pack.command_lines(index, cmd, *source.failed_output.get(index, ()))
-             for index, cmd in enumerate(source.book["commands"])]
-    lines = [line for line in lines if line]
+    lines = []
+    success_room = 1200
+    for index, cmd in enumerate(source.book["commands"]):
+        output, cut = source.command_output.get(index, ("", False))
+        if cmd.get("state") in ("running", "stopped"):
+            line = reply_pack.command_lines(index, cmd, status="stopped")
+        elif cmd.get("state") != "error" and (cmd.get("exit_code") == 0 or
+                                              cmd.get("exit_code") is None and cmd.get("state") == "ok"):
+            line = reply_pack.command_lines(index, cmd)
+            if line and (output or cut):
+                excerpt = reply_pack.success_tail(output, cut, min(300, success_room))
+                if excerpt:
+                    success_room -= len(excerpt)
+                    line += "\nSaved output:\n" + excerpt
+                elif excerpt is None:
+                    line += "\ncut here: saved output omitted"
+        else:
+            line = reply_pack.command_lines(index, cmd, output, cut)
+        if line:
+            lines.append(line)
     shown = []
     room = COMMANDS_LIMIT
     total_lines = sum(line.count("\n") + 1 for line in lines)
@@ -297,13 +313,57 @@ def pack(source):
 
 
 def verdict_for(answer):
-    for line in answer.splitlines():
+    labels = {}
+    for raw, line in verdict_prose(answer):
         if match := _VERDICT_PREFIX.match(line):
-            words = line[match.end():].strip(_VERDICT_EDGES)
-            normalized = " ".join(words.casefold().split())
-            return next((verdict for verdict, aliases in VERDICTS.items() if normalized in aliases),
-                        f"verdict not understood: {one_line(reply_pack.safe(words))}")
-    return "none given"
+            words = raw[match.end():].strip().strip("*_").strip()
+            visible = line[match.end():].strip().strip("*_").strip()
+            if visible and not visible.strip("\0 \t"):
+                # The label is plain prose and only the value sits in a code span: still the reviewer's own verdict.
+                words = words.strip("`").strip()
+                if "`" in words:
+                    continue
+            normalized = words.casefold().removesuffix(".")
+            label = normalized if normalized in VERDICTS else None
+            labels.setdefault(label or words, words)
+    if len(labels) > 1:
+        labels.pop("accepted", None)
+    if not labels:
+        return "none given"
+    if len(labels) == 1 and (label := next(iter(labels))) in VERDICTS:
+        return label
+    return "verdict not understood: " + one_line(reply_pack.safe(" / ".join(labels.values())))
+
+
+def verdict_prose(answer):
+    # Code spans can cross a newline within the same paragraph.
+    paragraph = []
+
+    def prose():
+        text = "\n".join(paragraph)
+        if "`" in text:
+            text = re.sub(r"(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)",
+                          lambda span: "\n".join("\0" * len(line) for line in span[0].split("\n")), text)
+        return zip(paragraph, text.split("\n"))
+
+    fence = ""
+    for raw in answer.splitlines():
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+            continue
+        marker = _FENCE.match(line)
+        if marker and marker[1][0] == "`" and "`" in marker[2]:
+            marker = None
+        if marker or not line or line.startswith(">"):
+            yield from prose()
+            paragraph.clear()
+            if marker:
+                fence = marker[1]
+        else:
+            paragraph.append(line)
+    yield from prose()
 
 
 REVISE = {"needs revision", "incorrect conclusion", "insufficient evidence"}
@@ -387,7 +447,7 @@ def revision(db, source):
 
 
 def chain_row(db, conversation, root):
-    return db.execute("""SELECT e.id,e.payload FROM turns t JOIN turn_events e ON e.turn_id=t.id
+    return db.execute("""SELECT e.id,e.payload,e.turn_id FROM turns t JOIN turn_events e ON e.turn_id=t.id
         WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
             (SELECT native_id FROM agent_sessions WHERE conversation=?)))
           AND t.task_id IS NULL AND e.kind='chat_review'
@@ -417,6 +477,8 @@ def close(db, conversation, source_id):
         with cycle_lock(db, conversation, source_id), db:
             return _close(db, conversation, source_id)
     except sessions.ProtocolError as exc:
+        if isinstance(exc.__cause__, BlockingIOError):
+            return REVIEW_WORKING
         return str(exc)
 
 
@@ -475,30 +537,9 @@ def open_label(count):
     return f"{count} review{'' if count == 1 else 's'} open" if count else ""
 
 
-# Require a completion claim in prose and a change observed in the evidence book.
-_FINISHED = re.compile(r"^(?:all +)?(?:done|finished|completed|implemented|fixed)\b"
-                       r"|^(?:I|we)(?:['’]ve| have)? (?:finished|completed|implemented|fixed)\b"
-                       r"|\b(?:work|task|change|implementation|fix) (?:is |was )?(?:complete|done|finished)\b"
-                       r"|\b(?:changes|tasks) (?:are|were) (?:complete|done|finished)\b", re.I)
-_UNFINISHED = re.compile(r"\b(?:not (?:yet )?(?:done|finished|complete)|still (?:working|in progress)"
-                         r"|work in progress|unfinished)\b", re.I)
-
-
-def eligible(answer, book):
-    if not book or not any(f.get("kind") not in (None, "reported") for f in book.get("files", ())):
-        return False
-    claim = False
-    fence = None
-    for raw in answer.splitlines():
-        line = raw.strip()
-        if line.startswith(("```", "~~~")):
-            marker = line[:3]
-            fence = None if fence == marker else fence or marker
-        elif not fence and not line.startswith(">"):
-            if _UNFINISHED.search(line):
-                return False
-            claim = claim or bool(_FINISHED.search(line.lstrip("#*- ")))
-    return claim
+def eligible(book):
+    return bool(book and any(row.get("kind") in ("new", "changed", "removed", "renamed")
+                             for row in book.get("files", ())))
 
 
 @dataclass
@@ -536,29 +577,67 @@ def saved_offer(db, turn, logged=None):
     if logged is None:
         asked = next(history.user_messages(db, turn), (None, {}))[1]
         book = history.reply_evidence(db, turn)
-        answer = history.final_answer(db, turn)
     else:
         asked = next((data for kind, data in logged if kind == "user"), {})
         book = next((data for kind, data in logged if kind == "chat_evidence"), {})
-        answer = next((data for kind, data in reversed(logged) if kind == "text" and not data.get("partial")), {})
     if (asked.get("skill_ordinary") is False or "catchup_turns" in asked
             or any(asked.get(key) for key in ("automatic", "plan", "advice", "review_turn", "fresh_divider"))):
         return None
-    if eligible(answer.get("text", ""), book):
+    if eligible(book):
         return {"revision": False}
 
 
-def key_action(db, conversation, native_id):
+class RowChanged(sessions.ProtocolError):
+    pass
+
+
+@dataclass
+class KeyRow:
+    turn: int
+    result: dict | None = None
+    offer: dict | None = None
+
+    @property
+    def version(self):
+        if self.result:
+            return (self.result["reviewer_turn"], self.result["verdict"], bool(self.result.get("limit")),
+                    bool(self.result.get("closed")))
+        return ()
+
+    @property
+    def action(self):
+        if self.offer:
+            return ""
+        if remaining(self.result) and self.result["verdict"] in REVISE and not self.result.get("limit"):
+            return "revise"
+
+
+def key_row(db, conversation, native_id):
     followed = reviewer_source(db, native_id)
-    if followed and remaining(followed[2]) and followed[2]["verdict"] in REVISE:
-        return "revise", followed[0]
-    turn = latest_id(db, conversation, native_id)
-    result = last_result(db, turn)
-    if remaining(result) and result["verdict"] in REVISE:
-        return "revise", turn
-    if not result and saved_offer(db, turn):
-        return "", turn
-    return None
+    turn = followed[0] if followed else latest_id(db, conversation, native_id)
+    if turn:
+        result = last_result(db, turn)
+        offer = None if result else saved_offer(db, turn)
+        if result or offer:
+            return KeyRow(turn, result, offer)
+
+
+def job_active(db, conversation):
+    import catchup
+    if catchup.team_active(db, conversation):
+        return True
+    if not conversation or not db.execute("SELECT 1 FROM sqlite_master WHERE name='job_events'").fetchone():
+        return False
+    # Old single-agent jobs have no chat id. Their saved /tasks turn names the approved plan.
+    return db.execute("""SELECT 1 FROM jobs j JOIN job_events e ON e.job_id=j.id
+        WHERE j.state='active' AND json_extract(e.payload,'$.team') IS NULL AND e.kind='job.created'
+        AND coalesce(json_extract(e.payload,'$.conversation'), (
+            SELECT min(coalesce(t.conversation,s.conversation,s.native_id))
+            FROM turns t JOIN agent_sessions s ON t.native_id=s.native_id
+                         JOIN turn_events u ON u.turn_id=t.id AND u.kind='user'
+            WHERE s.workspace=j.workspace AND t.finished<=j.created
+              AND json_extract(u.payload,'$.plan') AND json_extract(u.payload,'$.text')='/tasks ' || j.description
+            HAVING count(DISTINCT coalesce(t.conversation,s.conversation,s.native_id))=1))=? LIMIT 1""", (conversation,)).fetchone() is not None
 
 
 def offer_text(writer, agent, revised=False, *, plain=False):
