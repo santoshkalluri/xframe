@@ -114,7 +114,7 @@ def named(argument, agent, *labels):
     return argument.casefold().lstrip("/") in {label.casefold() for label in names}
 
 
-def _select(db, conversation, native_id):
+def _select(db, conversation, native_id, *, include_unfinished=False):
     if not conversation or not native_id:
         return None
     entry = sessions.entry_sessions(db, conversation, native_id)
@@ -127,14 +127,14 @@ def _select(db, conversation, native_id):
           AND t.native_id IN (SELECT value FROM json_each(?)) AND t.task_id IS NULL AND t.finished IS NOT NULL
           AND t.outcome IN ('completed', 'interrupted', 'failed', 'crashed')
           AND json_extract(u.payload, '$.review_turn') IS NULL
-          AND (t.outcome <> 'completed' OR (
+          AND ((t.outcome <> 'completed' AND NOT ?) OR (
                json_extract(u.payload, '$.catchup_turns') IS NULL
                AND json_extract(u.payload, '$.fresh_divider') IS NULL
                AND json_extract(u.payload, '$.fresh_words') IS NULL))
           AND json_extract(u.payload, '$.plan') IS NOT TRUE
           AND json_extract(u.payload, '$.advice') IS NOT TRUE
         ORDER BY t.finished DESC, t.id DESC
-        """, (conversation, conversation, json.dumps(entry)))
+        """, (conversation, conversation, json.dumps(entry), include_unfinished))
     skipped = ""
     for turn_id, native_id, agent, outcome, raw in rows:
         asked = json.loads(raw)
@@ -143,7 +143,7 @@ def _select(db, conversation, native_id):
             continue
         messages = [data for _, data in history.user_messages(db, turn_id) if data.get("mid")]
         if owner.strip() or messages or asked.get("relay") or asked.get("earlier_turn"):
-            if outcome != "completed":
+            if outcome != "completed" and not include_unfinished:
                 if not skipped:
                     skipped = ("The newest turn was stopped; this reviews the reply before it."
                                if outcome == "interrupted"
@@ -158,8 +158,8 @@ def _select(db, conversation, native_id):
     return None
 
 
-def latest_id(db, conversation, native_id):
-    selected = _select(db, conversation, native_id)
+def latest_id(db, conversation, native_id, *, include_unfinished=False):
+    selected = _select(db, conversation, native_id, include_unfinished=include_unfinished)
     return selected[0] if selected else None
 
 

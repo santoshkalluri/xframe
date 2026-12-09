@@ -146,7 +146,11 @@ class Truth3(unittest.TestCase):
                 self.assertTrue(list(history.chat_reviews(box.db, completed)))
                 self.assertFalse(list(history.chat_reviews(box.db, later.turn_id)))
                 evidence = line_mode(box, f"/resume {source.session}", "/evidence")
-                self.assertIn("reviewed by Claude Code: accepted", evidence)
+                self.assertIn("Reply stopped" if outcome == "interrupted" else "Reply failed", evidence)
+                self.assertNotIn("reviewed by Claude Code: accepted", evidence)
+                earlier = line_mode(box, f"/resume {source.session}", "/evidence earlier", "/evidence 3")
+                self.assertIn("3  Completed source", earlier)
+                self.assertIn("reviewed by Claude Code: accepted", earlier)
 
     def test_review_and_fresh_refuse_a_running_team_job(self):
         with team_box({"build the login form": {"mode": "gate"}}) as box:

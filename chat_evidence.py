@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import chain
+import json
 import os
 import re
 import shlex
@@ -534,6 +535,31 @@ def _finish_safely(folder, ignored, before, tools, sent_at_ns, end, deadline, to
         return _failed_book()
 
 
+def merge_call(calls, event, now):
+    call = calls.setdefault(event.id, {"id": event.id, "start": None, "seconds": None})
+    # Some terminal events omit the arguments already reported on the start.
+    for key, value in event.mcp.items():
+        if value or key not in call:
+            call[key] = value
+    if event.started is not None:
+        call["reported_start"] = event.started
+    if event.state == "running":
+        if call["start"] is None:
+            call["start"] = now
+        call.setdefault("status", "unfinished")
+    else:
+        call.setdefault("end", now)
+        call["status"] = ("blocked" if event.hook_blocked else
+                          {"ok": "ok", "error": "failed", "denied": "denied", "unknown": "result without a start"}[event.state])
+        if event.duration is not None:
+            call["seconds"] = event.duration
+        elif (reported := call.get("reported_start")) is not None and event.ended is not None:
+            if event.ended >= reported:
+                call["seconds"] = event.ended - reported
+        elif call["start"] is not None:
+            call["seconds"] = max(0, call["end"] - call["start"])
+
+
 class FolderObservation:
     """Start both looks off the event loop. Never await the first before sending."""
 
@@ -571,29 +597,7 @@ class FolderObservation:
     def saw_tool(self, event):
         self.saw_reply()
         if event.mcp:
-            now = time.time()
-            call = self.mcp_calls.setdefault(event.id, {"id": event.id, "start": None, "seconds": None})
-            # Some terminal events omit the arguments already reported on the start.
-            for key, value in event.mcp.items():
-                if value or key not in call:
-                    call[key] = value
-            if event.started is not None:
-                call["reported_start"] = event.started
-            if event.state == "running":
-                if call["start"] is None:
-                    call["start"] = now
-                call.setdefault("status", "unfinished")
-            else:
-                call.setdefault("end", now)
-                call["status"] = ("blocked" if event.hook_blocked else
-                                  {"ok": "ok", "error": "failed", "denied": "denied"}[event.state])
-                if event.duration is not None:
-                    call["seconds"] = event.duration
-                elif (reported := call.get("reported_start")) is not None and event.ended is not None:
-                    if event.ended >= reported:
-                        call["seconds"] = event.ended - reported
-                elif call["start"] is not None:
-                    call["seconds"] = max(0, call["end"] - call["start"])
+            merge_call(self.mcp_calls, event, time.time())
         if event.id in self.tools or event.file_paths or event.cwd or event.command:
             if event.id not in self.tools and len(self.tools) >= reply_places.TOOL_LIMIT:
                 self.tool_limit = True
@@ -829,11 +833,15 @@ def event_sections(book, *, group=None, expand=False):
             continue
         records = book.get(key)
         if records is None:
-            sections.append((f"{name}: not recorded", []))
+            heading = ("Codex ran in its fallback mode: hooks not reported"
+                       if key == "hooks" and book.get("codex_fallback") else f"{name}: not recorded")
+            sections.append((heading, []))
             continue
         if key == "mcp_calls":
             failed = sum(call["status"] == "failed" for call in records)
             title = f"MCP: {_count(len(records), 'call')} · {failed} failed"
+            if missing := sum(call["status"] == "result without a start" for call in records):
+                title += f" · {_count(missing, 'result')} without a start"
         else:
             title = f"hooks: {len(records)} ran · {sum(h['blocked'] is True for h in records)} blocked"
             if pending := sum(h["blocked"] is None for h in records):
@@ -842,10 +850,13 @@ def event_sections(book, *, group=None, expand=False):
         if records and (expand or group):
             if key == "mcp_calls":
                 for call in records:
+                    if call["status"] == "result without a start":
+                        rows.append(("unknown", "result without a start"))
+                        continue
                     seconds = call["seconds"]
                     timing = "time not recorded" if seconds is None else f"{seconds:.3f} s"
-                    name = ".".join(filter(None, (call["server"], call["tool"]))) or "tool not recorded"
-                    arguments = call["arguments"] or "arguments not recorded"
+                    name = ".".join(filter(None, (call.get("server"), call.get("tool")))) or "tool not recorded"
+                    arguments = call.get("arguments") or "arguments not recorded"
                     rows.append((call["status"], redact.terminal(f"{name} · {timing} · {arguments}")))
             else:
                 for hook in records:
@@ -859,6 +870,48 @@ def event_sections(book, *, group=None, expand=False):
             title += f"   /evidence {name.lower()}"
         sections.append((title, rows))
     return sections
+
+
+def outcome_label(outcome):
+    return {"interrupted": "stopped", "crashed": "failed", "failed": "failed"}.get(outcome, "")
+
+
+def saved_details(db, turn_id, *, group=None, expand=False, row_limit=None):
+    from agents.base import Tool
+
+    row = db.execute("SELECT outcome FROM turns WHERE id=?", (turn_id,)).fetchone()
+    label = outcome_label(row[0]) if row else ""
+    headings = [(f"Reply {label}", [])] if label else []
+    book = history.reply_evidence(db, turn_id)
+    fallback = False
+    if book is None or book.get("hooks") is None:
+        # The transport notice is saved before the first fallback tool event.
+        fallback = bool(db.execute(
+            "SELECT 1 FROM turn_events WHERE turn_id=? AND kind='notice' AND json_extract(payload,'$.text')=?",
+            (turn_id, "Codex is using its fallback mode for this try.")).fetchone())
+    if book is None and label:
+        # A hard close can leave individual receipts without the final book.
+        calls, hooks = {}, {}
+        for kind, stamp, raw in db.execute("""
+                SELECT kind,stamp,payload FROM turn_events WHERE turn_id=? AND
+                (kind='hook' OR (kind IN ('tool_start','tool_end') AND json_type(payload,'$.mcp')='object'))
+                ORDER BY seq""", (turn_id,)):
+            row = json.loads(raw)
+            if kind == "hook":
+                history.merge_hook(hooks, row)
+            else:
+                tool = Tool(row["id"], state=row.get("state", "running"), mcp=row["mcp"],
+                            started=row.get("started"), ended=row.get("ended"), duration=row.get("duration"),
+                            hook_blocked=row.get("hook_blocked", False))
+                merge_call(calls, tool, stamp)
+        if calls or hooks or fallback:
+            book = {"mcp_calls": list(calls.values()) or None, "hooks": list(hooks.values()) or None,
+                    "codex_fallback": fallback}
+            return headings + event_sections(book, group=group, expand=expand)
+    if book is None:
+        return headings + [("xframe has no saved evidence for this reply. MCP and hooks: not recorded.", [])]
+    book["codex_fallback"] = fallback
+    return headings + details(book, group=group, expand=expand, row_limit=row_limit)
 
 
 def details(book, *, row_limit=None, group=None, expand=False):
@@ -887,7 +940,8 @@ def details(book, *, row_limit=None, group=None, expand=False):
 
     if sources := book.get("knowledge_sources"):
         from knowledge import source_line
-        sections.append(("Knowledge sources", [("source", row["name"] + " · " + source_line(row)) for row in take(sources)]))
+        sections.append(("Knowledge sources", [("source", row["name"] + " · " + source_line(row, with_time=True))
+                                               for row in take(sources)]))
     scoped = book.get("method") == reply_places.METHOD
     if book.get("reviewing") and (changed := sum(row["kind"] != "reported" for row in book["files"])):
         sections.append((history.review_change_line(changed), []))

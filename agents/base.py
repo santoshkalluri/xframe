@@ -96,7 +96,7 @@ class Tool:
     id: str
     name: str = ""
     summary: str = ""
-    state: str = "running"   # running, ok, error, denied
+    state: str = "running"   # running, ok, error, denied, unknown (unidentified result)
     output: str = ""
     exit_code: int | None = None
     started: float | None = None
@@ -971,12 +971,17 @@ class Turn:
         self.process = None
         self.interrupted = False
         self.sent = False            # the message was handed to the agent (stdin written, or turn/start)
+        self.on_sent = None
         self.sent_at_ns = None
         self.steered = []            # messages handed over mid-run (steer) that the agent has not read yet
         self._stdin_open = False     # stdin_stream: open for one more message
         self._echoed = False         # stdin_stream: the agent's own echo of the first message was seen
         self._stop = asyncio.Event()
         self.reports = []            # its keepers' reports (agents/keeper.py)
+
+    def notify_delivery(self):
+        if self.on_sent is not None:
+            self.on_sent()
 
     def interrupt(self):
         """Stop the whole process group. Safe to call more than once."""
@@ -1130,6 +1135,7 @@ class Turn:
             self._signal(signal.SIGTERM)
         if not on_stdin:
             self.sent = True             # the prompt is in its arguments
+            self.notify_delivery()
         stream_in = on_stdin and self.adapter.stdin_stream
         self.steered, self._echoed = [], False
         if on_stdin:
@@ -1276,6 +1282,7 @@ class Turn:
             self.process.stdin.write(data)
             self.sent = True
             await self.process.stdin.drain()
+            self.notify_delivery()
         except (BrokenPipeError, ConnectionResetError):
             keep_open = False
         finally:

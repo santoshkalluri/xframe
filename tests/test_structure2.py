@@ -126,7 +126,7 @@ class Structure2(unittest.TestCase):
                 with self.subTest(command=command):
                     self.assertNotIn(f"#{number} {command}", timing)
 
-    def test_stopped_or_failed_turn_does_not_take_reply_or_number(self):
+    def test_structure_numbering_skips_failed_and_stopped_replies(self):
         with Sandbox() as box:
             source_repo(box.workspace)
             gate = box.dir / "gate"
@@ -149,11 +149,16 @@ class Structure2(unittest.TestCase):
                 await send(pilot, app, "Failed [fake:bookfail]")
                 await settle(pilot, app, 4)
                 selected = app.ws
-                output = line_view(selected, "/evidence structure earlier", "/evidence earlier")
-                self.assertEqual(output.count("1  Last finished"), 2)
-                self.assertEqual(output.count("2  First finished"), 2)
-                self.assertNotIn("[fake:bookfail]", output)
-                self.assertNotIn("[fake:bookexternal]", output)
+                structure = line_view(selected, "/evidence structure earlier")
+                self.assertIn("1  Last finished", structure)
+                self.assertIn("2  First finished", structure)
+                self.assertNotIn("[fake:bookfail]", structure)
+                self.assertNotIn("[fake:bookexternal]", structure)
+                evidence = line_view(selected, "/evidence earlier")
+                self.assertIn("1  Failed [fake:bookfail] · failed", evidence)
+                self.assertIn("2  Stopped [fake:bookexternal] · stopped", evidence)
+                self.assertIn("3  Last finished", evidence)
+                self.assertIn("4  First finished", evidence)
                 self.assertIn(AFTER, line_view(selected, "/evidence structure"))
                 self.assertIn(BEFORE, line_view(selected, "/evidence structure 2"))
 

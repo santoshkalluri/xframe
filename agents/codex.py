@@ -506,8 +506,9 @@ class AppServerTurn(Turn):
                 raise _Stopped()
             try:
                 self.sent_at_ns = time.time_ns()
-                self.sent = True             # from here on Codex has the message
+                self.sent = True             # an interrupt now checks the agent’s own record
                 turn_id = ((await rpc.call("turn/start", params)).get("turn") or {}).get("id")
+                self.notify_delivery()
                 self._rpc, self._turn_id = rpc, turn_id      # steer() may add a message now
             except _RpcError as exc:
                 yield Error(f"{name} did not start the turn: {exc}")

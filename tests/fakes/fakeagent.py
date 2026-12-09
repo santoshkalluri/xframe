@@ -1096,6 +1096,18 @@ def claude_turn(native_id, mode, prompt="", *, hook_events=False):
              "1\tdef lines(chunks):", False)
         stream_text(LONG_MARKDOWN)
         result(LONG_MARKDOWN)
+    elif mode in ("recfixorphan", "recfixorphanerror"):
+        tool("paired", "mcp__catalog__known", {}, "", False)
+        emit({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "unknown", "content": "unpaired-private-body",
+             "is_error": mode == "recfixorphanerror"}]}})
+        result("done")
+    elif mode in ("recfixpending", "recfixfail"):
+        tool("known", "mcp__catalog__recorded", {}, "", False)
+        if mode == "recfixpending":
+            tool("pending", "mcp__catalog__waiting", {}, "", False, wait=60)
+        else:
+            result("Generated reply failure.", is_error=True)
     elif mode == "rec1":
         if not hook_events:
             emit({"type": "system", "subtype": "hook_response", "session_id": native_id,

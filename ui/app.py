@@ -327,11 +327,8 @@ def evidence_sections(db, turn_id, show_all, structure_folder=None, cancelled=No
     if structure_folder is not None:
         details = reply_structure.for_reply(db, turn_id, structure_folder, cancelled=cancelled)
     else:
-        book = history.reply_evidence(db, turn_id)
-        if book is None:
-            details = [("xframe has no saved evidence for this reply. MCP and hooks: not recorded.", [])]
-        else:
-            details = chat_evidence.details(book, row_limit=None if show_all else 60, group=group, expand=show_all)
+        details = chat_evidence.saved_details(db, turn_id, row_limit=None if show_all else 60,
+                                              group=group, expand=show_all)
         if not group:
             details.extend((line, []) for line in review.lines(db, turn_id, history.evidence_review_events(db, turn_id)))
     parts = ([[(title if start == 0 else None, rows[start:start + 24])]
@@ -491,7 +488,8 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             summary = (one_line(redact.command(shell), 400) if shell
                        else redact.terminal(data.get("summary", "")))
             tool = events.Tool(data.get("id", ""), redact.terminal(data.get("name", "")), summary,
-                               data.get("state", "running"), redact.terminal(data.get("output", "")))
+                               data.get("state", "running"), redact.terminal(data.get("output", "")),
+                               hook_blocked=data.get("hook_blocked", False) or history.legacy_hook_block(data))
             if tool.id not in tools:
                 model = tools[tool.id] = ToolState(tool, g)
                 if items and isinstance(getattr(items[-1], "data", None), ToolState):
@@ -1192,7 +1190,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.evidence_building = False
         self.evidence_request = None
         self.structure_cancel = None
-        self.evidence_turn = None
         self.unseen_reply = None         # an answer finished below the view: "↓ Codex replied"
         self.exchanges = []              # currently running exchanges
         self.unread_exchanges = {}       # entry key -> finished exchanges waiting to be read
@@ -2579,7 +2576,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         so the welcome comes back; otherwise it is gone too."""
         self.cancel_structure()
         self.cancel_find()
-        self.evidence_request = self.evidence_turn = None
+        self.evidence_request = None
         self.evidence_building = False
         await self.drop_welcome()
         transcript = self.transcript
@@ -3040,7 +3037,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 self.terminal_run.stop()
             elif self.turn_ws is not None:
                 for pane in self.replying_panes:
-                    pane.ws.interrupt()
+                    pane.ws.owner_interrupt()
             elif self.composer.text:
                 self.composer.set_value("")
         elif not listed and self.composer.text:
@@ -3442,14 +3439,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         entry = self.current
         structure_folder = self.ws.run_folder() if structure else None
         cancelled = self.structure_cancel = threading.Event() if structure else None
-        if not structure:
-            self.evidence_turn = (conversation, entry, turn_id)
         request = self.evidence_request = object()
         self.evidence_building = False
 
         def still_here():
             return (self.evidence_request is request and self.thread.id == conversation and not self.leaving
-                    and (not structure or (self.current == entry and not cancelled.is_set())))
+                    and self.current == entry and (not structure or not cancelled.is_set()))
 
         def show_progress():
             if still_here():
@@ -3507,24 +3502,25 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return
         session = self.ws.session
         replies = (history.evidence_replies(self.ws.db, self.thread.id, limit=-1 if mode == "earlier" else 1,
-                                            native_id=session, entry_history=not structure) if session else [])
+                                            native_id=session, finished_only=structure, entry_history=not structure)
+                   if session else [])
         if not replies:
-            await self.note("No finished replies in this entry." if structure else "No finished replies in this chat.")
+            await self.note("No finished replies in this entry." if structure else "No replies in this chat yet.")
             return
-        default_id = replies[0]["id"] if structure else review.latest_id(self.ws.db, self.thread.id, session)
+        default_id = replies[0]["id"] if structure else review.latest_id(
+            self.ws.db, self.thread.id, session, include_unfinished=True)
         if mode in ("", "all", "mcp", "hooks"):
-            previous = self.evidence_turn if mode else None
-            turn_id = previous[2] if previous and previous[:2] == (self.thread.id, self.current) else default_id
-            if turn_id is None:
+            if default_id is None:
                 # Replies exist, but each answers a catch-up, a hand-over or a review request.
                 await self.note(f"{self.entry_name(self.current)} has no ordinary reply here yet. "
                                 "/evidence earlier lists its other replies.")
             else:
-                self.start_evidence(turn_id, show_all=mode == "all", structure=structure,
+                self.start_evidence(default_id, show_all=mode == "all", structure=structure,
                                     group=mode if mode in ("mcp", "hooks") else None)
         elif mode == "earlier":
             choices = [Choice(row["id"], [(one_line(redact.terminal(row["prompt"] or ""), 100), PLAIN),
-                                          (agents.name(row["agent"]), DIM),
+                                          (" · ".join(filter(None, (agents.name(row["agent"]),
+                                                                     chat_evidence.outcome_label(row["outcome"])))), DIM),
                                           (relative_time(row["started"]), DIM)])
                        for row in replies if row["id"] != default_id]
             kind = "evidence-structure" if structure else "evidence"
@@ -5243,7 +5239,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         return selected or (running[0] if len(running) == 1 else None)
 
     def stop_reply(self, pane):
-        if pane.ws.interrupt():
+        if pane.ws.owner_interrupt():
             pane.stopping = True
             if pane.running_line is not None:
                 pane.running_line.refresh()

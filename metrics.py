@@ -25,7 +25,7 @@ ROWS = """
     SELECT t.id, t.agent, s.workspace, t.started, t.finished, t.outcome, e.kind, e.payload
       FROM turns t JOIN agent_sessions s ON s.native_id=t.native_id
       LEFT JOIN turn_events e ON e.turn_id=t.id AND e.kind IN
-          ('user','tool_start','tool_end','exit','result','notice','chat_evidence','hook')
+          ('user','tool_start','tool_end','exit','result','notice','chat_evidence','hook','owner_stop','recovered')
      WHERE t.finished>=? AND t.finished<=? AND t.task_id IS NULL AND s.task_id IS NULL
        AND t.outcome IN ('completed','failed','crashed','interrupted')
        {attempt_filter}
@@ -101,6 +101,7 @@ def _turn(db, rows, review_cache):
     users, tools, boundaries = [], {}, set()
     book, result, exit_event = {}, {}, {}
     mcp_ids, hooks = set(), {}
+    owner_stop = recovered = False
     for turn, agent, folder, started, finished, outcome, kind, raw in rows:
         data = _object(raw) if raw is not None else {}
         if kind == "user":
@@ -123,6 +124,10 @@ def _turn(db, rows, review_cache):
                     boundaries.add(compact["boundary_id"])
         elif kind == "result":
             result = data
+        elif kind == "recovered":
+            recovered = True
+        elif kind == "owner_stop":
+            owner_stop = True
         elif kind == "exit":
             exit_event = data
         elif kind == "chat_evidence":
@@ -140,11 +145,14 @@ def _turn(db, rows, review_cache):
             partial.add("hooks_blocked")
     if any(hook.get("blocked") is None for hook in hook_rows or () if isinstance(hook, dict)):
         partial.add("hooks_blocked")
+    stop = 0
+    if outcome == "interrupted":
+        stop = 1 if owner_stop else exit_event.get("interrupted")
+        if stop is not None:
+            stop = int(bool(stop))
     values = dict.fromkeys(FIELDS, 0)
     values.update(replies=1, failed=int(outcome in ("failed", "crashed")),
-                  stopped_by_owner=(int(exit_event["interrupted"] is True)
-                                    if outcome == "interrupted" and "interrupted" in exit_event
-                                    else None if outcome == "interrupted" else 0),
+                  stopped_by_owner=stop,
                   mcp_calls=len(book["mcp_calls"]) if modern else len(mcp_ids) or None,
                   hooks_blocked=(sum(hook.get("blocked") is True for hook in hook_rows if isinstance(hook, dict))
                                  if isinstance(hook_rows, list) else None),
@@ -190,6 +198,14 @@ def _turn(db, rows, review_cache):
             values[field] = None
 
     duration = finished - started if finished >= started else None
+    if not recovered and outcome == "interrupted" and not exit_event:
+        # Before the recovery receipt, the stored end was copied from the last event or the start.
+        recovered = finished == started or bool(db.execute(
+            "SELECT 1 FROM turn_events WHERE turn_id=? AND stamp=? LIMIT 1", (turn, finished)).fetchone())
+    if recovered:
+        duration = None
+        finished = started
+        partial.add("replies")
     tokens = {key: _count(result.get(key)) for key in ("tokens_in", "tokens_out")}
     return folder, finished, agent, duration, values, tokens, partial
 
@@ -267,6 +283,8 @@ def report(db, folder, days=7, *, now=None):
             if saved is None:
                 continue
             workspace, finished, *facts = saved
+            if finished < start:
+                continue
             if workspace == here:
                 bucket = here_today if finished >= midnight else here_earlier
             else:

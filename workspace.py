@@ -872,14 +872,24 @@ class Workspace:
         if hint:
             recorder.echoes.add_block(hint.block)
         accesses = skills.Accesses(folder, catalog.entries) if catalog is not None else None
+        offer_sent = False
         hint_delivered = False
         awareness_fields = {}
 
         def save_additions():
             if runs is not None:
-                user["knowledge"] = runs.saved(hint.offered if hint_delivered else ())
+                user["knowledge"] = runs.saved(hint.offered if offer_sent or hint_delivered else (), live=True)
+                if rows := runs.sources(live=True):
+                    user["knowledge_sources"] = rows
+                else:
+                    user.pop("knowledge_sources", None)
             log.event("user", replace_seq=user_seq, **user, **awareness_fields,
                       **(hint.saved() if hint_delivered else {}))
+
+        def record_offer():
+            nonlocal offer_sent
+            offer_sent = True
+            save_additions()
 
         observation = None
         book = None
@@ -912,6 +922,8 @@ class Workspace:
             self.turn = adapter.send_message(native_id, starting, sent, folder, (),
                                              settings.model if caps.model else None,
                                              settings.effort if caps.effort else None)
+            if hint and hint.offered:
+                self.turn.on_sent = record_offer
             self.turn.launch_options = self.launch_options(adapter, caps)
             if token_usage is not None:
                 self.turn.token_usage = token_usage
@@ -986,7 +998,8 @@ class Workspace:
                             user["skill_used"] = list(names)
                             log.event("user", replace_seq=user_seq, **user, **awareness_fields)
                     if runs is not None:
-                        if runs.tool(event):
+                        pending = event.id in runs.pending
+                        if runs.tool(event) or pending != (event.id in runs.pending):
                             save_additions()
                         if runs.matched(event.id) and event.output:
                             event = dataclasses.replace(event, output="")
@@ -1016,6 +1029,9 @@ class Workspace:
                     if pack_request and delivery != delivered:
                         yield record_delivery(delivered)
                     if not delivered:
+                        if offer_sent and not hint_delivered:
+                            offer_sent = False
+                            save_additions()
                         not_sent = True
                         text = ("The hand-over stopped before it was sent." if fresh_from else
                                 "Review stopped before it was sent." if reviewing else
@@ -1113,6 +1129,10 @@ class Workspace:
                 if isinstance(event, events.Exit):
                     code, interrupted = event.code, event.interrupted
                     result = history.outcome(code, interrupted, done)
+                    if (offer_sent and not hint_delivered and not interrupted and result != "completed"
+                            and not await self._delivered(adapter, native_id, before)):
+                        offer_sent = False
+                        save_additions()
                     if runs is not None and runs.settle() and not hint_delivered:
                         save_additions()
                     if hint_delivered:
@@ -1255,6 +1275,11 @@ class Workspace:
         if pending is not None:
             recorder.steers.pop(pending, None)
         return False, getattr(turn, "steer_refusal", "") or ""
+
+    def owner_interrupt(self):
+        if self.turn is not None and self._recorder is not None and not self.turn.interrupted:
+            self._recorder.log.event("owner_stop")
+        return self.interrupt()
 
     def interrupt(self):
         """Stop the running turn. Before the agent's process exists (the session is still

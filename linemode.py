@@ -107,7 +107,8 @@ def show(event):
         out()
     elif isinstance(event, events.Tool):
         if event.state != "running" or event.summary:
-            out(f"\n  [{event.state}] {event.name} {one_line(event.summary, 100)}".rstrip())
+            state = "blocked by your hook" if event.hook_blocked else event.state
+            out(f"\n  [{state}] {event.name} {one_line(event.summary, 100)}".rstrip())
         if event.state == "error" and event.output.strip():
             for line in clean(event.output).splitlines()[:3]:
                 out("      " + line)
@@ -124,12 +125,32 @@ def show(event):
 
 
 async def turn(ws, prompt):
+    ws.observe_replies = True
+    with owner_interrupt(ws):
+        return await _show_turn(ws, prompt)
+
+
+@contextmanager
+def owner_interrupt(ws):
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    loop = asyncio.get_running_loop()
+    previous = signal.getsignal(signal.SIGINT)
+    loop.add_signal_handler(signal.SIGINT, ws.owner_interrupt)
+    try:
+        yield
+    finally:
+        loop.remove_signal_handler(signal.SIGINT)
+        signal.signal(signal.SIGINT, previous)
+
+
+async def _show_turn(ws, prompt):
     streamed = False
     request = prompt if isinstance(prompt, review.Request) else None
     quote_line = getattr(prompt, "earlier_turn", "")
     empty = None
     pending_hint = None
-    ws.observe_replies = True
     async with aclosing(ws.send(prompt)) as stream:
         async for event in stream:
             if isinstance(event, SessionStarted):
@@ -191,7 +212,7 @@ def fresh_escape(ws):
     settings[6][termios.VQUIT] = b"\x1b"
     loop = asyncio.get_running_loop()
     previous = signal.getsignal(signal.SIGQUIT)
-    loop.add_signal_handler(signal.SIGQUIT, ws.interrupt)
+    loop.add_signal_handler(signal.SIGQUIT, ws.owner_interrupt)
     try:
         termios.tcsetattr(fd, termios.TCSANOW, settings)
         yield
@@ -221,7 +242,7 @@ async def fresh_command(ws, argument, reader=None):
         try:
             handover = fresh.Send(argument, ws.name)
             if reader:
-                await reader.collect(turn(ws, handover), escape=ws.interrupt)
+                await reader.collect(turn(ws, handover), escape=ws.owner_interrupt)
             else:
                 with fresh_escape(ws):
                     await turn(ws, handover)
@@ -754,32 +775,31 @@ def _run_lines(db, reader):
                     if argument.isdecimal():
                         number = int(argument)
                         replies = (history.evidence_replies(db, ws.thread.id, limit=number, native_id=ws.session,
-                                                            entry_history=True) if ws.session else [])
+                                                            entry_history=True, finished_only=False) if ws.session else [])
                         turn_id = replies[number - 1]["id"] if 1 <= number <= len(replies) else None
                     else:
-                        turn_id = review.latest_id(db, ws.thread.id, ws.session)
+                        turn_id = review.latest_id(db, ws.thread.id, ws.session, include_unfinished=True)
                     if turn_id is not None:
                         group = topic if topic in ("mcp", "hooks") else None
-                        book = history.reply_evidence(db, turn_id)
-                        if book is None:
-                            out("  xframe has no saved evidence for this reply. MCP and hooks: not recorded.")
-                        else:
-                            for title, rows in chat_evidence.details(book, group=group, expand=argument.isdecimal()):
-                                out("  " + title)
-                                for label, value in rows:
-                                    out(f"    {label}  {value}")
+                        for title, rows in chat_evidence.saved_details(db, turn_id, group=group,
+                                                                       expand=argument.isdecimal()):
+                            out("  " + title)
+                            for label, value in rows:
+                                out(f"    {label}  {value}")
                         if not group:
                             for line in review.lines(db, turn_id, history.evidence_review_events(db, turn_id)):
                                 out("  " + line)
                     else:
-                        out("  No finished reply at that position.")
+                        out("  No reply at that position.")
                 else:
                     out("  Use /evidence or /evidence N (1 = last reply).")
                     if argument == "earlier":
                         replies = (history.evidence_replies(db, ws.thread.id, limit=5, native_id=ws.session,
-                                                            entry_history=True) if ws.session else [])
+                                                            entry_history=True, finished_only=False) if ws.session else [])
                         for number, reply in enumerate(replies, 1):
-                            out(f"  {number}  {one_line(redact.terminal(reply['prompt'] or ''), 80)}")
+                            label = chat_evidence.outcome_label(reply["outcome"])
+                            prompt = one_line(redact.terminal(reply["prompt"] or ""), 80)
+                            out(f"  {number}  {prompt}" + (f" · {label}" if label else ""))
             elif command == "/review":
                 try:
                     run_async(review_command(ws, argument))

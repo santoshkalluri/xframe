@@ -239,7 +239,7 @@ def quality(db, folder, items):
         return result
     rows = db.execute("""
         SELECT json_extract(u.payload,'$.knowledge'), json_extract(u.payload,'$.knowledge_stage'),
-               json_extract(b.payload,'$.knowledge_sources'), t.started
+               coalesce(json_extract(b.payload,'$.knowledge_sources'), json_extract(u.payload,'$.knowledge_sources')), t.started
         FROM agent_sessions s JOIN turns t ON t.native_id=s.native_id
         JOIN turn_events u ON u.turn_id=t.id AND u.kind='user' AND json_valid(u.payload)
         LEFT JOIN turn_events b ON b.turn_id=t.id AND b.kind='chat_evidence' AND json_valid(b.payload)
@@ -347,8 +347,10 @@ def command(db, folder, argument, path=os.get_exec_path):
             except ValueError:
                 pipe = ""  # The separator is inside a quoted command argument.
         if pipe and QUERY.search(prefix):
-            if when.strip().lower() in CATEGORIES:
+            if when.strip().lower() in (*CATEGORIES, "none"):
                 text, category, when = prefix, when.strip().lower(), description.strip()
+                if category == "none":
+                    category = ""
             elif " " not in when.strip():
                 # A legacy command may end in a pipeline followed by a one-word WHEN.
                 try:
@@ -540,11 +542,16 @@ def references(text):
             (IDENTIFIER.fullmatch(t) or re.search(r"(?:/|\.[a-zA-Z])[^/]*[a-zA-Z0-9_]", t))}
 
 
-def source_line(row):
+def source_line(row, *, with_time=False):
     lines = row["lines"]
     size = "output unavailable" if lines is None else f"{lines} line{'s' if lines != 1 else ''}"
     outcome = row.get("shell_status") or row["status"]
-    return f"{row['query']} · {outcome} · {size}"
+    if outcome == "ok" and lines == 0:
+        outcome = "empty"
+    line = f"{row['query']} · {outcome} · {size}"
+    if with_time and row.get("observed_at") is not None:
+        line += " · " + time.strftime("%H:%M:%S", time.localtime(row["observed_at"]))
+    return line
 
 
 def query_match(item, args):
@@ -716,6 +723,8 @@ class Runs:
                 row["status"] = status
                 if event.output or event.output_seen:
                     row["lines"] = len(event.output.splitlines())
+                    if status == "ok" and not row["lines"]:
+                        row["status"] = "empty"
                     row["used_after"] = False
             if event.output:
                 self.tokens[event.id] = references(redact.terminal(event.output))
@@ -744,8 +753,13 @@ class Runs:
         self.pending.clear()
         return changed
 
-    def sources(self):
-        return [row for tool_id in self.private_calls for row in self.ended.get(tool_id, ())]
+    def sources(self, *, live=False):
+        return [row for key in self.private_calls for row in
+                (self.pending[key][0] if live and key in self.pending else self.ended.get(key, ()))]
 
-    def saved(self, offered=()):
-        return {"offered": list(offered), "runs": dict(self.counts)}
+    def saved(self, offered=(), *, live=False):
+        counts = self.counts.copy()
+        if live:
+            for rows, _ in self.pending.values():
+                counts.update(row["name"] for row in rows)
+        return {"offered": list(offered), "runs": dict(counts)}
