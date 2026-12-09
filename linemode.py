@@ -52,6 +52,7 @@ HELP = f"""  /new               start a new chat
   /compact-at        show limits, or set one (150k, claude 150k, codex off)
   /tool-cap          show or set the Codex tool-result cap (500 to 10,000 tokens, or off)
   /usage             show plan usage and credits
+  /machine           show free disk and memory, and which program is using them
   /metrics           show saved chat metrics for this folder and all folders
   /evidence [N]      show what xframe saw in the last reply, or N replies back (1 = last)
   /evidence structure [N]  show changed code and check timing for this entry's reply
@@ -99,7 +100,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
+LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/machine", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -868,8 +869,23 @@ def _run_lines(db, reader, window):
         else:
             ws.thread.id = chat
     draft = open_waiting()
+    import machine_watch
+    machine = machine_watch.monitor(ws.path)
+
+    def machine_words():
+        """The machine watch speaks before the next prompt (plain mode has no timer)."""
+        try:
+            alerts = machine.tick() if machine else ()
+        except Exception:
+            alerts = ()
+        for alert in alerts:
+            out(f"! {alert.text}")
+            if alert.mine:
+                machine_watch.notice(alert)
+
     while True:
         try:
+            machine_words()
             entry = reader.read(draft) if reader else input_line(draft)
             draft = ""
         except (EOFError, KeyboardInterrupt):
@@ -988,6 +1004,8 @@ def _run_lines(db, reader, window):
             elif command == "/metrics":
                 import metrics
                 out(metrics.render(metrics.report(db, ws.run_folder())))
+            elif command == "/machine":
+                out(machine.report() if machine else "No machine readings here.")
             elif command == "/usage":
                 run_async(show_usage(ws))
             elif command == "/resume":

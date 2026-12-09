@@ -444,6 +444,15 @@ they are sent: a crash loses them.
                         They give no proof that tests passed.
     /evidence mcp       the MCP calls of that reply: server, tool, ok or failed, time. Arguments and results are not kept.
     /evidence hooks     the hooks that ran in that reply: event, tool, allowed or blocked, the hook's message.
+    /machine            free disk and memory now, which programs hold the most memory and which wrote
+                        the most to disk since this window opened. xframe also says it by itself, as a
+                        yellow row with a bell and a desktop notice: when the free space fell by a tenth
+                        (at least 10 GB) since the last time it said so, counted over the last day even if
+                        no window was open ("disk: 41 GB gone since 20:10 · 132 GB free · wrote most since
+                        20:55: build-docs-01 (Codex) 28 GB"); in red when under 20, 10, 5 and 2 GB are
+                        free; when under a tenth of the memory is left, in red under a twentieth. A program
+                        is named by the systemd unit it runs in (a worker job), else by its agent and that
+                        agent's folder, else by its own name. Linux only.
     /metrics            counts for this folder and all folders, today and the last 7 days: replies, stops,
                         times, tool calls, MCP calls, blocked hooks, checks, files, compactions, tokens.
                         A dash means not recorded. The shell has `xframe metrics [--days N] [--json]`.

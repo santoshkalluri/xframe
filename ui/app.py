@@ -67,7 +67,7 @@ from ui.jobs import JobPanel, Jobs
 from ui.team import Team
 from ui.items import (STOPPING, OutsideSelection, columns, cut, footer_usage, left_cut, usage_bar, usage_entries, usage_reading, AsciiScrollBar, CompactionFooter, Gutter, Line, QuietScrollBar, Rule, ToolRow, Transcript,
                       ReplyBlock, ReplyText, ToolState, UserMessage, Welcome, block_row, item_row, agent_error, config_line, cut, error_line, footer_line,
-                      info_line, warn_line)
+                      info_line, machine_line, warn_line)
 from ui.transcript_window import Row, Rows
 from ui.transcript_screen import TranscriptScreen
 from ui.theme import (ACCENT, ACCENT_BOLD, BOLD, DIM, DIMMER, ERROR, LINE, PLAIN, THEME, WARN, Glyphs, agent_style,
@@ -104,6 +104,7 @@ COMMANDS = [
     ("/tool-cap", "Limit Codex tool results (500 to 10,000 tokens, or off)", "tokens output limit"),
     ("/metrics", "Show saved chat metrics for this folder and all folders", "replies calls checks reviews tokens"),
     ("/usage", "Plan usage and provider balances", "limits quota weekly credits"),
+    ("/machine", "Free disk and memory, and which program is using them", "disk memory ram space full swap watch"),
     ("/trust", "What this folder would load and whether each agent trusts it; it changes nothing",
      "hooks mcp project trusted"),
     ("/simple", "A line asking the agents for short, plain answers (ctrl+s: on/off)", "style plain short words"),
@@ -1668,6 +1669,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.set_interval(4, self.poll_setup)
         self.start_model_versions()
         self.start_disk()
+        self.start_machine()
         self.start_jobs()
         self.start_provider_balance()
         if not self.typeahead and (chat := self.waiting.latest(self.ws.path)):
@@ -1717,6 +1719,58 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.disk_folder = self.ws.path
         self.next_disk()
         self.set_interval(self.DISK_SECONDS, self.next_disk)
+
+    # -- the machine watch: free disk and memory in words, and who uses them (machine_watch.py) --
+    MACHINE_SECONDS = 10
+
+    def start_machine(self):
+        """Looked at now and about every 10 s on a thread of its own. Where nothing can be read
+        there is no watch and nothing is ever said."""
+        import machine_watch
+        self.machine = machine_watch.monitor(self.ws.path)
+        self.machine_looking = False
+        if self.machine is not None:
+            self.next_machine()
+            self.set_interval(self.MACHINE_SECONDS, self.next_machine)
+
+    def next_machine(self):
+        if self.machine_looking or self.leaving:  # the last look has not come back: no pile-up
+            return
+        self.machine_looking = True
+        self.look_at_machine()
+
+    @work(thread=True, group="machine")
+    def look_at_machine(self):
+        try:
+            alerts = self.machine.tick()
+        except Exception:
+            logging.getLogger(__name__).debug("The machine watch failed", exc_info=True)
+            alerts = []
+        try:
+            self.call_from_thread(self.got_machine, alerts)
+        except Exception:
+            pass                                 # XFRAME is closing
+
+    def got_machine(self, alerts):
+        self.machine_looking = False
+        if alerts and not self.leaving:
+            self.run_worker(self.show_machine_alerts(alerts), group="machine-rows")
+
+    async def show_machine_alerts(self, alerts):
+        import machine_watch
+        for alert in alerts:
+            await self.add(machine_line(self.glyphs, alert.text, alert.critical))
+            if alert.mine:                       # one desktop notice, from the window that found it
+                machine_watch.notice(alert)
+        self.bell()
+
+    async def show_machine(self):
+        if getattr(self, "machine", None) is None:
+            await self.note("No machine readings here.")
+            return
+        text = await asyncio.to_thread(self.machine.report)
+        if not self.leaving:
+            await self.add(Line("", Text(text)))
 
     def next_disk(self):
         if self.disk_reading:                    # the last reading has not come back: no pile-up
@@ -3841,6 +3895,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.note(self.ws.tool_cap(argument))
         elif name == "/metrics":
             self.run_worker(self.show_metrics(), group="metrics", exclusive=True)
+        elif name == "/machine":
+            self.run_worker(self.show_machine(), group="machine-report", exclusive=True)
         elif name == "/usage":
             text, body = self.usage_report()
             await self.add(Line("", text, body=body))

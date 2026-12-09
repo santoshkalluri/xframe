@@ -1531,6 +1531,13 @@ def warn_line(glyphs, text):
     return Line(glyphs.warn, text, glyph_style=WARN_BOLD, style=WARN)
 
 
+def machine_line(glyphs, text, critical=False):
+    """The machine watch speaking (machine_watch.py): yellow, red when it cannot wait."""
+    if critical:
+        return Line(glyphs.warn, text, glyph_style=ERROR_BOLD, style=ERROR)
+    return warn_line(glyphs, text)
+
+
 def config_line(glyphs, text):
     """An agent's own configuration warning: one quiet line (it is your own setup, shown once
     per conversation)."""
