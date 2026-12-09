@@ -250,7 +250,11 @@ class TurnLog:
                                     (for_turn, stamp, kind, data, for_turn))
                     if kind == "chat_review":
                         chat_memory.review_question(self.db, for_turn, fields)
-        self._submit(write, None if waiting_id else replace_seq)
+        def deliver():
+            write()
+            sessions.checkpoint_after_delete(self.db)
+
+        self._submit(deliver if waiting_id else write, None if waiting_id else replace_seq)
         return seq
 
     def model(self, name):

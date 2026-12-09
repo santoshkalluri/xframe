@@ -467,7 +467,8 @@ def main():
         code = 0
         os.environ["XFRAME_FIND_DB"] = str(args.db.resolve())
         try:
-            code = interactive(db)
+            with sessions.checkpoints(db):
+                code = interactive(db)
         except (EOFError, KeyboardInterrupt):
             out()
         finally:

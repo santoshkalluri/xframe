@@ -729,7 +729,7 @@ def save_find_attachment(ws, slot, draft, item):
     draft = {"text": "", "parked": [], **draft, "attachment": item}
     value = (json.dumps(stored(redact.deep(draft)))
              if any(draft[key] for key in ("text", "parked", "attachment")) else None)
-    if sessions.write_draft(ws.db, slot, value, original=json.dumps(draft) if ws.thread.id else None):
+    if sessions.write_draft(ws.db, slot, value, original=json.dumps(draft) if ws.thread.id or draft["text"] else None):
         return True
     out("  Could not save the earlier turn attachment. Try again.")
     return False
@@ -739,11 +739,25 @@ def run(db):
     from line_input import TerminalInput
     reader = TerminalInput() if sys.stdin.isatty() and sys.stdout.isatty() else None
     window = waiting.Window(db)
+
+    def leave(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    handlers = {}
     try:
+        if threading.current_thread() is threading.main_thread():
+            for number in (signal.SIGTERM, signal.SIGHUP):
+                handlers[number] = signal.signal(number, leave)
         with reader.mode() if reader else nullcontext():
             _run_lines(db, reader, window)
     finally:
-        window.lock.release()
+        try:
+            if reader:
+                reader.flush_edit()
+        finally:
+            window.lock.release()
+            for number, handler in handlers.items():
+                signal.signal(number, handler)
 
 
 def _run_lines(db, reader, window):
@@ -786,7 +800,7 @@ def _run_lines(db, reader, window):
             return None
 
     def edit_line(words):
-        if not ws.thread.id or ws.task is not None or saved_find.command(words):
+        if ws.task is not None or saved_find.command(words):
             return
         slot, saved = find_draft(ws)
         if words == saved.get("text", ""):
@@ -820,6 +834,7 @@ def _run_lines(db, reader, window):
     def recover_draft():
         nonlocal recovered
         if recovered:
+            reader.flush_edit()
             slot, previous = find_draft(ws)
             saved = window.to_draft(slot, previous, recovered)
             if saved is None:
@@ -852,7 +867,7 @@ def _run_lines(db, reader, window):
             ws.resume(row[0])
         else:
             ws.thread.id = chat
-        draft = open_waiting()
+    draft = open_waiting()
     while True:
         try:
             entry = reader.read(draft) if reader else input_line(draft)
@@ -878,6 +893,7 @@ def _run_lines(db, reader, window):
             entry = "/review " + row.action
         typed = entry
         if recovered and not getattr(typed, "waiting_id", None) and not entry.lstrip().startswith("/"):
+            edit_line(typed)
             dest, msg = recovered[0]
             try:
                 select_target(dest)
@@ -914,7 +930,9 @@ def _run_lines(db, reader, window):
                 facts = setup.inspect(ws)
                 out(setup.text(facts))
             elif command == "/new":
+                window.leave()
                 ws.new_conversation()
+                draft = find_draft(ws)[1].get("text", "")
                 recovered.clear()
                 selected.clear()
                 out(f"  new chat with {ws.name}")
@@ -960,6 +978,8 @@ def _run_lines(db, reader, window):
                 previous = ws.thread.id
                 hits = find_command(ws, argument, hits)
                 if ws.thread.id != previous:
+                    window.leave()
+                    draft = open_waiting()
                     selected.clear()
             elif command == "/compact-at":
                 out(run_async(ws.compact_at(argument)))
@@ -977,10 +997,11 @@ def _run_lines(db, reader, window):
                 else:
                     previous = ws.thread.id
                     resume_selected(ws, matches[0])
+                    if ws.thread.id != previous:
+                        window.leave()
+                        selected.clear()
                     recover_turns(db, ws.thread.id)
                     draft = open_waiting()
-                    if ws.thread.id != previous:
-                        selected.clear()
                     name = sessions.conversation_name(ws.db, ws.thread.id)
                     count = len(history.conversation_turns(db, ws.thread.id))
                     turns = "1 saved turn. The full screen shows it." if count == 1 else (
