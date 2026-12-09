@@ -31,6 +31,7 @@ import review
 import saved_find
 import sessions
 import skills
+import structure_map
 import trust
 import tasks
 import textsafe
@@ -112,6 +113,7 @@ class Workspace:
         self.entry_effort = None
         self.entry_choice = None     # settings key while an explicitly chosen entry has no session
         self.agent = self._initial_agent()
+        structure_map.prepare(self.path, self.adapter.process_path)
 
     # -- agents ---------------------------------------------------------------
     @property
@@ -375,6 +377,7 @@ class Workspace:
         self.fresh = False
         self.task = row["task_id"]
         self.agent = row["agent"]
+        structure_map.prepare(self.run_folder(), self.adapter.process_path)
         if "model" in row.keys() and row["model"] is not None:
             self.entry_model = row["model"] or ""            # the entry this session is
             self.entry_effort = row["effort"] or ""
@@ -756,7 +759,8 @@ class Workspace:
             conflict = plan and prompt.plan.get("evidence_conflict")
             catalog = (await asyncio.to_thread(skills.INDEX.load, folder)
                        if self.observe_replies and self.task is None else None)
-            items = knowledge.entries(self.db) if catalog is not None or conflict else ()
+            items = (knowledge.folder_entries(knowledge.entries(self.db), folder, adapter.process_path)
+                     if catalog is not None or conflict else ())
             runs = knowledge.Runs(items) if items or ordinary else None
             message = prompt.words if fresh_from else getattr(prompt, "shown", str(prompt))
             hint, hint_why, retrieval = await skills.turn_guidance(
@@ -877,7 +881,7 @@ class Workspace:
 
         def save_additions():
             if runs is not None:
-                user["knowledge"] = runs.saved(hint.offered if hint_delivered else ())
+                user["knowledge"] = runs.saved()
             log.event("user", replace_seq=user_seq, **user, **awareness_fields,
                       **(hint.saved() if hint_delivered else {}))
 
@@ -954,6 +958,7 @@ class Workspace:
                         hint_delivered = True
                         user["skill_why"] = hint_why
                         if hint.offered:
+                            runs.offered = hint.offered
                             user["skill_why"] += " · knowledge: " + ", ".join(hint.offered)
                         save_additions()
                         yield hint
@@ -1156,6 +1161,9 @@ class Workspace:
                     pass
             if items and not log.error:
                 retrieval.record(log, hint_delivered and hint.offered, book)
+                for item in items:
+                    if isinstance(item, knowledge.CodeMap):
+                        item.project.prepare()
             result = history.outcome(code, interrupted, done)
             if fresh_from:
                 # Decide once the reply and its evidence are done. Never switch the pane to a

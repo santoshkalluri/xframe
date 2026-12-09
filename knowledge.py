@@ -17,6 +17,7 @@ import redact
 from textsafe import path_key
 from quoted_text import quote
 import sessions
+import structure_map
 
 
 USAGE = "/knowledge [add NAME | COMMAND | WHEN [| CATEGORY], queries NAME, remove NAME, on [NAME], off [NAME]]"
@@ -34,10 +35,11 @@ STAGES = {
     "stalled": ("methodology", "technical", "historical"),
     "conflict": ("technical", "historical", "source"),
     "fresh": ("historical", "session"),
+    "structure": (),  # A direct question selects the project map only.
     "other": (),
 }
 CATEGORIES = sorted(set().union(*STAGES.values()) - {""})
-REASONS = {"task": "task start", "conflict": "evidence conflicts", "fresh": "fresh hand-over"}
+REASONS = {"structure": "structure question", "task": "task start", "conflict": "evidence conflicts", "fresh": "fresh hand-over"}
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
 ASSIGNMENT = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]*=")
 SHELL_OPERATOR = re.compile(r"""
@@ -112,6 +114,96 @@ class Entry:
         return (command if command != template else ""), when
 
 
+MAP_NAME = "code map"
+MAP_QUESTION = re.compile(
+    r"^\s*(?:please\s+)?(?P<form>where (?:is|are)|who calls|what (?:breaks|would break) if i change)\s+",
+    re.I)
+
+
+def map_question(message):
+    match = MAP_QUESTION.match(message, 0, 160)
+    if not match:
+        return None
+    form = match["form"].lower()
+    if form.startswith("where"):
+        operation = "query"
+    elif form == "who calls":
+        operation = "explain"
+    else:
+        operation = "impact"
+    tail = message[match.end():] if len(message) - match.end() <= 100 else ""
+    subject = tail.strip().rstrip("?.").strip()
+    if operation == "impact" and "::" not in subject:
+        subject = "FILE::SYMBOL"
+    elif not re.fullmatch(r"[\w./: -]{1,96}", subject):
+        subject = "search terms" if operation == "query" else "FILE::SYMBOL"
+    return operation, subject
+
+
+def map_lookup(args, cwd, database):
+    selected = None
+    if args[:1] == ["--db"] and len(args) >= 2:
+        selected, args = args[1], args[2:]
+    elif args and args[0].startswith("--db="):
+        selected, args = args[0][5:], args[1:]
+    if selected is not None:
+        if os.path.abspath(os.path.join(cwd, selected)) != str(database):
+            return None
+    elif not Path(cwd).is_relative_to(database.parent.parent):
+        return None
+    if not args or args[0] not in ("query", "explain", "impact"):
+        return None
+    words = args[1:]
+    if args[0] == "impact" and words[:1] == ["--depth"]:
+        words = words[2:]
+    if words[:1] == ["--"]:
+        words = words[1:]
+    return " ".join(words) if words else None
+
+
+@dataclass(frozen=True, kw_only=True)
+class CodeMap(Entry):
+    project: structure_map.ProjectMap
+    folder: str
+    aliases: tuple = ()
+    question: tuple = ("query", "search terms")
+
+    def found(self, folder, path):
+        return True  # The session's discovery already checked the file and executable.
+
+    def cue(self):
+        operation, subject = self.question
+        db = os.path.relpath(structure_map.database(self.project.root), self.folder)
+        command = shlex.join(structure_map.lookup_command("engram", db, operation, subject))
+        refresh = "engram build " + os.path.relpath(self.project.root, self.folder)
+        instruction = ("Use the qualified definition for FILE::SYMBOL. " if subject == "FILE::SYMBOL" else "")
+        example = quote(command, inline=True, command=True)
+        return (f'Knowledge base "{self.name}": run {example}. {instruction}Check the locations in your source.'
+                + self.project.age_note(refresh))
+
+
+def folder_entries(items, folder, path, *, refresh=False):
+    folder = os.fspath(folder)
+    project = structure_map.discover(folder, tuple(path()), refresh=refresh)
+    if project and refresh:
+        project.prepare()
+    db = structure_map.database(project.root if project else Path(folder))
+    aliases = []
+    other = []
+    for item in items:
+        if os.path.basename(item.program) == "engram":
+            args = shlex.split(item.command)[1:]
+            if args == ["QUERY"] or map_lookup(args, folder, db) == "QUERY":
+                aliases.append(item.name)
+                continue
+        other.append(item)
+    if project:
+        command = shlex.join(structure_map.lookup_command("engram", os.path.relpath(db, folder), "query", "QUERY"))
+        other.insert(0, CodeMap(MAP_NAME, command, "Find definitions, callers and affected code",
+                                "source", project=project, folder=folder, aliases=tuple(aliases)))
+    return tuple(other)
+
+
 def entries(db):
     return read_entries(db)[0]
 
@@ -180,7 +272,8 @@ def folder_key(folder, name):
 
 
 def disabled_here(db, folder, item):
-    return read_switch(db, folder_key(folder, item.name), "off")[0]
+    return any(read_switch(db, folder_key(folder, name), "off")[0]
+               for name in (item.name, *getattr(item, "aliases", ())))
 
 
 def active(db, folder, items, path):
@@ -197,6 +290,12 @@ def cue_lines(items, room, pin_space):
     suffix = ". Treat hits as pointers to check, not as facts."
     selected = []
     for item in items:
+        if isinstance(item, CodeMap):
+            line = item.cue()
+            if len(line) + 1 <= room:
+                yield item.name, line
+                room -= len(line) + 1
+            continue
         command, when = item.cue_parts()
         prefix = f'Knowledge base "{item.name}": run {command}{middle}'
         minimum = min(len(when), 12)
@@ -227,6 +326,31 @@ def row_status(names, runs, finished):
     return status
 
 
+def merge_map_receipt(aliases, offers, runs, sources):
+    """Earlier releases could credit one shell invocation to multiple equivalent registrations."""
+    names = {MAP_NAME, *aliases}
+    offered = set(offers)
+    if offered & names:
+        offered = (offered - names) | {MAP_NAME}
+    kept, occurrences, seen = [], Counter(), set()
+    for row in sources:
+        name = row["name"]
+        if name not in names:
+            kept.append(row)
+            continue
+        signature = (row.get("observed_at"), row["query"])
+        occurrences[name, signature] += 1
+        invocation = (signature, occurrences[name, signature])
+        if invocation not in seen:
+            kept.append({**row, "name": MAP_NAME})
+            seen.add(invocation)
+    # Old receipts can predate source rows. Keep the largest recorded count as a lower bound.
+    merged = {name: count for name, count in runs.items() if name not in names}
+    if names.intersection(runs):
+        merged[MAP_NAME] = max(len(seen), *(runs.get(name, 0) for name in names))
+    return offered, merged, kept
+
+
 def quality(db, folder, items):
     """Read receipts newest first. Old offers predate stages and came from task cues."""
     def counters():
@@ -237,6 +361,7 @@ def quality(db, folder, items):
               for item in items}
     if not result:
         return result
+    aliases = {alias for item in items for alias in getattr(item, "aliases", ())}
     rows = db.execute("""
         SELECT json_extract(u.payload,'$.knowledge'), json_extract(u.payload,'$.knowledge_stage'),
                json_extract(b.payload,'$.knowledge_sources'), t.started
@@ -249,6 +374,9 @@ def quality(db, folder, items):
     for receipt, stage, sources, started in rows:
         saved = json.loads(receipt)
         offers, runs = saved.get("offered", []), saved.get("runs", {})
+        sources = json.loads(sources or "[]")
+        if aliases.intersection(offers) or aliases.intersection(runs):
+            offers, runs, sources = merge_map_receipt(aliases, offers, runs, sources)
         stage = stage if stage in STAGES else ("task" if offers else "other")
         for name in set(offers) | runs.keys():
             if name not in result:
@@ -259,7 +387,7 @@ def quality(db, folder, items):
                 bucket["offered"] += name in offers
                 bucket["run"] += count
                 bucket["unoffered"] += count if name not in offers else 0
-        for source in reversed(json.loads(sources or "[]")):
+        for source in reversed(sources):
             if row := result.get(source["name"]):
                 if source.get("used_after"):
                     row["totals"]["used_after"] += 1
@@ -280,6 +408,7 @@ def counts_line(counts):
 
 def listing(db, folder, path, *, as_json=False):
     items, damaged = read_entries(db)
+    items = folder_entries(items, folder, path, refresh=True)
     globally_on, bad_global = read_switch(db, "knowledge", "on")
     damaged = damaged or bad_global
     report = quality(db, folder, items)
@@ -290,7 +419,14 @@ def listing(db, folder, path, *, as_json=False):
     for item in items:
         disabled, bad_folder = read_switch(db, folder_key(folder, item.name), "off")
         damaged = damaged or bad_folder
-        tags = " · off in this folder" if disabled else ""
+        tags = ""
+        if isinstance(item, CodeMap):
+            tags = " · found"
+            if item.aliases:
+                tags += " · registered as " + ", ".join(item.aliases)
+            disabled = disabled_here(db, folder, item)
+        if disabled:
+            tags += " · off in this folder"
         if item.too_long:
             tags += " · too long"
         elif not item.found(folder, search):
@@ -328,12 +464,13 @@ def command(db, folder, argument, path=os.get_exec_path):
     if not option:
         return listing(db, folder, path), True
     if option == "queries":
-        items = [item for item in entries(db) if item.name == value]
-        if not NAME.fullmatch(value):
+        items = [item for item in folder_entries(entries(db), folder, path)
+                 if value in (item.name, *getattr(item, "aliases", ()))]
+        if value != MAP_NAME and not NAME.fullmatch(value):
             return "Usage: /knowledge queries NAME", False
         if not items:
             return f"No knowledge command named {value}.", False
-        rows = quality(db, folder, items)[value]["queries"]
+        rows = quality(db, folder, items)[items[0].name]["queries"]
         return "\n".join([f"Recent queries · {value}", *(row["stage"] + " · " + source_line(row) for row in rows)]
                          + ([] if rows else ["No saved queries."])), True
     if option == "add":
@@ -373,7 +510,7 @@ def command(db, folder, argument, path=os.get_exec_path):
         if sessions.set_setting(db, "knowledge", option):
             return switch_label(option == "on"), True
         return "Could not save the knowledge setting.", False
-    elif option in ("on", "off", "remove") and NAME.fullmatch(value):
+    elif option in ("on", "off", "remove") and (NAME.fullmatch(value) or value == MAP_NAME and option != "remove"):
         name = value
     else:
         return "Usage: " + USAGE, False
@@ -390,18 +527,23 @@ def command(db, folder, argument, path=os.get_exec_path):
                     return "You already have four knowledge commands.", False
                 current[name] = new
                 result = f"Added {name}."
-            elif name not in current:
+            elif name not in current and not (name == MAP_NAME and structure_map.discover(
+                    os.fspath(folder), tuple(path()))):
                 return f"No knowledge command named {name}.", False
             elif option == "remove":
                 del current[name]
                 db.execute("DELETE FROM settings WHERE key GLOB ?", (f"knowledge.off:*:{name}",))
                 result = f"Removed {name}."
             else:
-                key = folder_key(folder, name)
+                names = (name,)
+                for item in folder_entries(current.values(), folder, path):
+                    if isinstance(item, CodeMap) and name in (item.name, *item.aliases):
+                        names = (item.name, *item.aliases)
+                        break
                 if option == "off":
-                    sessions._put_settings(db, [(key, "on")])
+                    sessions._put_settings(db, [(folder_key(folder, names[0]), "on")])
                 else:
-                    db.execute("DELETE FROM settings WHERE key=?", (key,))
+                    db.executemany("DELETE FROM settings WHERE key=?", [(folder_key(folder, n),) for n in names])
                 return f"{name} is {option} in this folder.", True
             rows = [[item.name, item.command, item.when] + ([item.category] if item.category else [])
                     for item in current.values()]
@@ -544,7 +686,12 @@ def source_line(row):
     lines = row["lines"]
     size = "output unavailable" if lines is None else f"{lines} line{'s' if lines != 1 else ''}"
     outcome = row.get("shell_status") or row["status"]
-    return f"{row['query']} · {outcome} · {size}"
+    line = f"{row['query']} · {outcome} · {size}"
+    if "offered" in row:
+        line += " · offered" if row["offered"] else " · run unoffered"
+        if row.get("used_after"):
+            line += " · used after"
+    return line
 
 
 def query_match(item, args):
@@ -564,12 +711,20 @@ def query_match(item, args):
     return None
 
 
-def source_queries(items, args):
+def source_queries(items, args, cwd=None):
     # Multiple collections can be subcommands of the same executable.
     if not items:
         return
     arguments = args[1:]
-    matches = [(item, query_match(item, arguments)) for item in items]
+    matches = []
+    for item in items:
+        if isinstance(item, CodeMap):
+            query = map_lookup(arguments, os.path.join(item.folder, cwd or ""), structure_map.database(item.project.root))
+            if query is None:
+                continue
+        else:
+            query = query_match(item, arguments)
+        matches.append((item, query))
     exact = [(item, query) for item, query in matches if query is not None]
     raw = shlex.join(arguments)
     masked = redact.command(raw)
@@ -577,7 +732,7 @@ def source_queries(items, args):
         # Prefer the more specific template to a catch-all PROGRAM QUERY alias.
         shortest = min(len(query) for _, query in exact)
         exact = [(item, query) for item, query in exact if len(query) == shortest]
-    for item, query in exact or (matches if len(matches) == 1 else []):
+    for item, query in exact or (matches if len(items) == 1 else []):
         if masked != raw:
             # Preserve flag/value context and quoting when masking the whole argument list.
             query = masked
@@ -675,6 +830,7 @@ class Runs:
         self.tokens = {}
         self.private_calls = {}
         self.counts = Counter()
+        self.offered = ()
 
     def tool(self, event):
         if not self.items:
@@ -696,9 +852,10 @@ class Runs:
             rows = []
             for args in calls:
                 candidates = self.items.get(os.path.basename(args[0]))
-                if candidates:
+                if candidates and any(not isinstance(item, CodeMap) for item in candidates):
                     self.private_calls.setdefault(event.id, time.time())
-                for name, query in source_queries(candidates, args):
+                for name, query in source_queries(candidates, args, event.cwd):
+                    self.private_calls.setdefault(event.id, time.time())
                     rows.append(dict(name=name, query=query, status="end unknown",
                                      observed_at=self.private_calls[event.id], lines=None, used_after=None))
             if rows:
@@ -745,7 +902,8 @@ class Runs:
         return changed
 
     def sources(self):
-        return [row for tool_id in self.private_calls for row in self.ended.get(tool_id, ())]
+        rows = [row for tool_id in self.private_calls for row in self.ended.get(tool_id, ())]
+        return [{**row, "offered": MAP_NAME in self.offered} if row["name"] == MAP_NAME else row for row in rows]
 
-    def saved(self, offered=()):
-        return {"offered": list(offered), "runs": dict(self.counts)}
+    def saved(self, offered=None):
+        return {"offered": list(self.offered if offered is None else offered), "runs": dict(self.counts)}

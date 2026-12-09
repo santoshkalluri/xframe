@@ -11,7 +11,7 @@ import unittest
 from contextlib import contextmanager, redirect_stdout
 from unittest.mock import patch
 
-from helpers import ROOT, Sandbox
+from helpers import FAKES, ROOT, Sandbox
 from test_app import plain_screen, until
 from test_chat_evidence import book, plain
 from test_step16 import run, send, settle, to
@@ -42,44 +42,6 @@ def source_repo(folder):
         "    def test_value(self):\n        self.assertGreater(invoke(3), 3)\n")
 
 
-FAKE_ENGRAM = """import os
-from pathlib import Path
-import sys
-import time
-
-args = sys.argv[1:]
-with open(os.environ["P6_MAP_LOG"], "a") as log:
-    print(Path.cwd(), *args, file=log)
-assert args[:1] == ["--db"] and args[2:3] == ["impact"]
-assert args[3:6] == ["--depth", "3", "--"]
-with open(args[1], "ab") as copy:
-    copy.write(b"proof that engram was given a separate copy")
-mode = os.environ.get("P6_MAP_MODE", "normal")
-subject = args[6]
-if mode == "slow" and subject != "core.py::adjust":
-    time.sleep(8)
-if mode == "failure":
-    print("should not leak")
-    sys.exit(2)
-if mode == "garbage":
-    print("garbage (junk.py:87)")
-    sys.exit()
-if subject not in ("core.py::adjust", "core.py::extra"):
-    print("no symbol is named exactly")
-    sys.exit()
-print(f"IMPACT of {subject} (function, core.py:1)")
-print("depth 1 — 1 dependent(s):")
-print("  caller.py::invoke  --calls-->  (caller.py:3)")
-print("depth 2 — 1 dependent(s):")
-print("  test_sample.py::Check.test_value  --calls-->  (test_sample.py:5)")
-print("  outside.py::unrelated  --calls-->  (/outside.py:8)")
-if mode == "normal":
-    print("depth 1 — 9 dependent(s):")
-    for n in range(9):
-        print(f"  caller.py::another  --calls-->  (caller.py:{20 + n})")
-"""
-
-
 def fake_map(box, mode="normal", *, built=None, folder=None):
     folder = folder or box.workspace
     path = folder / ".engram" / "engram.db"
@@ -90,7 +52,7 @@ def fake_map(box, mode="normal", *, built=None, folder=None):
             ("root", str(folder)), ("last_build", str(time.time() if built is None else built)),
         ])
     engram = box.bin / "engram"
-    engram.write_text(f"#!{sys.executable}\n" + FAKE_ENGRAM)
+    shutil.copyfile(FAKES / "engram", engram)
     engram.chmod(0o755)
     os.environ["P6_MAP_LOG"] = str(box.dir / "map.log")
     os.environ["P6_MAP_MODE"] = mode

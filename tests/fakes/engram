@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+import time
+
+args = sys.argv[1:]
+if log_path := os.getenv("P6_MAP_LOG"):
+    with open(log_path, "a") as log:
+        print(Path.cwd(), *args, file=log)
+local = Path(".engram/engram.db")
+if args[:1] == ["--db"]:
+    local = Path(args[1])
+    command = args[2:]
+else:
+    command = args
+if local.name == "engram.db" and local.parent.name == ".engram":
+    assert local.is_file()
+    op, *words = command
+    if op == "impact":
+        assert words[:2] == ["--depth", "3"]
+        words = words[2:]
+    assert op in ("query", "explain", "impact")
+    if words[:1] == ["--"]:
+        words = words[1:]
+    assert len(words) == 1
+    print({"query": "caller.py:3 retry", "explain": "core.py:1 save_turn called by caller.py",
+           "impact": "caller.py:3 retry calls parser.py::parse"}[op])
+    sys.exit()
+assert args[:1] == ["--db"] and args[2:3] == ["impact"]
+assert args[3:6] == ["--depth", "3", "--"]
+with open(args[1], "ab") as copy:
+    copy.write(b"proof that engram was given a separate copy")
+mode = os.environ.get("P6_MAP_MODE", "normal")
+subject = args[6]
+if mode == "slow" and subject != "core.py::adjust":
+    time.sleep(8)
+if mode == "failure":
+    print("should not leak")
+    sys.exit(2)
+if mode == "garbage":
+    print("garbage (junk.py:87)")
+    sys.exit()
+if subject not in ("core.py::adjust", "core.py::extra"):
+    print("no symbol is named exactly")
+    sys.exit()
+print(f"IMPACT of {subject} (function, core.py:1)")
+print("depth 1 — 1 dependent(s):")
+print("  caller.py::invoke  --calls-->  (caller.py:3)")
+print("depth 2 — 1 dependent(s):")
+print("  test_sample.py::Check.test_value  --calls-->  (test_sample.py:5)")
+print("  outside.py::unrelated  --calls-->  (/outside.py:8)")
+if mode == "normal":
+    print("depth 1 — 9 dependent(s):")
+    for n in range(9):
+        print(f"  caller.py::another  --calls-->  (caller.py:{20 + n})")

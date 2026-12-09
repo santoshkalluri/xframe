@@ -963,6 +963,14 @@ async def turn_guidance(db, folder, native_id, agent, message, catalog, items, p
             elif context.stage == "other" and task_due_without_offer(db, native_id):
                 context.stage = "task"
 
+        if ordinary and not native_command and (question := knowledge.map_question(message)):
+            maps = [item for item in items if isinstance(item, knowledge.CodeMap)]
+            if available := knowledge.active(db, folder, maps, path):
+                others = tuple(item for item in commands if not isinstance(item, knowledge.CodeMap))
+                commands = (replace(available[0], question=question), *others)
+                if not others:
+                    context.stage, context.reason = "structure", knowledge.REASONS["structure"]
+
     hint, why = (None, "")
     if ordinary:
         hint, why = await prepare(db, folder, native_id, agent, message, catalog=catalog, state=state,
