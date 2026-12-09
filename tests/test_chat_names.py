@@ -65,8 +65,14 @@ class ChatNames(unittest.TestCase):
             self.db.set_trace_callback(None)
         # Titles never come from the messages. The one allowed look at events is the fresh-session
         # chain: it reads only the sessions that /fresh replaced, not every chat's turns.
-        reads = [stmt for stmt in statements if "turn_events" in stmt and "fresh_divider" not in stmt]
+        # The count of open reviews reads review records only, through their own index.
+        reads = [stmt for stmt in statements if "turn_events" in stmt and "fresh_divider" not in stmt
+                 and "e.kind='chat_review'" not in stmt]
         self.assertEqual(reads, [])
+        for stmt in statements:
+            if "e.kind='chat_review'" in stmt:
+                plan = " ".join(row[3] for row in self.db.execute("EXPLAIN QUERY PLAN " + stmt))
+                self.assertIn("SCAN e USING INDEX turn_events_review", plan)    # review rows only
 
     def test_filler_is_skipped_and_a_substantive_slash_message_is_kept(self):
         filler = ("hi", "hello", "hey", "boss", "hey boss", "yo", "ok", "test", "clear", "/team hi",

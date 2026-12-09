@@ -44,6 +44,9 @@ def initialize(db):
             id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id),
             seq INTEGER NOT NULL, stamp REAL NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS turn_events_turn ON turn_events(turn_id, seq);
+        -- The saved-chats list counts open reviews: it must find them without reading every message.
+        CREATE INDEX IF NOT EXISTS turn_events_review ON turn_events(turn_id) WHERE kind='chat_review';
+        CREATE INDEX IF NOT EXISTS turn_events_review_offer ON turn_events(turn_id) WHERE kind='chat_review_offer';
     """)
     if db.execute("SELECT 1 FROM pragma_table_info('turns') WHERE name='conversation'").fetchone():
         chat_memory.initialize(db)
