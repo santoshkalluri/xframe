@@ -25,6 +25,57 @@ def arm_order(row, arms):
     return sorted(arms, key=rank)
 
 
+def sign_p(gains, losses):
+    """Two-sided exact sign test, conditional on the number of non-ties."""
+    n = gains + losses
+    tail = sum(math.comb(n, k) for k in range(min(gains, losses) + 1))
+    return min(1, 2 * tail / (1 << n))
+
+
+def direction(gains, losses, effect, p, comparisons):
+    if p < .05 / comparisons:
+        if gains > losses and effect >= .15:
+            return "improved"
+        if losses > gains and effect <= -.15:
+            return "declined"
+    return None
+
+
+def paired_interval(both, gains, losses, neither):
+    """Newcombe (1998), paired method 10. One binary pair per independent unit."""
+    n = both + gains + losses + neither
+    treatment, control = both + gains, both + losses
+    denominator = math.sqrt(treatment * (n - treatment) * control * (n - control))
+    cross = both * neither - gains * losses
+    if cross > 0:
+        cross = max(0, cross - n / 2)
+    phi = cross / denominator if denominator else 0
+
+    def wilson_distances(success):
+        z = 1.959963984540054
+        proportion = success / n
+        offset = z * z * (.5 - proportion) / (n + z * z)
+        radius = z * math.sqrt(n * proportion * (1 - proportion) + z * z / 4) / (n + z * z)
+        return radius - offset, radius + offset
+
+    def distance(x, y):
+        return math.sqrt(max(0, x * x + y * y - 2 * phi * x * y))
+
+    down_t, up_t = wilson_distances(treatment)
+    down_c, up_c = wilson_distances(control)
+    change = (gains - losses) / n
+    return change - distance(down_t, up_c), change + distance(up_t, down_c)
+
+
+def case_edition(row):
+    # The first whole batches shipped original cases at v2 and generated families at v1.
+    original = row["case"] in ("export-order", "export-order-stated", "evidence-stale", "evidence-clean")
+    version = row.get("case_version")
+    if row["experiment"] in ARMS and version == (2 if original else 1):
+        return "original v2 / families v1"
+    return "unrecorded" if version is None else f"v{version}"
+
+
 def comparison(rows, arm, control_arm="plain", comparisons=1):
     """Give each independent variant equal weight, including when it was repeated."""
     return _comparison(rows, arm, control_arm, comparisons, replay=False)
@@ -33,17 +84,19 @@ def comparison(rows, arm, control_arm="plain", comparisons=1):
 def _comparison(rows, arm, control_arm, comparisons, *, replay, twin=False):
     if len({(r["model"], r["effort"], r.get("sign_in")) for r in rows}) > 1:
         return "no difference shown · model, effort or sign-in differed"
-    pairs = defaultdict(list)
+    if len({case_edition(r) for r in rows}) > 1:
+        return "no difference shown · case versions differed"
+    blocks = defaultdict(list)
     for row in rows:
         if row["arm"] not in (control_arm, arm):
             continue
         key = tuple(row[k] for k in ("case", "variant", "fixture", "seed", "run"))
-        pairs[key + (bool(row.get("batch")),)].append(row)
+        blocks[key + (bool(row.get("batch")),)].append(row)
 
     variants = defaultdict(list)
-    gains = losses = incomplete = 0
+    incomplete = 0
     ordered = live = pinned = True
-    for attempts in pairs.values():
+    for attempts in blocks.values():
         # An invalid batch slot may have one replacement. Keep the error in the cost table.
         if attempts[0].get("batch"):
             replaced = {r["arm"] for r in attempts if r["status"] == "scored"}
@@ -55,38 +108,41 @@ def _comparison(rows, arm, control_arm, comparisons, *, replay, twin=False):
         control, treatment = block[control_arm], block[arm]
         live &= all(not r["stand_in"] for r in attempts)
         pinned &= all(bool(r.get("runtime_build")) for r in attempts)
-        delta = int(treatment["success"]) - int(control["success"])
-        variants[treatment["variant"]].append(delta)
-        gains += delta > 0
-        losses += delta < 0
+        variants[treatment["variant"]].append((treatment["success"], control["success"]))
         first, _ = arm_order(treatment, (arm, control_arm))
         later = control if first == arm else treatment
         ordered &= block[first]["started_at"] < later["started_at"]
-    gain_label = "gain" if gains == 1 else "gains"
-    loss_label = "loss" if losses == 1 else "losses"
-    counts = f"{gains} {gain_label}, {losses} {loss_label}"
-    if twin and (gains or losses):
-        counts += " · warning: check the twins for a task leak"
+    changes = {name: mean(t - c for t, c in pairs) for name, pairs in variants.items()}
+    gains = sum(change > 0 for change in changes.values())
+    losses = sum(change < 0 for change in changes.values())
+    ties = len(changes) - gains - losses
+    counts = ", ".join(f"{n} {word if n == 1 else plural}" for n, word, plural in
+                       ((gains, "gain", "gains"), (losses, "loss", "losses"), (ties, "tie", "ties")))
+    discordant = sorted(name for name, pairs in variants.items() if any(t != c for t, c in pairs))
+    if twin and discordant:
+        counts += " · warning: check the twins for a task leak · " + ", ".join(map(one_line, discordant))
     unit = "attempt" if incomplete == 1 else "attempts"
     skipped = f"\n{arm} vs {control_arm} · {incomplete} unmatched or invalid {unit}" if incomplete else ""
     if not variants:
         return f"no difference shown · {counts}{skipped}" if incomplete else "no difference shown"
-    # Hoeffding's two-sided 95% bound for independent variant means in [-1, 1].
-    # Repeating the same variant does not add an independent observation.
-    effect = mean(mean(deltas) for deltas in variants.values())
-    radius = math.sqrt(2 * math.log(40 * comparisons) / len(variants))
-    low, high = max(-1, effect - radius), min(1, effect + radius)
-    verdict = "no difference shown"
+    effect = mean(changes.values())
+    p = sign_p(gains, losses)
+    change = direction(gains, losses, effect, p, comparisons)
     eligible = live or (replay and all(r["stand_in"] for r in rows))
-    if eligible and ordered and pinned and low > 0.15:
-        verdict = f"{arm} improved"
-    elif eligible and ordered and pinned and high < -0.15:
-        verdict = f"{arm} declined"
-    if not eligible:
-        return f"{verdict} · stand-in pairs · {counts}{skipped}"
-    order_note = "" if ordered else " · arm order differed from plan"
-    return (f"{verdict} · {counts} · "
-            f"paired change {effect:+.0%} (95% interval {low:+.0%} to {high:+.0%}){order_note}{skipped}")
+    verdict = f"{arm} {change}" if eligible and ordered and pinned and change else "no difference shown"
+    if not discordant:
+        interval = "no discordant pair"
+    elif any(len(set(pairs)) > 1 for pairs in variants.values()):
+        interval = "95% paired score interval unavailable · repeats gave different binary pairs"
+    else:
+        cells = Counter(pairs[0] for pairs in variants.values())
+        low, high = paired_interval(cells[True, True], gains, losses, cells[False, False])
+        interval = f"95% interval {low:+.0%} to {high:+.0%}"
+    note = "" if eligible else " · stand-in pairs"
+    if not ordered:
+        note += " · arm order differed from plan"
+    return (f"{verdict} · {counts} · paired change {effect:+.0%} · p={p:#.2g} · "
+            f"{interval}{note}{skipped}")
 
 
 def interrupted_placeholder(row, folder_name):
@@ -152,14 +208,17 @@ def report(folder):
         return 1
     groups = defaultdict(list)
     for row in rows:
-        group = (row["experiment"], row["stand_in"], row["agent"], row["model"], row["effort"],
+        group = (row["experiment"], case_edition(row), row["stand_in"], row["agent"], row["model"], row["effort"],
                  row.get("sign_in", "sign-in unrecorded"), row["build"], row.get("runtime_build") or "unknown",
                  json.dumps(row["budget"], sort_keys=True))
         groups[group].append(row)
-    for (experiment, simulated, agent, model, effort, sign_in, build, runtime, budget), block in sorted(groups.items()):
+    out("Exact two-sided sign test · one vote per variant · ties omitted · level 0.05 / comparisons")
+    out("Verdict needs a mean change of at least 15 points in the same direction · Newcombe paired 95% interval (method 10)")
+    out("Rule changed after the first real batches. The old interval missed large gains with 12 variants.")
+    for (experiment, edition, simulated, agent, model, effort, sign_in, build, runtime, budget), block in sorted(groups.items()):
         kind = "stand-in" if simulated else "live"
         out(f"{experiment} · {kind} · {agent} / {model} · {effort} · {sign_in}"
-            f" · build {build[:12]} · runtime {runtime[:12]}")
+            f" · case version {edition} · build {build[:12]} · runtime {runtime[:12]}")
         cells = defaultdict(list)
         for row in block:
             cells[row["arm"]].append(row)

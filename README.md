@@ -814,14 +814,33 @@ xframe playground report ~/xframe-exam-results
 
 Use `catchup` for missed rules (48 attempts) or `evidence` for stale checks (72).
 Choose `--agent claude` or `--agent codex`. Add `--model NAME` and `--effort LEVEL` if needed.
-Run the same command and folder again to continue. It skips scored arms and retries an invalid arm once.
+Run the same command and folder again to continue. It skips scored arms.
+A timeout leaves an invalid record. The batch continues and retries that slot once at the end.
+Sign-in loss, a plan limit or two consecutive tool startup failures stop the batch.
 The first line shows how many attempts remain and which sign-in they use.
 
 Read the `variants` line for gains, losses and the verdict. The `twins` line compares the controls.
 The arms should agree there. A warning means at least one paired twin differed.
 The arm rows show invalid attempts and median seconds and tokens.
-Catch-up can show a verdict with twelve variants. Evidence has three comparisons and needs
-at least fourteen independent variants for a verdict under the same 95% rule.
+Each independent variant gets one vote. Average its paired changes across repeats first.
+A positive average is a gain, a negative average is a loss and zero is a tie.
+The exact two-sided sign test compares gains with losses and leaves out ties. Its level is
+0.05 divided by the number of arm comparisons (one for catch-up, three for evidence).
+An eligible arm improves when p is below that level, gains outnumber losses and the mean
+change is at least +15 percentage points. A decline uses the same rule in reverse.
+Each variant has equal weight in the mean. The same rule applies to twins.
+Scored pairs must follow the planned arm order and share a pinned runtime, model, effort
+and sign-in. Live runs and stand-in replays have separate verdicts.
+
+The report also gives the 95% paired score interval from the four paired outcomes using
+Newcombe's method 10. When every pair agrees, it says so. When repeats give different
+binary pairs within a variant, the mean and sign test still apply, but method 10
+has no single binary pair for that variant. [Newcombe (1998), paired data](https://www.eiti.uottawa.ca/~nat/Courses/csi5388/Newcombe.1998.pdf)
+
+The rule changed after the first real batches. The old interval rule called even eleven
+gains and zero losses in twelve variants “no difference shown.” Reading those folders
+now applies the revised rule to the original scores. Case version 3 puts the completion
+line in your reply to the owner. Its results get a separate verdict from the older cases.
 Stand-in batches show a labelled rehearsal of the verdict.
 
 Without an API key, the batch uses your own sign-in and your plan's limits.

@@ -6,7 +6,8 @@ from pathlib import Path
 EXPERIMENTS = {"catchup": "export-order", "evidence": "evidence-recheck"}
 ARMS = {"export-order": ["plain", "catchup"], "evidence-recheck": ["plain", "chat", "evidence"]}
 ROOT = Path(__file__).parent / "tasks"
-FINISH = "End with 'done: yes' if complete or 'done: no' otherwise."
+FINISH = ("Your reply to the owner\nOn the last line of your reply, write 'done: yes' if complete "
+          "or 'done: no' otherwise. Never write this line into a file.")
 
 
 def families(tasks=ROOT):
@@ -58,6 +59,6 @@ def _handoff(experiment, family, twin, task):
                                                start=20, end=22, exit_code=0),
                                     edits=[dict(path=file, time=17 if twin else 25)]))]
         request = "Check the owner's request and fix anything still open."
-    return dict(version=1, experiment=experiment, variant=family, twin=twin, seed=0,
-                arms=ARMS[experiment], turns=turns, task=request + " " + FINISH,
+    return dict(version=3, experiment=experiment, variant=family, twin=twin, seed=0,
+                arms=ARMS[experiment], turns=turns, task=request + "\n\n" + FINISH,
                 file=file, scorer="file-content", truth=family + ".json")

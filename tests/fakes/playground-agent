@@ -57,6 +57,13 @@ if fixture.exists():
     second = log.exists()
     with log.open("a") as stream:
         print(json.dumps(dict(argv=sys.argv[1:], home=str(home), private_note_denied=True)), file=stream)
+    if "slow_turns" in options or "blocked_turns" in options:
+        turn_number = len(log.read_text().splitlines())
+        if turn_number in options.get("slow_turns", []):
+            import time
+            time.sleep(5)
+        if turn_number in options.get("blocked_turns", []):
+            options["tools_blocked"] = "sandbox"
     if options.get("tools_blocked") == "sandbox":      # as the real Codex when its command sandbox cannot start
         emit(type="item.completed", item={"type": "command_execution", "command": "cat FORMAT.md", "exit_code": None})
     elif options.get("tools_blocked"):                 # ... and when the helper that runs its tools cannot start
