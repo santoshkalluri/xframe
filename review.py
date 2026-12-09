@@ -147,6 +147,7 @@ def _select(db, conversation, native_id, *, include_unfinished=False):
                AND json_extract(u.payload, '$.fresh_words') IS NULL))
           AND json_extract(u.payload, '$.plan') IS NOT TRUE
           AND json_extract(u.payload, '$.advice') IS NOT TRUE
+          AND NOT EXISTS (SELECT 1 FROM turn_events x WHERE x.turn_id=t.id AND x.kind='replaced')
         ORDER BY t.finished DESC, t.id DESC
         """, (conversation, conversation, json.dumps(entry), include_unfinished))
     skipped = ""

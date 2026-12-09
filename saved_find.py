@@ -67,10 +67,12 @@ class Hit:
     date: str
     speaker: str
     snippet: str
+    replaced: bool = False
 
     @property
     def label(self):
-        return f"{self.chat_name} · {self.date} · {self.speaker}"
+        mark = " · replaced" if self.replaced else ""
+        return f"{self.chat_name} · {self.date} · {self.speaker}{mark}"
 
 
 @dataclass
@@ -562,5 +564,6 @@ def _scan(db, query, here, cancelled, *, workspace=None):
                 names[chat] = one_line(sessions.conversation_name(db, chat, chats[chat]["title"]), 200)
             speaker, snippet = match
             hits.append(Hit(chat, row["native_id"], row["id"], names[chat],
-                            date.fromtimestamp(row["stamp"]).isoformat(), one_line(redact.text(speaker)), snippet))
+                            date.fromtimestamp(row["stamp"]).isoformat(), one_line(redact.text(speaker)), snippet,
+                            history.is_replaced(db, row["id"])))
     return Results(hits, total)

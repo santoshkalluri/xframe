@@ -115,9 +115,12 @@ class Parser:
                            "PostToolBatch", "PreCompact", "PreModelSwitch", "Elicitation", "ElicitationResult"))
     JSON_VETO = EXIT_VETO | {"PostToolUse", "PostToolUseFailure"}
 
-    def __init__(self, session_id, workspace):
+    def __init__(self, session_id, workspace, forked=False):
         self.session_id = session_id
         self.workspace = workspace
+        self.forked = forked
+        self.forked_session = None
+        self.checkpoint = None
         self.streamed = set()      # message ids whose text came as deltas
         self.shown_errors = set()
         self.tools = {}
@@ -140,6 +143,14 @@ class Parser:
     def feed(self, event):
         kind = event.get("type")
         subtype = event.get("subtype")
+        reported = event.get("session_id")
+        if reported not in (None, self.session_id):
+            if not self.forked or self.forked_session not in (None, reported):
+                raise ProtocolMismatch("Claude returned a different session ID.")
+            try:
+                self.forked_session = self.session_id = str(uuid.UUID(reported))
+            except (ValueError, TypeError):
+                raise ProtocolMismatch("Claude returned an invalid forked session ID.") from None
         if kind == "system" and subtype in ("status", "compact_boundary"):
             return self._compaction(event)
         if event.get("session_id") not in (None, self.session_id):
@@ -308,6 +319,12 @@ class Parser:
 
     def _assistant(self, event):
         message = event.get("message") or {}
+        marker = event.get("uuid")
+        if isinstance(marker, str):
+            try:
+                self.checkpoint = str(uuid.UUID(marker))
+            except ValueError:
+                pass
         out = []
         reading = None
         counts = message.get("usage") or {}
@@ -651,6 +668,13 @@ class Claude(AgentAdapter):
         """Claude takes the id we give it on the first turn (--session-id)."""
         return str(uuid.uuid4())
 
+    def fork_session(self, native_id, checkpoint, workspace, title):
+        if not checkpoint:
+            return self.start_session(workspace, title)
+        candidate = str(uuid.uuid4())
+        self.__dict__.setdefault("_edit_forks", {})[candidate] = (native_id, checkpoint)
+        return candidate
+
     def turn_argv(self, native_id, fresh, prompt, model=None, effort=None):
         argv = [self.executable, "-p", "--verbose", "--output-format", "stream-json",
                 "--include-partial-messages", "--input-format", "stream-json", "--replay-user-messages"]
@@ -660,7 +684,12 @@ class Claude(AgentAdapter):
             argv += ["--model", model]
         if effort:
             argv += ["--effort", effort]
-        argv += ["--session-id" if fresh else "--resume", native_id]
+        fork = self.__dict__.get("_edit_forks", {}).get(native_id)
+        if fork:
+            old, checkpoint = fork
+            argv += ["--resume", old, "--resume-session-at", checkpoint, "--fork-session"]
+        else:
+            argv += ["--session-id" if fresh else "--resume", native_id]
         return argv               # the prompt goes on stdin (`claude -p` reads it there)
 
     prompt_on_stdin = True
@@ -674,7 +703,7 @@ class Claude(AgentAdapter):
     keeps_partial_reply = False
 
     def parser(self, native_id, workspace):
-        return Parser(native_id, workspace)
+        return Parser(native_id, workspace, native_id in self.__dict__.get("_edit_forks", {}))
 
     def retry(self, parser, code, stderr, fresh):
         """The saved id may not exist yet (first turn stopped early), or may already exist

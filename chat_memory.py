@@ -637,7 +637,9 @@ class Block:
 
 def block(db, chat, names=None):
     drain(db, chat)
-    active = "FROM chat_rules WHERE chat=:chat AND active=1 AND replaced IS NULL"
+    active = ("FROM chat_rules WHERE chat=:chat AND active=1 AND replaced IS NULL AND "
+              "(manual=1 OR NOT EXISTS (SELECT 1 FROM turn_events e WHERE e.turn_id=chat_rules.turn "
+              "AND e.kind='replaced'))")
     rules = db.execute(f"""SELECT id,turn,substr(words,1,:chars),manual,
                         (SELECT min(id) {active}), (SELECT count(*) {active})
                         {active} ORDER BY id DESC LIMIT :rows""",

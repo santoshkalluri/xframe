@@ -455,6 +455,11 @@ def turn_events(db, turn_id):
     return logged
 
 
+def is_replaced(db, turn_id):
+    return db.execute("SELECT 1 FROM turn_events WHERE turn_id=? AND kind='replaced' LIMIT 1",
+                      (turn_id,)).fetchone() is not None
+
+
 def user_messages(db, turn_id):
     """Owner and xframe prompts in a turn, including messages read mid-reply."""
     for stamp, payload in db.execute("SELECT stamp, payload FROM turn_events WHERE turn_id=? "
@@ -742,6 +747,7 @@ def catchup_headers(db, conversation, native_ids):
             SELECT id FROM turn_events WHERE turn_id = t.id AND kind = 'user' ORDER BY seq LIMIT 1)
         WHERE t.task_id IS NULL AND (t.conversation = ? OR (t.conversation IS NULL AND t.native_id IN
             (SELECT native_id FROM agent_sessions WHERE conversation = ?)))
+          AND NOT EXISTS (SELECT 1 FROM turn_events r WHERE r.turn_id=t.id AND r.kind='replaced')
         ORDER BY COALESCE(t.finished, t.started) DESC, t.id DESC
         """, (json.dumps(native_ids), conversation, conversation))
 
@@ -817,6 +823,7 @@ def _finished_replies(db, conversation, limit, chat_only, session=None):
         params += (session,)
     try:
         rows = db.execute(f"SELECT * FROM turns WHERE {where} AND outcome='completed' "
+                          "AND NOT EXISTS (SELECT 1 FROM turn_events r WHERE r.turn_id=turns.id AND r.kind='replaced') "
                           "ORDER BY COALESCE(finished, started) DESC, id DESC LIMIT ?",
                           (*params, limit))
     except sqlite3.Error:

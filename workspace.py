@@ -24,6 +24,7 @@ import chat_memory
 import chat_evidence
 import folder_snapshot
 import fresh
+import edit
 import history
 import knowledge
 import redact
@@ -651,6 +652,21 @@ class Workspace:
                 pass
         return native_id
 
+    async def _start_edit_session(self, prompt, old):
+        row = self.session_row()
+        title = row["title"]
+        workspace = self.run_folder()
+        try:
+            native_id = await asyncio.to_thread(self.adapter.fork_session, old, prompt.target.checkpoint,
+                                                workspace, title)
+        except ProtocolError as exc:
+            raise edit.CannotGoBack(str(exc)) from None
+        self._stopped_before_start()
+        await sessions.save_session(self.db, self.agent, workspace, title, self.task, native_id,
+                                    conversation=self.thread.id, model=self.entry_model or "",
+                                    effort=self.entry_effort or "", fresh_from=old, awareness=False)
+        return native_id
+
     async def send(self, prompt, *, permission_handler=None, token_usage=None, save_status=None, settings=None):
         """Run one interactive turn, log it, and yield its events. Raises ProtocolError before it
         starts (the message never reached the agent; the caller gives it back to the user)."""
@@ -662,7 +678,21 @@ class Workspace:
         if isinstance(prompt, review.Request) and self.session is None:
             self.path = str(prompt.folder)
         try:
-            if isinstance(prompt, fresh.Send):
+            if isinstance(prompt, edit.Send):
+                if self.task is not None or not self.session or not self.thread.id:
+                    raise edit.CannotGoBack("There is no sent message to edit in this entry.")
+                old = self.session
+                lock = sessions.SessionLock(self.db, old)
+                lock.acquire()
+                try:
+                    self._refuse_outside_writer(old)
+                    async with aclosing(self._send(prompt, permission_handler, token_usage, save_status, settings,
+                                                   edit_from=old)) as stream:
+                        async for event in stream:
+                            yield event
+                finally:
+                    lock.release()
+            elif isinstance(prompt, fresh.Send):
                 if catchup.team_active(self.db, self.thread.id):
                     raise ProtocolError(fresh.TEAM_ONLY)
                 if self.task is not None:
@@ -705,7 +735,8 @@ class Workspace:
             raise StoppedBeforeStart("Stopped before it started: nothing was sent. Your message is back in "
                                      "the input.")
 
-    async def _send(self, prompt, permission_handler, token_usage, save_status, settings, *, fresh_from=None):
+    async def _send(self, prompt, permission_handler, token_usage, save_status, settings, *, fresh_from=None,
+                    edit_from=None):
         self._check_provider()
         await asyncio.to_thread(self.adapter.check_once, self.run_folder())
         adapter = self.adapter
@@ -731,7 +762,10 @@ class Workspace:
                 return
             if waiting_id:
                 prompt.waiting_id, prompt.waiting_owner = waiting_id, waiting_owner
-        if fresh_from:
+        if edit_from:
+            native_id = await self._start_edit_session(prompt, edit_from)
+            yield SessionStarted(native_id)
+        elif fresh_from:
             names, pending, queued = prompt.context() if prompt.context else ({}, (), ())
             pack = await fresh.read(self.db, self.thread.id, fresh_from, prompt.name,
                                     names=names, pending=pending, waiting=queued)
@@ -754,8 +788,9 @@ class Workspace:
         plan = getattr(prompt, "plan", None) is not None    # /tasks: the plan prompt (it must answer JSON only)
         try:
             self._refuse_outside_writer(native_id)
-            starting = adapter.fresh(native_id, starting)
-            if not fresh_from:
+            if not edit_from:
+                starting = adapter.fresh(native_id, starting)
+            if not fresh_from and not edit_from:
                 self.fresh = starting
             await self._require_trust()  # again, as late as possible before the agent starts
             self._stopped_before_start()
@@ -774,6 +809,7 @@ class Workspace:
             prepared_quote = prompt.prepare(self.db) if isinstance(prompt, saved_find.Quote) else None
             ordinary = (self.observe_replies and self.task is None
                         and not isinstance(prompt, (review.Request, catchup.Request, fresh.Request))
+                        and not isinstance(prompt, edit.Send)
                         and getattr(prompt, "plan", None) is None
                         and not getattr(prompt, "automatic", False))
             ordinary = ordinary and not catchup.team_active(self.db, self.thread.id)
@@ -850,6 +886,8 @@ class Workspace:
         earlier_turn = getattr(prompt, "earlier_turn", None)
         delivery = None
         user = dict(text=prompt.shown if pack_request or plan or reviewing or earlier_turn else str(prompt),
+                    **({"edit_replaces": list(prompt.target.replaced_turns),
+                        "edit_original": prompt.target.turn_id} if edit_from else {}),
                     **({"earlier_turn": earlier_turn} if earlier_turn else {}),
                     **({"automatic": True} if getattr(prompt, "automatic", False) else {}),
                     **({"review_root": prompt.root, "review_round": prompt.round,
@@ -887,7 +925,7 @@ class Workspace:
             save_additions()
             return catchup.Delivery(line, aware.saved_row({"pack_summary": prompt.summary, "pack_delivered": delivered}))
 
-        sent = prompt if prepared_quote is None else prepared_quote
+        sent = (prompt.wire if edit_from else prompt) if prepared_quote is None else prepared_quote
         if style:
             sent = f"{sent}\n\n{style}"
         if addition:
@@ -1180,6 +1218,9 @@ class Workspace:
                 if isinstance(event, events.Done):
                     done = event
                 if isinstance(event, events.Exit):
+                    checkpoint = getattr(self.turn, "checkpoint", None)
+                    if checkpoint:
+                        log.event("native_checkpoint", id=checkpoint)
                     code, interrupted = event.code, event.interrupted
                     result = history.outcome(code, interrupted, done)
                     if (offer_sent and not hint_delivered and not interrupted and result != "completed"
@@ -1196,7 +1237,7 @@ class Workspace:
                         if (hint.kind != "reminder" or hint.offered) and (
                                 hint.used is not None or hint.used_names or hint.knowledge_runs):
                             yield hint
-                    if not fresh_from:
+                    if not fresh_from and not edit_from:
                         log.finish(code, result)
                         finished = True
                 while notices:
@@ -1218,7 +1259,7 @@ class Workspace:
             # Saving this after the stream keeps the receive times of tool events intact.
             if config_seq is not None and self.turn is not None and self.turn.sent:
                 log.event("config_snapshot", replace_seq=config_seq, files=config)
-            if not finished and not fresh_from:
+            if not finished and not fresh_from and not edit_from:
                 log.finish(code, history.outcome(code, interrupted, done))
             if observation is not None and not log.error:
                 try:
@@ -1239,7 +1280,17 @@ class Workspace:
                     if isinstance(item, knowledge.CodeMap):
                         item.project.prepare()
             result = history.outcome(code, interrupted, done)
-            if fresh_from:
+            if edit_from:
+                if result == "completed" and log.finish(code, result, immediate=True):
+                    actual = getattr(self.turn, "forked_session", None) or native_id
+                    if actual != native_id:
+                        sessions.rename_session(self.db, native_id, actual)
+                    edit.mark_replaced(self.db, self.thread.id, prompt.target.replaced_turns, log.turn_id)
+                    self.session, self.fresh = actual, False
+                    sessions.set_entry(self.db, actual, model=self.entry_model, effort=self.entry_effort)
+                else:
+                    log.finish(code, "failed" if result == "completed" else result)
+            elif fresh_from:
                 # Decide once the reply and its evidence are done. Never switch the pane to a
                 # candidate whose completed outcome was not saved.
                 if result == "completed" and log.finish(code, result, immediate=True):
@@ -1251,7 +1302,7 @@ class Workspace:
                 self.adapter.note_turn_result(error_texts, bool(done and done.ok and not error_texts))
             # From here on the id may exist. If it does not, an adapter that can tell
             # (adapter.retry) switches its session flag once on the next turn.
-            if not fresh_from:
+            if not fresh_from and not edit_from:
                 self.fresh = self.fresh and not_sent     # a session that never got a message stays new
             self.turn = None
             self.turn_agent = None
@@ -1283,6 +1334,15 @@ class Workspace:
             yield review.Recorded(prompt.source_id, verdict_result)
         if fresh_from:
             yield fresh.Finished(self.session == native_id)
+        elif edit_from:
+            active = history.is_replaced(self.db, prompt.target.turn_id)
+            refused = any("resume-session-at" in text or "unknown option" in text.lower()
+                          or "fork-session" in text for text in error_texts)
+            reason = (f"{self.name} cannot go back. Enter sends your new text as an ordinary message."
+                      if refused else "")
+            yield edit.Finished(active, edit.changes_row(self.db, prompt.target.turn_id) if active else "",
+                                reason, refused,
+                                edit.fold_text(history.turn_events(self.db, prompt.target.turn_id)) if active else "")
 
     async def _delivered(self, adapter, native_id, before):
         """After an Esc: True when the agent has the message. Not handed over at all (Esc

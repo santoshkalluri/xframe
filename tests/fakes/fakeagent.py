@@ -362,6 +362,15 @@ def step_name(n):
 
 
 def emit(obj, pause=None):
+    if isinstance(obj, dict) and obj.get("type") == "assistant" and "uuid" not in obj:
+        obj = {**obj, "uuid": str(uuid.uuid4())}
+    if isinstance(obj, dict) and obj.get("type") == "assistant" and valid_uuid(obj.get("session_id")):
+        # Keep the same assistant UUID in the fake native record that XFRAME sees in
+        # stream-json. Edit tests can then inspect the history inherited by a fork.
+        record = claude_record(obj["session_id"])
+        record.parent.mkdir(parents=True, exist_ok=True)
+        with open(record, "a") as handle:
+            handle.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
     line = obj if isinstance(obj, str) else json.dumps(obj)
     StreamIn.step(line)                          # a Claude turn's next step: mid-run messages
     sys.stdout.write(line + "\n")
@@ -461,14 +470,15 @@ def codex_record(native_id):
     return root / f"rollout-2026-11-23T00-00-00-{native_id}.jsonl"
 
 
-def codex_turn_record(record, text=""):
+def codex_turn_record(record, text="", turn_id=None):
     """As codex 0.167.0 writes its rollout: the user's message, and a turn_context per turn."""
     record.parent.mkdir(parents=True, exist_ok=True)
     with open(record, "a") as handle:
         handle.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user",
                                  "content": [{"type": "input_text", "text": text}]}}, separators=(",", ":"),
                                 ensure_ascii=False) + "\n")
-        handle.write('{"type":"turn_context","payload":{}}\n')
+        handle.write(json.dumps({"type": "turn_context", "payload": {"turn_id": turn_id}},
+                                separators=(",", ":")) + "\n")
         # As codex 0.167.0 writes it after each model request (shape read from real rollouts).
         handle.write(json.dumps({"timestamp": "2026-11-23T00:00:01.000Z", "type": "event_msg", "payload": {
             "type": "token_count", "info": {
@@ -830,11 +840,19 @@ def claude(argv):
             rest = rest[2:]
         if rest[2:6] == ["--permission-mode", "default", "--permission-prompt-tool", "stdio"]:
             rest = rest[:2] + rest[6:]
-        if (argv[:5] != head or len(rest) != 4 or rest[0] not in ("--session-id", "--resume")
-                or not valid_uuid(rest[1]) or rest[2] != "--"
+        fork = (len(rest) == 7 and rest[0] == "--resume" and valid_uuid(rest[1])
+                and rest[2] == "--resume-session-at" and valid_uuid(rest[3])
+                and rest[4] == "--fork-session" and rest[5] == "--")
+        normal = len(rest) == 4 and rest[0] in ("--session-id", "--resume") \
+            and valid_uuid(rest[1]) and rest[2] == "--"
+        if (argv[:5] != head or not (normal or fork)
                 or options.get("--effort", "low") not in ("low", "medium", "high", "xhigh", "max")):
             fail(f"bad print-mode arguments: {argv!r}")
-        flag, native_id, prompt = rest[0], rest[1], rest[3]
+        flag, old_id = rest[0], rest[1]
+        prompt = rest[6] if fork else rest[3]
+        if fork and os.environ.get("FAKE_EDIT_REFUSE"):
+            fail("unknown option --resume-session-at", 2)
+        native_id = str(uuid.uuid4()) if fork else old_id
         chosen = options.get("--model", "claude-haiku-5-5")
         # As the real one: an alias is reported as the full name it stands for (FAKE_ALIAS_VERSION).
         if chosen in ("fable", "opus", "sonnet", "haiku"):
@@ -853,12 +871,27 @@ def claude(argv):
             fail("generated turn rejected before delivery", 1)
         if flag == "--session-id" and record.exists():
             fail(f"Error: Session ID {native_id} is already in use.", 1)
-        if flag == "--resume" and not record.exists():
+        if flag == "--resume" and not fork and not record.exists():
             for line in fixture_lines("claude_resume_missing.jsonl",
                                       {"00121e4f-0000-4000-8000-000000000004": native_id}):
                 emit(line, 0)
             sys.exit(1)
+        if fork and not claude_record(old_id).exists():
+            fail(f"No conversation found with session ID: {old_id}", 1)
         record.parent.mkdir(parents=True, exist_ok=True)
+        if fork:
+            kept, found = [], False
+            for line in claude_record(old_id).read_text().splitlines():
+                kept.append(line)
+                try:
+                    found = json.loads(line).get("uuid") == rest[3]
+                except (ValueError, AttributeError):
+                    pass
+                if found:
+                    break
+            if not found:
+                fail(f"No assistant message found with UUID: {rest[3]}", 1)
+            record.write_text("\n".join(kept) + "\n")
         with open(record, "a") as handle:                     # Claude appends a "user" line per message
             handle.write(json.dumps({"type": "user", "message": {"content": prompt}}, separators=(",", ":")) + "\n")
         if StreamIn.on:
@@ -966,6 +999,19 @@ def claude_turn(native_id, mode, prompt="", *, hook_events=False):
         sys.stdout.flush()
         os.kill(os.getpid(), signal.SIGKILL)
     emit(init)
+    if mode == "history":
+        users = []
+        for line in claude_record(native_id).read_text().splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("type") == "user" and isinstance(event.get("message", {}).get("content"), str):
+                users.append(event["message"]["content"])
+        text = "FAKE HISTORY:\n" + "\n---\n".join(users)
+        stream_text(text)
+        result(text)
+        return
     if mode == "skilluse":
         tool("generated-skill", "Skill", {"skill": os.environ["FAKE_SKILL_NAME"]}, "Opened the skill.", False)
         stream_text("Generated answer after opening the skill.")
@@ -1482,6 +1528,38 @@ def app_server(threads):
                           "policy:" + json.dumps({k: params[k] for k in POLICY_KEYS if k in params})])
             result = {"model": params.get("model") or "gpt-6.2-astra", "reasoningEffort": "high",
                       "thread": {"id": thread}, "cwd": params.get("cwd"), "approvalPolicy": "never"}
+        elif method == "thread/fork":
+            thread = params.get("threadId", "")
+            if os.environ.get("FAKE_EDIT_REFUSE"):
+                out({"id": number, "error": {"message": "thread/fork refused"}})
+                continue
+            if not (threads / thread).exists():
+                out({"id": number, "error": {"message": f"no rollout found for thread id {thread}"}})
+                continue
+            forked = str(uuid.uuid4())
+            (threads / forked).write_text(json.dumps(params))
+            codex_record(forked).parent.mkdir(parents=True, exist_ok=True)
+            kept, found = [], False
+            source = codex_record(thread)
+            if source.exists():
+                for line in source.read_text().splitlines():
+                    kept.append(line)
+                    try:
+                        event = json.loads(line)
+                        found = (event.get("type") == "turn_context" and
+                                 event.get("payload", {}).get("turn_id") == params.get("lastTurnId"))
+                    except (ValueError, AttributeError):
+                        pass
+                    if found:
+                        break
+            if not found:
+                out({"id": number, "error": {"message": "lastTurnId was not found"}})
+                continue
+            codex_record(forked).write_text("\n".join(kept) + "\n")
+            log("codex", ["app-server:thread/fork", thread, params.get("lastTurnId") or ""])
+            result = {"thread": {"id": forked}, "model": "gpt-6.2-astra", "reasoningEffort": "high",
+                      "cwd": params.get("cwd") or os.getcwd(), "approvalPolicy": "never",
+                      "approvalsReviewer": "user", "modelProvider": "openai", "sandbox": {}}
         elif method == "turn/start":
             text = "".join(i.get("text", "") for i in params.get("input") or [])
             turn = str(uuid.uuid4())
@@ -1489,7 +1567,7 @@ def app_server(threads):
                           params.get("effort") or "",
                           "policy:" + json.dumps({k: params[k] for k in POLICY_KEYS if k in params}), "--", text])
             out({"id": number, "result": {"turn": {"id": turn, "status": "inProgress"}}})
-            codex_turn_record(codex_record(params.get("threadId", "")), text)
+            codex_turn_record(codex_record(params.get("threadId", "")), text, turn)
             mode = mode_for(text)                  # once per turn (it may count turns or write files)
             if mode == "stubborn":                 # only the main thread may change signal handling
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1638,6 +1716,20 @@ def appserver_turn(out, stop, thread, turn, mode):
 
     if reply := os.environ.get("FAKE_AWARE_REPLY"):
         message(reply, size=len(reply))
+        return completed()
+
+    if mode == "history":
+        users = []
+        for line in codex_record(thread).read_text().splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            payload = event.get("payload") or {}
+            if event.get("type") == "response_item" and payload.get("role") == "user":
+                users.extend(part.get("text", "") for part in payload.get("content") or []
+                             if part.get("type") == "input_text")
+        message("FAKE HISTORY:\n" + "\n---\n".join(users))
         return completed()
 
     if mode == "rec1":

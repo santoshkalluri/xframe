@@ -27,6 +27,7 @@ import aware
 import catchup
 import chat_evidence
 import fresh
+import edit
 import history
 import knowledge
 import redact
@@ -83,6 +84,7 @@ HELP = f"""  /new               start a new chat
   /catchup send     send those turns, with your message if given
   /fresh show       preview the selected agent's hand-over
   /fresh [message]  start a fresh session in this chat and send the hand-over
+  /edit             edit your last sent message to the selected entry
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
   /trust             what this folder would load and whether each agent trusts it
@@ -102,7 +104,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/machine", "/workers", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/aware", "/skills", "/knowledge", "/resume",
+LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/machine", "/workers", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/edit", "/aware", "/skills", "/knowledge", "/resume",
                  "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -157,6 +159,7 @@ async def _show_turn(ws, prompt):
     request = prompt if isinstance(prompt, review.Request) else None
     quote_line = getattr(prompt, "earlier_turn", "")
     empty = None
+    edited = None
     pending_hint = None
     async with aclosing(ws.send(prompt)) as stream:
         async for event in stream:
@@ -188,6 +191,17 @@ async def _show_turn(ws, prompt):
                 if not event.active:
                     out(fresh.previous(prompt.name))
                 continue
+            if isinstance(event, edit.Finished):
+                edited = event
+                if event.fold:
+                    out("  " + event.fold)
+                if event.row:
+                    out("  " + event.row)
+                if event.reason:
+                    out("  " + event.reason)
+                elif not event.active:
+                    out("  The edited session was not kept. Your old message is unchanged.")
+                continue
             if isinstance(event, catchup.NothingToSend):
                 empty = event
                 continue
@@ -216,7 +230,7 @@ async def _show_turn(ws, prompt):
             show(event)
     if pending_hint:
         out("\n  " + pending_hint.shown)
-    return empty
+    return edited or empty
 
 
 @contextmanager
@@ -776,6 +790,7 @@ def _run_lines(db, reader, window):
     waiting_for_setup = not check_agents(ws)
     recovered = []
     next_agent = None
+    editing = None
 
     def target():
         if next_agent and next_agent != ws.agent:
@@ -786,6 +801,8 @@ def _run_lines(db, reader, window):
 
     def enter_line(words):
         nonlocal next_agent
+        if editing is not None:
+            return words
         command = words.strip().partition(" ")[0]
         if command in agents.commands(LINE_COMMANDS):
             next_agent = agents.commands(LINE_COMMANDS)[command]
@@ -835,7 +852,10 @@ def _run_lines(db, reader, window):
             ws.entry_choice, ws.entry_model, ws.entry_effort = dest[1], dest[3], dest[4]
 
     def recover_draft():
-        nonlocal recovered
+        nonlocal recovered, editing
+        if editing is not None:
+            editing = None
+            return ""
         if recovered:
             reader.flush_edit()
             slot, previous = find_draft(ws)
@@ -935,6 +955,20 @@ def _run_lines(db, reader, window):
             expected_review, key_version = row.turn, row.version
             entry = "/review " + row.action
         typed = entry
+        if editing is not None:
+            target_edit = editing
+            editing = None
+            if typed == target_edit.words:
+                out("  Your message is unchanged. Nothing was sent.")
+                continue
+            try:
+                result = send(ws, edit.Send(typed, edit.with_changes(db, target_edit)), run_async)
+                if isinstance(result, edit.Finished) and result.ordinary:
+                    draft = typed
+            except edit.CannotGoBack as exc:
+                out("  " + str(exc))
+                draft = typed
+            continue
         if recovered and not getattr(typed, "waiting_id", None) and not entry.lstrip().startswith("/"):
             edit_line(typed)
             dest, msg = recovered[0]
@@ -1155,6 +1189,15 @@ def _run_lines(db, reader, window):
                     asyncio.run(fresh_command(ws, argument, reader))
                 except KeyboardInterrupt:
                     out("\n" + fresh.previous(ws.name))
+            elif command == "/edit":
+                try:
+                    editing = edit.latest(db, ws.thread.id, ws.session)
+                except edit.CannotGoBack as exc:
+                    out("  " + str(exc))
+                else:
+                    draft = editing.words
+                    out(f"  editing your last message to {ws.name} · enter sends the new text · "
+                        "esc keeps the old one")
             elif command == "/trust":
                 trust(ws)
             elif command == "/native":

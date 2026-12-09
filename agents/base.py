@@ -893,6 +893,10 @@ class AgentAdapter:
         """Reserve a new native session id. May block (run it in a thread)."""
         raise NotImplementedError
 
+    def fork_session(self, native_id, checkpoint, workspace, title):
+        """Create a session ending at checkpoint. Providers opt in explicitly."""
+        raise ProtocolError(f"{self.name} cannot go back in a conversation.")
+
     def resume_session(self, native_id):
         """Continue an existing native session. Returns the id the CLI resumes by."""
         return native_id
@@ -1228,6 +1232,8 @@ class Turn:
             if not exited.done():
                 exited.cancel()
         code = await self._wait()
+        self.checkpoint = getattr(parser, "checkpoint", None)
+        self.forked_session = getattr(parser, "forked_session", None)
         stderr_task.cancel()
         try:
             await stderr_task

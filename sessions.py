@@ -182,7 +182,8 @@ def fresh_sessions(db, conversation=None):
         "SELECT substr(s.key, -36), s.value, EXISTS (SELECT 1 FROM turns t "
         "JOIN turn_events e ON e.turn_id=t.id AND e.kind='user' "
         "WHERE t.native_id=substr(s.key, -36) AND t.outcome='completed' "
-        "AND json_extract(e.payload, '$.fresh_divider') IS NOT NULL) "
+        "AND (json_extract(e.payload, '$.fresh_divider') IS NOT NULL "
+        "OR json_extract(e.payload, '$.edit_replaces') IS NOT NULL)) "
         "FROM settings s WHERE s.key >= ? AND s.key < ? ORDER BY s.rowid",
         (prefix, prefix[:-1] + ";"))
     roots, active = {}, {}
@@ -199,6 +200,25 @@ def entry_sessions(db, conversation, native_id):
     """The selected session and its predecessors in the same entry."""
     return [native_id, *(candidate for candidate, active in fresh_sessions(db, conversation).items()
                          if candidate != native_id and active == native_id)]
+
+
+def rename_session(db, old, new):
+    """Replace a reserved session id with the native id an agent assigned to its fork."""
+    if old == new:
+        return
+    with db:
+        db.execute("UPDATE agent_sessions SET native_id=? WHERE native_id=?", (new, old))
+        db.execute("UPDATE turns SET native_id=? WHERE native_id=?", (new, old))
+        db.execute("UPDATE context SET native_id=? WHERE native_id=?", (new, old))
+        db.execute("UPDATE memory_boundary SET session=? WHERE session=?", (new, old))
+        rows = db.execute("SELECT key,value FROM settings WHERE key LIKE ? OR value=?",
+                          (f"%:{old}", old)).fetchall()
+        for key, value in rows:
+            changed = key[:-len(old)] + new if key.endswith(old) else key
+            if changed != key:
+                db.execute("DELETE FROM settings WHERE key=?", (key,))
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                       (changed, new if value == old else value))
 
 
 def fresh_was_cut(db, conversation, active):
