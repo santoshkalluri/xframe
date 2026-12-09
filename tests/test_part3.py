@@ -197,6 +197,17 @@ class Simple(unittest.TestCase):
             self.assertIn("simple on · xframe adds this line", reset)
             self.assertIn(SIMPLE_LINE[:60], reset)
 
+    def test_the_line_asks_for_the_answer_first_and_a_bounded_length(self):
+        """2026-12-09: the first line said "keep every detail" and "one idea per line"; on the owner's real
+        chats half of the replies were longer than one window. These three asks are what cut it to a third."""
+        self.assertNotIn("Keep every detail", SIMPLE_LINE)
+        self.assertNotIn("one idea per line", SIMPLE_LINE)
+        for ask in ("understand it the first time I read it", "Answer first", "about 8 short lines at most",
+                    "Never leave out a failure"):
+            self.assertIn(ask, SIMPLE_LINE)
+        self.assertNotIn("\n", SIMPLE_LINE)
+        self.assertLess(len(SIMPLE_LINE), 700)                # it goes under every message
+
     def test_a_task_gets_it_and_the_plan_prompt_does_not(self):
         import test_phase2_screen as screen_tests
         with screen_tests.box_for() as box:
