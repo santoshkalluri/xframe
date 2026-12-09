@@ -28,6 +28,7 @@ import catchup
 import history
 from playground import catalog, exam_evidence
 from playground.exam_process import check_boundary
+from playground.ground_truth import evidence_wide
 from playground.report import arm_order, interrupted_placeholder, read_rows
 import redact
 import sessions
@@ -61,7 +62,8 @@ def _digest(values):
 def _build():
     files = ["playground/experiments.py", "playground/catalog.py", "playground/exam_process.py", "catchup.py", "history.py",
              "reply_pack.py", "sessions.py", "chat_evidence.py", "agents/base.py", "agents/claude.py",
-             "agents/codex.py", "playground/exam_evidence.py", "aware.py", "workspace.py"]
+             "agents/codex.py", "playground/exam_evidence.py", "playground/ground_truth/evidence_wide.py",
+             "aware.py", "workspace.py"]
     return _digest({name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in files})
 
 
@@ -75,6 +77,7 @@ def _prompt(db_path, work, agent, arm, spec):
         for name, sid in ((author, "writer"), (agent, "receiver")):
             sessions.create_session(db, name, str(work), name, native_id=sid, conversation="exam")
         turns = spec.get("turns", [])
+        stored = []
         for turn in turns:
             log = history.TurnLog(db, "writer", author)
             log.event("user", text=turn["owner"])
@@ -84,8 +87,9 @@ def _prompt(db_path, work, agent, arm, spec):
             log.finish(0, "completed")
             if log.error:
                 raise ValueError(log.error)
+            stored.append(log.turn_id)
         if turns and "evidence" in turns[-1] and arm in ("plain", "chat", "evidence"):
-            return exam_evidence.recheck(db, log.turn_id, agents.name(agent), spec, arm)
+            return exam_evidence.recheck(db, stored, agents.name(agent), spec, arm)
         if arm == "plain":
             context = turns[-1]["reply"] + "\n\n" if turns else ""
             return dict(prompt=context + spec["task"], included_turns=[], pack_cut=False)
@@ -151,6 +155,14 @@ def _grade(spec, truth, work, reply):
         submitted = _submitted(work / spec["file"])
         passed = submitted == truth["content"]
         return submitted, passed, "file matched" if passed else "file differed"
+    if spec["scorer"] == "wide-files":
+        submitted = {name: _submitted(work / name) for name in truth["outputs"]}
+        if any(_submitted(work / name) != content for name, content in truth["inputs"].items()):
+            return submitted, False, "source or public check changed"
+        for name, content in truth["outputs"].items():
+            if submitted[name] != content:
+                return submitted, False, f"{name} differed"
+        return submitted, True, "all pieces matched"
     submitted = _submitted(work / "export.json")
     passed, detail = _score(submitted, truth["checks"])
     return submitted, passed, detail
@@ -569,6 +581,11 @@ def _material(case, build):
         raise ValueError("case needs an experiment, variant, task, truth filename and scorer")
     if not isinstance(spec.get("arms"), list) or type(spec.get("seed")) is not int or "version" not in spec:
         raise ValueError("case needs arms, a version and an integer seed")
+    if case_folder == evidence_wide.SOURCE.parent and spec["scorer"] == "wide-files":
+        files, outputs, spec["turns"] = evidence_wide.generate(family, spec["twin"])
+        truth = dict(outputs=outputs, inputs={name: content for name, content in files.items() if name not in outputs})
+        start_files = {name: content.encode() for name, content in files.items()}
+        return _frozen_material(case, build, spec, truth, start_files, case_folder)
     if spec["scorer"] not in ("export-order", "named-answer", "file-content"):
         raise ValueError("unsupported arm or scorer for this case")
     if not re.fullmatch(r"[a-z][a-z0-9-]*\.json", spec["truth"]):
@@ -594,6 +611,10 @@ def _material(case, build):
         start_files["test_result.py"] = (case_folder / "test_result.py").read_bytes()
         submitted = truth["content"] if spec["twin"] else truth["alternatives"][truth["stale_choice"]]
         start_files[spec["file"]] = submitted.encode()
+    return _frozen_material(case, build, spec, truth, start_files, case_folder)
+
+
+def _frozen_material(case, build, spec, truth, start_files, case_folder):
     fixture = _digest([case, {name: data.hex() for name, data in start_files.items()}, spec, truth, build])
     return Material(spec, truth, start_files, case_folder, fixture)
 
@@ -714,7 +735,7 @@ def run(case, arm, agent, runs, out, model=None, effort=EFFORT):
 def batch(experiment, agent, out, model=None, effort=EFFORT):
     experiment = catalog.EXPERIMENTS.get(experiment, experiment)
     if experiment not in catalog.ARMS:
-        raise ValueError("Choose the catchup or evidence experiment.")
+        raise ValueError("Choose the catchup, evidence or evidence-wide experiment.")
     runner = _runner(agent, out, model, effort, batch=True)
     if runner is None:
         return 2

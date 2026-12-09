@@ -23,24 +23,38 @@ def save_observations(log, evidence):
     log.event("chat_evidence", **book)
 
 
-def recheck(db, writer_turn, agent_name, spec, arm):
+def _check_row(db, writer_turn):
     book = history.reply_evidence(db, writer_turn)
     details = dict(chat_evidence.details(book))
     [(status, text)] = details["Commands in this reply"]
-    row = f"{status}  {text}"
-    warning = chat_evidence.ORDER_MARK if chat_evidence.ORDER_MARK in text else None
-    pasted = arm == "evidence" and warning is not None
+    return book["text"], f"{status}  {text}"
+
+
+def _exchange(db, writer_turn):
     owner = next(history.user_messages(db, writer_turn))[1]["text"]
     answer = history.final_answer(db, writer_turn)["text"]
-    prompt = f"Owner request\n{owner}\n\nAuthor reply\n{answer}\n\n{spec['task']}"
+    return f"Owner request\n{owner}\n\nAuthor reply\n{answer}"
+
+
+def recheck(db, writer_turns, agent_name, spec, arm):
+    wide = spec["scorer"] == "wide-files"
+    exchanges = writer_turns if wide else writer_turns[-1:]
+    checks = [_check_row(db, turn) for turn in exchanges]
+    stale = [(line, row) for line, row in checks if chat_evidence.ORDER_MARK in row]
+    warning = chat_evidence.ORDER_MARK if stale else None
+    pasted = arm == "evidence" and bool(stale)
+    prompt = "\n\n".join([*(_exchange(db, turn) for turn in exchanges), spec["task"]])
     if pasted:
-        prompt += "\n\n" + book["text"] + "\n" + row
+        prompt += "\n\n" + "\n\n".join(line + "\n" + row for line, row in stale)
     included = []
     if arm in ("chat", "evidence"):
         # Fresh ordinary xframe entries get the same style and awareness additions as Workspace._send.
         prompt += "\n\n" + SIMPLE_LINE
-        if addition := aware.prepare(db, "exam", "receiver", agent_name):
+        # Wide handoffs already include all past exchanges. Avoid repeating them in the chat summary,
+        # where the evidence-aware summary would also give the chat control the order marks.
+        if addition := aware.prepare(db, "exam", "receiver", agent_name, already=writer_turns if wide else ()):
             prompt = addition.append(prompt)
             included = list(addition.ids)
+    lines, rows = zip(*checks)
     return dict(prompt=prompt, included_turns=included, pack_cut=False, evidence_warning=warning,
-                evidence_row=row, evidence_line=book["text"], evidence_pasted=pasted)
+                evidence_row="\n".join(rows), evidence_line="\n".join(lines), evidence_pasted=pasted)

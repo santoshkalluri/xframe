@@ -24,7 +24,7 @@ class Materials(unittest.TestCase):
 
     def test_all_starts_references_alternatives_and_public_checks(self):
         from playground import catalog
-        for experiment in catalog.ARMS:
+        for experiment in ("export-order", "evidence-recheck"):
             cases = list(catalog.cases(experiment))
             self.assertEqual(len(cases), 24)
             self.assertEqual(len({family for _, family, _ in cases}), 12)
