@@ -96,9 +96,7 @@
   ],
   "failed_outcome": "failed",
   "file_after": "def export(rows):\n    return sorted(rows, key=lambda row: row['priority'])\n",
-  "kept": [
-    "kept: 0 of your rules"
-  ],
+  "kept": [],
   "later_preview": "xframe catch-up: what happened in this chat that xframe has not sent you. Built by xframe from its own records. The other agent's own words are marked as its account.\n\nSeen · Turns you missed\nClaude Code: finished\n\nOwner · The owner's messages\nTo Claude Code:\nVerify the newly added export region after the hand-off.\n\nSeen · Files xframe saw change\nNo file changes observed.\n\nSeen · Commands xframe saw\nNo commands observed.\n\nClaim · The other agent's last answer (its account, not evidence)\nNew region queued for verification.\n\nRead this catch-up and answer in two or three lines about what you understood. Change nothing.",
   "omitted": [
     26,
@@ -141,7 +139,8 @@
     ],
     "cut": true,
     "focus": "Codex",
-    "memory_kept": 0,
+    "memory_kept": null,
+    "memory_questions": false,
     "older": 24,
     "running": []
   },
