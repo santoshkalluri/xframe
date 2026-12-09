@@ -53,7 +53,9 @@ class HistoryTest(unittest.TestCase):
             self.assertEqual(kinds[0], "user")
             self.assertIn("tool_start", kinds)
             self.assertIn("tool_end", kinds)
-            self.assertEqual(kinds[-2:], ["result", "exit"])
+            # The go-back point of an edit (native_checkpoint) is saved between the two; exit stays last.
+            self.assertEqual([k for k in kinds if k != "native_checkpoint"][-2:], ["result", "exit"])
+            self.assertEqual(kinds[-1], "exit")
             ends = [json.loads(p) for p, in box.db.execute(
                 "SELECT payload FROM turn_events WHERE turn_id=? AND kind='tool_end'", (rows[0]["id"],))]
             self.assertEqual(sorted(e["state"] for e in ends), ["error", "ok"])

@@ -1217,13 +1217,17 @@ class Workspace:
                     review_segments.append(event.text)
                 if runs is not None and isinstance(event, events.Text):
                     runs.answer(event.text)
+                if isinstance(event, events.Exit):
+                    # The point an edit can go back to (the agent's own id for the end of this turn, known
+                    # once its stream has ended). Written before the exit record, so "exit" stays the
+                    # last record of a finished turn, as the readers of the record expect.
+                    checkpoint = getattr(self.turn, "checkpoint", None)
+                    if checkpoint:
+                        log.event("native_checkpoint", id=checkpoint)
                 recorder.add(event, point)
                 if isinstance(event, events.Done):
                     done = event
                 if isinstance(event, events.Exit):
-                    checkpoint = getattr(self.turn, "checkpoint", None)
-                    if checkpoint:
-                        log.event("native_checkpoint", id=checkpoint)
                     code, interrupted = event.code, event.interrupted
                     result = history.outcome(code, interrupted, done)
                     if (offer_sent and not hint_delivered and not interrupted and result != "completed"
