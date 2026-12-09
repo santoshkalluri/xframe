@@ -161,6 +161,29 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(1, day["knowledge_offered"])
         self.assertIsNone(day["knowledge_used"])
 
+    def test_a_provider_is_shown_by_its_name(self):
+        import metrics
+        key = "provider-" + "a1" * 16
+        with self.db:
+            self.db.execute("CREATE TABLE provider_profiles(id TEXT PRIMARY KEY, name TEXT)")
+            self.db.execute("INSERT INTO provider_profiles VALUES(?,?)", (key, "orchid"))
+            self.db.execute("INSERT INTO agent_sessions(native_id,agent,workspace,title,updated) VALUES('p',?,?,'p',1)",
+                            (key, str(self.folder)))
+            stamp = self.now.timestamp() - 60
+            turn = self.db.execute(
+                "INSERT INTO turns(native_id,agent,task_id,started,finished,outcome) VALUES('p',?,NULL,?,?,'completed')",
+                (key, stamp - 5, stamp)).lastrowid
+            self.db.execute("INSERT INTO turn_events(turn_id,seq,stamp,kind,payload) VALUES(?,0,?,'result',?)",
+                            (turn, stamp, json.dumps({"tokens_in": 7, "tokens_out": 3})))
+        self.turn(events=[("result", {"tokens_in": 1, "tokens_out": 1})])
+        data = self.summary()
+        self.assertIn(key, data["all"]["period"]["agents"])           # the saved record keeps the id
+        shown = metrics.render(data)
+        self.assertIn("orchid tokens in/out", shown)
+        self.assertIn("Claude Code tokens in/out", shown)
+        self.assertNotIn(key, shown)
+        self.assertNotIn("provider-", shown)
+
     def test_readonly_cli_and_options(self):
         self.turn(age=2)
         before = self.path.read_bytes()

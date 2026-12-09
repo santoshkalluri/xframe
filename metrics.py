@@ -282,7 +282,18 @@ def report(db, folder, days=7, *, now=None):
     here_earlier.combine(here_today)
     return {"days": days, "from": first.isoformat(), "through": today.isoformat(),
             "folder": {"today": here_today.summary(), "period": here_earlier.summary()},
-            "all": {"today": all_today.summary(), "period": all_period.summary()}}
+            "all": {"today": all_today.summary(), "period": all_period.summary()},
+            "agent_names": _agent_names(db, all_period.agents)}
+
+
+def _agent_names(db, ids):
+    """What the owner calls each agent: a provider's own name, not its long saved id."""
+    names = {"claude": "Claude Code", "codex": "Codex"}
+    if db is not None and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_profiles'").fetchone():
+        names.update((key, name) for key, name in db.execute("SELECT id, name FROM provider_profiles")
+                     if isinstance(key, str) and isinstance(name, str) and name)
+    return {key: names[key] for key in ids if key in names}
 
 
 def read(path, folder, *, days=7):
@@ -354,7 +365,8 @@ def render(data):
                 numbers.append("/".join(_number(agent[key]) + ("*" if key in agent["not_recorded"]
                                                                and agent[key] is not None else "")
                                         for key in ("tokens_in", "tokens_out")))
-        labels = wrap(f"{one_line(name)} tokens in/out", width=25)
+        shown = data.get("agent_names", {}).get(name, name)
+        labels = wrap(f"{one_line(shown)} tokens in/out", width=25)
         rows.extend((label, "", "", "", "") for label in labels[:-1])
         rows.append((labels[-1], *numbers))
     label_width = max(len(row[0]) for row in rows)

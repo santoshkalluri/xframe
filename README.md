@@ -442,6 +442,14 @@ they are sent: a crash loses them.
                         Use /evidence structure earlier to find another reply (plain mode uses a number).
                         Leads from the code map may be incomplete or out of date.
                         They give no proof that tests passed.
+    /evidence mcp       the MCP calls of that reply: server, tool, ok or failed, time. Arguments and results are not kept.
+    /evidence hooks     the hooks that ran in that reply: event, tool, allowed or blocked, the hook's message.
+    /metrics            counts for this folder and all folders, today and the last 7 days: replies, stops,
+                        times, tool calls, MCP calls, blocked hooks, checks, files, compactions, tokens.
+                        A dash means not recorded. The shell has `xframe metrics [--days N] [--json]`.
+    /constraints        the rules you gave in this chat, word for word, with the turn they came from.
+                        After a compaction, a fresh session or a catch-up the agent gets them again.
+                        /constraints add WORDS keeps a rule by hand. /constraints drop ID retires one.
     /review [agent]     ask another agent to review the selected entry's last completed ordinary reply
     /review show        preview the review request. Sending it reads the folder again.
     /catchup show       preview what /catchup send sends with no extra words
