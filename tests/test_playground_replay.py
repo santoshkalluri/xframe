@@ -97,7 +97,7 @@ class ReplayGate(unittest.TestCase):
         actual = replay.observe("catchup", case)
         expected = json.loads((replay.CASES / "catchup/expected.json").read_text())
         self.assertEqual(actual, expected)
-        self.assertEqual(actual["kept"], ["kept: 0 of your rules"])
+        self.assertEqual(actual["kept"], [])      # a hand-over that carries no rule shows no rule row
 
     def test_replay_waits_for_probe_exit(self):
         real_run = subprocess.run
