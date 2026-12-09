@@ -13,6 +13,7 @@ import os
 import re
 import signal
 import sqlite3
+import shutil
 import sys
 import termios
 import threading
@@ -1035,8 +1036,9 @@ def _run_lines(db, reader, window):
             elif command == "/workers":
                 import worker_book
                 try:
-                    out(worker_book.show(db.execute("PRAGMA database_list").fetchone()[2], argument, seconds=8.0))
-                except (OSError, sqlite3.Error):
+                    out(worker_book.show(db.execute("PRAGMA database_list").fetchone()[2], argument, seconds=8.0,
+                                         width=shutil.get_terminal_size().columns if sys.stdout.isatty() else None))
+                except Exception:
                     out("xframe cannot read the worker book.")
             elif command == "/usage":
                 run_async(show_usage(ws))

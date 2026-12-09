@@ -311,6 +311,8 @@ def main():
     knowledge_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                                   help="Show saved retrieval quality by stage")
     knowledge_parser.add_argument("words", nargs=argparse.REMAINDER, metavar="WORDS")
+    watch_parser = cmds.add_parser("watch", help="Watch free disk and memory with no window open: prints each warning and sends a desktop notice")
+    watch_parser.add_argument("--once", action="store_true", help="Look once and leave (exit 3 when it had something to say)")
     workers_parser = cmds.add_parser("workers", help="Worker runs outside the chats: what each ran, what changed, who looked at whom")
     workers_parser.add_argument("name", nargs="?", default="", help="One worker (unit, folder name or session); 'all' lists every worker")
     workers_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
@@ -373,22 +375,57 @@ def main():
         except (sqlite3.Error, OSError, KeyboardInterrupt, *lookup.BAD_EVENT):
             parser.exit(1, "xframe cannot read the saved record.\n")
         return
+    if args.action == "watch":
+        # The machine watch without a window (machine_watch.py). It shares the readings file with the
+        # windows, so a fall is found once: whoever finds it sends the notice, every window shows the row.
+        import time as clock
+        import machine_watch
+        import worker_book
+        if extra:
+            parser.error("unrecognized arguments: " + " ".join(extra))
+        path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
+        fake = os.environ.get("XFRAME_MACHINE_READINGS")
+        monitor = machine_watch.Monitor(str(Path.home()), sessions.state_dir() / "machine.json",
+                                        probe=machine_watch.FileProbe(fake) if fake else None)
+        said, book_at = False, 0.0
+        try:
+            while True:
+                for alert in monitor.tick():
+                    said = True
+                    out(clock.strftime("%H:%M ") + alert.text, flush=True)
+                    if alert.mine:
+                        machine_watch.notice(alert)
+                if args.once:
+                    parser.exit(3 if said else 0)
+                if clock.monotonic() >= book_at:          # the worker book keeps its unit names with no window open
+                    book_at = clock.monotonic() + 60
+                    worker_book.note_running(path, seconds=2.0)
+                clock.sleep(10)
+        except KeyboardInterrupt:
+            return
     if args.action == "workers":
         import worker_book
         if extra:
             parser.error("unrecognized arguments: " + " ".join(extra))
         path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
+        import shutil
         try:
             if getattr(args, "json", False):
-                book = worker_book.open_book(worker_book.book_path(path))
+                book = worker_book.open_book(worker_book.book_path(path)) if Path(path).parent.is_dir() else None
+                if book is None:
+                    parser.exit(1, "There is no xframe database there.\n")
                 try:
                     worker_book.refresh(book, days=max(0, args.days), seconds=120.0)
-                    out(json.dumps(worker_book.summary(book, path, days=max(0, args.days)), indent=2, default=str))
+                    data = worker_book.summary(book, path, days=max(0, args.days))
+                    if args.name and args.name != "all":      # one worker, with every command it ran
+                        data = worker_book.one(book, data, args.name)
+                    out(json.dumps(data, indent=2, default=str))
                 finally:
                     book.close()
             else:
-                out(worker_book.show(path, args.name, seconds=120.0, days=max(0, args.days)))
-        except (OSError, sqlite3.Error):
+                width = shutil.get_terminal_size().columns if sys.stdout.isatty() else None
+                out(worker_book.show(path, args.name, seconds=120.0, days=max(0, args.days), width=width))
+        except Exception:
             parser.exit(1, "xframe cannot read the worker book.\n")
         return
     if args.action == "metrics":
