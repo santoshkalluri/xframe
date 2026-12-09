@@ -26,6 +26,8 @@ def arm_order(row, arms):
 
 def comparison(rows, arm, control_arm="plain", comparisons=1):
     """Give each independent variant equal weight, including when it was repeated."""
+    if len({(r["model"], r["effort"], r.get("sign_in")) for r in rows}) > 1:
+        return "no difference shown · model, effort or sign-in differed"
     pairs = defaultdict(list)
     for row in rows:
         if row["arm"] not in (control_arm, arm):
@@ -100,6 +102,8 @@ def read_rows(folder):
                     raise ValueError(f"missing {key}")
             if type(row["stand_in"]) is not bool or row["status"] not in ("error", "scored"):
                 raise ValueError("invalid run status")
+            if "sign_in" in row and row["sign_in"] not in ("api key", "own sign-in"):
+                raise ValueError("invalid sign-in kind")
             if row["status"] == "scored" and type(row["success"]) is not bool:
                 raise ValueError("missing scorer decision")
             if row["status"] == "error" and (row["success"] is not None or not row["error"]):
@@ -137,11 +141,13 @@ def report(folder):
     groups = defaultdict(list)
     for row in rows:
         group = (row["experiment"], row["stand_in"], row["agent"], row["model"], row["effort"],
-                 row["build"], row.get("runtime_build") or "unknown", json.dumps(row["budget"], sort_keys=True))
+                 row.get("sign_in", "sign-in unrecorded"), row["build"], row.get("runtime_build") or "unknown",
+                 json.dumps(row["budget"], sort_keys=True))
         groups[group].append(row)
-    for (experiment, simulated, agent, model, effort, build, runtime, budget), block in sorted(groups.items()):
+    for (experiment, simulated, agent, model, effort, sign_in, build, runtime, budget), block in sorted(groups.items()):
         kind = "stand-in" if simulated else "live"
-        out(f"{experiment} · {kind} · {agent} / {model} · {effort} · build {build[:12]} · runtime {runtime[:12]}")
+        out(f"{experiment} · {kind} · {agent} / {model} · {effort} · {sign_in}"
+            f" · build {build[:12]} · runtime {runtime[:12]}")
         cells = defaultdict(list)
         for row in block:
             cells[row["case"], row["arm"]].append(row)

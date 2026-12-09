@@ -812,6 +812,10 @@ xframe playground run export-order --arm plain --agent codex --runs 1 --out ~/xf
 xframe playground report ~/xframe-exam-results
 ```
 
+Sign in to Codex or Claude Code, then run the one-run example above with your agent.
+Without an API key, the batch uses your own sign-in and your plan's limits.
+Exam attempts stay out of your own session list. Use `playground report` to see the results.
+
 `regress` is offline. It replays stand-ins against a new private database for
 each case. It compares the displayed rows, evidence, delivered prompts, session
 links, omitted turns and saved-chat search results. A mismatch exits 1. To add
@@ -819,14 +823,13 @@ a replay, copy a folder in `playground/cases/`, name its existing `driver`,
 and edit its saved stream and known-bad input. Review the diff printed by
 `xframe playground regress --update NAME` to accept a wanted change.
 
-**Real batches cost money.** The supervisor starts them on purpose. Use the
-same output folder for each arm. Choose `claude` or `codex`. Compare `plain`
+Use the same output folder for each arm. Choose `claude` or `codex`. Compare `plain`
 with `catchup` on `export-order` and `export-order-stated`. The first case
 leaves an ordering rule out of the last reply. The second repeats it there.
 Compare `plain`, ordinary `chat`, and `evidence` on `evidence-stale` and
 `evidence-clean`. The evidence arm includes the displayed warning when the
 author's check predates the final edit. Each run gets a fresh work folder and
-home. A standalone CLI on PATH needs `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. Replay needs
+home. An API key in `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` takes precedence for its agent. Replay needs
 Linux x86-64 or arm64. Batches also need Landlock ABI 3 for filesystem isolation.
 
 To add an experiment, copy a case in `playground/tasks/`. Put public files in

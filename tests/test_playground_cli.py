@@ -22,6 +22,7 @@ class PlaygroundCLI(unittest.TestCase):
         bin_dir.mkdir()
         for name in ("claude", "codex"):
             (bin_dir / name).symlink_to(ROOT / "tests/fakes/playground-agent")
+            (self.home / ("." + name)).mkdir()
         self.env = {"HOME": str(self.home), "PATH": f"{bin_dir}:/usr/bin:/bin",
                     "TERM": "xterm-256color", "PYTHONPATH": str(ROOT / "tests/isolated"),
                     "XFRAME_STATE_DIR": str(self.home / "state"), "LANG": "C.UTF-8"}
@@ -60,6 +61,7 @@ class PlaygroundCLI(unittest.TestCase):
         args = ("playground", "run", "export-order", "--arm", "plain", "--agent", "codex",
                 "--runs", "1", "--out", str(self.output))
         env = dict(self.env, PATH=f"{waiting}:{self.env['PATH']}", TMPDIR=str(self.home))
+        env["OPENAI_API_KEY"] = "dummy-test-key"
         proc = subprocess.Popen([sys.executable, str(ROOT / "cli.py"), *args], cwd=self.home, env=env)
         try:
             deadline = time.monotonic() + 15

@@ -25,8 +25,10 @@ class PlaygroundRun(unittest.TestCase):
         self.out = self.root / "runs"
         for agent in ("claude", "codex"):
             (self.bin / agent).symlink_to(experiments.FAKE)
+            (self.root / "home" / ("." + agent)).mkdir(parents=True)
         env = patch.dict(os.environ, {"PATH": str(self.bin), "HOME": str(self.root / "home"),
                                      "TERM": "xterm-256color", "PYTHONPATH": str(ROOT / "tests/isolated"),
+                                     "OPENAI_API_KEY": "dummy-test-key", "ANTHROPIC_API_KEY": "dummy-test-key",
                                      "XFRAME_STATE_DIR": str(self.root / "state")}, clear=True)
         env.start()
         self.addCleanup(env.stop)
