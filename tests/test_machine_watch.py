@@ -80,7 +80,7 @@ class Watch(Base):
         self.assertEqual(len(self.after(10, window, 360)), 1)
         self.assertEqual(self.after(10, window, 400), [])            # a clean-up: silent
         said = self.after(10, window, 355)
-        self.assertEqual(said, ["disk: 45 GB gone since 09:20 · 355 GB free"])
+        self.assertEqual(said, ["disk: 45 GB gone since 09:20 · 355 GB free · full in about 79 min at this speed"])
 
     def test_a_fall_while_no_window_was_open_is_said_at_the_next_start(self):
         first = self.window()
@@ -112,12 +112,12 @@ class Watch(Base):
         window = self.window()
         self.after(0, window)
         said = self.after(2, window, 19)
-        self.assertEqual(said[-1], "disk almost full: 19 GB free")
+        self.assertEqual(said[-1], "disk almost full: 19 GB free · full in about 3 min at this speed")
         self.assertTrue(all("almost full" not in row for row in self.after(2, window, 12)))
-        self.assertEqual(self.after(2, window, 9)[-1], "disk almost full: 9.0 GB free")
-        self.assertEqual(self.after(2, window, 1)[-1], "disk almost full: 1.0 GB free")
+        self.assertEqual(self.after(2, window, 9)[-1], "disk almost full: 9.0 GB free · full in about 4 min at this speed")
+        self.assertEqual(self.after(2, window, 1)[-1], "disk almost full: 1.0 GB free · full in about a minute at this speed")
         self.after(2, window, 40)
-        self.assertEqual(self.after(2, window, 18)[-1], "disk almost full: 18 GB free")
+        self.assertEqual(self.after(2, window, 18)[-1], "disk almost full: 18 GB free · full in about 2 min at this speed")
         fresh = [alert for alert in self.window().tick()]            # a window opened on a nearly full disk says so
         self.assertEqual([(a.text, a.critical) for a in fresh], [("disk almost full: 18 GB free", True)])
 
@@ -126,7 +126,7 @@ class Watch(Base):
         window = self.window()
         self.assertEqual(self.after(0, window), [])
         self.assertEqual(self.after(2, window, 12), [])
-        self.assertEqual(self.after(2, window, 9), ["disk almost full: 9.0 GB free"])
+        self.assertEqual(self.after(2, window, 9), ["disk almost full: 9.0 GB free · full in about 5 min at this speed"])
 
     def test_memory_low_then_almost_gone_then_quiet_until_it_recovered(self):
         window = self.window()
@@ -206,6 +206,38 @@ class Watch(Base):
             "  holding memory now     java 5.6 GB · demo-P4 (Codex) 3.0 GB",
             "  wrote to disk since 09:00   demo-P4 (Codex) 7.0 GB",
         ])
+
+
+class TimeLeft(Base):
+    """2026-12-09: the disk fell 44 GB in 25 minutes. The warnings named the writer but not how long was left."""
+
+    def test_a_fast_fall_says_how_long_until_the_disk_is_full(self):
+        self.machine.free = 31 * GB
+        window = self.window()
+        self.after(0, window)
+        said = self.after(5, window, 19)                               # 12 GB in five minutes, 19 GB left
+        self.assertEqual(said, ["disk: 12 GB gone since 09:00 · 19 GB free · full in about 8 min at this speed",
+                                "disk almost full: 19 GB free · full in about 8 min at this speed"])
+        other = [alert.text for alert in self.window().tick()]         # a window opened later: no fall to measure
+        self.assertEqual(other, ["disk almost full: 19 GB free"])
+
+    def test_a_floor_reached_without_a_new_fall_is_timed_from_the_highest_level_since(self):
+        self.machine.free = 30 * GB
+        window = self.window()
+        self.after(0, window)
+        self.after(2, window, 19)
+        self.assertEqual(self.after(4, window, 9)[-1], "disk almost full: 9.0 GB free · full in about 4 min at this speed")
+        self.assertEqual(self.after(20, window, 4)[-1], "disk almost full: 4.0 GB free · full in about 16 min at this speed")
+
+    def test_a_slow_fall_says_no_time(self):
+        window = self.window()
+        self.after(0, window)
+        self.assertEqual(self.after(600, window, 360), ["disk: 50 GB gone since 09:00 · 360 GB free"])   # 72 hours left
+        self.assertEqual(watch.time_left(400 * GB, DAY, 355 * GB, DAY + 30), "")       # measured over under a minute
+        self.assertEqual(watch.time_left(400 * GB, DAY, 355 * GB, DAY - 600), "")      # the clock was set back
+        self.assertEqual(watch.time_left(40 * GB, DAY, 30 * GB, DAY + 600), " · full in about 30 min at this speed")
+        self.assertEqual(watch.time_left(40 * GB, DAY, 30 * GB, DAY + 2400), " · full in about 2 h at this speed")
+        self.assertEqual(watch.time_left(40 * GB, DAY, 30 * GB, DAY + 2500), "")       # over two hours
 
 
 class ColdRound(Base):
@@ -304,7 +336,7 @@ class ColdRound(Base):
         self.after(0, window)
         self.machine.free = 0.2 * GB
         self.at += 60
-        self.assertEqual([a.text for a in window.tick()], ["disk almost full: 200 MB free"])
+        self.assertEqual([a.text for a in window.tick()], ["disk almost full: 200 MB free · full in about a minute at this speed"])
         self.assertEqual(watch.fall_step(30000 * GB), 50 * GB)
         both = Machine()
         both.disk = lambda folder: ("/", 500 * GB, 400 * GB) if folder != "/" else ("/data", 900 * GB, both.free)
@@ -315,7 +347,7 @@ class ColdRound(Base):
         both.free = 700 * GB
         self.at += 60
         self.assertEqual([a.text for a in window.tick()], ["disk /data: 100 GB gone since " + watch.clock(self.at - 60, self.at)
-                                                           + " · 700 GB free"])
+                                                           + " · 700 GB free · full in about 7 min at this speed"])
         self.assertIn("  disk      700 GB free of 900 GB · /data", window.report())
 
     def test_a_program_name_cannot_break_the_row(self):

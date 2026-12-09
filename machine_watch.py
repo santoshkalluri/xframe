@@ -45,6 +45,7 @@ MEMORY_CRITICAL = 0.05
 MEMORY_FINE = 0.15           # above this a new memory warning can be given again ...
 MEMORY_QUIET = 600           # ... but not the same one within ten minutes (memory that swings)
 NAMED_FROM = 1e9             # a program is named from 1 GB
+FULL_SOON = 2 * 3600         # a fall that fills the disk within two hours says how long is left
 NAMES = 3
 
 
@@ -364,6 +365,22 @@ def record(disk, free, now):
     return found
 
 
+def time_left(top, since, free, now):
+    """Gives " · full in about N min at this speed", when the fall from `top` (free at `since`) to `free` would
+    empty the disk within FULL_SOON. Nothing for a slow fall, a fall measured over under a minute, or a clock set back."""
+    seconds, gone = now - since, top - free
+    if not (number(seconds) and number(gone)) or seconds < 60 or gone <= 0:
+        return ""
+    left = free / (gone / seconds)
+    if left > FULL_SOON:
+        return ""
+    if left < 90:
+        return " · full in about a minute at this speed"
+    if left < 5400:
+        return f" · full in about {round(left / 60)} min at this speed"
+    return f" · full in about {round(left / 3600)} h at this speed"
+
+
 def floors_of(size):
     """The levels at which a disk is called almost full: the fixed ones that are under half its size;
     for a small disk a tenth and a twentieth of it."""
@@ -518,7 +535,8 @@ class Monitor:
         if fall and (found is not None or fall["n"] > self.shown[mount]):
             self.shown[mount] = fall["n"]
             text = (f"{word}: {amount(fall['from'] - fall['free'])} gone since {clock(fall['since'], now)}"
-                    f" · {amount(free)} free" + self.writers(now))
+                    f" · {amount(free)} free" + time_left(fall["from"], fall["since"], fall["free"], fall["at"])
+                    + self.writers(now))
             out.append(Alert("disk", False, text, mine=found is not None))
         said = self.floors.setdefault(mount, set())
         said.intersection_update({level for level in said if free <= level * 1.5})
@@ -526,7 +544,11 @@ class Monitor:
         under = [level for level in levels if free < level and level not in said]
         if under:
             said.update(level for level in levels if level >= min(under))
-            out.append(Alert("disk", True, f"{word} almost full: {amount(free)} free" + self.writers(now)))
+            # How fast: the fall just found, else the fall since the highest level after the last one said.
+            top = fall if found is not None else disk.get("mark") or {}
+            speed = (time_left(top["from"], top["since"], free, now) if found is not None
+                     else time_left(top.get("free"), top.get("at"), free, now) if top else "")
+            out.append(Alert("disk", True, f"{word} almost full: {amount(free)} free" + speed + self.writers(now)))
         return out
 
     # -- /machine ------------------------------------------------------------------------------
