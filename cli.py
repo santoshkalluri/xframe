@@ -408,17 +408,24 @@ def main():
         if extra:
             parser.error("unrecognized arguments: " + " ".join(extra))
         path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
+        import shutil
         try:
             if getattr(args, "json", False):
-                book = worker_book.open_book(worker_book.book_path(path))
+                book = worker_book.open_book(worker_book.book_path(path)) if Path(path).parent.is_dir() else None
+                if book is None:
+                    parser.exit(1, "There is no xframe database there.\n")
                 try:
                     worker_book.refresh(book, days=max(0, args.days), seconds=120.0)
-                    out(json.dumps(worker_book.summary(book, path, days=max(0, args.days)), indent=2, default=str))
+                    data = worker_book.summary(book, path, days=max(0, args.days))
+                    if args.name and args.name != "all":      # one worker, with every command it ran
+                        data = worker_book.one(book, data, args.name)
+                    out(json.dumps(data, indent=2, default=str))
                 finally:
                     book.close()
             else:
-                out(worker_book.show(path, args.name, seconds=120.0, days=max(0, args.days)))
-        except (OSError, sqlite3.Error):
+                width = shutil.get_terminal_size().columns if sys.stdout.isatty() else None
+                out(worker_book.show(path, args.name, seconds=120.0, days=max(0, args.days), width=width))
+        except Exception:
             parser.exit(1, "xframe cannot read the worker book.\n")
         return
     if args.action == "metrics":

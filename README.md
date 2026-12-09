@@ -466,16 +466,27 @@ they are sent: a crash loses them.
     /workers [NAME|all] the worker book: runs of agents outside the chats (`codex exec` jobs, for example
                         systemd units), from today and yesterday. Per worker: its state (running, ended,
                         cut off), how many commands it ran and how many failed, how many files in its
-                        folder changed during the run, which other worker's folder its commands worked in
-                        or named, the verdict line of its last message, and its tokens. /workers NAME
-                        shows one worker: failed commands with the end of their output, the last
-                        commands, changed and patched files, its sub-agents, who looked at it, and what
-                        it said last. Nothing changes in how you start workers: xframe reads the record
-                        Codex keeps of each session (in CODEX_HOME) into its own small database
-                        (workers.db next to the main one), finds a running worker by its process and
-                        names it by its systemd unit. A look that ran no command is not seen; two workers
-                        in one folder share its changed files; only Codex workers are read for now.
-                        The shell has `xframe workers [NAME] [--days N] [--json]`.
+                        folder changed during the run, which other worker it looked at, the verdict line
+                        of its last message, and its tokens. /workers NAME shows one worker: failed
+                        commands with the end of their output, the last commands, changed and patched
+                        files, its sub-agents, who looked at it, and what it said last.
+                        A look is a command that ran in another worker's folder or names a path in it
+                        (whole, from ~, relative, after a cd, with * or ?). It counts for a run only when
+                        it was made after that run started: a check of an earlier run is shown as such.
+                        The verdict is the looker's own last line ("verdict: needs revision"); when it
+                        looked at several workers the row says the line stands for all of them. Limits:
+                        a look that ran no command, or went through a link or a variable, is not seen;
+                        copying into a folder or removing it counts like reading it; two workers in one
+                        folder share its changed files; a file touched after the run is not counted;
+                        only Codex workers are read for now.
+                        Nothing changes in how you start workers: xframe reads the record Codex keeps of
+                        each session (in CODEX_HOME) into its own small database (workers.db next to the
+                        main one), finds a running worker by its process and names it by its systemd
+                        unit. Helpers a worker started are listed under it; helpers of chats are not
+                        workers. Commands are masked like the commands of a chat. A record line of an
+                        unknown shape is left out and never an error.
+                        The shell has `xframe workers [NAME] [--days N] [--json]`; with NAME, --json
+                        holds every command of that worker's newest run.
     /metrics            counts for this folder and all folders, today and the last 7 days: replies, stops,
                         times, tool calls, MCP calls, blocked hooks, checks, files, compactions, tokens.
                         A dash means not recorded. The shell has `xframe metrics [--days N] [--json]`.

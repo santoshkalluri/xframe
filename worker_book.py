@@ -14,12 +14,14 @@ The book is its own small database next to the main one (workers.db): reading hu
 of worker records never holds a lock a chat needs, and older xframe builds do not see it.
 
 Limits, said where they show: "who checked whom" is what the commands show (a worker ran commands in
-or on another worker's folder) plus the verdict line of its last message; a look without a command
-is not seen. Files changed by shell commands are found by their change time, so two workers in one
-folder share them. Only Codex exec workers are read for now.
+or naming another worker's folder, after that worker's run started) plus the verdict line of the
+looker's last message; a look without a command is not seen, and a command that copies into or
+removes a folder counts like one that reads it. Files changed by shell commands are found by their
+change time, so two workers in one folder share them. Only Codex exec workers are read for now.
 """
 
 import datetime
+import fnmatch
 import json
 import os
 import re
@@ -40,10 +42,12 @@ CREATE TABLE IF NOT EXISTS runs(
     commands INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, files TEXT, seen REAL);
 CREATE TABLE IF NOT EXISTS events(
     run INTEGER NOT NULL, seq INTEGER NOT NULL, stamp REAL, kind TEXT NOT NULL, folder TEXT, text TEXT,
-    exit_code INTEGER, seconds REAL, detail TEXT, PRIMARY KEY(run, seq));
+    exit_code INTEGER, seconds REAL, detail TEXT, places TEXT, PRIMARY KEY(run, seq));
 CREATE INDEX IF NOT EXISTS runs_started ON runs(started);
 """
+BOOK_VERSION = 2                         # the book is a copy of the records: another version is read again
 COMMAND_LIMIT = 600
+PLACES_LIMIT = 3000
 OUTPUT_TAIL = 300
 MESSAGE_LIMIT = 4000
 ASKED_LIMIT = 400
@@ -55,7 +59,10 @@ WALK_SECONDS = 0.4
 LIST_ROWS = 40
 COLUMNS = (30, 22, 14, 15, 9, 36, 6)     # the list fits a 146-column window
 WANTED = (b"session_meta", b"turn_context", b"token_usage_record", b"event_msg")
-RELATIVE = re.compile(r"(?<![\w/.-])(?:\.\./)+[\w./-]+")
+PLACE = re.compile(r"[~\w.@+*?-]*(?:/[\w.@+*?-]+)+/?")      # a word with a slash in it: a path, whole or relative
+WORD = re.compile(r"[\w.@+-]+")
+MOVE = re.compile(r"(?:^|[;&|(\s])cd\s+(?:--\s+)?[\"']?([~\w.@+/-]+)")
+BIG_DOT_FOLDERS = {".git", ".venv", ".cache", ".tox", ".mypy_cache", ".pytest_cache", ".cargo", ".npm", ".gradle"}
 
 
 def book_path(database):
@@ -68,14 +75,20 @@ def open_book(path):
     book.row_factory = sqlite3.Row
     try:
         book.execute("PRAGMA journal_mode=WAL")
-        book.executescript(SCHEMA)
+        if book.execute("PRAGMA user_version").fetchone()[0] != BOOK_VERSION:
+            book.executescript("BEGIN IMMEDIATE; DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS runs; "
+                               + SCHEMA + f"PRAGMA user_version={BOOK_VERSION}; COMMIT;")
+        else:
+            book.executescript(SCHEMA)
     except sqlite3.OperationalError:
         pass                             # another window is writing; the tables are there or come next time
     return book
 
 
 def sessions_root():
-    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    """One spelling of the folder, whatever CODEX_HOME looks like (a link, a relative path): the record a
+    running worker holds open and the record in the day folder must be the same path."""
+    return Path(os.path.realpath(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"))
 
 
 def record_files(days, now):
@@ -98,7 +111,7 @@ def holders():
     found = {}
     # Only records in the agent home xframe itself uses (CODEX_HOME, else ~/.codex): a Codex that runs
     # with another home keeps its records to itself.
-    home = os.path.realpath(sessions_root()) + os.sep
+    home = str(sessions_root()) + os.sep
     try:
         entries = [entry for entry in os.listdir("/proc") if entry.isdigit()]
     except OSError:
@@ -116,7 +129,8 @@ def holders():
                 target = os.readlink(f"/proc/{entry}/fd/{link}")
             except OSError:
                 continue
-            if target.endswith(".jsonl") and "/rollout-" in target and os.path.realpath(target).startswith(home):
+            target = os.path.realpath(target) if target.endswith(".jsonl") and "/rollout-" in target else ""
+            if target.startswith(home):
                 try:
                     folder = os.readlink(f"/proc/{entry}/cwd")
                 except OSError:
@@ -145,6 +159,39 @@ def command_text(command):
 
 def safe(text, limit):
     return one_line(redact.text(str(text or "")), limit)
+
+
+def word(value):
+    return value if isinstance(value, str) and value else None
+
+
+def whole(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and abs(value) < 2 ** 62 else None
+
+
+def number(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < 1e12 else 0.0
+
+
+def end_of(output, limit):
+    """The masked end of a command's output. The cut is made at a word, before the masking: half a key
+    would not be known as one."""
+    output = str(output or "")
+    if len(output) > 8 * limit:
+        output = output[-8 * limit:]
+        output = output.split(None, 1)[1] if len(output.split(None, 1)) > 1 else ""
+    return one_line(redact.saved_output(output), len(output) + 1)[-limit:]
+
+
+def places_of(command):
+    """The path-like words of the whole (masked) command, for "who looked at whom": the stored command is cut."""
+    found, size = [], 0
+    for place in dict.fromkeys(PLACE.findall(command)):
+        size += len(place) + 1
+        if size > PLACES_LIMIT:
+            break
+        found.append(place)
+    return "\n".join(found)
 
 
 def spoken(content):
@@ -179,7 +226,7 @@ def read_record(book, path, held=None, now=None):
     except OSError:
         return False
     known = book.execute("SELECT position, unit FROM runs WHERE record=?", (path,)).fetchone()
-    if known and known["position"] >= size and (not held or known["unit"] or not held.get("unit")):
+    if known and known["position"] == size and (not held or known["unit"] or not held.get("unit")):
         return False
     book.execute("BEGIN IMMEDIATE")
     try:
@@ -188,6 +235,10 @@ def read_record(book, path, held=None, now=None):
             book.execute("INSERT INTO runs(agent, record, seen) VALUES('codex', ?, ?)", (path, now))
             run = book.execute("SELECT * FROM runs WHERE record=?", (path,)).fetchone()
         fields = dict(run)
+        if fields["position"] > size:          # the record became shorter: it was written again, read it again
+            book.execute("DELETE FROM events WHERE run=?", (run["id"],))
+            fields.update(position=0, commands=0, failed=0, complete=0, last_message=None, tokens=None, files=None,
+                          asked=None, started=None, ended=None, model=None)
         seq = book.execute("SELECT coalesce(max(seq), 0) FROM events WHERE run=?", (run["id"],)).fetchone()[0]
         with open(path, "rb") as handle:
             handle.seek(fields["position"])
@@ -206,7 +257,12 @@ def read_record(book, path, held=None, now=None):
                     continue
                 if not isinstance(payload, dict):
                     continue
-                seq = take(book, fields, row, payload, seq)
+                try:
+                    seq = take(book, fields, row, payload, seq)
+                except sqlite3.OperationalError:
+                    raise                      # the book is locked or full: the whole record again next time
+                except Exception:              # a line of a shape nobody expected is left out, never an error
+                    seq = book.execute("SELECT coalesce(max(seq), 0) FROM events WHERE run=?", (run["id"],)).fetchone()[0]
         if held:
             fields["unit"] = fields["unit"] or held.get("unit") or None
             fields["folder"] = fields["folder"] or held.get("folder") or None
@@ -225,49 +281,55 @@ def take(book, run, row, payload, seq):
     kind, inner, at = row.get("type"), payload.get("type"), stamp_of(row)
     if kind == "session_meta":
         source = payload.get("source")
-        run["session"] = payload.get("id") or payload.get("session_id")
-        run["folder"] = run["folder"] or payload.get("cwd")
-        if isinstance(source, dict):
-            spawn = (source.get("subagent") or {}).get("thread_spawn") or {}
-            run["kind"], run["parent"] = "subagent", spawn.get("parent_thread_id")
-            run["role"] = safe(spawn.get("agent_role") or spawn.get("agent_nickname") or "", 60) or None
+        run["session"] = word(payload.get("id")) or word(payload.get("session_id"))
+        run["folder"] = run["folder"] or word(payload.get("cwd"))
+        if isinstance(source, dict):           # a helper another session started
+            helper = source.get("subagent")
+            spawn = helper.get("thread_spawn") if isinstance(helper, dict) else None
+            spawn = spawn if isinstance(spawn, dict) else {}
+            run["kind"], run["parent"] = "subagent", word(spawn.get("parent_thread_id"))
+            role = word(spawn.get("agent_role")) or word(spawn.get("agent_nickname")) or word(helper) or ""
+            run["role"] = safe(role, 60) or None
         else:
             run["kind"] = "worker" if source == "exec" else "chat"
         run["started"] = run["started"] or at
     elif kind == "turn_context":
-        run["model"] = payload.get("model") or run["model"]
+        run["model"] = safe(word(payload.get("model")), 60) or run["model"]
     elif kind == "token_usage_record":
-        total = (payload.get("thread_token_usage") or {}).get("total_tokens")
-        if isinstance(total, int):
+        usage = payload.get("thread_token_usage")
+        total = whole(usage.get("total_tokens")) if isinstance(usage, dict) else None
+        if total is not None:
             run["tokens"] = total
     elif kind == "event_msg" and inner == "task_started":
         run["complete"], run["started"] = 0, run["started"] or at
     elif kind == "event_msg" and inner == "task_complete":
         run["complete"], run["ended"] = 1, at
         if payload.get("last_agent_message"):
-            run["last_message"] = redact.text(str(payload["last_agent_message"]))[-MESSAGE_LIMIT:]
+            run["last_message"] = redact.text(spoken(payload["last_agent_message"]))[-MESSAGE_LIMIT:]
     elif kind == "event_msg" and inner == "item_completed" and isinstance(payload.get("item"), dict):
         item = payload["item"]
         what = str(item.get("type", "")).replace("_", "").lower()
         if what == "commandexecution":
-            code = item.get("exit_code") if isinstance(item.get("exit_code"), int) else None
+            code = whole(item.get("exit_code"))
             failed = item.get("status") == "failed" or bool(code)
-            length = item.get("duration") or {}
-            seconds = length.get("secs", 0) + length.get("nanos", 0) / 1e9 if isinstance(length, dict) else None
-            tail = safe(str(item.get("aggregated_output") or "")[-4 * OUTPUT_TAIL:], 4 * OUTPUT_TAIL)[-OUTPUT_TAIL:] if failed else None
+            length = item.get("duration")
+            seconds = number(length.get("secs")) + number(length.get("nanos")) / 1e9 if isinstance(length, dict) else None
+            tail = end_of(item.get("aggregated_output"), OUTPUT_TAIL) if failed else None
+            # Masked as a command line (short values of key-like flags too), like the commands of a chat.
+            command = redact.command(command_text(item.get("command")))
             seq += 1
-            book.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?)",
-                         (run["id"], seq, at, "command", item.get("cwd"), safe(command_text(item.get("command")), COMMAND_LIMIT),
-                          code, seconds, tail))
+            book.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)",
+                         (run["id"], seq, at, "command", word(item.get("cwd")), one_line(command, COMMAND_LIMIT),
+                          code, seconds, tail, places_of(command)))
             run["commands"] += 1
             run["failed"] += 1 if failed else 0
         elif what == "filechange":
             for path, how in changed_paths(item.get("changes")):
                 seq += 1
-                book.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?)",
-                             (run["id"], seq, at, "file", None, safe(path, COMMAND_LIMIT), None, None, safe(how, 40)))
+                book.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)",
+                             (run["id"], seq, at, "file", None, safe(path, COMMAND_LIMIT), None, None, safe(how, 40), None))
         elif what == "usermessage" and not run["asked"]:
-            run["asked"] = safe(spoken(item.get("content")), ASKED_LIMIT) or None
+            run["asked"] = one_line(redact.command(spoken(item.get("content"))), ASKED_LIMIT) or None
         elif what == "agentmessage" and spoken(item.get("content")).strip():
             run["last_message"] = redact.text(spoken(item.get("content")))[-MESSAGE_LIMIT:]
     if at and not run["complete"]:
@@ -279,14 +341,15 @@ def take(book, run, row, payload, seq):
 
 def changed_files(folder, started, ended):
     """Files under the worker's folder whose change time lies in its run: {"count", "names", "partial"}.
-    Bounded: big build folders are skipped and the walk stops after a short time (then "partial")."""
+    Bounded: big build folders are skipped ("partial": "build") and the walk stops after a short time
+    ("partial": "large"). Folders of tools (.git, .venv, caches) are not the worker's work and not counted."""
     if not folder or not started or not os.path.isdir(folder):
         return None
     deadline, visited, found, partial = time.monotonic() + WALK_SECONDS, 0, [], False
     low, high = started - 2, (ended or time.time()) + 2
     for root, folders, files in os.walk(folder):
-        skipped = [name for name in folders if name.startswith(".") or name in SKIP_FOLDERS]
-        partial = partial or any(name in SKIP_FOLDERS for name in skipped)
+        skipped = [name for name in folders if name in BIG_DOT_FOLDERS or name in SKIP_FOLDERS]
+        partial = partial or ("build" if any(name in SKIP_FOLDERS for name in skipped) else False)
         folders[:] = [name for name in folders if name not in skipped]
         for name in files:
             visited += 1
@@ -297,7 +360,7 @@ def changed_files(folder, started, ended):
             if low <= changed <= high:
                 found.append((changed, os.path.relpath(os.path.join(root, name), folder)))
         if visited > WALK_LIMIT or time.monotonic() > deadline:
-            partial = True
+            partial = "large"
             break
     found.sort(reverse=True)
     return {"count": len(found), "names": [name for _, name in found[:FILE_NAMES]], "partial": partial}
@@ -318,8 +381,8 @@ def refresh(book, *, days=1, seconds=20.0, now=None, running=None):
             break
         try:
             read_record(book, path, running.get(path), now)
-        except (sqlite3.Error, OSError):
-            left += 1                          # locked by another window, or the file went away: next time
+        except Exception:                      # locked by another window, the file went away, a record of a shape
+            left += 1                          # nobody expected: next time, and never an error for the window
     try:
         for run in book.execute("SELECT id, record, folder, started, ended FROM runs WHERE files IS NULL AND kind!='chat'").fetchall():
             if run["record"] in running or not run["started"]:
@@ -332,7 +395,7 @@ def refresh(book, *, days=1, seconds=20.0, now=None, running=None):
         old = now - KEEP_DAYS * 86400
         book.execute("DELETE FROM events WHERE run IN (SELECT id FROM runs WHERE coalesce(ended, started, seen) < ?)", (old,))
         book.execute("DELETE FROM runs WHERE coalesce(ended, started, seen) < ?", (old,))
-    except sqlite3.Error:
+    except Exception:
         pass
     return left
 
@@ -357,38 +420,81 @@ def short(folder):
 
 
 def looked_at(book, runs):
-    """{run id: {other worker's name: commands}}: commands a worker ran inside another worker's folder, or
-    that name that folder (also as ../name from its own). A worker's own folder and the folders above
-    it do not count. Sub-agents work in their parent's folder and are not counted here."""
+    """{run id: {other worker's key: [when, ...]}}: the commands a worker ran inside another worker's folder,
+    or that name a path in it: whole, from its home (~/), relative to where the command ran or to where a
+    `cd` in it went, with * and ?, and by the folder's bare name when the command ran in the folder above.
+    A worker's own folder and the folders above it do not count. Sub-agents work in their parent's
+    folder and are not counted here. Not seen: a path behind a link or in a variable."""
     workers = [run for run in runs if run["kind"] == "worker" and run["folder"]]
     folders = {}
     for run in workers:
-        folders.setdefault(os.path.normpath(run["folder"]), run["name"])
+        folders.setdefault(os.path.normpath(run["folder"]), run["key"])
     if len(folders) < 2:
         return {}
-    longest = sorted(folders, key=len, reverse=True)
-    pattern = re.compile("(" + "|".join(re.escape(path) for path in longest) + r")(?![\w.-])")
+    inside, parts, homes = {}, {}, {}
+    for path in folders:
+        inside.setdefault(os.path.dirname(path), {})[os.path.basename(path)] = path
+        parts[path] = path.split("/")
 
     def home_of(place):
-        return next((path for path in longest if place == path or place.startswith(path + "/")), None)
+        if place not in homes:
+            step, found = place, None
+            while step and step != "/":
+                if step in folders:
+                    found = step
+                    break
+                step = os.path.dirname(step)
+            homes[place] = found
+        return homes[place]
+
+    def wild(pattern):
+        want = pattern.split("/")
+        return {path for path, have in parts.items() if len(want) >= len(have)
+                and all(fnmatch.fnmatchcase(have[i], want[i]) for i in range(len(have)))}
 
     out = {}
     for run in workers:
         own = os.path.normpath(run["folder"])
         counts = {}
-        for row in book.execute("SELECT folder, text FROM events WHERE run=? AND kind='command'", (run["id"],)):
+        for row in book.execute("SELECT stamp, folder, text, places FROM events WHERE run=? AND kind='command'", (run["id"],)):
             text = row["text"] or ""
             place = os.path.normpath(row["folder"]) if row["folder"] else ""
-            hit = set(pattern.findall(text))
-            hit.add(home_of(place))
-            for step in RELATIVE.findall(text) if place else ():
-                hit.add(home_of(os.path.normpath(os.path.join(place, step))))
+            bases = [place] if place else []
+            if place and "cd " in text:
+                bases += [os.path.normpath(os.path.join(place, os.path.expanduser(target))) for target in MOVE.findall(text)]
+            hit = {home_of(place)} if place else set()
+            for token in row["places"].split("\n") if row["places"] is not None else PLACE.findall(text):
+                if not token:
+                    continue
+                if token.startswith("~"):
+                    spots = [os.path.expanduser(token)]
+                elif token.startswith("/"):
+                    spots = [token]
+                else:
+                    spots = [os.path.join(base, token) for base in bases]
+                for spot in spots:
+                    spot = os.path.normpath(spot)
+                    if "*" in spot or "?" in spot:
+                        hit |= wild(spot)
+                    else:
+                        hit.add(home_of(spot))
+            named = None
+            for base in bases:
+                below = inside.get(base)
+                if below:
+                    named = set(WORD.findall(text)) if named is None else named
+                    hit.update(path for name, path in below.items() if name in named)
             for path in hit:
                 if path and path != own and not own.startswith(path + "/"):
-                    counts[folders[path]] = counts.get(folders[path], 0) + 1
+                    counts.setdefault(folders[path], []).append(row["stamp"])
         if counts:
             out[run["id"]] = counts
     return out
+
+
+def whole_folder(folder):
+    home = str(Path.home())
+    return "~" + folder[len(home):] if folder == home or folder.startswith(home + "/") else folder
 
 
 def summary(book, database=None, *, days=1, now=None, running=None):
@@ -406,7 +512,6 @@ def summary(book, database=None, *, days=1, now=None, running=None):
         run = dict(row)
         run["state"] = "running" if row["record"] in running else "ended" if row["complete"] else "cut off"
         run["unit"] = run["unit"] or (running.get(row["record"]) or {}).get("unit") or None
-        run["name"] = run["unit"] or short(run["folder"])
         try:
             run["files"] = json.loads(run["files"]) if run["files"] else None
         except ValueError:
@@ -418,24 +523,68 @@ def summary(book, database=None, *, days=1, now=None, running=None):
     for run in runs:                           # a unit is only known while it runs: its folder keeps the name
         if run["unit"] and run["kind"] == "worker" and run["folder"]:
             units[run["folder"]] = run["unit"]
-    for run in runs:
-        if run["kind"] == "worker" and not run["unit"] and run["folder"] in units:
-            run["name"] = units[run["folder"]]
-    by_session = {run["session"]: run for run in runs if run["session"]}
-    for run in runs:
-        if run["kind"] == "subagent" and run["parent"] in by_session:
+    # One worker = one unit, else one folder (the whole path: two folders may end alike).
+    workers = [run for run in runs if run["kind"] == "worker"]
+    for run in workers:
+        unit = run["unit"] or units.get(run["folder"])
+        run["key"] = unit or os.path.normpath(run["folder"] or "?")
+        run["name"] = unit or short(run["folder"])
+    alike = {}
+    for run in workers:
+        alike.setdefault(run["name"], set()).add(run["key"])
+    for run in workers:
+        if len(alike[run["name"]]) > 1 and run["folder"]:
+            run["name"] = whole_folder(os.path.normpath(run["folder"]))
+    # A sub-agent is listed under the worker that started it. One whose parent is not a worker here (a
+    # chat's helper, a parent that is gone) is not a worker and is left out.
+    by_session = {run["session"]: run for run in workers if run["session"]}
+    waiting = [run for run in runs if run["kind"] == "subagent"]
+    while waiting:
+        placed = [run for run in waiting if run["parent"] in by_session]
+        if not placed:
+            break
+        for run in placed:
             parent = by_session[run["parent"]]
             run["name"] = f"{parent['name']} › {run['role'] or 'sub-agent'}"
-            run["under"] = parent["id"]
+            run["under"], run["key"] = parent.get("under") or parent["id"], f"sub:{run['id']}"
+            if run["session"]:
+                by_session.setdefault(run["session"], run)
+        waiting = [run for run in waiting if "under" not in run]
+    runs = [run for run in runs if run["kind"] == "worker" or run.get("under")]
+    # A look counts for a run when it was made after that run started; the looker's verdict line is its
+    # own last word, and says for how many workers it stands.
     looks = looked_at(book, runs)
-    checked_by = {}
+    names = {run["key"]: run["name"] for run in runs}
+    incoming = {}
     for run in runs:
-        run["looked_at"] = looks.get(run["id"], {})
-        for name, count in run["looked_at"].items():
-            checked_by.setdefault(name, {})[run["name"]] = {"commands": count, "verdict": run["verdict"]}
+        mine = looks.get(run["id"], {})
+        run["looked_at"] = {names[key]: len(stamps) for key, stamps in mine.items()}
+        for key, stamps in mine.items():
+            incoming.setdefault(key, []).append((run, stamps, len(mine)))
     for run in runs:
-        run["checked_by"] = checked_by.get(run["name"], {})
+        seen, since = {}, run["started"] or 0
+        for other, stamps, together in incoming.get(run["key"], []) if run["kind"] == "worker" else ():
+            if other["key"] == run["key"]:
+                continue
+            after = sum(1 for at in stamps if at is None or at >= since)
+            how = seen.setdefault(other["name"], {"commands": 0, "before": 0, "verdict": None, "together": 1})
+            how["commands"] += after
+            how["before"] += len(stamps) - after
+            if after:
+                how["verdict"], how["together"] = other["verdict"], together
+        run["checked_by"] = seen
+        run["checked"] = any(how["commands"] for how in seen.values())
     return {"at": now, "days": days, "runs": runs}
+
+
+def one(book, data, name):
+    """One worker's newest run with every command it ran (`xframe workers NAME --json`)."""
+    run = find(data, name)
+    if run is None:
+        return None
+    rows = book.execute("SELECT seq, stamp, kind, folder, text, exit_code, seconds, detail FROM events WHERE run=? ORDER BY seq",
+                        (run["id"],)).fetchall()
+    return {"at": data["at"], "run": run, "events": [dict(row) for row in rows]}
 
 
 # -- words ---------------------------------------------------------------------------------------------
@@ -484,13 +633,24 @@ def newest_per_worker(runs):
     """The newest run of each worker, with how many earlier ones it had."""
     latest, earlier = {}, {}
     for run in runs:
-        if run["name"] in latest:
-            earlier[run["name"]] = earlier.get(run["name"], 0) + 1
-        latest[run["name"]] = run
+        if run["key"] in latest:
+            earlier[run["key"]] = earlier.get(run["key"], 0) + 1
+        latest[run["key"]] = run
     return list(latest.values()), earlier
 
 
-def render(data, *, everything=False, left=0):
+def fitting(table, width):
+    """The columns that fit the window, and their widths: a row that wraps puts a verdict under the wrong worker."""
+    for columns in (range(7), (0, 2, 3, 4, 5), (0, 2, 3, 5), (0, 2, 5)):
+        widths = {column: min(COLUMNS[column], max(len(row[column]) for row in table)) for column in columns}
+        if not width or 2 + sum(widths.values()) + 2 * (len(widths) - 1) < width:
+            return list(columns), widths
+    widths[0] = min(widths[0], 20)             # a very narrow window: the name gives way, the verdict comes first in its cell
+    widths[5] = max(10, width - 7 - widths[0] - widths[2])
+    return list(columns), widths
+
+
+def render(data, *, everything=False, left=0, width=None):
     now = data["at"]
     helpers = {}
     for run in data["runs"]:
@@ -507,19 +667,22 @@ def render(data, *, everything=False, left=0):
     shown = runs if everything else runs[:LIST_ROWS]
     table = [("worker", "model", "state", "commands", "files", "verdict · looked at", "tokens")]
     for run in shown:
-        name = run["name"] + (f" (+{earlier[run['name']]})" if run["name"] in earlier else "")
+        name = run["name"] + (f" (+{earlier[run['key']]})" if run["key"] in earlier else "")
         name += f" · {helpers[run['id']]} sub" if run["id"] in helpers else ""
         commands = str(run["commands"]) + (f" ({run['failed']} failed)" if run["failed"] else "")
         table.append((name, run["model"] or "Codex", state_words(run, now), commands,
                       files_words(run), look_words(run) or "-", count_words(run["tokens"]) if run["tokens"] else "-"))
-    widths = [min(limit, max(len(row[column]) for row in table)) for column, limit in enumerate(COLUMNS)]
-    lines = [head] + ["  " + "  ".join(one_line(cell, widths[i]).ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in table]
+    columns, widths = fitting(table, width)
+    lines = [head] + [("  " + "  ".join(one_line(row[i], widths[i]).ljust(widths[i]) for i in columns).rstrip())[:width or None]
+                      for row in table]
     if len(shown) < len(runs):
         lines.append(f"  … {len(runs) - len(shown)} more: /workers all")
-    unchecked = [run["name"] for run in runs if run["kind"] == "worker" and not run["checked_by"] and run["state"] != "running"]
-    if unchecked and any(run["checked_by"] or run["looked_at"] for run in runs):
-        lines.append(f"  ended and looked at by no other worker: {len(unchecked)} · " + ", ".join(unchecked[:6]) + (" …" if len(unchecked) > 6 else ""))
-    lines.append("  /workers NAME shows what one worker ran, what changed and who looked at it."
+    unchecked = [run["name"] for run in runs if run["kind"] == "worker" and not run["checked"] and run["state"] != "running"]
+    if unchecked and any(run["checked"] or run["looked_at"] for run in runs):
+        lines.append(f"  ended, and no look at this run by another worker was seen: {len(unchecked)} · " + ", ".join(unchecked[:6])
+                     + (" …" if len(unchecked) > 6 else ""))
+    lines.append("  A look is a command in or naming a worker's folder; the verdict is the looker's own last line."
+                 " /workers NAME shows one worker."
                  + (f" Still reading {left} records." if left else ""))
     return "\n".join(lines)
 
@@ -530,7 +693,7 @@ def find(data, name):
     exact = [run for run in data["runs"] if wanted in (run["name"].casefold(), (run["unit"] or "").casefold(),
                                                         os.path.basename(run["folder"] or "").casefold())]
     close = exact or [run for run in data["runs"] if wanted in run["name"].casefold()
-                      or (run["session"] or "").startswith(wanted)]
+                      or (run["session"] or "").casefold().startswith(wanted)]
     return close[-1] if close else None
 
 
@@ -539,7 +702,7 @@ def render_one(book, data, name):
     if run is None:
         return f"No worker named “{one_line(name, 60)}” in the last {data['days'] + 1} days. /workers lists them."
     now = data["at"]
-    runs_of = [other for other in data["runs"] if other["name"] == run["name"]]
+    runs_of = [other for other in data["runs"] if other["key"] == run["key"]]
     lines = [f"Worker {run['name']} · Codex" + (f" · {run['model']}" if run["model"] else "") + f" · {state_words(run, now)}"
              + (f" · run {len(runs_of)} of {len(runs_of)}" if len(runs_of) > 1 else "")]
     if run["folder"]:
@@ -569,7 +732,8 @@ def render_one(book, data, name):
         seen, patched = files.get("seen"), files.get("patched") or []
         if seen is not None:
             lines.append(f"  changed   {seen['count']} files in its folder changed during the run"
-                         + (" (big build folders were not looked into)" if seen.get("partial") else "")
+                         + (" (at least: the folder is large, the count stopped early)" if seen.get("partial") == "large"
+                            else " (build folders were not looked into)" if seen.get("partial") else "")
                          + (": " + ", ".join(seen["names"][:8]) + (" …" if seen["count"] > 8 else "") if seen["names"] else ""))
         if patched:
             lines.append(f"  patched   {len(patched)} files by its own edits: " + ", ".join(short(path) for path in patched[:6])
@@ -583,11 +747,20 @@ def render_one(book, data, name):
                                               sorted(run["looked_at"].items(), key=lambda item: -item[1])[:6])
                      + (f" · its verdict: {run['verdict']}" if run["verdict"] else " · no verdict line in its last message"))
     if run["checked_by"]:
-        lines.append("  looked at by " + ", ".join(
-            f"{other} ({how['commands']} commands" + (f", verdict {how['verdict']})" if how["verdict"] else ", no verdict)")
-            for other, how in list(run["checked_by"].items())[:6]))
+        pieces = []
+        for other, how in list(run["checked_by"].items())[:6]:
+            if not how["commands"]:
+                pieces.append(f"{other} ({how['before']} commands, all before this run started: not a look at this run)")
+                continue
+            verdict = "no verdict line" if not how["verdict"] else f"its verdict line: {how['verdict']}" + (
+                f", one line for the {how['together']} workers it looked at" if how["together"] > 1 else "")
+            pieces.append(f"{other} ({how['commands']} commands since this run started; {verdict})")
+        lines.append("  looked at by " + "; ".join(pieces))
+        lines.append("    (a look is a command in or naming this folder: reading, but also copying into it or removing it."
+                     " The verdict line is the looker's own last word.)")
     elif run["kind"] == "worker":
-        lines.append("  looked at by no other worker" + (" yet" if run["state"] == "running" else ""))
+        lines.append("  no look by another worker was seen" + (" yet" if run["state"] == "running" else "")
+                     + " (a look is a command in or naming this folder)")
     if run["last_message"]:
         lines.append("  said last (the worker's own account, not evidence)")
         for row in run["last_message"].strip().splitlines()[-8:]:
@@ -595,11 +768,13 @@ def render_one(book, data, name):
     return "\n".join(lines)
 
 
-def show(database, argument="", *, seconds=20.0, days=1):
+def show(database, argument="", *, seconds=20.0, days=1, width=None):
     """`/workers [NAME|all]` and `xframe workers`: bring the book up to date, then the words."""
     path = book_path(database)
     if path is None:
         return "The worker book needs a saved database."
+    if not path.parent.is_dir():
+        return f"There is no xframe database in {one_line(str(path.parent), 120)}."
     book = open_book(path)
     try:
         left = refresh(book, days=days, seconds=seconds)
@@ -607,7 +782,11 @@ def show(database, argument="", *, seconds=20.0, days=1):
         word = argument.strip()
         if word and word != "all":
             return render_one(book, data, word)
-        return render(data, everything=word == "all", left=left)
+        return render(data, everything=word == "all", left=left, width=width)
+    except (sqlite3.Error, OSError):
+        raise
+    except Exception as exc:                   # the list is a view: a fault in it never closes a window
+        return f"xframe could not put the worker list together ({type(exc).__name__}). Nothing else is affected."
     finally:
         book.close()
 
@@ -624,5 +803,5 @@ def note_running(database, seconds=3.0):
             refresh(book, days=1, seconds=seconds)
         finally:
             book.close()
-    except (sqlite3.Error, OSError):
+    except Exception:
         pass

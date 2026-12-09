@@ -1786,13 +1786,14 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         """The worker book (worker_book.py), brought up to date off the screen's thread."""
         import worker_book
         database = self.ws.db.execute("PRAGMA database_list").fetchone()[2]
-        reading = asyncio.create_task(asyncio.to_thread(worker_book.show, database, argument, seconds=8.0))
+        reading = asyncio.create_task(asyncio.to_thread(worker_book.show, database, argument, seconds=8.0,
+                                                           width=max(40, self.size.width - 4)))
         done, _ = await asyncio.wait({reading}, timeout=1.0)
         if not done:
             await self.note("Reading the worker records…")
         try:
             text = await reading
-        except (OSError, sqlite3.Error):
+        except Exception:
             text = "xframe cannot read the worker book."
         if not self.leaving:
             await self.add(Line("", Text(text)))
