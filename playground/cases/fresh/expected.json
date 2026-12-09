@@ -9,7 +9,7 @@
   ],
   "first_omitted": [],
   "first_owner_section": "To Claude Code:\nThroughout the migration keep the legacy zone field readable.\n\nTo Claude Code:\nRecord the staging checkpoints, then hand the migration over before the context fills.",
-  "first_prompt_sha256": "b85f996e49627af21f9d4a302adab7be9188e5aa0711a8b338b778b1670996af",
+  "first_prompt_sha256": "5d8a1931185951b9de3a05566548084a405042cee93f4060707371d9838d3a3b",
   "new_session_after_reopen": true,
   "preview_calls": 0,
   "preview_exactly_sent": true,
@@ -29,7 +29,7 @@
   ],
   "retry_omitted": [],
   "retry_outcome": "completed",
-  "retry_prompt_sha256": "4c0e7437543ed05ff7639d734625069acf761bdd4a10ce5496289f98a9c15eee",
+  "retry_prompt_sha256": "b60d486138dad291bb0b178a1452f8d38c6494a366b65c27368ed7f891bd5b60",
   "rollback_line": [
     "Claude Code will continue on its previous session."
   ],

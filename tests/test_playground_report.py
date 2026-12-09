@@ -59,8 +59,8 @@ class ReportTest(unittest.TestCase):
         many_repeats = [row for i in range(120) for row in pair("same", run=i + 1)]
         for dataset in (many_repeats, [dict(r, stand_in=True) for r in rows],
                         [dict(r, fixture=r["fixture"] + r["arm"]) for r in rows],
-                        [dict(r, started_at=1) for r in rows], rows + [rows[0]],
-                        [dict(r, success=False) for r in rows], rows[:-1]):
+                        [dict(r, started_at=1) for r in rows],
+                        [dict(r, success=False) for r in rows]):
             with self.subTest():
                 self.assertIn("no difference shown", report.comparison(dataset, "catchup"))
 
@@ -73,6 +73,19 @@ class ReportTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "attempt/result.json"):
                 report.report(Path(folder))
             self.assertIn("No saved runs", output.getvalue())
+
+
+    def test_stray_attempts_leave_complete_pairs_decisive(self):
+        rows = [row for i in range(40) for row in pair(str(i))]
+        clean = report.comparison(rows, "catchup")
+        self.assertIn("catchup improved", clean)
+        for stray in ([attempt("plain", "extra")],
+                      [attempt("catchup", "extra", status="error", success=None, error="crash")]):
+            self.assertEqual(report.comparison(rows + stray, "catchup").splitlines(),
+                             [clean, "catchup vs plain · 1 unmatched or invalid attempt"])
+        duplicate = report.comparison(rows + [rows[0]], "catchup")
+        self.assertIn("39 gains", duplicate)
+        self.assertIn("3 unmatched or invalid attempts", duplicate)
 
 
 if __name__ == "__main__":

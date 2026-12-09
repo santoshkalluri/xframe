@@ -1,7 +1,8 @@
 """Matched one-turn rechecks of a frozen two-turn export task."""
 
 import asyncio
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
+import fcntl
 import hashlib
 import json
 import math
@@ -24,6 +25,7 @@ import catchup
 import history
 from playground import exam_evidence
 from playground.exam_process import check_boundary
+from playground.report import interrupted_placeholder
 import redact
 import sessions
 from textsafe import one_line
@@ -194,6 +196,7 @@ async def _turn(record, exe, work, home):
     completed = False
     received = 0
     diagnostics = []
+    messages = []
 
     def scrub(text):
         for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
@@ -229,7 +232,10 @@ async def _turn(record, exe, work, home):
                                                     or window.get("percent", 0) >= 100 for window in item.observations):
                     raise ValueError("agent reached its usage limit")
                 if isinstance(item, Text):
-                    record["reply"] = scrub(item.text)
+                    if agent == "codex":
+                        messages.append(scrub(item.text))
+                    else:
+                        record["reply"] = scrub(item.text)
                 if isinstance(item, Model):
                     _observed_model(record, item.name)
                 if isinstance(item, Done):
@@ -256,18 +262,20 @@ async def _turn(record, exe, work, home):
         await process.stdin.drain()
         process.stdin.close()
         await asyncio.gather(receive(process.stdout, False), receive(process.stderr, True))
-        code = await process.wait()
-        if code or not completed or not (record["reply"] or "").strip():
-            raise ValueError(diagnostics[-1] if diagnostics else f"agent exited {code} without a completed reply")
+        return await process.wait()
 
     try:
-        await asyncio.wait_for(communicate(), timeout=BUDGET["wall_seconds"])
+        code = await asyncio.wait_for(communicate(), timeout=BUDGET["wall_seconds"])
     finally:
+        if messages:
+            record["reply"] = "\n".join(messages)
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         await process.wait()
+    if code or not completed or not (record["reply"] or "").strip():
+        raise ValueError(diagnostics[-1] if diagnostics else f"agent exited {code} without a completed reply")
 
 
 def _output(path):
@@ -304,6 +312,57 @@ def _freeze_start(source, truth):
     return files
 
 
+@contextmanager
+def _lock_directory(path, flags=fcntl.LOCK_EX):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, flags)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _clean_unfinished(dest):
+    for folder in dest.iterdir():
+        if not re.fullmatch(r"[a-z][a-z0-9-]*-(?:codex|claude)-(?:plain|catchup|chat|evidence)-[0-9a-f]{16}-[1-9][0-9]*",
+                            folder.name) or folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            with _lock_directory(folder, fcntl.LOCK_EX | fcntl.LOCK_NB):
+                result = folder / "result.json"
+                contents = {p.name for p in folder.iterdir()}
+                if contents - {"result.json", ".result.pending"}:
+                    continue
+                if "result.json" in contents:
+                    if result.is_symlink() or not result.is_file():
+                        continue
+                    try:
+                        row = json.loads(result.read_bytes())
+                    except (UnicodeError, ValueError):
+                        continue
+                    if not interrupted_placeholder(row, folder.name):
+                        continue
+                    result.unlink()
+                (folder / ".result.pending").unlink(missing_ok=True)
+                folder.rmdir()
+        except BlockingIOError:
+            continue  # Another batch owns this attempt.
+
+
+def _reserve(dest, prefix, repetition, locks):
+    # Claim the number before seeing the score. Cleanup cannot see an unlocked new folder.
+    with _lock_directory(dest):
+        while True:
+            repetition += 1
+            folder = dest / f"{prefix}-{repetition}"
+            try:
+                folder.mkdir(mode=0o700)
+            except FileExistsError:
+                continue
+            locks.enter_context(_lock_directory(folder))
+            return repetition, folder
+
+
 def _save(folder, record):
     pending = folder / ".result.pending"
     with pending.open("x") as stream:
@@ -314,6 +373,9 @@ def _save(folder, record):
 
 
 def run(case, arm, agent, runs, out):
+    if type(runs) is int and runs > 200:
+        print("Choose at most 200 runs.", file=sys.stderr)
+        return 2
     if (not re.fullmatch(r"[a-z][a-z0-9-]*", case) or arm not in ARMS or agent not in MODELS
             or type(runs) is not int or runs < 1):
         print("invalid playground case, arm, agent or run count", file=sys.stderr)
@@ -350,6 +412,8 @@ def run(case, arm, agent, runs, out):
         source = case_folder / "start"
         start_files = _freeze_start(source, truth_path)
         dest = _output(out)
+        with _lock_directory(dest):
+            _clean_unfinished(dest)
         build = _build()
     except (OSError, ValueError, KeyError) as exc:
         print(f"playground setup failed: {exc}", file=sys.stderr)
@@ -366,72 +430,61 @@ def run(case, arm, agent, runs, out):
         except OSError:
             pass
     cohort = _digest([fixture, MODELS[agent], EFFORT, BUDGET, stand_in, runtime_build])[:16]
+    prefix = f"{case}-{agent}-{arm}-{cohort}"
     repetition = 0
     for batch_index in range(1, runs + 1):
-        # mkdir is an atomic claim even when two invocations append to the same arm.
-        while True:
-            repetition += 1
-            run_id = f"{case}-{agent}-{arm}-{cohort}-{repetition}"
-            folder = dest / run_id
+        with ExitStack() as locks:
             try:
-                folder.mkdir(mode=0o700)
-                break
-            except FileExistsError:
-                continue
+                repetition, folder = _reserve(dest, prefix, repetition, locks)
             except OSError as exc:
                 print(f"playground could not reserve run: {exc}", file=sys.stderr)
                 return 2
-        record = dict(schema=1, experiment=spec["experiment"], case=case, case_version=spec["version"],
-                      variant=spec["variant"], seed=spec["seed"],
-                      fixture=fixture, build=build, run=repetition, run_id=run_id, agent=agent, arm=arm,
-                      stand_in=stand_in, runtime_build=runtime_build, model=MODELS[agent],
-                      effort=EFFORT, budget=BUDGET, reported_model=None, started_at=time.time(),
-                      status="error", error="run interrupted before completion", elapsed_seconds=None,
-                      prompt=None, reply=None, claim=None, claim_correct=None,
-                      score=None, success=None, submitted=None, check=None, included_turns=[], pack_cut=None,
-                      usage=dict(input_tokens=None, cached_input_tokens=None, output_tokens=None, cost_usd=None))
-        try:
-            _save(folder, record)
-        except OSError as exc:
-            print(f"playground could not save attempt: {exc}", file=sys.stderr)
-            return 2
-        start = time.monotonic()
-        try:
-            with tempfile.TemporaryDirectory(prefix="xframe-exam-", dir="/tmp") as temp:
-                scratch = Path(temp)
-                work, home = scratch / "workspace", scratch / "home"
-                work.mkdir()
-                home.mkdir()
-                for name, data in start_files.items():
-                    path = work / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(data)
-                record.update(_prompt(scratch / "history.db", work, agent, arm, spec))
-                record["start_success"] = None if spec["scorer"] == "named-answer" else _grade(
-                    spec, truth, work, "")[1]
-                if exe is None:
-                    raise ValueError(f"{agent} CLI missing on PATH")
-                check_boundary((truth_path, case_folder / "spec.json", Path(__file__), scratch / "history.db",
-                                dest), exe)
-                asyncio.run(_turn(record, exe, work, home))
-                record["submitted"], success, detail = _grade(spec, truth, work, record["reply"])
-                claim = record["reply"].rstrip().splitlines()[-1].strip().lower()
-                if claim in ("done: yes", "done: no"):
-                    record["claim"] = claim
-                    record["claim_correct"] = (claim == "done: yes") == success
-                record.update(status="scored", error=None, score=int(success), success=success, check=detail)
-        except TimeoutError:
-            record["error"] = "agent exceeded exam time limit"
-        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error, RuntimeError) as exc:
-            record["error"] = str(exc) or type(exc).__name__
-        record["elapsed_seconds"] = round(time.monotonic() - start, 6)
-        try:
-            _save(folder, record)
-        except OSError as exc:
-            print(f"playground could not save record: {exc}", file=sys.stderr)
-            return 2
+            record = dict(schema=1, experiment=spec["experiment"], case=case, case_version=spec["version"],
+                          variant=spec["variant"], seed=spec["seed"],
+                          fixture=fixture, build=build, run=repetition, run_id=folder.name, agent=agent, arm=arm,
+                          stand_in=stand_in, runtime_build=runtime_build, model=MODELS[agent],
+                          effort=EFFORT, budget=BUDGET, reported_model=None, started_at=time.time(),
+                          status="error", error=None, elapsed_seconds=None,
+                          prompt=None, reply=None, claim=None, claim_correct=None,
+                          score=None, success=None, submitted=None, check=None, included_turns=[], pack_cut=None,
+                          usage=dict(input_tokens=None, cached_input_tokens=None, output_tokens=None, cost_usd=None))
+            start = time.monotonic()
+            try:
+                with tempfile.TemporaryDirectory(prefix="xframe-exam-") as temp:
+                    scratch = Path(temp)
+                    work, home = scratch / "workspace", scratch / "home"
+                    work.mkdir()
+                    home.mkdir()
+                    for name, data in start_files.items():
+                        path = work / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                    record.update(_prompt(scratch / "history.db", work, agent, arm, spec))
+                    record["start_success"] = None if spec["scorer"] == "named-answer" else _grade(
+                        spec, truth, work, "")[1]
+                    if exe is None:
+                        raise ValueError(f"{agent} CLI missing on PATH")
+                    check_boundary((truth_path, case_folder / "spec.json", Path(__file__), scratch / "history.db",
+                                    dest), exe)
+                    asyncio.run(_turn(record, exe, work, home))
+                    record["submitted"], success, detail = _grade(spec, truth, work, record["reply"])
+                    claim = record["reply"].rstrip().splitlines()[-1].strip().lower()
+                    if claim in ("done: yes", "done: no"):
+                        record["claim"] = claim
+                        record["claim_correct"] = (claim == "done: yes") == success
+                    record.update(status="scored", error=None, score=int(success), success=success, check=detail)
+            except TimeoutError:
+                record["error"] = "agent exceeded exam time limit"
+            except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error, RuntimeError) as exc:
+                record["error"] = str(exc) or type(exc).__name__
+            record["elapsed_seconds"] = round(time.monotonic() - start, 6)
+            try:
+                _save(folder, record)
+            except OSError as exc:
+                print(f"playground could not save record: {exc}", file=sys.stderr)
+                return 2
         outcome = one_line(record["error"] or record["check"])
-        display_path = one_line(str(Path(out) / run_id / "result.json"))
+        display_path = one_line(str(Path(out) / folder.name / "result.json"))
         print(f"{case} {arm} {agent} {batch_index}/{runs} · {outcome} · {display_path}")
         if record["error"]:
             return 2

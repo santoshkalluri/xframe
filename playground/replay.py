@@ -89,8 +89,8 @@ def reopened(box, case):
     opened = lines(box, "/resume " + session, "/evidence earlier", continuation)
     archive = scrollback.render(box.db, [session], 0, False)
     return {"outcomes": [row[0] for row in box.db.execute("SELECT outcome FROM turns ORDER BY id")],
-            "archive": [s.strip() for s in archive.splitlines() if s.strip().startswith(
-                ("> ", "error:", "(Codex", "Partial", "Resumed"))],
+            "archive": [s.strip() for s in archive.splitlines() if s.strip() and not s.startswith(
+                ("── ", "Back to these chats:"))],
             "reopened": [s.strip() for s in opened.splitlines() if "saved turns." in s],
             "one_session": box.db.execute("SELECT count(DISTINCT native_id) FROM turns").fetchone()[0] == 1}
 
@@ -133,13 +133,13 @@ def run_probe(name, case):
 
 
 def observe(name, case):
-    with tempfile.TemporaryDirectory(prefix="xframe-replay-", dir="/tmp") as temp:
+    with tempfile.TemporaryDirectory(prefix="xframe-replay-") as temp:
         env = {"HOME": temp, "TMPDIR": temp, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color",
                "PYTHONPATH": str(ROOT / "tests/isolated"), "PYTHONNOUSERSITE": "1", "LC_ALL": "C.UTF-8",
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
         proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--probe", name],
                               cwd=temp, env=env, input=json.dumps(case), capture_output=True,
-                              text=True, timeout=120)
+                              text=True)
         if proc.returncode:
             raise RuntimeError(proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "probe failed")
         return json.loads(proc.stdout)

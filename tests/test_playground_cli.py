@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -51,3 +52,29 @@ class PlaygroundCLI(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("own private database", result.stderr)
         self.assertFalse(db.exists())
+
+    def test_restart_preserves_another_active_attempt(self):
+        waiting = self.home / "waiting-bin"
+        waiting.mkdir()
+        (waiting / "codex").symlink_to(ROOT / "tests/fakes/playground-wait")
+        args = ("playground", "run", "export-order", "--arm", "plain", "--agent", "codex",
+                "--runs", "1", "--out", str(self.output))
+        env = dict(self.env, PATH=f"{waiting}:{self.env['PATH']}", TMPDIR=str(self.home))
+        proc = subprocess.Popen([sys.executable, str(ROOT / "cli.py"), *args], cwd=self.home, env=env)
+        try:
+            deadline = time.monotonic() + 15
+            while not list(self.home.glob("xframe-exam-*/workspace/waiting")):
+                self.assertFalse(list(self.output.glob("*/result.json")), "unfinished result was published")
+                self.assertIsNone(proc.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            [active] = self.output.iterdir()
+            self.assertEqual(self.command(*args).returncode, 0)
+            self.assertTrue(active.is_dir())
+            self.assertFalse((active / "result.json").exists())
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+        self.assertEqual(self.command(*args).returncode, 0)
+        self.assertFalse(active.exists())
+        self.assertEqual(len(list(self.output.glob("*/result.json"))), 2)

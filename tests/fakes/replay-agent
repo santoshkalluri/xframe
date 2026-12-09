@@ -4,9 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import sqlite3
 import sys
-import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeagent
@@ -29,20 +27,6 @@ def next_turn(prompt):
     return turns[index]
 
 
-def after_tool(tool_id):
-    deadline = time.monotonic() + 5
-    with sqlite3.connect(STATE / "state.db") as db:
-        while time.monotonic() < deadline:
-            row = db.execute("SELECT stamp FROM turn_events WHERE turn_id=(SELECT max(id) FROM turns) "
-                             "AND kind='tool_end' AND json_extract(payload,'$.id')=?", (tool_id,)).fetchone()
-            if row:
-                # Evidence orders ctime and command receipt at whole-second precision.
-                time.sleep(max(0, int(row[0]) + 1.05 - time.time()))
-                return
-            time.sleep(.01)
-    raise ValueError(f"Missing saved tool completion: {tool_id}")
-
-
 def packets(turn, session, turn_id):
     for step in turn.get("events", []):
         if "write" in step:
@@ -52,8 +36,6 @@ def packets(turn, session, turn_id):
                 raise ValueError("Replay write must be inside its generated workspace")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(file["text"])
-        elif "after_tool" in step:
-            after_tool(step["after_tool"])
         else:
             wire = json.dumps(step)
             for old, new in (("$SESSION", session), ("$TURN", turn_id), ("$WORK", str(ROOT))):
@@ -73,7 +55,7 @@ def packets(turn, session, turn_id):
                    "turn": {"id": turn_id, "status": "completed", "durationMs": 40}}}
 
 
-def claude_stream(session, turn, prompt):
+def claude_stream(session, turn, prompt, *, hook_events=False):
     try:
         for packet in packets(turn, session, ""):
             print(json.dumps(packet), flush=True)
@@ -91,6 +73,9 @@ def codex_stream(out, stop, session, turn_id, turn):
         (STATE / "stream-error").write_text(str(exc))
         out({"method": "turn/completed", "params": {"threadId": session, "turn": {
             "id": turn_id, "status": "failed", "error": {"message": str(exc)}}}})
+    # This app server serves one frozen turn. EOF also wakes the adapter when a
+    # broken stream omits its completion packet. out() flushes each packet.
+    os._exit(0)
 
 
 if __name__ == "__main__":

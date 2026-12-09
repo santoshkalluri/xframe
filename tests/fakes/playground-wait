@@ -1,0 +1,7 @@
+#!/usr/bin/python3
+"""Stay in the attempt until the test interrupts the runner."""
+from pathlib import Path
+import signal
+
+Path("waiting").touch()
+signal.pause()

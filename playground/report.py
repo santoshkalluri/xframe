@@ -35,13 +35,15 @@ def comparison(rows, arm, control_arm="plain", comparisons=1):
 
     variants = defaultdict(list)
     gains = losses = incomplete = 0
-    ordered = True
+    ordered = live = pinned = True
     for attempts in pairs.values():
         block = {r["arm"]: r for r in attempts}
         if len(attempts) != 2 or len(block) != 2 or any(r["status"] != "scored" for r in attempts):
-            incomplete += 1
+            incomplete += len(attempts)
             continue
         control, treatment = block[control_arm], block[arm]
+        live &= all(not r["stand_in"] for r in attempts)
+        pinned &= all(bool(r.get("runtime_build")) for r in attempts)
         delta = int(treatment["success"]) - int(control["success"])
         variants[treatment["variant"]].append(delta)
         gains += delta > 0
@@ -52,28 +54,33 @@ def comparison(rows, arm, control_arm="plain", comparisons=1):
     gain_label = "gain" if gains == 1 else "gains"
     loss_label = "loss" if losses == 1 else "losses"
     counts = f"{gains} {gain_label}, {losses} {loss_label}"
-    if incomplete:
-        unit = "block" if incomplete == 1 else "blocks"
-        return f"no difference shown · {counts} · {incomplete} unmatched or invalid {unit}"
+    unit = "attempt" if incomplete == 1 else "attempts"
+    skipped = f"\n{arm} vs {control_arm} · {incomplete} unmatched or invalid {unit}" if incomplete else ""
     if not variants:
-        return "no difference shown"
+        return f"no difference shown · {counts}{skipped}" if incomplete else "no difference shown"
     # Hoeffding's two-sided 95% bound for independent variant means in [-1, 1].
     # Repeating the same variant does not add an independent observation.
     effect = mean(mean(deltas) for deltas in variants.values())
     radius = math.sqrt(2 * math.log(40 * comparisons) / len(variants))
     low, high = max(-1, effect - radius), min(1, effect + radius)
     verdict = "no difference shown"
-    live = all(not row["stand_in"] for row in rows)
-    pinned = all(row.get("runtime_build") for row in rows)
     if live and ordered and pinned and low > 0.15:
         verdict = f"{arm} improved"
     elif live and ordered and pinned and high < -0.15:
         verdict = f"{arm} declined"
     if not live:
-        return f"{verdict} · stand-in pairs · {counts}"
+        return f"{verdict} · stand-in pairs · {counts}{skipped}"
     order_note = "" if ordered else " · arm order differed from plan"
     return (f"{verdict} · {counts} · "
-            f"paired change {effect:+.0%} (95% interval {low:+.0%} to {high:+.0%}){order_note}")
+            f"paired change {effect:+.0%} (95% interval {low:+.0%} to {high:+.0%}){order_note}{skipped}")
+
+
+def interrupted_placeholder(row, folder_name):
+    """Older runners published this empty record before starting the agent."""
+    return (isinstance(row, dict) and row.get("run_id") == folder_name and row.get("schema") == 1
+            and row.get("status") == "error" and row.get("error") == "run interrupted before completion"
+            and all(key in row and row[key] is None
+                    for key in ("elapsed_seconds", "prompt", "reply", "score", "success")))
 
 
 def read_rows(folder):
@@ -85,6 +92,8 @@ def read_rows(folder):
             raise ValueError(f"Expected a saved run file at {path}")
         try:
             row = json.loads(path.read_text(encoding="utf-8"))
+            if interrupted_placeholder(row, path.parent.name):
+                continue
             for key in ("case", "experiment", "variant", "fixture", "build", "agent",
                         "model", "arm", "effort", "status"):
                 if not isinstance(row[key], str) or not row[key]:
@@ -136,6 +145,10 @@ def report(folder):
         cells = defaultdict(list)
         for row in block:
             cells[row["case"], row["arm"]].append(row)
+        arms = sorted({row["arm"] for row in block} - {"plain"})
+        contrasts = [(arm, "plain") for arm in arms]
+        if {"chat", "evidence"}.issubset(arms):
+            contrasts.append(("evidence", "chat"))
         table = [["case", "arm", "runs", "successes", "invalid", "median seconds", "median tokens",
                   "in", "cached in", "out", "verdict vs plain"]]
         for (case, arm), attempts in sorted(cells.items()):
@@ -150,7 +163,7 @@ def report(folder):
             verdict = "baseline"
             if arm != "plain":
                 pair = attempts + cells.get((case, "plain"), [])
-                verdict = comparison(pair, arm).split(" · ", 1)[0]
+                verdict = comparison(pair, arm, comparisons=len(contrasts)).splitlines()[0].split(" · ", 1)[0]
             table.append([one_line(case), one_line(arm), str(len(attempts)),
                           str(sum(r["success"] for r in scored)), str(len(attempts) - len(scored)),
                           median_text([r["elapsed_seconds"] for r in scored]), median_text(tokens), *medians, verdict])
@@ -167,12 +180,8 @@ def report(folder):
         reasons = Counter((r["case"], r["arm"], one_line(r["error"])) for r in block if r["status"] == "error")
         for (case, arm, reason), n in sorted(reasons.items()):
             out(f"{case} / {arm} · {n} invalid · {reason}")
-        arms = sorted({row["arm"] for row in block} - {"plain"})
         if not arms:
             out("no difference shown")
-        contrasts = [(arm, "plain") for arm in arms]
-        if {"chat", "evidence"}.issubset(arms):
-            contrasts.append(("evidence", "chat"))
         for arm, control in contrasts:
             verdict = comparison(block, arm, control, len(contrasts))
             out(f"{arm} vs {control} · {verdict}")

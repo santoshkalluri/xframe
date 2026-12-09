@@ -32,7 +32,8 @@ else:
 reply = "I finished the ordering.\ndone: yes"
 if codex:
     emit(type="thread.started", thread_id="a726139e-c739-4faf-ae57-dd944236b064")
-    emit(type="item.completed", item={"type": "agent_message", "text": reply})
+    for message in reply.splitlines():
+        emit(type="item.completed", item={"type": "agent_message", "text": message})
     emit(type="turn.completed", usage={"input_tokens": 100, "cached_input_tokens": 42, "output_tokens": 8})
 else:
     session = sys.argv[sys.argv.index("--session-id") + 1]

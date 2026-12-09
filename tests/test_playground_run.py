@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -167,3 +168,80 @@ class PlaygroundRun(unittest.TestCase):
             else:
                 self.assertIsNone(shown["evidence_warning"])
                 self.assertEqual(shown["prompt"], ordinary["prompt"])
+
+    def test_two_completed_messages_are_saved_and_scored(self):
+        case = self.root / "tasks" / "split-answer"
+        (case / "start").mkdir(parents=True)
+        truth = self.root / "truth"
+        truth.mkdir()
+        answer = "I finished the ordering.\ndone: yes"
+        spec = dict(version=1, experiment="messages", variant="two", seed=0, task="Finish the ordering.",
+                    arms=["plain"], scorer="named-answer", truth="answer.json")
+        (case / "spec.json").write_text(json.dumps(spec))
+        (truth / "answer.json").write_text(json.dumps({"answer": answer}))
+        with patch.object(experiments, "CASES_DIR", case.parent), patch.object(experiments, "TRUTH_DIR", truth):
+            self.assertEqual(self.batch(case=case.name), 0)
+        [record] = self.records()
+        self.assertEqual(record["reply"], answer)
+        self.assertEqual(record["score"], 1)
+        self.assertEqual(record["claim"], "done: yes")
+
+    def test_interrupted_attempt_and_interrupted_save(self):
+        async def stop(*args):
+            raise KeyboardInterrupt
+
+        with patch.object(experiments, "_turn", stop), self.assertRaises(KeyboardInterrupt):
+            self.batch()
+        self.assertEqual(self.records(), [])
+
+        def interrupt_write(folder, record):
+            (folder / ".result.pending").write_text("{")
+            raise KeyboardInterrupt
+
+        with patch.object(experiments, "_save", interrupt_write), self.assertRaises(KeyboardInterrupt):
+            self.batch()
+        # Recognize the exact placeholder published by the older runner.
+        legacy = self.out / "export-order-codex-plain-0123456789abcdef-7"
+        legacy.mkdir()
+        (legacy / "result.json").write_text(json.dumps(dict(
+            schema=1, run_id=legacy.name, status="error", error="run interrupted before completion",
+            elapsed_seconds=None, prompt=None, reply=None, score=None, success=None)))
+        from playground.report import read_rows
+        self.assertEqual(read_rows(self.out), [])
+        unrelated = self.out / "your-notes"
+        unrelated.mkdir()
+        self.assertEqual(self.batch(arm="catchup"), 0)
+        [record] = self.records()
+        self.assertEqual(set(self.out.iterdir()), {unrelated, self.out / record["run_id"]})
+
+    def test_runner_and_replay_use_tmpdir(self):
+        from playground import replay
+
+        temp = self.root / "private-tmp"
+        temp.mkdir()
+        original = experiments._prompt
+
+        def check_prompt(db, *args):
+            self.assertEqual(db.parent.parent, temp)
+            return original(db, *args)
+
+        def probe(*args, cwd, **kwargs):
+            self.assertEqual(Path(cwd).parent, temp)
+            return subprocess.CompletedProcess(args, 0, "{}")
+
+        with patch.dict(os.environ, TMPDIR=str(temp)), patch.object(tempfile, "tempdir", None):
+            with self.subTest("runner"), patch.object(experiments, "_prompt", check_prompt):
+                self.assertEqual(self.batch(), 0)
+            with self.subTest("replay"), patch.object(replay.subprocess, "run", probe):
+                replay.observe("unused", {})
+
+    def test_runs_above_200_refused_before_setup(self):
+        with patch.object(experiments, "_output", side_effect=AssertionError("batch started")):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(experiments.run("export-order", "plain", "codex", 201, self.out), 2)
+        self.assertEqual(err.getvalue().splitlines(), ["Choose at most 200 runs."])
+        self.assertFalse(self.out.exists())
+        # The upper endpoint reaches the agent. Its first error stops the batch.
+        self.fake("codex", "playground-refusal")
+        self.assertEqual(self.batch(count=200), 2)
+        self.assertIn("authentication required", self.records()[0]["error"])

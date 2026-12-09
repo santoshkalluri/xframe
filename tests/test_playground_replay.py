@@ -2,7 +2,9 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -88,6 +90,59 @@ class ReplayGate(unittest.TestCase):
             expected = json.loads((variant / "expected.json").read_text())
             self.assertEqual(expected["checks"], [[0, True]])
             self.assertIn("updated second-evidence-case", output.getvalue())
+
+
+    def test_merged_replay_receipts(self):
+        case = json.loads((replay.CASES / "catchup/case.json").read_text())
+        actual = replay.observe("catchup", case)
+        expected = json.loads((replay.CASES / "catchup/expected.json").read_text())
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual["kept"], ["kept: 0 of your rules"])
+
+    def test_replay_waits_for_probe_exit(self):
+        real_run = subprocess.run
+
+        def until_exit(*args, **kwargs):
+            self.assertIsNone(kwargs.get("timeout"), "a slow case must finish on its exit event")
+            return real_run(*args, **kwargs)
+
+        case = json.loads((replay.CASES / "evidence/case.json").read_text())
+        with self.subTest("probe exit"), patch.object(subprocess, "run", until_exit):
+            self.assertEqual(replay.observe("evidence", case)["checks"], [[0, True]])
+            truncated = json.loads((replay.CASES / "reopen/case.json").read_text())
+            truncated["turns"][-1] = {"agent": "codex", "events": []}
+            self.assertEqual(replay.observe("reopen", truncated)["outcomes"][-1], "crashed")
+
+        # The receiver can emit the entire stream before the reader saves a single row.
+        with self.subTest("tool completion"), tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, XFRAME_REPLAY_WORK=tmp, XFRAME_REPLAY_INPUT=tmp + "/streams.json"):
+                with patch.object(sys, "path", sys.path.copy()):
+                    stand_in = runpy.run_path(str(replay.ROOT / "tests/fakes/replay-agent"))
+                packets = list(stand_in["packets"](case["turns"][0], "session", "turn"))
+            completion = packets[1]["params"]["item"]
+            self.assertLess(completion["completedAtMs"], (Path(tmp) / "note.txt").stat().st_ctime_ns // 10**6)
+
+    def test_reopen_rejects_first_line_archive(self):
+        # Apply the tester's renderer change only in a fresh replay process.
+        script = """
+import inspect, json, sys
+from playground import replay
+import scrollback
+source = inspect.getsource(scrollback.render)
+old = 'say(data.get("text", ""))'
+assert source.count(old) == 1
+exec(source.replace(old, 'say(data.get("text", "").partition(chr(10))[0])'), vars(scrollback))
+print(json.dumps(replay.run_probe("reopen", json.load(sys.stdin))))
+"""
+        directory = replay.CASES / "reopen"
+        observed = subprocess.run([sys.executable, "-c", script], input=(directory / "case.json").read_text(),
+                                  cwd=replay.ROOT, capture_output=True, text=True, check=True)
+        archive = json.loads(observed.stdout)["archive"]
+        expected = json.loads((directory / "expected.json").read_text())["archive"]
+        self.assertNotEqual(archive, expected, "first-line-only archive passed reopen")
+        self.assertIn("Resumed from the saved checkpoint.", archive)
+        self.assertNotIn("The next note is ready.", archive)
+        self.assertIn("The next note is ready.", expected)
 
 
 if __name__ == "__main__":

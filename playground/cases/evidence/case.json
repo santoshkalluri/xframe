@@ -15,7 +15,8 @@
               "id": "check",
               "command": "pytest -q",
               "cwd": "$WORK",
-              "status": "inProgress"
+              "status": "inProgress",
+              "startedAtMs": 1700000000000
             }
           }
         },
@@ -32,12 +33,10 @@
               "status": "completed",
               "exitCode": 0,
               "aggregatedOutput": "1 passed",
-              "durationMs": 40
+              "durationMs": 40,
+              "completedAtMs": 1700000000040
             }
           }
-        },
-        {
-          "after_tool": "check"
         },
         {
           "write": {

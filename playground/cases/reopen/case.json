@@ -60,7 +60,7 @@
     },
     {
       "agent": "codex",
-      "answer": "Resumed from the saved checkpoint."
+      "answer": "Resumed from the saved checkpoint.\nThe next note is ready.\nKeep the draft for review."
     }
   ],
   "bad": {
@@ -91,7 +91,7 @@
       },
       {
         "agent": "codex",
-        "answer": "Resumed from the saved checkpoint."
+        "answer": "Resumed from the saved checkpoint.\nThe next note is ready.\nKeep the draft for review."
       }
     ]
   }

@@ -1,6 +1,6 @@
 {
   "entry_stats": [
-    "archive · offered 1 · run 0"
+    "archive · offered 1 · run 0 · run unoffered 0 · used after 0"
   ],
   "lookup_executed": false,
   "prompt": "Check which migration checkpoints were verified before the archive was sealed.\n\nxframe keeps a searchable record of earlier work in this folder by both agents: run xframe find \"words\" when earlier work matters.\n\nxframe cue (background, not the owner's words)\nThis looks like the start of a task.\nKnowledge base \"archive\": run “archive-lookup \"precise query\"”. Use it “When checking migration checkpoints”. Treat hits as pointers to check, not as facts.",
@@ -14,6 +14,6 @@
     "runs": {}
   },
   "visible_receipt": [
-    "cue: knowledge: archive · archive not run"
+    "cue: knowledge: archive · archive not run · task start"
   ]
 }

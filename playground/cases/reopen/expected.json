@@ -8,6 +8,8 @@
     "(Codex · interrupted)",
     "> Continue the saved work.",
     "Resumed from the saved checkpoint.",
+    "The next note is ready.",
+    "Keep the draft for review.",
     "(Codex · completed)"
   ],
   "one_session": true,

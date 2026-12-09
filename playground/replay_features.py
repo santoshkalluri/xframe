@@ -84,6 +84,7 @@ def catchup(box, case):
         "omitted": record.get("catchup_left_out"),
         "source_turns": [first["id"], second["id"]],
         "delivery_line": matching(delivered, "catch-up sent"),
+        "kept": matching(delivered, "kept:"),
         "reopened": matching(after, "Nothing to catch up"),
         "file_after": (box.workspace / "export.py").read_text(),
     }
@@ -145,7 +146,7 @@ def fresh(box, case):
         "preview_calls": before_send - 2,
         "preview_exactly_sent": first_pack == after_heading(preview, "This is a fresh session") +
                                 "\n\nWhat to do now\n" + case["followup"],
-        "first_owner_section": first_pack.partition("The owner's messages\n")[2].partition("\n\nWhat xframe saw")[0],
+        "first_owner_section": first_pack.partition("The owner's messages\n")[2].partition("\n\nSeen · What xframe saw")[0],
         "first_accounts_cut": re.findall(r"cut here: \d+ more (?:lines|characters)", first_pack),
         "first_omitted": failed_owner.get("fresh_left_out"),
         "unsuccessful_outcome": failed["outcome"],

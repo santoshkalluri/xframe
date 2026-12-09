@@ -19,6 +19,8 @@
     "changed  note.txt",
     "Commands in this reply",
     "exit 0  0.040 s · names a test runner · ended before the last change xframe saw · pytest -q",
-    "Source version · folder snapshot $SNAPSHOT"
+    "Source version · folder snapshot $SNAPSHOT",
+    "MCP: 0 calls · 0 failed",
+    "hooks: 0 ran · 0 blocked"
   ]
 }
