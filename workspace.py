@@ -1477,9 +1477,16 @@ OK_STATES = ("clean", "xframe", "agent", "once")
 
 # /simple: a standing style line added under every message xframe sends to an agent (never to the
 # plan prompt, never in an agent's own window). On unless switched off; the owner may set his own.
-SIMPLE_LINE = ("Talk like a normal person: friendly, a bit funny, emojis are fine. No paragraphs: short lines "
-               "or bullets, one idea per line. Easy words; explain any hard word. Keep every detail: names, "
-               "numbers, files, what is not done.")
+# The line was rewritten on 2026-12-09 after the owner said simple mode "puts a whole dump on my head":
+# under the first line ("keep every detail", "one idea per line") half of the real replies were longer
+# than one window. What it asks for now: understood on the first read, the answer first, a bounded length.
+SIMPLE_LINE = ("Talk like a normal person: friendly, a bit funny, emojis are fine. I must understand it the first "
+               "time I read it: easy words, short sentences, and say what a thing is before you use its name (no "
+               "short forms, labels or names I have not seen). Answer first, in one or two lines. Then only what I "
+               "need to know or do next: about 8 short lines at most, unless I ask for something long (code, a "
+               "full list, a plan). No walk-through of what you did and no list of everything you checked. Never "
+               "leave out a failure, something not done, or a number or file name I need. If there is more to "
+               "tell, say so in one last line.")
 
 
 def simple_on(db):

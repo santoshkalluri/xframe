@@ -12,8 +12,8 @@ import tty
 from mock_phase2 import B, BAND, COLOUR, DIM, GREEN, RED, X, YELLOW, Demo, Quit, cut
 
 LINE = ["Talk like a normal person: friendly, a bit funny, emojis are fine.",
-        "No paragraphs: short lines or bullets, one idea per line. Easy words.",
-        "Keep every detail: names, numbers, files, what is not done."]
+        "I must understand it the first time I read it. Answer first.",
+        "Then only what I need: about 8 short lines. Never leave out a failure."]
 
 
 def band(text, agent="Codex", width=78):
