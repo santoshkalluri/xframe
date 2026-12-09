@@ -16,7 +16,8 @@ FIELDS = (
     "replies", "failed", "stopped_by_owner", "tool_calls", "failed_tool_calls",
     "mcp_calls", "hooks_blocked", "checks_passed", "checks_failed", "files_changed",
     "compactions", "hints_offered", "hints_used", "knowledge_offered", "knowledge_used",
-    "review_requests", "accepted", "needs_revision", "no_verdict", "unrecognized_verdict",
+    "review_requests", "accepted", "needs_revision", "insufficient_evidence", "incorrect_conclusion",
+    "blocked", "human_judgment_required", "no_verdict", "unrecognized_verdict",
     "review_failed", "review_interrupted", "review_outcome_missing",
 )
 
@@ -88,11 +89,13 @@ def _review(db, cache, turn, source, outcome):
                                  "ORDER BY seq", (source,)):
             data = _object(raw)
             if type(data.get("reviewer_turn")) is int:
-                verdicts[data["reviewer_turn"]] = data.get("verdict")
+                verdicts[data["reviewer_turn"]] = data.get("reviewer_verdict", data.get("verdict"))
         cache[source] = verdicts
     verdict = cache[source].get(turn)
     if not isinstance(verdict, str):
         return "review_outcome_missing"
+    if verdict in ("insufficient evidence", "incorrect conclusion", "blocked", "human judgment required"):
+        return verdict.replace(" ", "_")
     return {"accepted": "accepted", "needs revision": "needs_revision",
             "none given": "no_verdict"}.get(verdict, "unrecognized_verdict")
 
@@ -339,6 +342,8 @@ def render(data):
     if columns[-1]["review_requests"]:
         row("Accepted / revise", "accepted", "needs_revision")
         for label, *keys in (
+                ("Insufficient evidence", "insufficient_evidence"), ("Incorrect conclusion", "incorrect_conclusion"),
+                ("Blocked", "blocked"), ("Human judgment required", "human_judgment_required"),
                 ("No verdict / other", "no_verdict", "unrecognized_verdict"),
                 ("Review failed / stopped", "review_failed", "review_interrupted"),
                 ("Outcome not recorded", "review_outcome_missing")):

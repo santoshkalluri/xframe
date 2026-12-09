@@ -198,7 +198,7 @@ def owner_questions(text):
 
 
 def _owner(data):
-    if any(data.get(k) for k in ("plan", "advice", "review_turn", "automatic")):
+    if any(data.get(k) for k in ("plan", "advice", "review_turn", "revision_of", "automatic")):
         return ""
     if "memory_owner_words" in data:
         return data["memory_owner_words"]
@@ -236,9 +236,12 @@ def user_event(db, turn, data, event_id=None):
 def _apply_words(db, turn, chat, sid, rules, questions):
     for sentence in rules:
         _record(db, chat, turn, sentence)
-    if db.execute("SELECT 1 FROM chat_questions WHERE chat=? AND speaker='agent' LIMIT 1", (chat,)).fetchone():
+    if db.execute("SELECT 1 FROM chat_questions WHERE chat=? AND speaker IN ('agent','reviewer') LIMIT 1",
+                  (chat,)).fetchone():
         for entry in _related(db, chat, sid):
-            db.execute("DELETE FROM chat_questions WHERE chat=? AND session=? AND speaker='agent'", (chat, entry))
+            db.execute("""DELETE FROM chat_questions WHERE chat=? AND
+                (session=? AND speaker IN ('agent','reviewer') OR
+                 speaker='reviewer' AND EXISTS (SELECT 1 FROM turns WHERE id=chat_questions.turn AND native_id=?))""", (chat, entry, entry))
     for asked in questions:
         _save_question(db, chat, sid, turn, "owner", asked)
 
@@ -284,6 +287,18 @@ def _related(db, chat, sid):
 def _save_question(db, chat, sid, turn, speaker, words):
     db.execute("INSERT OR REPLACE INTO chat_questions(chat,session,turn,speaker,words) VALUES(?,?,?,?,?)",
                (chat, sid, turn, speaker, words))
+
+
+def review_question(db, source, result):
+    place = _place(db, source)
+    if not place:
+        return
+    chat, sid = place
+    db.execute("""DELETE FROM chat_questions WHERE chat=? AND speaker='reviewer' AND turn IN (
+        SELECT json_extract(payload,'$.reviewer_turn') FROM turn_events WHERE turn_id=? AND kind='chat_review')""",
+               (chat, source))
+    if words := result.get("question"):
+        _save_question(db, chat, sid, result["reviewer_turn"], "reviewer", words)
 
 
 def _fields(raw):
@@ -406,16 +421,17 @@ def command(db, chat, argument):
 def _questions(db, chat, names=None, *, bounded=False):
     column = "substr(q.words,1,?)" if bounded else "q.words"
     args = (LIMIT + 1, chat) if bounded else (chat,)
+    speakers = "('agent')" if bounded else "('agent','reviewer')"
     query = f"""SELECT q.turn,q.speaker,{column},t.agent,q.session FROM chat_questions q
                 JOIN turns t ON t.id=q.turn WHERE q.chat=? AND
-                (q.speaker='agent' OR t.outcome IN ('failed','crashed','interrupted'))
+                (q.speaker IN {speakers} OR t.outcome IN ('failed','crashed','interrupted'))
                 ORDER BY q.turn DESC"""
     if bounded:
         query += " LIMIT ?"
         args += (MAX_ROWS + 1,)
     for turn, speaker, words, agent, sid in db.execute(query, args):
-        name = (names or {}).get(sid) or agents.name(agent)
-        origin = name if speaker == "agent" else f"owner to {name}"
+        name = (None if speaker == "reviewer" else (names or {}).get(sid)) or agents.name(agent)
+        origin = name if speaker != "owner" else f"owner to {name}"
         yield turn, origin, redact.terminal(words)
 
 

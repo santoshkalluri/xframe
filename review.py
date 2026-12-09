@@ -1,5 +1,6 @@
 """Build a manual review from the ordinary chat's saved observations."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import islice
@@ -7,8 +8,10 @@ import json
 from pathlib import Path
 import re
 import time
+import uuid
 
 import agents
+import chat_memory
 import history
 import folder_snapshot
 import reply_pack
@@ -26,6 +29,10 @@ CHAT_ONLY = "/review is for chat replies."
 VERDICTS = {
     "accepted": ("accepted", "accept", "approve", "approved", "lgtm", "looks good"),
     "needs revision": ("needs revision", "needs changes", "revise", "reject", "rejected", "changes requested"),
+    "insufficient evidence": ("insufficient evidence",),
+    "incorrect conclusion": ("incorrect conclusion",),
+    "blocked": ("blocked",),
+    "human judgment required": ("human judgment required",),
 }
 _VERDICT_PREFIX = re.compile(r"""^\s*(?:(?:[>*_+\-•"'“‘]|\d+[.)])\s*)*verdict[*_]*:""", re.I)
 _VERDICT_EDGES = " \t*_\"'“”‘’"
@@ -34,25 +41,19 @@ INSTRUCTIONS = (
     "to write goes in a NEW folder that you make with `mktemp -d`; never use or remove a folder with a fixed "
     "name; keep it small (no copies of data, no run that writes without end: give every command you start a "
     "time limit); remove your folder when you finish.\n"
-    "Your job is to find out whether the owner's problem is really gone. It is not to check that the first "
-    "agent's account is consistent.\n"
-    "1. From the owner's message alone, list the owner's points: each thing the owner saw go wrong or asked "
-    "for.\n"
-    "2. Try each point yourself on the changed program, through the path the owner uses: the real program "
-    "with its real keys and commands, with stand-in or generated input where a real service would be needed. "
-    "Then try to make the same point go wrong again by other ordinary ways an owner would reach it (another "
-    "starting state, another order of the same keys, the other agent selected). The first agent's own tests "
-    "do not count as proof: the one who made the change wrote them. To compare with the code before the "
-    "change use `git show` or a `git worktree` in a temporary folder; never `git stash` or `git checkout` "
-    "in the project.\n"
-    "3. Then read the change for other faults.\n"
+    "Your job is to find out whether the owner's problem is really gone.\n"
+    "List each requirement from the owner's message. Try each yourself in the real program with its real keys "
+    "and commands. Use stand-ins or generated input for external services. Try another starting state, key "
+    "order or selected agent. The writer's tests alone cannot prove a fix. Compare each claim with the "
+    "evidence and name any contradiction. Read the change for other faults. To compare the old code, use "
+    "`git show` or a temporary `git worktree`. Never use `git stash` or `git checkout` in the project.\n"
     "The verdict is about the owner's points only:\n"
-    "- `accepted`: you saw every one of the owner's points work yourself, and none of your other ways made "
-    "one go wrong.\n"
-    "- `needs revision`: at least one of the owner's points still goes wrong in some ordinary way, also when "
-    "the change made it rarer and also when that way behaved the same before the change. If you would write "
-    "a point under 'still open', this is the verdict.\n"
-    "If you could not try one of the owner's points, say what evidence is missing in your explanation.\n"
+    "- accepted: you saw every point work, including the other ways you tried.\n"
+    "- needs revision: a requested part is missing or still needs a change. Say which.\n"
+    "- insufficient evidence: the reply may be right but neither you nor xframe saw proof. Name the missing check.\n"
+    "- incorrect conclusion: you saw the claim go wrong. Say where and what happened.\n"
+    "- blocked: you could not check. Say what you could not reach.\n"
+    "- human judgment required: only the owner can settle this question of taste or risk. Ask the question.\n"
     "Faults that are not one of the owner's points go under the heading `Other findings` and never change "
     "the verdict.\n"
     "After the verdict line give one line per owner's point: the point, what you tried, what you saw.\n"
@@ -78,6 +79,9 @@ class Source:
     attached: str = ""
     skipped: str = ""
     aware_row: str = ""          # the short row of what xframe added to the owner's message
+    root: int = 0
+    round: int = 1
+    followup: str = ""
 
 
 class Request(str):
@@ -85,6 +89,8 @@ class Request(str):
     def __new__(cls, pack, source, source_name, reviewer_name):
         request = super().__new__(cls, pack)
         request.source_id = source.id
+        request.root = source.root or source.id
+        request.round = source.round
         request.folder = source.folder
         request.reviewer_name = reply_pack.safe(reviewer_name)
         request.reviewed_files = [
@@ -112,6 +118,13 @@ class Recorded:
 def named(argument, agent, *labels):
     names = (agent, agents.name(agent), getattr(agents.get(agent), "command_name", agent), *labels)
     return argument.casefold().lstrip("/") in {label.casefold() for label in names}
+
+
+def _with_steering(owner, messages):
+    ordered = sorted(messages, key=lambda data: data.get("mid_order", 0))
+    steered = [f"(sent during the reply)\n{words}" for data in ordered
+               if (words := reply_pack.owner_words(data)).strip()]
+    return "\n\n".join(filter(None, (owner, *steered)))
 
 
 def _select(db, conversation, native_id):
@@ -150,10 +163,7 @@ def _select(db, conversation, native_id):
                                else "The newest turn failed; this reviews the reply before it.")
                 continue
             if messages:
-                messages.sort(key=lambda data: data.get("mid_order", 0))
-                steered = [f"(sent during the reply)\n{words}" for data in messages
-                           if (words := reply_pack.owner_words(data)).strip()]
-                owner = "\n\n".join(filter(None, (owner, *steered)))
+                owner = _with_steering(owner, messages)
             return turn_id, native_id, agent, asked, owner, bool(messages), skipped
     return None
 
@@ -185,9 +195,24 @@ def latest(db, conversation, folder, native_id):
     attached_id = asked.get("relay_turn")
     attached = (reply_pack.attached_text(asked) if note and type(attached_id) is int
                 and attached_id != turn_id else "")
+    root = asked.get("review_root", turn_id)
+    followup = ""
+    if root != turn_id:
+        sent_back = reply_pack.owner_words(asked)
+        followup = reply_pack.bounded_owner(sent_back, ATTACHED_LIMIT)
+        later_owner_words = owner.removeprefix(sent_back).strip()
+        original = [data for _, data in history.user_messages(db, root)]
+        if original:
+            first = original[0]
+            assignment = _with_steering(reply_pack.owner_words(first), original[1:])
+            owner = "\n\n".join(filter(None, (assignment, later_owner_words)))
+            note = reply_pack.attachment_note(first)
+            attached_id = first.get("relay_turn")
+            attached = reply_pack.attached_text(first) if note and type(attached_id) is int and attached_id != root else ""
     return Source(turn_id, agent, Path(path_from_key(session["workspace"]) if session else folder),
                   owner, claim, book, reply_pack.failed_output(db, turn_id, book), note, attached, skipped,
-                  asked.get("aware_row") or "")
+                  aware_row=asked.get("aware_row") or "", root=root, round=asked.get("review_round", 1),
+                  followup=followup)
 
 
 def _files(source, room):
@@ -253,6 +278,8 @@ def pack(source):
     if source.skipped or source.aware_row:
         parts.append("xframe's message\n" + "\n".join(filter(None, (
             source.skipped, reply_pack.bounded(source.aware_row, 400)))))
+    if source.followup:
+        parts.append("Previous review sent to the writer\n" + source.followup)
     if source.attached:
         parts.append("Attached to the owner's message (an agent's account, not evidence)\n"
                      + reply_pack.bounded(source.attached, ATTACHED_LIMIT, tail=True))
@@ -277,13 +304,296 @@ def verdict_for(answer):
     return "none given"
 
 
-def record(log, request, agent, model, book, verdict):
+REVISE = {"needs revision", "incorrect conclusion", "insufficient evidence"}
+LIMIT_REASON = "Two review rounds finished without acceptance. Your decision is needed."
+CLOSED = "closed by the owner"
+
+
+def last_result(db, source):
+    row = db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='chat_review' "
+                     "ORDER BY seq DESC LIMIT 1", (source,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def reviewer_source(db, native_id):
+    """A follow-up typed on the reviewer's entry belongs to its most recent review."""
+    row = db.execute("""SELECT id FROM turns WHERE native_id=? AND task_id IS NULL AND outcome='completed'
+                        ORDER BY finished DESC,id DESC LIMIT 1""", (native_id,)).fetchone()
+    if row:
+        asked = next(history.user_messages(db, row[0]), (None, {}))[1]
+        if source := asked.get("review_turn"):
+            result = last_result(db, source)
+            if result and result["reviewer_turn"] == row[0]:
+                writer = db.execute("SELECT native_id FROM turns WHERE id=?", (source,)).fetchone()
+                return source, writer[0], result
+
+
+def stop_reason(db, conversation, root):
+    row = chain_row(db, conversation, root)
+    if row:
+        result = json.loads(row[1])
+        if result.get("limit") or result.get("closed"):
+            return next_step(result)
+        if result.get("round", 1) >= 2:
+            return "This reply was accepted after two review rounds."
+    return ""
+
+
+def remaining(result):
+    return result and not result.get("closed") and result["verdict"] != "accepted"
+
+
+def next_step(result, *, plain=False):
+    if result.get("closed"):
+        return CLOSED
+    if result.get("limit"):
+        return LIMIT_REASON
+    verdict = result["verdict"]
+    key = "/review revise" if plain else "ctrl+r"
+    if verdict in REVISE:
+        return key + (" asks the writer to run the missing check and show its output"
+                      if verdict == "insufficient evidence" else " sends the reviewer's points to the writer")
+    if verdict == "blocked":
+        return result.get("detail") or "The reviewer did not say what was missing."
+    if verdict == "human judgment required":
+        if not result.get("question"):
+            return "The reviewer gave no question. /review done closes this review."
+        return "Your decision · /review done closes this review."
+    return ""
+
+
+class Revision(str):
+    def __new__(cls, source, result, points):
+        words = ("Run the missing check and show its output. Keep the work as it is."
+                 if result["verdict"] == "insufficient evidence" else
+                 "Revise your reply to address the reviewer's points.")
+        message = super().__new__(cls, words + "\n\n" + points)
+        message.source_id = source.id
+        message.root = source.root
+        message.round = result.get("round", 1) + 1
+        message.reviewer_turn = result["reviewer_turn"]
+        return message
+
+
+def revision(db, source):
+    result = last_result(db, source.id)
+    if not remaining(result) or result["verdict"] not in REVISE or result.get("limit"):
+        return None
+    points = "\n\n".join(reply_pack.answer_text(data)
+                          for data in reversed(list(history.final_answers(db, result["reviewer_turn"]))))
+    return Revision(source, result, points or result["verdict"])
+
+
+def chain_row(db, conversation, root):
+    return db.execute("""SELECT e.id,e.payload FROM turns t JOIN turn_events e ON e.turn_id=t.id
+        WHERE (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
+            (SELECT native_id FROM agent_sessions WHERE conversation=?)))
+          AND t.task_id IS NULL AND e.kind='chat_review'
+          AND coalesce(json_extract(e.payload,'$.root'),e.turn_id)=?
+        ORDER BY e.id DESC LIMIT 1""", (conversation, conversation, root)).fetchone()
+
+
+@contextmanager
+def cycle_lock(db, conversation, root):
+    # Reviewers in different windows can have different native session locks.
+    key = uuid.uuid5(uuid.NAMESPACE_URL, f"xframe/review/{conversation}/{root}")
+    lock = sessions.SessionLock(db, key)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def close_target(argument):
+    match = re.fullmatch(r"done +([1-9][0-9]{0,17})", argument, re.I)
+    return int(match[1]) if match else None
+
+
+def close(db, conversation, source_id):
+    try:
+        with cycle_lock(db, conversation, source_id), db:
+            return _close(db, conversation, source_id)
+    except sessions.ProtocolError as exc:
+        return str(exc)
+
+
+def _close(db, conversation, source_id):
+    db.execute("BEGIN IMMEDIATE")
+    row = chain_row(db, conversation, source_id)
+    if not row or not remaining(result := json.loads(row[1])):
+        roots = [str(root) for _, root, _ in open_reviews(db, conversation)]
+        if roots:
+            return "Open review turns: " + ", ".join(roots) + ". Use /review done TURN."
+        return "No open review on this reply."
+    db.execute("UPDATE turn_events SET payload=json_set(payload,'$.closed',?) WHERE id=?", (CLOSED, row[0]))
+    db.execute("DELETE FROM chat_questions WHERE chat=? AND turn=? AND speaker='reviewer'",
+               (conversation, result["reviewer_turn"]))
+    return CLOSED
+
+
+def open_reviews(db, conversation=None):
+    # One current decision per original reply, including decisions made on a revision.
+    scope = "" if conversation is None else """
+        AND (t.conversation=? OR (t.conversation IS NULL AND t.native_id IN
+             (SELECT native_id FROM agent_sessions WHERE conversation=?)))"""
+    args = () if conversation is None else (conversation, conversation)
+    return db.execute(f"""WITH latest AS (
+        SELECT coalesce(t.conversation,s.conversation,t.native_id) chat, e.payload,
+            coalesce(json_extract(e.payload,'$.root'),e.turn_id) root,
+            row_number() OVER (PARTITION BY coalesce(json_extract(e.payload,'$.root'),e.turn_id)
+                               ORDER BY e.id DESC) pos
+        FROM turns t JOIN turn_events e ON t.id=e.turn_id JOIN agent_sessions s ON s.native_id=t.native_id
+        WHERE e.kind='chat_review' AND t.task_id IS NULL AND json_valid(e.payload) {scope})
+        SELECT chat,root,json_extract(payload,'$.reviewer_turn') FROM latest WHERE pos=1
+            AND json_extract(payload,'$.verdict')!='accepted' AND coalesce(json_extract(payload,'$.closed'),0)=0
+        ORDER BY root""", args)
+
+
+def pending_steps(db, conversation):
+    latest = dict((root, reviewer) for _, root, reviewer in open_reviews(db, conversation))
+    if latest:
+        offers = db.execute("""SELECT json_extract(e.payload,'$.root'),t.id FROM turns t JOIN turn_events e
+            ON t.id=e.turn_id WHERE t.conversation=? AND e.kind='chat_review_offer'
+            AND json_extract(e.payload,'$.revision')""", (conversation,))
+        for root, revised_turn in offers:
+            if root in latest and revised_turn > latest[root]:
+                del latest[root]
+    return set(latest.values())
+
+
+def open_counts(db, conversation=None):
+    counts = {}
+    for chat, _, _ in open_reviews(db, conversation):
+        counts[chat] = counts.get(chat, 0) + 1
+    return counts
+
+
+def open_label(count):
+    return f"{count} review{'' if count == 1 else 's'} open" if count else ""
+
+
+# Require a completion claim in prose and a change observed in the evidence book.
+_FINISHED = re.compile(r"^(?:all +)?(?:done|finished|completed|implemented|fixed)\b"
+                       r"|^(?:I|we)(?:['’]ve| have)? (?:finished|completed|implemented|fixed)\b"
+                       r"|\b(?:work|task|change|implementation|fix) (?:is |was )?(?:complete|done|finished)\b"
+                       r"|\b(?:changes|tasks) (?:are|were) (?:complete|done|finished)\b", re.I)
+_UNFINISHED = re.compile(r"\b(?:not (?:yet )?(?:done|finished|complete)|still (?:working|in progress)"
+                         r"|work in progress|unfinished)\b", re.I)
+
+
+def eligible(answer, book):
+    if not book or not any(f.get("kind") not in (None, "reported") for f in book.get("files", ())):
+        return False
+    claim = False
+    fence = None
+    for raw in answer.splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            marker = line[:3]
+            fence = None if fence == marker else fence or marker
+        elif not fence and not line.startswith(">"):
+            if _UNFINISHED.search(line):
+                return False
+            claim = claim or bool(_FINISHED.search(line.lstrip("#*- ")))
+    return claim
+
+
+@dataclass
+class Offer:
+    root: int
+    revision: bool
+
+
+def reviewer_for(writer, available):
+    other = "claude" if writer == "codex" else "codex"
+    if other in available:
+        return other
+    return next((agent for agent in available if agent != writer), writer)
+
+
+def available(ws, agent):
+    status = ws.status(agent)
+    return status.installed and status.state not in ("not logged in", "cannot start", "native only")
+
+
+def saved_offer(db, turn, logged=None):
+    """Old chats can offer the same action from the evidence they already have."""
+    if not turn:
+        return None
+    if logged is None:
+        row = db.execute("SELECT payload FROM turn_events WHERE turn_id=? AND kind='chat_review_offer'",
+                         (turn,)).fetchone()
+        offer = json.loads(row[0]) if row else None
+    else:
+        offer = next((data for kind, data in logged if kind == "chat_review_offer"), None)
+    if offer is not None:
+        if offer.get("revision") and (last_result(db, offer["root"]) or {}).get("closed"):
+            return None
+        return offer
+    if logged is None:
+        asked = next(history.user_messages(db, turn), (None, {}))[1]
+        book = history.reply_evidence(db, turn)
+        answer = history.final_answer(db, turn)
+    else:
+        asked = next((data for kind, data in logged if kind == "user"), {})
+        book = next((data for kind, data in logged if kind == "chat_evidence"), {})
+        answer = next((data for kind, data in reversed(logged) if kind == "text" and not data.get("partial")), {})
+    if (asked.get("skill_ordinary") is False or "catchup_turns" in asked
+            or any(asked.get(key) for key in ("automatic", "plan", "advice", "review_turn", "fresh_divider"))):
+        return None
+    if eligible(answer.get("text", ""), book):
+        return {"revision": False}
+
+
+def key_action(db, conversation, native_id):
+    followed = reviewer_source(db, native_id)
+    if followed and remaining(followed[2]) and followed[2]["verdict"] in REVISE:
+        return "revise", followed[0]
+    turn = latest_id(db, conversation, native_id)
+    result = last_result(db, turn)
+    if remaining(result) and result["verdict"] in REVISE:
+        return "revise", turn
+    if not result and saved_offer(db, turn):
+        return "", turn
+    return None
+
+
+def offer_text(writer, agent, revised=False, *, plain=False):
+    name = agents.name(agent)
+    key = "/review" if plain else "ctrl+r"
+    action = f"{key} asks {name}" + (" in a fresh session" if agent == writer else "")
+    return ("revision ready" if revised else "not reviewed") + " · " + action
+
+
+def record(log, request, agent, model, book, verdict, answer=""):
+    root = getattr(request, "root", request.source_id)
+    round_number = getattr(request, "round", 1)
+    previous = last_result(log.db, request.source_id)
+    if previous:
+        round_number = max(round_number, previous.get("round", 1) + 1)
+    limited = round_number >= 2 and verdict != "accepted"
     result = {
         "reviewer_turn": log.turn_id, "agent": agent,
         "name": request.reviewer_name, "model": model,
-        "verdict": verdict,
+        "verdict": "human judgment required" if limited else verdict,
+        "round": min(round_number, 2), "root": root,
         "time": time.time(), "no_command": book is not None and not book["commands"],
     }
+    if limited:
+        result.update(limit=True, reviewer_verdict=verdict)
+    if verdict in ("blocked", "human judgment required"):
+        saved = reversed(list(history.final_answers(log.db, log.turn_id)))
+        rationale = "\n\n".join(reply_pack.answer_text(data) for data in saved) or reply_pack.safe(answer)
+        lines = [line for line in rationale.splitlines() if not _VERDICT_PREFIX.match(line)]
+        if verdict == "blocked":
+            reasons = [line.strip() for line in lines if line.strip()]
+            result["detail"] = next((line for line in reasons if re.search(
+                r"\b(could not|couldn['’]t|cannot|can['’]t|missing|unavailable|no access)\b", line, re.I)),
+                reasons[0] if reasons else "")
+        else:
+            if question := next(chat_memory.owner_questions("\n".join(lines)), ""):
+                result["question"] = question
     if files := getattr(request, "reviewed_files", None):
         result["reviewed_files"] = files
     log.event("chat_review", for_turn=request.source_id, **result)
@@ -291,12 +601,14 @@ def record(log, request, agent, model, book, verdict):
 
 
 def line(result):
-    verdict = reply_pack.safe(verdict_label(result))
+    verdict = reply_pack.safe(result.get("reviewer_verdict") or verdict_label(result))
+    if result.get("limit") and verdict != "human judgment required":
+        verdict += " · human judgment required"
     name = reply_pack.safe(result.get("name") or agents.name(result["agent"]))
     suffix = " · the reviewer ran no command" if result.get("no_command") else ""
     if result.get("show_file_change"):
         suffix += CHANGED
-    return f"reviewed by {name}: {verdict}{suffix}"
+    return f"reviewed by {name}: {verdict}{suffix}" + (" · " + CLOSED if result.get("closed") else "")
 
 
 CHANGED = " · files changed since this review"

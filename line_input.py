@@ -25,7 +25,7 @@ except ImportError:  # Plain mode also works without the terminal UI dependencie
 
 _START = "\x1b[200~"
 _END = "\x1b[201~"
-_SPECIAL = re.compile(r"\r\n|[\r\n\x1b\x01\x04\x05\x08\x15\x17\x7f]")
+_SPECIAL = re.compile(r"\r\n|[\r\n\x1b\x01\x04\x05\x08\x12\x15\x17\x7f]")
 _ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O[ABCDHF]"
                      r"|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\)")
 _ESCAPE_PREFIX = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|O|\][^\x07\x1b]*\x1b?|[PX^_][^\x1b]*\x1b?)?")
@@ -35,7 +35,7 @@ _KEYS = {
        for char, key in zip("ABCDHF", ("up", "down", "right", "left", "home", "end"))},
     "\x1b[1~": "home", "\x1b[7~": "home", "\x1b[4~": "end", "\x1b[8~": "end", "\x1b[3~": "delete",
     "\x01": "home", "\x05": "end", "\x04": "eof", "\x08": "backspace", "\x7f": "backspace",
-    "\x15": "clear", "\x17": "word",
+    "\x12": "review", "\x15": "clear", "\x17": "word",
     "\r": "enter", "\n": "enter", "\r\n": "enter",
 }
 
@@ -79,6 +79,8 @@ def _previous_character(text, cursor):
 
 
 class TerminalInput:
+    REVIEW = object()
+
     def __init__(self):
         self.fd = sys.stdin.fileno()
         self.original = termios.tcgetattr(self.fd)
@@ -185,6 +187,9 @@ class TerminalInput:
             return await operation
         finally:
             loop.remove_reader(self.fd)
+            # A key typed while output was printing cannot accept its next review action.
+            if self.keys:
+                self.keys = deque(item for item in self.keys if item[0] != "review")
             if timeout is not None:
                 timeout.cancel()
 
@@ -198,6 +203,9 @@ class TerminalInput:
         while True:
             while self.keys:
                 key, words = self.keys.popleft()
+                if key == "review" and not draft:
+                    _paint(self.fd, draft, cursor, submit=True)
+                    return self.REVIEW
                 if key == "enter":
                     if draft.strip() and command(draft) is None:
                         self.history.append(draft)

@@ -21,6 +21,7 @@ import chat_evidence
 import history
 import linemode
 import review
+import metrics
 import scrollback
 import sessions
 from agents.base import Tool
@@ -41,7 +42,8 @@ OWNER = "Update the generated notes."
 HEADINGS = ("Owner's message", "Review instructions", "Files xframe saw",
             "Commands xframe saw (run by the first agent)", "The first agent's account (not evidence)")
 CLAIM = HEADINGS[-1]
-VERDICTS = ("accepted", "needs revision")
+VERDICTS = ("accepted", "needs revision", "insufficient evidence", "incorrect conclusion", "blocked",
+            "human judgment required")
 SENT = "/review → Claude Code: Codex's reply · 3 files · 2 commands"
 NO_COMMAND = " · the reviewer ran no command"
 OVERLAP = "Another agent was also working during this reply; some of these changes may be its."
@@ -458,6 +460,7 @@ class Review(unittest.TestCase):
                 self.assertTrue(attached_text.endswith("Last attachment line."))
                 self.assertLessEqual(len(attached_text), 2000)
                 (box.workspace / "note.txt").write_text("Changed after the preview.\n")
+                app.composer.set_value("Attach another reply")
                 await pilot.press("ctrl+r")
                 attached = app.attachment["id"]
                 count = len(box.turn_calls())
@@ -498,7 +501,7 @@ class Review(unittest.TestCase):
         cases += [("No verdict here.\nverdict: accepted", "accepted"),
                   ("verdict: accepted.", "verdict not understood: accepted."),
                   ("**verdict: accepted**", "accepted"),
-                  ("verdict: insufficient evidence", "verdict not understood: insufficient evidence")]
+                  ("verdict: almost there", "verdict not understood: almost there")]
         for first, result in cases:
             with self.subTest(first=first), Sandbox(FAKE_REVIEW_FIRST=first) as box:
                 fixture(box)
@@ -510,6 +513,9 @@ class Review(unittest.TestCase):
                 self.assertIn("reviewed by Claude Code: " + result + NO_COMMAND, out)
                 self.assertGreaterEqual(out.count("reviewed by Claude Code: " + result + NO_COMMAND), 2)
                 self.assertNotIn("verified", out)
+                if result in VERDICTS:
+                    totals = metrics.report(box.db, box.workspace)["folder"]["today"]
+                    self.assertEqual(totals[result.replace(" ", "_")], 1)
                 source, reviewer = box.db.execute("SELECT * FROM turns ORDER BY id").fetchall()
                 self.assertEqual(source["conversation"], reviewer["conversation"])
                 self.assertNotEqual(source["native_id"], reviewer["native_id"])
@@ -554,7 +560,7 @@ class Review(unittest.TestCase):
             plain_partner(box, ws)
             output = line_mode(box, f"/resume {ws.session}", "/review claude")
             self.assertIn("1 file changed during the review, which was look-only", output)
-            self.assertIn("reviewed by Claude Code: verdict not understood: incorrect conclusion" + NO_COMMAND, output)
+            self.assertIn("reviewed by Claude Code: incorrect conclusion" + NO_COMMAND, output)
             self.assertTrue(book(box)["look_only"])
             self.assertEqual([f["path"] for f in book(box)["files"]], ["reviewer.txt"])
             with box.db:
@@ -638,10 +644,11 @@ class Review(unittest.TestCase):
                 await send(pilot, app, "/review claude")
                 self.assertIn("/review → Claude Code", plain_screen(app))
                 await settle(pilot, app, 5)
+                await say(pilot, app, "Fresh assignment for the saved partner [fake:bookquiet]")
                 app.previous_entry = None
                 await send(pilot, app, "/review")
                 self.assertIn("/review → Claude Code", plain_screen(app))
-                await settle(pilot, app, 6)
+                await settle(pilot, app, 7)
                 # Reopen with neither candidate having a saved owner message.
                 with box.db:
                     box.db.execute("UPDATE turn_events SET payload=json_set(payload, '$.plan', 1) "
@@ -657,7 +664,7 @@ class Review(unittest.TestCase):
                 self.assertEqual({choice.cells[0][0] for choice in app.chooser.picker.choices},
                                  {"Claude Code", "mythos"})
                 await pilot.press("enter")
-                await settle(pilot, app, 7)
+                await settle(pilot, app, 8)
             run(box, scenario, size=(146, 44))
 
     def test_review_uses_the_focused_entry_and_refuses_while_it_replies(self):
