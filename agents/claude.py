@@ -361,6 +361,10 @@ class Parser:
         for block in content if isinstance(content, list) else []:
             if isinstance(block, dict) and block.get("type") == "tool_result":
                 tool_id = block.get("tool_use_id", "")
+                if tool_id not in self.tools:
+                    out.append(Tool(tool_id, "result without a start", state="unknown",
+                                    mcp=mcp_metadata("", "")))
+                    continue
                 output = clean(result_text(block.get("content")))
                 failed = bool(block.get("is_error"))
                 tool_name = self.tools.get(tool_id)

@@ -68,7 +68,11 @@ def render(db, native_ids, since, colour=True):
                 elif kind == "tool_end":
                     tools[data.get("id")] = data
                     mark = {"ok": "+", "error": "x", "denied": "-"}.get(data.get("state"), "?")
-                    say(f"  {mark} {data.get('name', '')}  {data.get('summary', '')}", "2")
+                    caption = f"{data.get('name', '')}  {data.get('summary', '')}"
+                    if data.get("hook_blocked") or history.legacy_hook_block(data):
+                        say(f"  - {caption}  blocked by your hook", "33")
+                    else:
+                        say(f"  {mark} {caption}", "2")
                 elif kind == "error":
                     say("  error: " + data.get("text", ""), "31")
                 elif kind == "notice" and data.get("compaction"):

@@ -1220,6 +1220,7 @@ class ToolState:
     def __init__(self, event, glyphs):
         self.glyphs = glyphs
         self.tool_id = event.id
+        self.hook_blocked = False
         self.tool_name = event.name or "tool"
         self.summary = event.summary
         self.state = "running"
@@ -1241,6 +1242,7 @@ class ToolState:
         if event.output:
             self.output = self.preview(event.output)
         # A denial is final; a late error result cannot undo it.
+        self.hook_blocked |= event.hook_blocked
         if self.state != "denied" or event.state == "denied":
             self.state = event.state
         self.changed()
@@ -1409,17 +1411,22 @@ class ToolRow(Item):
 
     def caption(self):
         g = self.glyphs
+        status = "blocked" if self.model.hook_blocked else self.state
         glyph = {"running": Text(g.spin(self.model.frame), style=ACCENT),
                  "ok": Text(g.ok, style=DIM),
                  "error": Text(g.fail, style=ERROR_BOLD),
+                 "unknown": Text("?", style=DIM),
+                 "blocked": Text(g.denied, style=WARN_BOLD),
                  "denied": Text(g.denied, style=WARN_BOLD),
-                 "stopped": Text(g.stop, style=DIMMER)}[self.state]
+                 "stopped": Text(g.stop, style=DIMMER)}[status]
         head = Text()
         head.append(clean(self.tool_name), style=BOLD if self.state != "ok" else PLAIN)
         if self.summary:
             head.append("  ")
             head.append(clean(self.summary), style=DIM)
-        if self.state == "denied":
+        if status == "blocked":
+            head.append("  blocked by your hook", style=WARN)
+        elif self.state == "denied":
             head.append("  permission denied", style=WARN)
         elif self.state == "stopped":
             head.append("  stopped", style=DIMMER)

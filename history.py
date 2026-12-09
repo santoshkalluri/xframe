@@ -288,6 +288,10 @@ def interrupt_running_turn(db, turn_id, finished):
         changed = db.execute("UPDATE turns SET outcome='interrupted', finished=? WHERE id=? AND outcome='running'",
                              (finished, turn_id)).rowcount
         if changed:
+            # Keep the last-seen time for overlap checks. It is not a measured finish.
+            db.execute("INSERT INTO turn_events(turn_id,seq,stamp,kind,payload) "
+                       "SELECT ?, coalesce(max(seq),0)+1, ?, 'recovered', '{}' FROM turn_events WHERE turn_id=?",
+                       (turn_id, finished, turn_id))
             chat_memory.sync_turn(db, turn_id)
         return changed
     return 0
