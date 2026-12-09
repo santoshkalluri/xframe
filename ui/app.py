@@ -80,7 +80,7 @@ COMMANDS = [
      "files commands observed"),
     ("/evidence structure", reply_structure.HELP, "files structure callers tests check timing"),
     ("/review", "Ask another agent to review the selected entry's last completed ordinary reply. "
-                "/review show previews the request.", "verdict second opinion"),
+                "/review show previews it. /review revise sends the points back. /review done closes it.", "verdict second opinion"),
     ("/constraints", "List this chat’s rules, add WORDS or drop ID", "owner decisions memory"),
     ("/aware", "Show or set automatic chat awareness (on/off)", "history automatic lookup"),
     ("/skills", "List skills, named and used counts, and cue totals", "guidance instructions"),
@@ -565,7 +565,14 @@ class ReviewLine(Line):
 
 
 def review_row(result):
-    return Row(make=functools.partial(ReviewLine, result), top=0, tight_first=True)
+    return Row(make=functools.partial(ReviewLine, result), top=0, tight_first=True,
+               data=("verdict", result["reviewer_turn"]))
+
+
+def review_hint(text, tag):
+    row = item_row(Line("", text, style=DIM, tight=True))
+    row.data = tag
+    return row
 
 
 class StatusLine(OutsideSelection, Static):
@@ -3362,6 +3369,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         """/sessions: latest chats first, with agent dots, name, age and folder or task."""
         from ui.items import agent_dots
         choices = []
+        counts = review.open_counts(self.ws.db)
         turn_models = sessions.turn_models_by_conversation(self.ws.db)
         for row in sessions.list_conversations(self.ws.db):
             folder = textsafe.path_from_key(row["workspace"])
@@ -3383,7 +3391,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 agent_dots(self.glyphs, row["agents"]),
                 (display_name, PLAIN),
                 (relative_time(row["updated"]), DIMMER),
-                (task, DIMMER),
+                (task or review.open_label(counts.get(row["id"])), DIM),
                 (where, DIMMER)], search=search, name_column=1, enabled=known))
         return Picker("sessions", "saved chats", choices,
                       empty="No saved chats yet. Send a message to start one.")
@@ -3604,6 +3612,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.seen_notices = set()
         await self.clear_transcript()
         await self.replay(conversation, hit=hit)
+        if hit is None:
+            self.refresh_review_count(show=True)
         self.show_open_questions()
         self.update_placeholder()
         self.refresh_status()                     # the line must show this conversation now
@@ -3639,6 +3649,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         chat_sessions = [(r[1], r[2]) for r in rows if aliases.get(r[0], r[0]) == r[0]]
         sessions_models = {r[0]: r[2] for r in rows}
         mark = None
+        show_offers = not catchup.team_active(self.ws.db, conversation)
+        pending_steps = review.pending_steps(self.ws.db, conversation)
         for row in turns:
             logged = history.turn_events(self.ws.db, row["id"])
             if hit is not None:
@@ -3660,7 +3672,21 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     label = f"{agents.name(row['agent'])} {adapter.display_model(model) if model else 'default'}"
             items = render_turn(g, row, logged, billed[row["agent"]],
                                 seen=self.seen_notices, label=label)
-            items.extend(review_row(result) for result in review.results(self.ws.db, row["id"], logged))
+            results = list(review.results(self.ws.db, row["id"], logged))
+            for result in results:
+                items.append(review_row(result))
+                if row["id"] in pending_steps and row["id"] == result["reviewer_turn"]:
+                    if step := review.next_step(result):
+                        root = result.get("root") or next(data["review_turn"] for kind, data in logged
+                                                          if kind == "user" and data.get("review_turn"))
+                        items.append(review_hint(step, ("review-step", root)))
+            if (show_offers and not results and entry is not None
+                    and row["task_id"] is None and row["outcome"] == "completed"):
+                offer = review.saved_offer(self.ws.db, row["id"], logged)
+                if offer is not None:
+                    hint = self.review_offer_row(entry, offer.get("root", row["id"]), offer.get("revision"))
+                    if hint:
+                        items.append(hint)
             asked = [item_row(w) for w in items if isinstance(w, UserMessage)]
             said = [item_row(w) if isinstance(w, Widget) else w for w in items
                     if not isinstance(w, UserMessage)]
@@ -3974,6 +4000,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             ("F2", "choose or manage API providers"),
             ("ctrl+t", "open the chosen agent in its own window"),
             ("ctrl+r", "attach another agent's last reply to your next message (again: an older one)"),
+            ("ctrl+r", "with empty input, follow the selected reply's review row when shown"),
             ("ctrl+r", "in /find, attach the highlighted earlier turn. Try /find pane."),
             ("alt+r", f"auto: replies pass between the two agents by themselves (at most {self.auto_limit()}; "
                       f"esc stops)"),
@@ -4545,13 +4572,23 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     await self.mid_message(pane, event)
                 elif isinstance(event, chat_evidence.Recorded):
                     await add(Line("", event.text, style=DIM, single=True, tight=True))
+                elif isinstance(event, review.Offer):
+                    if event.revision:
+                        self.drop_review_hints(("review-step", prompt.root))
+                    if hint := self.review_offer_row(pane.key, event.root, event.revision):
+                        pane.block.insert_row(hint, pane.running_line)
                 elif isinstance(event, review.Recorded):
+                    self.refresh_review_count()
+                    root = event.result["root"]
+                    self.drop_review_hints(("review-offer", root), ("review-step", root))
                     original = next((row for row in self.transcript.rows.entries if row.data == event.source_id), None)
                     if original is not None and original.nested is not None:
                         original.nested.register([review_row(event.result)])
                         original.invalid = True
                         self.transcript.refresh(layout=True)
                     pane.block.insert_row(review_row(event.result), pane.running_line)
+                    if step := review.next_step(event.result):
+                        pane.block.insert_row(review_hint(step, ("review-step", root)), pane.running_line)
                 elif isinstance(event, events.Exit):
                     ended_turn = ws.turn
                     pane.turn_over = True
@@ -4590,8 +4627,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     await self.note(str(exc), in_turn=pane)
                 if str(exc) != fresh.TEAM_ONLY:
                     await self.note(fresh.previous(prompt.name), in_turn=pane)
-            elif isinstance(prompt, review.Request):
-                message = "Review stopped before it was sent." if isinstance(exc, StoppedBeforeStart) else str(exc)
+            elif isinstance(prompt, (review.Request, review.Revision)):
+                name = "Revision" if isinstance(prompt, review.Revision) else "Review"
+                message = f"{name} stopped before it was sent." if isinstance(exc, StoppedBeforeStart) else str(exc)
                 await self.note(message, in_turn=pane)
             elif isinstance(exc, NeedsTrust):
                 # It waits at the front of its entry's line until the owner answered the agent.
@@ -4606,7 +4644,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if isinstance(exc, StoppedBeforeStart) or (
                     not isinstance(exc, NeedsTrust) and not isinstance(prompt, fresh.Send)):
                 self.give_back(prompt, pane.key, stop_notice=stop_notice)
-            if isinstance(exc, StaleSession) and not isinstance(prompt, (review.Request, fresh.Send)):
+            if isinstance(exc, StaleSession) and not isinstance(prompt, (review.Request, review.Revision, fresh.Send)):
                 self.ask_new_conversation()
         except Exception as exc:  # keep the app alive; show what broke
             await add(error_line(self.glyphs, f"Turn failed inside XFRAME: {exc.__class__.__name__}",
@@ -4818,7 +4856,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def give_back(self, prompt, agent=None, *, stop_notice=None):
         """Put an unsent message in the shared input or park it until Up."""
-        if isinstance(prompt, review.Request):
+        if isinstance(prompt, (review.Request, review.Revision)):
             return
         agent = agent or self.current
         pane = self.panes.get(agent)
@@ -5205,6 +5243,61 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             other.sort(key=lambda reply: reply["session"] != session)
         return other
 
+    def review_partner_for(self, writer, *, offer=False):
+        agent = self.agent_of(writer)
+        available = [key for key, pane in self.panes.items()
+                     if pane.agent != agent and review.available(pane.ws, pane.agent)]
+        if available:
+            other = review.reviewer_for(agent, [self.agent_of(key) for key in available])
+            return next(key for key in available if self.agent_of(key) == other)
+        # A key press on an explicit offer may open a fresh entry. Manual /review
+        # keeps its existing rule that a closed entry stays closed.
+        others = [key for key in agents.ids() if key != agent and review.available(self.ws, key)]
+        if others:
+            return review.reviewer_for(agent, others) if offer else None
+        return writer  # the key press creates a fresh independent session
+
+    def review_offer_row(self, writer, root, revised):
+        target = self.review_partner_for(writer, offer=True)
+        if target is not None:
+            text = review.offer_text(self.agent_of(writer), self.agent_of(target), revised)
+            return review_hint(text, ("review-offer", root))
+
+    async def mark_review_closed(self, result):
+        for block in self.transcript.rows.entries:
+            if block.nested is None:
+                continue
+            for row in block.nested.entries:
+                if row.data == ("verdict", result["reviewer_turn"]):
+                    row.make = functools.partial(ReviewLine, result)
+                    row.invalid = block.invalid = True
+                    if row.widget is not None:
+                        row.widget.result = result
+                        await row.widget.check_files()
+        self.transcript.refresh(layout=True)
+
+    def refresh_review_count(self, *, show=False):
+        transcript = self.transcript
+        previous = next((row for row in transcript.rows.entries if row.data == "review-count"), None)
+        if previous:
+            transcript.remove_row(previous)
+        if show or previous:
+            if label := review.open_label(review.open_counts(self.ws.db, self.thread.id).get(self.thread.id)):
+                transcript.append_rows([review_hint(label, "review-count")])
+
+    def drop_review_hints(self, *tags):
+        for block in self.transcript.rows.entries:
+            if block.nested is None:
+                continue
+            for row in list(block.nested.entries):
+                if row.data in tags:
+                    if block.widget is not None:
+                        block.widget.remove_row(row)
+                    else:
+                        block.nested.entries.remove(row)
+                    block.invalid = True
+        self.transcript.refresh(layout=True)
+
     def action_relay(self):
         """Ctrl+R: attach a finished reply; again: cycle to the next one, then detach."""
         self.finish_intro()
@@ -5215,6 +5308,13 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.terminal_mode:
             self.run_worker(self.note("Ctrl+R attaches a reply to a message: /terminal goes back to messages."))
             return
+        if (self.input_free_for_return() and self.ws.task is None and self.ws.session and not self.pane.replying
+                and not catchup.team_active(self.ws.db, self.thread.id)):
+            if action := review.key_action(self.ws.db, self.thread.id, self.ws.session):
+                verb, turn = action
+                partner = None if verb else self.review_partner_for(self.current, offer=True)
+                self.start_review(verb, choice=partner, expected=turn)
+                return
         found = self.relay_candidates()
         if not found:
             self.run_worker(self.note("No finished reply from another agent to attach yet."))

@@ -235,11 +235,36 @@ class Actions(ProviderMenu):
         self.run_worker(self.note("/review cancelled; nothing was sent.", tight=True))
         return True
 
+    async def close_chat_review(self, root):
+        message = review.close(self.ws.db, self.thread.id, root)
+        if message == review.CLOSED:
+            self.drop_review_hints(("review-step", root), ("review-offer", root))
+            closed = review.chain_row(self.ws.db, self.thread.id, root)
+            await self.mark_review_closed(json.loads(closed[1]))
+            self.refresh_review_count()
+            self.show_open_questions()
+        await self.note(message, tight=True)
+
     async def review_command(self, argument, *, token, choice=None, expected=None):
         if self.terminal_mode or self.ws.task is not None or catchup.team_active(self.ws.db, self.thread.id):
             await self.note(review.CHAT_ONLY)
             return
+        if root := review.close_target(argument):
+            await self.close_chat_review(root)
+            return
         writer = self.pane
+        if argument.casefold() in ("revise", "done"):
+            followed = review.reviewer_source(self.ws.db, writer.ws.session)
+            if followed:
+                turn, session, result = followed
+                if argument.casefold() == "done":
+                    await self.close_chat_review(result.get("root", turn))
+                    return
+                writer = next((p for p in self.panes.values() if p.ws.session == session), None)
+                if writer is None:
+                    await self.note("The writer's entry is closed.")
+                    return
+                expected = turn
         source_key = writer.key
         source_name = self.entry_name(source_key)
         if writer.replying or writer.ws.busy:
@@ -253,6 +278,22 @@ class Actions(ProviderMenu):
         if expected is not None and source.id != expected:
             await self.note("The last reply changed. Run /review again.")
             return
+        if argument.casefold() == "done":
+            await self.close_chat_review(source.root)
+            return
+        if argument.casefold() == "revise":
+            if message := review.revision(writer.ws.db, source):
+                if source_key in self.windows or writer.closing or any(key == source_key for key, _ in self.queue):
+                    await self.note(f"{source_name} is busy.")
+                    return
+                self.review_build = None
+                await self.start_turn(message, source_key)
+            else:
+                await self.note("No revision is waiting on this reply.")
+            return
+        if argument.casefold() != "show" and (reason := review.stop_reason(writer.ws.db, conversation, source.root)):
+            await self.note(reason)
+            return
         if argument.casefold() == "show":
             text = await asyncio.to_thread(review.pack, source)
             if self.review_build is token and self.thread.id == conversation and self.panes.get(source_key) is writer:
@@ -263,7 +304,22 @@ class Actions(ProviderMenu):
                     await self.add(Line("", Text(text)))
             return
 
-        available = [key for key, p in self.panes.items() if key != source_key and p.ws.status().installed]
+        named_writer = argument and review.named(argument, source.agent, source_key, source_name)
+        if named_writer and self.review_partner_for(source_key) == source_key:
+            argument, choice = "", source_key
+        fresh_writer = (not argument and (choice == source_key or
+                        choice is None and self.review_partner_for(source_key) == source_key))
+        open_partner = choice and choice not in self.panes and choice in agents.ids()
+        if fresh_writer or open_partner:
+            if len(self.panes) >= self.MAX_ENTRIES:
+                await self.note("Close an unused entry to make room for a fresh reviewer.")
+                return
+            if open_partner:
+                self.make_pane(choice, choice)
+            else:
+                choice = self.new_entry_key(source.agent)
+                self.make_pane(choice, source.agent, model=writer.ws.entry_model, effort=writer.ws.entry_effort)
+        available = [key for key, p in self.panes.items() if key != source_key and review.available(p.ws, p.agent)]
         if argument:
             if argument.casefold().lstrip("/") == source_name.casefold():
                 await self.note(review.SAME_SESSION)

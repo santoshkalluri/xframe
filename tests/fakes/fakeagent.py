@@ -264,7 +264,8 @@ def review_answer(command, write):
         path = Path.cwd() / "reviewer.txt"
         path.write_text("Generated reviewer edit.\n")
         write(path)
-    return os.getenv("FAKE_REVIEW_FIRST", "verdict: accepted") + "\nI read the saved changes."
+    return os.getenv("FAKE_REVIEW_FIRST", "verdict: accepted") + "\n" + os.getenv(
+        "FAKE_REVIEW_BODY", "I read the saved changes.")
 
 
 BOOK_REPLY = "Finished the generated reply."

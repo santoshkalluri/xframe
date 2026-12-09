@@ -243,6 +243,8 @@ class TurnLog:
                     self.db.execute("INSERT INTO turn_events(turn_id, seq, stamp, kind, payload) "
                                     "SELECT ?, COALESCE(MAX(seq), 0)+1, ?, ?, ? FROM turn_events WHERE turn_id=?",
                                     (for_turn, stamp, kind, data, for_turn))
+                    if kind == "chat_review":
+                        chat_memory.review_question(self.db, for_turn, fields)
         self._submit(write, replace_seq)
         return seq
 
