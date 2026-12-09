@@ -282,7 +282,7 @@ def main():
     run.add_argument("--runs", required=True, type=int, metavar="N")
     run.add_argument("--out", required=True, type=Path, metavar="FOLDER")
     batch = games.add_parser("batch", help="Run or resume a whole matched experiment")
-    batch.add_argument("experiment", metavar="EXPERIMENT", help="catchup or evidence")
+    batch.add_argument("experiment", metavar="EXPERIMENT", help="catchup, evidence, or evidence-wide")
     batch.add_argument("--agent", required=True, choices=("claude", "codex"))
     batch.add_argument("--out", required=True, type=Path, metavar="FOLDER")
     batch.add_argument("--model", metavar="NAME")

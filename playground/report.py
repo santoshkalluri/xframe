@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import mean, median
 
 from playground.catalog import ARMS
+from playground.ground_truth.evidence_wide import NAME as WIDE_EXPERIMENT
 from textsafe import one_line, out
 
 
@@ -81,6 +82,24 @@ def comparison(rows, arm, control_arm="plain", comparisons=1):
     return _comparison(rows, arm, control_arm, comparisons, replay=False)
 
 
+def _paired_costs(pairs, arm, control):
+    tokens, seconds = [], []
+    for treatment, baseline in pairs:
+        left, right = (row["usage"]["input_tokens"] for row in (treatment, baseline))
+        if left is not None and right is not None:
+            tokens.append(left - right)
+        seconds.append(treatment["elapsed_seconds"] - baseline["elapsed_seconds"])
+
+    def delta(values, unit):
+        if not values:
+            return f"{unit} unknown"
+        pairs = "pair" if len(values) == 1 else "pairs"
+        return f"{median(values):+.4g} {unit} ({len(values)} {pairs})"
+
+    return (f"\n{arm} vs {control} · median paired change · {delta(tokens, 'input tokens')}"
+            f" · {delta(seconds, 'seconds')} · both arms solved")
+
+
 def _comparison(rows, arm, control_arm, comparisons, *, replay, twin=False):
     if len({(r["model"], r["effort"], r.get("sign_in")) for r in rows}) > 1:
         return "no difference shown · model, effort or sign-in differed"
@@ -94,6 +113,8 @@ def _comparison(rows, arm, control_arm, comparisons, *, replay, twin=False):
         blocks[key + (bool(row.get("batch")),)].append(row)
 
     variants = defaultdict(list)
+    cost_pairs = []
+    show_costs = arm == "evidence" and any(r["experiment"] == WIDE_EXPERIMENT for r in rows)
     incomplete = 0
     ordered = live = pinned = True
     for attempts in blocks.values():
@@ -109,6 +130,8 @@ def _comparison(rows, arm, control_arm, comparisons, *, replay, twin=False):
         live &= all(not r["stand_in"] for r in attempts)
         pinned &= all(bool(r.get("runtime_build")) for r in attempts)
         variants[treatment["variant"]].append((treatment["success"], control["success"]))
+        if show_costs and treatment["success"] and control["success"]:
+            cost_pairs.append((treatment, control))
         first, _ = arm_order(treatment, (arm, control_arm))
         later = control if first == arm else treatment
         ordered &= block[first]["started_at"] < later["started_at"]
@@ -141,8 +164,9 @@ def _comparison(rows, arm, control_arm, comparisons, *, replay, twin=False):
     note = "" if eligible else " · stand-in pairs"
     if not ordered:
         note += " · arm order differed from plan"
+    costs = _paired_costs(cost_pairs, arm, control_arm) if show_costs else ""
     return (f"{verdict} · {counts} · paired change {effect:+.0%} · p={p:#.2g} · "
-            f"{interval}{note}{skipped}")
+            f"{interval}{note}{costs}{skipped}")
 
 
 def interrupted_placeholder(row, folder_name):

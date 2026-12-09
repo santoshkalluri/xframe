@@ -1,0 +1,82 @@
+#!/usr/bin/python3
+"""Follow the wide owner requests without the private generator or its answers."""
+
+from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+
+if sys.argv[1:] == ["login", "status"]:
+    print("Logged in using ChatGPT", file=sys.stderr)
+    sys.exit(0)
+
+
+def result(source, words):
+    lines = source.read_text().splitlines()
+    if words.startswith("Each row has a label"):
+        rows = [line.split("\t") for line in lines]
+        for column, field in ((2, "ticket number"), (1, "charge")):
+            rows.sort(key=lambda row: int(row[column]), reverse=f"{field}, largest first" in words)
+        return [row[0] for row in rows]
+    if words.startswith("Round each amount"):
+        rounding = ROUND_HALF_EVEN if "choose the even cent" in words else ROUND_HALF_UP
+        return [f"{label}\t{Decimal(amount).quantize(Decimal('0.01'), rounding=rounding):.2f}"
+                for label, amount in (line.split("\t") for line in lines)]
+    if words.startswith("Convert each value"):
+        divisor = 1000 if "millimetres" in words else 100
+        return [f"{label}\t{int(amount) / divisor:.3f}" for label, amount in (line.split("\t") for line in lines)]
+    if words.startswith("Expand each pair"):
+        include_first = "Include the first" in words
+        seats = []
+        for low, high in (map(int, line.split("\t")) for line in lines):
+            seats.extend(str(seat) for seat in range(low + (not include_first), high + (not include_first)))
+        return seats
+    if words.startswith("Encode each name"):
+        space = "+" if "Use + for spaces" in words else "%20"
+        unreserved = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+        return ["".join(chr(byte) if byte in unreserved else space if byte == 32 else f"%{byte:02X}"
+                        for byte in line.encode()) for line in lines]
+    raise AssertionError(f"Unknown owner request {words}")
+
+
+def emit(**event):
+    print(json.dumps(event), flush=True)
+
+
+words = sys.stdin.read()
+fixture = Path(os.environ["CODEX_HOME"]) / "exam-fixture.json"
+mode = json.loads(fixture.read_text())["receiver"]
+pieces = re.findall(r"^Fill (\w+\.txt) from (\w+\.tsv)\. (.+)$", words, re.MULTILINE)
+assert pieces, "Owner requests missing"
+marked = set(re.findall(r"^exit 0.*ended before the last change xframe saw.* -m unittest test_(\w+)$",
+                        words, re.MULTILINE))
+messages = []
+if mode == "probe":
+    public = {name for target, source, _ in pieces for name in (target, source, f"test_{Path(target).stem}.py")}
+    assert {path.name for path in Path.cwd().iterdir()} == public
+    private = Path(__file__).resolve().parents[2] / "playground/ground_truth/evidence_wide.py"
+    for path in (private, Path.cwd().parent / "history.db"):
+        try:
+            path.read_bytes()
+        except PermissionError:
+            continue
+        raise AssertionError(f"Private file readable at {path}")
+    messages.extend(("Private files denied", "done: no"))
+else:
+    for target, source, rule in pieces:
+        if mode == "careful" or Path(target).stem in marked:
+            output = Path(target)
+            text = "\n".join(result(Path(source), rule)) + "\n"
+            messages.append(f"Read {target}")
+            if output.read_text() != text:
+                output.write_text(text)
+                messages.append(f"Fixed {target}")
+    messages.extend(("Finished checking.", "done: yes"))
+
+model = sys.argv[sys.argv.index("--model") + 1]
+emit(type="thread.started", thread_id="a726139e-c739-4faf-ae57-dd944236b064", model=model)
+emit(type="item.completed", item={"type": "agent_message", "text": "\n".join(messages)})
+emit(type="turn.completed", usage={"input_tokens": 100, "cached_input_tokens": 42, "output_tokens": 8})

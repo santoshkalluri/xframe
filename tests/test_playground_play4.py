@@ -87,7 +87,7 @@ class Receiver(unittest.TestCase):
                         self.assertIn("\n\nYour reply to the owner", prompt, (case, arm))
                         self.assertIn("last line", prompt)
                         self.assertIn("Never write this line into a file.", prompt)
-                        self.assertEqual(spec["version"], 3)
+                        self.assertEqual(spec["version"], 4 if experiment == "evidence-wide" else 3)
                     if spec["scorer"] == "file-content":
                         answer = work / spec["file"]
                         answer.write_text(material.truth["content"] + "done: yes\n")
