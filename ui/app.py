@@ -23,7 +23,7 @@ import traceback
 from rich.cells import cell_len
 from rich.text import Text
 from textual import events as tevents, work
-from textual.app import App
+from textual.app import App, SuspendNotSupported
 from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.containers import Horizontal
@@ -36,6 +36,7 @@ from agents import setup
 from agents import base as events
 from agents.profiles import Provider
 import aware
+import build_update
 import skills
 import knowledge
 import catchup
@@ -115,6 +116,7 @@ COMMANDS = [
     ("/auto", "How many passes alt+r makes between the agents; /auto <1-50> sets it", "relay passes limit"),
     ("/setup", "Check agent installation and sign-in", "install ready"),
     ("/help", "Keys and commands", "keys shortcuts"),
+    ("/restart", "Reload xframe and keep this chat", "update installed build"),
     ("/exit", "Leave XFRAME", "quit close"),
 ]
 ALIASES = {"/resume": "/sessions", "/quit": "/exit", "/clear": "/new",
@@ -1137,9 +1139,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         Binding("ctrl+end", "to_bottom", show=False, priority=True),
     ]
 
-    def __init__(self, db, path=None, typeahead=""):
+    def __init__(self, db, path=None, typeahead="", restart=None):
         super().__init__(ansi_color=True)
         self.typeahead = typeahead          # keys typed before the app could read them
+        self.restart_state = restart
+        self.build_update = None
+        self.update_rows = None
         self.input_action_done = None
         self.input_action_allows_typing = False
         self.started_at = time.time()
@@ -1672,7 +1677,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.typeahead:
             self.composer.insert(self.typeahead)
         self.set_interval(0.08, self.tick)
-        if not self.typeahead:
+        if not self.typeahead and self.restart_state is None:
             self.start_intro()           # someone already typing does not get an animation
         self.check_agents()
         self.set_interval(4, self.poll_setup)
@@ -1681,8 +1686,62 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.start_machine()
         self.start_jobs()
         self.start_provider_balance()
-        if not self.typeahead and (chat := self.waiting.latest(self.ws.path)):
+        self.build_update = build_update.BuildUpdate()
+        if self.build_update.program:
+            self.set_interval(0.5, self.show_build_update)
+        if self.restart_state is not None and "entries" in self.restart_state:
+            self.call_later(self.reopen_after_restart)
+        elif not self.typeahead and (chat := self.waiting.latest(self.ws.path)):
             self.call_later(self.resume_conversation, chat)
+
+    async def show_build_update(self):
+        if (not self.leaving and self.build_update.notice
+                and self.update_rows is not self.transcript.rows):
+            self.update_rows = self.transcript.rows
+            await self.note(self.build_update.notice, local=True)
+
+    async def reopen_after_restart(self):
+        state, self.restart_state = self.restart_state, None
+        await self.resume_conversation(state.get("chat"), restart=state)
+        await self.note(build_update.RESTARTED)
+
+    def restart_entries(self, entries):
+        self.reset_entries([(key, agent, model, effort)
+                            for key, _, _, agent, model, effort in entries])
+        placed = {}
+        for key, session, choice, _, model, effort in entries:
+            ws = self.panes[key].ws
+            if session:
+                ws.resume(session, remember=False)
+                placed[ws.session] = key
+            ws.entry_choice, ws.entry_model, ws.entry_effort = choice, model, effort
+        return placed
+
+    def restart_busy(self):
+        return (self.running or self.queue or self.job_run is not None or self.terminal_run is not None
+                or self.supervisor_turns or self.end_writing or self.jobs.check_processes)
+
+    async def restart_window(self):
+        if not self.restart_busy() and not self.build_update.ready.is_set():
+            await asyncio.to_thread(self.build_update.ready.wait)
+        if self.restart_busy():
+            await self.note(build_update.BUSY)
+            return
+        state = {"chat": self.thread.id, "selected": self.input_target,
+                 "entries": [[key, *self.entry_target(key)] for key in self.panes]}
+        self.save_draft()
+        self.stop_voice()
+        self.close_windows_now()
+        try:
+            with self.suspend():
+                try:
+                    self.build_update.restart(state)
+                except OSError:
+                    pass  # Let Textual resume application mode before writing the row.
+        except SuspendNotSupported:
+            pass
+        self.start_voice()
+        await self.note(build_update.FAILED)
 
 
     def _handle_exception(self, error):
@@ -3671,7 +3730,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         widget.update(Text("\n".join(lines), style=WARN))
         widget.display = bool(lines)
 
-    async def resume_conversation(self, conversation, *, hit=None):
+    async def resume_conversation(self, conversation, *, hit=None, restart=None):
         """Open a saved conversation in this window: its stream in time order, each agent back
         on its own session of it, with the saved recipient or the last speaker selected."""
         if self.running:
@@ -3679,7 +3738,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                 self.action_to_bottom()
             await self.note("A reply is running. Press esc to stop it first.")
             return
-        if hit is not None:
+        if restart is not None:
+            found = {}
+        elif hit is not None:
             if self.queue:
                 await self.find_note("Messages are waiting. Send them or take them back before opening a chat.")
                 return
@@ -3697,7 +3758,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if hit is not None and not same_chat and self.draft_slot is not None:
             self.find_drafts[self.draft_slot] = (self.draft_value, self.current_draft())
         try:
-            placed = self.restore_entries(conversation, found["entries"])
+            if restart is None:
+                placed = self.restore_entries(conversation, found["entries"])
+            else:
+                placed = self.restart_entries(restart["entries"])
         except ProtocolError as exc:
             await self.add(error_line(self.glyphs, str(exc)))
             return
@@ -3722,6 +3786,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.show_relay()
         else:
             self.load_draft(target, fallback=fallback)
+        if restart is not None and restart["selected"] in self.panes:
+            self.select(restart["selected"], remember=False)
         if hit is None:
             self.remember_target()
         self.previous_entry = None
@@ -3740,10 +3806,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.waiting_elsewhere = self.waiting.elsewhere(self.thread.id)
         self.show_queue()
         self.seen_notices = set()
-        await self.clear_transcript()
-        await self.replay(conversation, hit=hit)
-        if hit is None:
-            self.refresh_review_count(show=True)
+        await self.clear_transcript(welcome=conversation is None)
+        if conversation is not None:
+            await self.replay(conversation, hit=hit)
+            if hit is None:
+                self.refresh_review_count(show=True)
         self.show_open_questions()
         self.update_placeholder()
         self.refresh_status()                     # the line must show this conversation now
@@ -3965,6 +4032,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.team_command(argument)
         elif name == "/auto":
             await self.auto_command(argument)
+        elif name == "/restart":
+            await self.restart_window()
         elif name == "/exit":
             self.exit()
         elif name == "/trust":
@@ -5211,6 +5280,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         """After a clean reply each free agent starts its oldest waiting message by itself;
         after one that did not end cleanly only THAT agent's queue waits (Enter sends the next,
         Esc takes them back); the other agent goes on."""
+        self.build_update.check_soon()
         await self.auto_after(pane, clean_end)
         waiting = [text for agent, text in self.queue if agent == pane.key]
         heard = pane.key in self.stop_and_hear           # stopped with alt+x: its next message goes now
@@ -5320,6 +5390,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def on_unmount(self):
         try:
+            if self.build_update is not None:
+                self.build_update.close()
             self.cancel_structure()
             self.cancel_find()
             if self.ask is not None and self.ask.review_lock is not None:
