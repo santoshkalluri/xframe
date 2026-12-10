@@ -38,6 +38,7 @@ import sessions
 import skills
 import usage
 import waiting
+import build_update
 from sessions import ProtocolError
 from textsafe import clean, one_line, out, stored
 from version import VERSION
@@ -89,6 +90,7 @@ HELP = f"""  /new               start a new chat
   /resume ID         resume by id prefix
   /native            open the agent's own terminal on this conversation
   /trust             what this folder would load and whether each agent trusts it
+  /restart           reload xframe and keep this chat
   /exit              leave
 
 Plain line mode
@@ -106,7 +108,7 @@ Plain line mode
 
 
 LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/model", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/machine", "/workers", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/edit", "/aware", "/skills", "/knowledge", "/resume",
-                 "/native", "/trust", "/exit", "/quit", "/agent", "/agents"}
+                 "/native", "/trust", "/restart", "/exit", "/quit", "/agent", "/agents"}
 
 
 def show(event):
@@ -832,12 +834,13 @@ def save_find_attachment(ws, slot, draft, item):
     return False
 
 
-def run(db):
+def run(db, *, restart=None):
     from line_input import TerminalInput
     import watch_service
     watch_service.start_in_background()
     reader = TerminalInput() if sys.stdin.isatty() and sys.stdout.isatty() else None
     window = waiting.Window(db)
+    update = build_update.BuildUpdate(notify=None if reader else lambda row: out("\n  " + row, flush=True))
 
     def leave(signum, _frame):
         raise SystemExit(128 + signum)
@@ -848,8 +851,9 @@ def run(db):
             for number in (signal.SIGTERM, signal.SIGHUP):
                 handlers[number] = signal.signal(number, leave)
         with reader.mode() if reader else nullcontext():
-            _run_lines(db, reader, window)
+            _run_lines(db, reader, window, update, restart)
     finally:
+        update.close()
         try:
             if reader:
                 reader.flush_edit()
@@ -859,9 +863,15 @@ def run(db):
                 signal.signal(number, handler)
 
 
-def _run_lines(db, reader, window):
+def _run_lines(db, reader, window, update, restart):
     def run_async(operation):
         return asyncio.run(reader.collect(operation) if reader else operation)
+
+    def send_line(prompt):
+        try:
+            return send(ws, prompt, run_async)
+        finally:
+            update.check_soon()
 
     ws = Workspace(db)
     selected = {}
@@ -883,9 +893,12 @@ def _run_lines(db, reader, window):
 
     def enter_line(words):
         nonlocal next_agent
+        command = words.strip().partition(" ")[0]
+        if command == "/restart":  # Enter was pressed while a reply was printing.
+            out("  " + build_update.BUSY, flush=True)
+            return None
         if editing is not None:
             return words
-        command = words.strip().partition(" ")[0]
         if command in agents.commands(LINE_COMMANDS):
             next_agent = agents.commands(LINE_COMMANDS)[command]
         if not words.strip() or command.startswith("/") and not command.startswith("//"):
@@ -965,7 +978,12 @@ def _run_lines(db, reader, window):
         reader.on_parked = recall_parked
         reader.collecting = lambda: ws.busy
         reader.on_enter, reader.on_edit, reader.on_escape = enter_line, edit_line, recover_draft
-    if chat := window.latest(ws.path):
+    if restart is not None and "entry" in restart:
+        ws.thread.id = restart.get("chat")
+        select_target(restart["entry"])
+        ws.entry_model, ws.entry_effort = restart["entry"][3:]
+        out("  " + build_update.RESTARTED, flush=True)
+    elif chat := window.latest(ws.path):
         row = db.execute("SELECT native_id FROM agent_sessions WHERE conversation=? ORDER BY updated DESC LIMIT 1",
                          (chat,)).fetchone()
         if row:
@@ -1012,10 +1030,18 @@ def _run_lines(db, reader, window):
     if machine:
         threading.Thread(target=machine_watcher, daemon=True, name="machine-watch").start()
 
+    update_said = False
+
+    def update_notice():
+        nonlocal update_said
+        if not update_said and (row := update.notice):
+            update_said = True
+            return row
+
     while True:
         try:
             machine_words()
-            entry = reader.read(draft) if reader else input_line(draft)
+            entry = reader.read(draft, notice=update_notice if update.program else None) if reader else input_line(draft)
             draft = ""
         except (EOFError, KeyboardInterrupt):
             out()
@@ -1051,7 +1077,7 @@ def _run_lines(db, reader, window):
                 out("  Your message is unchanged. Nothing was sent.")
                 continue
             try:
-                result = send(ws, edit.Send(typed, edit.with_changes(db, target_edit)), run_async)
+                result = send_line(edit.Send(typed, edit.with_changes(db, target_edit)))
                 if isinstance(result, edit.Finished) and result.ordinary:
                     draft = typed
             except edit.CannotGoBack as exc:
@@ -1063,7 +1089,7 @@ def _run_lines(db, reader, window):
             dest, msg = recovered[0]
             try:
                 select_target(dest)
-                send(ws, msg, run_async)
+                send_line(msg)
             except ProtocolError as exc:
                 out(str(exc))
             if not db.execute("SELECT 1 FROM waiting_messages WHERE id=?", (msg.waiting_id,)).fetchone():
@@ -1074,7 +1100,7 @@ def _run_lines(db, reader, window):
             continue
         try:
             if getattr(typed, "waiting_id", None):
-                send(ws, typed, run_async)
+                send_line(typed)
                 continue
             if reader and (command in LINE_COMMANDS or command in agents.commands(LINE_COMMANDS)):
                 slot, saved = find_draft(ws)
@@ -1084,7 +1110,20 @@ def _run_lines(db, reader, window):
                     save_find_attachment(ws, slot, saved, saved.get("attachment"))
             if command in ("/exit", "/quit"):
                 return
-            if command == "/help":
+            if command == "/restart":
+                if recovered or (reader and any(getattr(line, "waiting_id", None) for line in reader.lines)):
+                    out("  " + build_update.BUSY)
+                    continue
+                update.ready.wait()
+                state = {"chat": ws.thread.id,
+                         "entry": [ws.session, ws.entry_choice, ws.agent, ws.entry_model, ws.entry_effort]}
+                with reader.mode(False) if reader else nullcontext():
+                    try:
+                        update.restart(state)
+                    except OSError:
+                        pass
+                out("  " + build_update.FAILED)
+            elif command == "/help":
                 out(HELP.replace("{agents}", "  ".join(agents.commands(LINE_COMMANDS))))
             elif command == "/model":
                 model_command(ws, argument)
@@ -1235,6 +1274,8 @@ def _run_lines(db, reader, window):
                     out("  " + review.ROW_CHANGED)
                 except KeyboardInterrupt:
                     out("\n  interrupted")
+                finally:
+                    update.check_soon()
             elif command == "/constraints":
                 out(run_async(ws.constraints(argument)))
             elif command == "/aware":
@@ -1253,7 +1294,7 @@ def _run_lines(db, reader, window):
                         draft = return_catchup_words(ws, words, None)
                     out(catchup.CHAT_ONLY)
                 elif words is not None:
-                    result = (send(ws, catchup.Send(words, ws.name), run_async) if ws.thread.id else
+                    result = (send_line(catchup.Send(words, ws.name)) if ws.thread.id else
                               catchup.NothingToSend(f"No chat is open for {redact.terminal(ws.name)}."))
                     if isinstance(result, catchup.NothingToSend):
                         if result.text == catchup.CHAT_ONLY:
@@ -1274,6 +1315,8 @@ def _run_lines(db, reader, window):
                     asyncio.run(fresh_command(ws, argument, reader))
                 except KeyboardInterrupt:
                     out("\n" + fresh.previous(ws.name))
+                finally:
+                    update.check_soon()
             elif command == "/edit":
                 try:
                     editing = edit.latest(db, ws.thread.id, ws.session)
@@ -1313,7 +1356,7 @@ def _run_lines(db, reader, window):
                 item = saved.get("attachment")
                 sent = typed.lstrip()[1:] if entry.startswith("//") else typed
                 if item:
-                    send(ws, plain_prompt(sent, typed, item), run_async)
+                    send_line(plain_prompt(sent, typed, item))
                     latest_slot, latest = find_draft(ws)
                     if latest.get("attachment") == item:
                         if latest.get("text") == typed:
@@ -1322,7 +1365,7 @@ def _run_lines(db, reader, window):
                     continue
                 if entry:
                     edit_line("")
-                    send(ws, sent, run_async)
+                    send_line(sent)
         except ProtocolError as exc:
             from workspace import NeedsTrust
             if isinstance(exc, NeedsTrust) and exc.state == "ask":

@@ -239,7 +239,7 @@ class TerminalInput:
                 if line is not None:
                     self.lines.append(line)
 
-    def read(self, draft):
+    def read(self, draft, *, notice=None):
         if self.lines:
             line = self.lines.popleft()
             _paint(self.fd, getattr(line, "shown", line), len(line), submit=True)
@@ -260,6 +260,10 @@ class TerminalInput:
             escape_at = time.monotonic() + _ESCAPE_WAIT if self._waiting_for_escape() else None
             while True:
                 now = time.monotonic()
+                if notice is not None and (words := notice()):
+                    sys.stdout.write("\r\x1b[2K")
+                    out("  " + words)
+                    _paint(self.fd, text, cursor)
                 if self.edit_deadline is not None and now >= self.edit_deadline:
                     self.flush_edit()
                 if escape_at is not None and now >= escape_at:
@@ -267,6 +271,8 @@ class TerminalInput:
                     break
                 deadlines = [t for t in (escape_at, self.edit_deadline) if t is not None]
                 timeout = max(0, min(deadlines) - now) if deadlines else None
+                if notice is not None:
+                    timeout = .5 if timeout is None else min(.5, timeout)
                 if select.select([self.fd], [], [], timeout)[0]:
                     self._take_input(self.on_escape)
                     break

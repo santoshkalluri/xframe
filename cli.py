@@ -2,16 +2,32 @@
 """Open a Claude Code or Codex conversation, resume a session, or run a local trial."""
 
 import argparse
-import json
-import os
-import shlex
-import sqlite3
 import sys
-from contextlib import closing
 from pathlib import Path
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parent
+
+if __name__ == "__main__" and sys.argv[-1] == "where":
+    # The launcher puts --db before our command. Answer it without loading the app.
+    probe = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    probe.add_argument("--db")
+    probe.add_argument("--json", action="store_true")
+    try:
+        _, words = probe.parse_known_args()
+    except argparse.ArgumentError:
+        words = []
+    if words == ["where"]:
+        print(ROOT)
+        sys.exit(0)
+
+import json
+import os
+import shlex
+import sqlite3
+from contextlib import closing
 
 import bench
 import private_files
@@ -20,8 +36,6 @@ import sessions
 import tasks
 from version import VERSION
 from textsafe import clean, one_line, out
-
-ROOT = Path(__file__).resolve().parent
 
 
 def print_result(action, result, db_path):
@@ -213,6 +227,8 @@ def watch_terminal(app, fd, grace=4.0, every=0.25):
 def interactive(db):
     """The full-screen workspace, or plain line mode where it cannot run. Returns an exit code."""
     from agents import profiles
+    from build_update import take_restart
+    restart = take_restart()
     profiles.load(db)
     plain = os.environ.get("TERM", "dumb") == "dumb" or os.environ.get("XFRAME_PLAIN")
     if not plain:
@@ -232,9 +248,9 @@ def interactive(db):
             plain = True
     if plain:
         import linemode
-        linemode.run(db)
+        linemode.run(db, restart=restart)
         return 0
-    app = XframeApp(db, typeahead=typeahead)
+    app = XframeApp(db, typeahead=typeahead, restart=restart)
     _quiet_closed_loop_notes()
     if sys.stdin.isatty():
         watch_terminal(app, sys.stdin.fileno())
@@ -269,6 +285,7 @@ def main():
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     parser.add_argument("--db", type=Path, help="SQLite run history path")
     cmds = parser.add_subparsers(dest="action")
+    cmds.add_parser("where", help="Print the folder of the running build")
     playground = cmds.add_parser("playground", help="Replay checks or compare controlled agent runs")
     games = playground.add_subparsers(dest="playground_action", required=True)
     regress = games.add_parser("regress", help="Check pinned cases offline with stand-ins")
@@ -329,6 +346,11 @@ def main():
     local.add_argument("--case", default="a", choices=("a", "b"))
     local.add_argument("--port", type=int, default=11434, help="Ollama port on 127.0.0.1")
     args, extra = parser.parse_known_args()
+    if args.action == "where":
+        if extra:
+            parser.error("unrecognized arguments: " + " ".join(extra))
+        print(ROOT)
+        return
     if args.action == "playground":
         if extra:
             playground.error("unrecognized arguments: " + " ".join(extra))
@@ -383,6 +405,7 @@ def main():
         # The machine watch without a window (machine_watch.py). It shares the readings file with the
         # windows, so a fall is found once: whoever finds it sends the notice, every window shows the row.
         import time as clock
+        import build_update
         import machine_watch
         import worker_book
         if extra:
@@ -391,6 +414,7 @@ def main():
         fake = os.environ.get("XFRAME_MACHINE_READINGS")
         monitor = machine_watch.Monitor(str(Path.home()), sessions.state_dir() / "machine.json",
                                         probe=machine_watch.FileProbe(fake) if fake else None)
+        update = None if args.once else build_update.BuildUpdate()
         said, book_at = False, 0.0
         try:
             while True:
@@ -404,9 +428,14 @@ def main():
                 if clock.monotonic() >= book_at:          # the worker book keeps its unit names with no window open
                     book_at = clock.monotonic() + 60
                     worker_book.note_running(path, seconds=2.0)
-                clock.sleep(10)
+                if update.changed.wait(10):
+                    out(update.headline, flush=True)
+                    return
         except KeyboardInterrupt:
             return
+        finally:
+            if update is not None:
+                update.close()
     if args.action == "workers":
         import worker_book
         if extra:
