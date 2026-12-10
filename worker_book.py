@@ -49,7 +49,6 @@ BOOK_VERSION = 2                         # the book is a copy of the records: an
 COMMAND_LIMIT = 600
 PLACES_LIMIT = 3000
 OUTPUT_TAIL = 300
-MESSAGE_LIMIT = 4000
 ASKED_LIMIT = 400
 KEEP_DAYS = 14
 SKIP_FOLDERS = {"node_modules", "target", "__pycache__", "obj", "build", "dist", "venv"}
@@ -63,6 +62,8 @@ PLACE = re.compile(r"[~\w.@+*?-]*(?:/[\w.@+*?-]+)+/?")      # a word with a slas
 WORD = re.compile(r"[\w.@+-]+")
 MOVE = re.compile(r"(?:^|[;&|(\s])cd\s+(?:--\s+)?[\"']?([~\w.@+/-]+)")
 BIG_DOT_FOLDERS = {".git", ".venv", ".cache", ".tox", ".mypy_cache", ".pytest_cache", ".cargo", ".npm", ".gradle"}
+LIVE_STATES = ("running", "paused")
+PAUSED = "paused (frozen; it makes no progress until someone resumes it)"
 
 
 def book_path(database):
@@ -70,8 +71,8 @@ def book_path(database):
     return Path(database).with_name("workers.db") if database and str(database) not in ("", ":memory:") else None
 
 
-def open_book(path):
-    book = private_files.connect(path, timeout=2.0, isolation_level=None)
+def open_book(path, *, timeout=2.0):
+    book = private_files.connect(path, timeout=timeout, isolation_level=None)
     book.row_factory = sqlite3.Row
     try:
         book.execute("PRAGMA journal_mode=WAL")
@@ -104,10 +105,38 @@ def record_files(days, now):
     return found
 
 
+def holding_unit(pid, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
+    """Read the unit and its freezer state from the unified cgroup hierarchy."""
+    from machine_watch import service_name
+
+    try:
+        with open(proc / str(pid) / "cgroup", encoding="utf-8", errors="replace") as handle:
+            memberships = handle.read().splitlines()
+    except (OSError, UnicodeError):
+        return "", False
+    unified = next((line[3:] for line in memberships if line.startswith("0::")), None)
+    if unified is None:
+        leaf = memberships[-1].rsplit("/", 1)[-1] if memberships else ""
+        return service_name(leaf), False
+    parts = Path(unified.lstrip("/")).parts
+    if ".." in parts:
+        return "", False
+    for index in range(len(parts) - 1, -1, -1):
+        if name := service_name(parts[index]):
+            group = cgroups.joinpath(*parts[:index + 1])
+            for file, mark in (("cgroup.events", "frozen 1"), ("cgroup.freeze", "1")):
+                try:
+                    if mark in (group / file).read_text().splitlines():
+                        return name, True
+                except (OSError, UnicodeError):
+                    pass
+            return name, False
+    return "", False
+
+
 def holders():
-    """{record path: {"pid", "unit", "folder"}} for every running Codex of this user: the record a
+    """{record path: {"pid", "unit", "folder", "paused"}} for every running Codex of this user: the record a
     process holds open is the session it is writing."""
-    import machine_watch
     found = {}
     # Only records in the agent home xframe itself uses (CODEX_HOME, else ~/.codex): a Codex that runs
     # with another home keeps its records to itself.
@@ -129,13 +158,16 @@ def holders():
                 target = os.readlink(f"/proc/{entry}/fd/{link}")
             except OSError:
                 continue
-            target = os.path.realpath(target) if target.endswith(".jsonl") and "/rollout-" in target else ""
+            if not (target.startswith(home) and target.endswith(".jsonl") and "/rollout-" in target):
+                continue
+            target = os.path.realpath(target)
             if target.startswith(home):
                 try:
                     folder = os.readlink(f"/proc/{entry}/cwd")
                 except OSError:
                     folder = ""
-                found[target] = {"pid": int(entry), "unit": machine_watch.unit_of(entry), "folder": folder}
+                unit, paused = holding_unit(entry)
+                found[target] = {"pid": int(entry), "unit": unit, "folder": folder, "paused": paused}
     return found
 
 
@@ -218,7 +250,7 @@ def changed_paths(changes):
     return [(path, kind) for path, kind in out if path]
 
 
-def read_record(book, path, held=None, now=None):
+def read_record(book, path, held=None, now=None, *, deadline=None):
     """Add what the record gained since the last look. One transaction: two windows never add a line twice."""
     now = now or time.time()
     try:
@@ -243,6 +275,8 @@ def read_record(book, path, held=None, now=None):
         with open(path, "rb") as handle:
             handle.seek(fields["position"])
             while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError
                 line = handle.readline()
                 if not line.endswith(b"\n"):
                     break                      # the agent is in the middle of this line: next time
@@ -304,8 +338,8 @@ def take(book, run, row, payload, seq):
         run["complete"], run["started"] = 0, run["started"] or at
     elif kind == "event_msg" and inner == "task_complete":
         run["complete"], run["ended"] = 1, at
-        if payload.get("last_agent_message"):
-            run["last_message"] = redact.text(spoken(payload["last_agent_message"]))[-MESSAGE_LIMIT:]
+        if words := spoken(payload.get("last_agent_message")):
+            run["last_message"] = redact.terminal(words)
     elif kind == "event_msg" and inner == "item_completed" and isinstance(payload.get("item"), dict):
         item = payload["item"]
         what = str(item.get("type", "")).replace("_", "").lower()
@@ -331,7 +365,7 @@ def take(book, run, row, payload, seq):
         elif what == "usermessage" and not run["asked"]:
             run["asked"] = one_line(redact.command(spoken(item.get("content"))), ASKED_LIMIT) or None
         elif what == "agentmessage" and spoken(item.get("content")).strip():
-            run["last_message"] = redact.text(spoken(item.get("content")))[-MESSAGE_LIMIT:]
+            run["last_message"] = redact.terminal(spoken(item.get("content")))
     if at and not run["complete"]:
         run["ended"] = at                      # the last sign of life, until the task says it is done
     return seq
@@ -368,12 +402,26 @@ def changed_files(folder, started, ended):
 
 # -- keeping the book ------------------------------------------------------------------------------
 
+def records_to_read(book, dated, running):
+    paths = dict.fromkeys((*running, *reversed(dated)))
+    home = str(sessions_root()) + os.sep
+    # A run can outlast the date folders we scan. Its last lines still belong in the book.
+    for (record,) in book.execute("SELECT record FROM runs WHERE kind='worker' AND complete=0"):
+        if record not in paths and record.startswith(home) and os.path.realpath(record).startswith(home):
+            paths[record] = None
+    return paths
+
+
 def refresh(book, *, days=1, seconds=20.0, now=None, running=None):
     """Read what the records gained. Returns how many records are still unread when the time ran out."""
     now = now or time.time()
     running = holders() if running is None else running
     deadline = time.monotonic() + seconds
-    paths = list(dict.fromkeys(list(running) + record_files(days, now)[::-1]))    # running first, then the newest
+    dated = record_files(days, now)
+    try:
+        paths = list(records_to_read(book, dated, running))
+    except sqlite3.OperationalError:
+        paths = list(dict.fromkeys((*running, *reversed(dated))))
     left = 0
     for index, path in enumerate(paths):
         if time.monotonic() > deadline:
@@ -393,19 +441,21 @@ def refresh(book, *, days=1, seconds=20.0, now=None, running=None):
             patched = [row[0] for row in book.execute("SELECT DISTINCT text FROM events WHERE run=? AND kind='file'", (run["id"],))]
             book.execute("UPDATE runs SET files=? WHERE id=?", (json.dumps({"seen": files, "patched": patched}), run["id"]))
         old = now - KEEP_DAYS * 86400
-        book.execute("DELETE FROM events WHERE run IN (SELECT id FROM runs WHERE coalesce(ended, started, seen) < ?)", (old,))
-        book.execute("DELETE FROM runs WHERE coalesce(ended, started, seen) < ?", (old,))
+        expired = [(row["id"],) for row in book.execute(
+            "SELECT id, record FROM runs WHERE coalesce(ended, started, seen) < ?", (old,)) if row["record"] not in running]
+        book.executemany("DELETE FROM events WHERE run=?", expired)
+        book.executemany("DELETE FROM runs WHERE id=?", expired)
     except Exception:
         pass
     return left
 
 
-def chat_sessions(database):
+def chat_sessions(database, *, timeout=0.2):
     """Codex sessions that are xframe chats (already in the chat book)."""
     if not database:
         return set()
     try:
-        main = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=0.2)
+        main = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=timeout)
         try:
             return {row[0] for row in main.execute("SELECT DISTINCT native_id FROM turns WHERE agent='codex'")}
         finally:
@@ -497,34 +547,28 @@ def whole_folder(folder):
     return "~" + folder[len(home):] if folder == home or folder.startswith(home + "/") else folder
 
 
-def summary(book, database=None, *, days=1, now=None, running=None):
-    """Everything the views show, as plain data (also `xframe workers --json`)."""
-    import review
-    now = now or time.time()
-    running = holders() if running is None else running
-    chats = chat_sessions(database)
-    rows = book.execute("SELECT * FROM runs WHERE kind IN ('worker', 'subagent') AND coalesce(ended, started, seen) >= ? "
-                        "ORDER BY started", (now - (days + 1) * 86400,)).fetchall()
+def run_states(rows, chats, running, cutoff):
     runs = []
     for row in rows:
-        if row["session"] in chats:
+        held = running.get(row["record"])
+        if row["session"] in chats or (held is None and (row["ended"] or row["started"] or row["seen"] or 0) < cutoff):
             continue
         run = dict(row)
-        run["state"] = "running" if row["record"] in running else "ended" if row["complete"] else "cut off"
-        run["unit"] = run["unit"] or (running.get(row["record"]) or {}).get("unit") or None
-        try:
-            run["files"] = json.loads(run["files"]) if run["files"] else None
-        except ValueError:
-            run["files"] = None
-        verdict = review.verdict_for(run["last_message"]) if run["last_message"] else "none given"
-        run["verdict"] = verdict if verdict in review.VERDICTS else None
+        if held is None:
+            run["state"] = "ended" if row["complete"] else "cut off"
+        else:
+            run["state"] = "paused" if held.get("paused") else "running"
+            run["unit"] = held.get("unit") or run["unit"]
         runs.append(run)
+    return runs
+
+
+def name_workers(workers):
     units = {}
-    for run in runs:                           # a unit is only known while it runs: its folder keeps the name
-        if run["unit"] and run["kind"] == "worker" and run["folder"]:
+    for run in workers:                        # a unit is only known while it runs: its folder keeps the name
+        if run["unit"] and run["folder"]:
             units[run["folder"]] = run["unit"]
     # One worker = one unit, else one folder (the whole path: two folders may end alike).
-    workers = [run for run in runs if run["kind"] == "worker"]
     for run in workers:
         unit = run["unit"] or units.get(run["folder"])
         run["key"] = unit or os.path.normpath(run["folder"] or "?")
@@ -535,6 +579,51 @@ def summary(book, database=None, *, days=1, now=None, running=None):
     for run in workers:
         if len(alike[run["name"]]) > 1 and run["folder"]:
             run["name"] = whole_folder(os.path.normpath(run["folder"]))
+
+
+def prompt_snapshot(database, since, deadline):
+    """Read recent worker state without walking work folders or loading command evidence."""
+    path = book_path(database)
+    now = time.time()
+    if path is None:
+        return now, []
+    paths = record_files(1, now)
+    running = holders() if paths or path.exists() or sessions_root().is_dir() else {}
+    if not (paths or running or path.exists()) or time.monotonic() >= deadline:
+        return now, []
+    book = open_book(path, timeout=0.02)
+    try:
+        for record in records_to_read(book, paths, running):
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            read_record(book, record, running.get(record), now, deadline=deadline)
+        rows = book.execute("SELECT id, session, record, unit, folder, started, ended, seen, complete, last_message "
+                            "FROM runs WHERE kind='worker' ORDER BY started")
+        # Keep older rows for workers that were live in the previous note and may have cut off.
+        cutoff = min(now - KEEP_DAYS * 86400, since) if since is not None else now - 2 * 86400
+        runs = run_states(rows, chat_sessions(database, timeout=0.02), running, cutoff)
+        name_workers(runs)
+        return time.time(), runs
+    finally:
+        book.close()
+
+
+def summary(book, database=None, *, days=1, now=None, running=None):
+    """Everything the views show, as plain data (also `xframe workers --json`)."""
+    import review
+    now = now or time.time()
+    running = holders() if running is None else running
+    rows = book.execute("SELECT * FROM runs WHERE kind IN ('worker', 'subagent') ORDER BY started")
+    runs = run_states(rows, chat_sessions(database), running, now - (days + 1) * 86400)
+    for run in runs:
+        try:
+            run["files"] = json.loads(run["files"]) if run["files"] else None
+        except ValueError:
+            run["files"] = None
+        verdict = review.verdict_for(run["last_message"]) if run["last_message"] else "none given"
+        run["verdict"] = verdict if verdict in review.VERDICTS else None
+    workers = [run for run in runs if run["kind"] == "worker"]
+    name_workers(workers)
     # A sub-agent is listed under the worker that started it. One whose parent is not a worker here (a
     # chat's helper, a parent that is gone) is not a worker and is left out.
     by_session = {run["session"]: run for run in workers if run["session"]}
@@ -584,7 +673,43 @@ def one(book, data, name):
         return None
     rows = book.execute("SELECT seq, stamp, kind, folder, text, exit_code, seconds, detail FROM events WHERE run=? ORDER BY seq",
                         (run["id"],)).fetchall()
-    return {"at": data["at"], "run": run, "events": [dict(row) for row in rows]}
+    return {"at": data["at"], "run": dict(run, last_message=last_message(run)), "events": [dict(row) for row in rows]}
+
+
+def last_message(run):
+    """Older books only saved the last 4000 characters. Recover the rest on a detail request."""
+    kept = run["last_message"]
+    if not kept or len(kept) != 4000:
+        return kept
+    try:
+        record = Path(run["record"]).resolve()
+        if not record.is_relative_to(sessions_root()):
+            return kept
+        with record.open("rb") as handle:
+            for line in handle:
+                if b"task_complete" not in line[:300] and b"item_completed" not in line[:300]:
+                    continue
+                try:
+                    row = json.loads(line)
+                    payload = row.get("payload") or {}
+                    if row.get("type") != "event_msg":
+                        continue
+                    if payload.get("type") == "task_complete":
+                        value = payload.get("last_agent_message")
+                    elif payload.get("type") == "item_completed":
+                        item = payload.get("item") or {}
+                        kind = str(item.get("type", "")).replace("_", "").lower()
+                        value = item.get("content") if kind == "agentmessage" else None
+                    else:
+                        continue
+                    words = spoken(value)
+                    if words.strip():
+                        kept = redact.terminal(words)
+                except (ValueError, AttributeError):
+                    continue
+    except OSError:
+        pass
+    return kept
 
 
 # -- words ---------------------------------------------------------------------------------------------
@@ -604,8 +729,8 @@ def count_words(count):
 
 def state_words(run, now):
     import machine_watch
-    if run["state"] == "running":
-        return "running " + span(now - (run["started"] or now))
+    if run["state"] in LIVE_STATES:
+        return run["state"] + " " + span(now - (run["started"] or now))
     when = machine_watch.clock(run["ended"] or run["started"] or now, now)
     return ("ended " if run["state"] == "ended" else "cut off ") + when
 
@@ -613,7 +738,7 @@ def state_words(run, now):
 def files_words(run):
     files = run["files"]
     if files is None:
-        return "…" if run["state"] == "running" else "-"
+        return "…" if run["state"] in LIVE_STATES else "-"
     seen, patched = files.get("seen"), files.get("patched") or []
     if seen is None:
         return f"{len(patched)} patched" if patched else "-"
@@ -660,10 +785,14 @@ def render(data, *, everything=False, left=0, width=None):
     if not runs:
         return ("Workers\n  No worker runs in the last days. xframe reads the records of `codex exec` jobs by itself; "
                 "nothing has to be set up." + (f"\n  Still reading {left} records." if left else ""))
-    runs.sort(key=lambda run: (run["state"] != "running", -(run["ended"] or run["started"] or 0)))
+    runs.sort(key=lambda run: (run["state"] not in LIVE_STATES, -(run["ended"] or run["started"] or 0)))
     live = sum(run["state"] == "running" for run in runs)
+    paused = sum(run["state"] == "paused" for run in runs)
     cut = sum(run["state"] == "cut off" for run in runs)
-    head = f"Workers · last {data['days'] + 1} days · {live} running · {len(runs) - live} ended" + (f" ({cut} cut off)" if cut else "")
+    head = f"Workers · last {data['days'] + 1} days · {live} running"
+    if paused:
+        head += f" · {paused} paused"
+    head += f" · {len(runs) - live - paused} ended" + (f" ({cut} cut off)" if cut else "")
     shown = runs if everything else runs[:LIST_ROWS]
     table = [("worker", "model", "state", "commands", "files", "verdict · looked at", "tokens")]
     for run in shown:
@@ -677,7 +806,9 @@ def render(data, *, everything=False, left=0, width=None):
                       for row in table]
     if len(shown) < len(runs):
         lines.append(f"  … {len(runs) - len(shown)} more: /workers all")
-    unchecked = [run["name"] for run in runs if run["kind"] == "worker" and not run["checked"] and run["state"] != "running"]
+    if paused:
+        lines.append("  " + PAUSED)
+    unchecked = [run["name"] for run in runs if run["kind"] == "worker" and not run["checked"] and run["state"] not in LIVE_STATES]
     if unchecked and any(run["checked"] or run["looked_at"] for run in runs):
         lines.append(f"  ended, and no look at this run by another worker was seen: {len(unchecked)} · " + ", ".join(unchecked[:6])
                      + (" …" if len(unchecked) > 6 else ""))
@@ -697,7 +828,8 @@ def find(data, name):
     return close[-1] if close else None
 
 
-def render_one(book, data, name):
+def render_one(book, data, name, *, full=False):
+    import machine_watch
     run = find(data, name)
     if run is None:
         return f"No worker named “{one_line(name, 60)}” in the last {data['days'] + 1} days. /workers lists them."
@@ -710,7 +842,17 @@ def render_one(book, data, name):
     if run["asked"]:
         lines.append(f"  asked     {one_line(run['asked'], 200)}")
     started = run["started"] or now
-    lines.append(f"  ran       {run['commands']} commands, {run['failed']} failed, over {span((run['ended'] or now) - started)}"
+    if run["started"]:
+        lines.append(f"  started   {machine_watch.clock(started, now)}")
+    if run["state"] == "ended" and run["ended"]:
+        lines.append(f"  ended     {machine_watch.clock(run['ended'], now)} · task completed")
+    elif run["state"] == "cut off":
+        at = f" · last activity {machine_watch.clock(run['ended'], now)}" if run["ended"] else ""
+        lines.append(f"  cut off   no completion recorded{at}")
+    elif run["state"] == "paused":
+        lines.append("  " + PAUSED)
+    finish = now if run["state"] in LIVE_STATES else run["ended"] or now
+    lines.append(f"  ran       {run['commands']} commands, {run['failed']} failed, over {span(finish - started)}"
                  + (f" · {count_words(run['tokens'])} tokens" if run["tokens"] else ""))
     failed = book.execute("SELECT * FROM events WHERE run=? AND kind='command' AND (exit_code IS NOT NULL AND exit_code!=0 "
                           "OR detail IS NOT NULL) ORDER BY seq DESC LIMIT 6", (run["id"],)).fetchall()
@@ -725,7 +867,7 @@ def render_one(book, data, name):
             mark = "✓" if row["exit_code"] == 0 else "✗" if row["exit_code"] else "·"
             lines.append(f"    {mark} {one_line(row['text'], 116)}")
     files = run["files"]
-    if run["state"] == "running" and files is None:
+    if run["state"] in LIVE_STATES and files is None:
         patched = [row[0] for row in book.execute("SELECT DISTINCT text FROM events WHERE run=? AND kind='file'", (run["id"],))]
         files = {"seen": changed_files(run["folder"], run["started"], None), "patched": patched}
     if files:
@@ -759,16 +901,23 @@ def render_one(book, data, name):
         lines.append("    (a look is a command in or naming this folder, also one that copies into it or removes it;"
                      " the verdict is the looker's own last line)")
     elif run["kind"] == "worker":
-        lines.append("  no look by another worker was seen" + (" yet" if run["state"] == "running" else "")
+        lines.append("  no look by another worker was seen" + (" yet" if run["state"] in LIVE_STATES else "")
                      + " (a look is a command in or naming this folder)")
-    if run["last_message"]:
+    if full and (message := last_message(run)):
+        # Whole, for a reader that is a program (an agent that would otherwise tail the worker's files).
         lines.append("  said last (the worker's own account, not evidence)")
-        for row in run["last_message"].strip().splitlines()[-8:]:
+        lines.extend("    " + row for row in message.splitlines())
+    elif run["last_message"]:
+        lines.append("  said last (the worker's own account, not evidence)")
+        rows = run["last_message"].strip().splitlines()
+        if len(rows) > 8:
+            lines.append(f"    … {len(rows) - 8} earlier lines (xframe workers NAME | cat shows all)")
+        for row in rows[-8:]:
             lines.append("    " + one_line(row, 118))
     return "\n".join(lines)
 
 
-def show(database, argument="", *, seconds=20.0, days=1, width=None):
+def show(database, argument="", *, seconds=20.0, days=1, width=None, full=False):
     """`/workers [NAME|all]` and `xframe workers`: bring the book up to date, then the words."""
     path = book_path(database)
     if path is None:
@@ -777,11 +926,12 @@ def show(database, argument="", *, seconds=20.0, days=1, width=None):
         return f"There is no xframe database in {one_line(str(path.parent), 120)}."
     book = open_book(path)
     try:
-        left = refresh(book, days=days, seconds=seconds)
-        data = summary(book, database, days=days)
+        running = holders()
+        left = refresh(book, days=days, seconds=seconds, running=running)
+        data = summary(book, database, days=days, running=running)
         word = argument.strip()
         if word and word != "all":
-            return render_one(book, data, word)
+            return render_one(book, data, word, full=full)
         return render(data, everything=word == "all", left=left, width=width)
     except (sqlite3.Error, OSError):
         raise

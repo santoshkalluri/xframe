@@ -419,8 +419,9 @@ def main():
                 if book is None:
                     parser.exit(1, "There is no xframe database there.\n")
                 try:
-                    worker_book.refresh(book, days=max(0, args.days), seconds=120.0)
-                    data = worker_book.summary(book, path, days=max(0, args.days))
+                    running = worker_book.holders()
+                    worker_book.refresh(book, days=max(0, args.days), seconds=120.0, running=running)
+                    data = worker_book.summary(book, path, days=max(0, args.days), running=running)
                     if args.name and args.name != "all":      # one worker, with every command it ran
                         data = worker_book.one(book, data, args.name)
                     out(json.dumps(data, indent=2, default=str))
@@ -428,7 +429,8 @@ def main():
                     book.close()
             else:
                 width = shutil.get_terminal_size().columns if sys.stdout.isatty() else None
-                out(worker_book.show(path, args.name, seconds=120.0, days=max(0, args.days), width=width))
+                out(worker_book.show(path, args.name, seconds=120.0, days=max(0, args.days), width=width,
+                                     full=not sys.stdout.isatty()))
         except Exception:
             parser.exit(1, "xframe cannot read the worker book.\n")
         return

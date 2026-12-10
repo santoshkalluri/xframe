@@ -1059,6 +1059,12 @@ def claude_turn(native_id, mode, prompt="", *, hook_events=False):
         stream_text(response, size=7)
         result(response)
         return
+    if mode == "workersecho":
+        block = re.search(r"\n\nxframe · worker runs outside this chat,.*?xframe workers NAME", prompt, re.S)
+        response = "Generated echo." + (block[0] if block else "") + "\n\nGenerated answer after the echo."
+        stream_text(response, size=7)
+        result(response)
+        return
     if mode == "bookliteral":
         for index, (command, cwd) in enumerate(json.loads(os.environ["FAKE_BOOK_LITERAL"])):
             tool(str(index), "Bash", {"command": command}, "", False,

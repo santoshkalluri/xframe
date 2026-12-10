@@ -13,6 +13,7 @@ from quoted_text import quote
 import reply_pack
 import review
 import sessions
+import worker_note
 
 LIMIT = 1200
 CUE = ('xframe keeps a searchable record of earlier work in this folder by both agents: '
@@ -35,6 +36,16 @@ def command(db, argument):
     elif option:
         return "Use /aware, /aware on, or /aware off."
     return f"Awareness is {'on' if enabled(db) else 'off'}."
+
+
+async def with_workers(db, native_id, addition):
+    try:
+        if not enabled(db):
+            return addition
+    except sqlite3.Error:
+        return addition
+    note = await worker_note.prepare(db, native_id)
+    return dataclasses.replace(addition or Added("", (), "", False), workers=note) if note else addition
 
 
 def session_needs_cue(db, native_id):
@@ -72,13 +83,18 @@ class Added:
 
     memory: chat_memory.Block = chat_memory.Block()
     boundary: int = 0
+    workers: worker_note.Note | None = None
 
     @property
     def line(self):
         return self.recall or (CUE if self.cue else "")
 
     def append(self, prompt):
-        return "\n\n".join(part for part in (str(prompt), self.block, self.memory.text, self.line) if part)
+        return "\n\n".join(filter(None, (str(prompt), self.block, self.memory.text, self.line, self.worker_text)))
+
+    @property
+    def worker_text(self):
+        return self.workers.text if self.workers else ""
 
     def saved(self):
         return {**({"aware_turns": self.ids, "aware_row": self.row} if self.ids else {}),
@@ -87,7 +103,8 @@ class Added:
                 **({"memory_kept": self.memory.kept} if self.memory.kept is not None else {}),
                 **({"memory_questions": True} if self.memory.questions_only else {}),
                 **({"memory_text": self.memory.text} if self.memory.text else {}),
-                **({"memory_boundary": self.boundary} if self.boundary else {})}
+                **({"memory_boundary": self.boundary} if self.boundary else {}),
+                **({"workers_note": self.workers.saved()} if self.workers else {})}
 
     @property
     def shown(self):
@@ -114,7 +131,9 @@ def saved_row(asked):
     memory_row = "kept: your open questions" if question_row else ""
     if kept is not None:
         memory_row = f"kept: {kept} of your rules"
-    return " · ".join(filter(None, (memory_row, row)))
+    workers = asked.get("workers_note")
+    worker_row = f"workers note sent · {workers['running']} running, {workers['ended']} ended" if workers else ""
+    return " · ".join(filter(None, (memory_row, row, worker_row)))
 
 
 class EchoFilter:
@@ -125,7 +144,7 @@ class EchoFilter:
         self.pending = ""
 
     def add(self, addition):
-        for part in (addition.block, addition.memory.text, addition.line):
+        for part in (addition.block, addition.memory.text, addition.line, addition.worker_text):
             self.add_block(part)
 
     def add_block(self, part):

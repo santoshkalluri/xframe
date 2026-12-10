@@ -846,6 +846,8 @@ class Workspace:
                 except (OSError, sqlite3.Error, ValueError):
                     pass
 
+            if ordinary and not native_command and not isinstance(prompt, review.Revision):
+                addition = await aware.with_workers(self.db, native_id, addition)
             self._stopped_before_start()
         except BaseException:
             lock.release()

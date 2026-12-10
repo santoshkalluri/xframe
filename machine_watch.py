@@ -116,6 +116,10 @@ def unit_of(pid):
             leaf = handle.read().strip().splitlines()[-1].rsplit("/", 1)[-1]
     except (OSError, IndexError):
         return ""
+    return service_name(leaf)
+
+
+def service_name(leaf):
     if not leaf.endswith(".service") or leaf.startswith(("user@", "gnome-terminal-server", "tmux", "dbus")):
         return ""
     return leaf[:-len(".service")]
