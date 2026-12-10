@@ -94,6 +94,8 @@ def register(path, names, limit):
         if not match or not int(match[1]):
             return 1, "Give a positive wake time like 45s, 30m or 2h."
         delay = int(match[1]) * {"s": 1, "m": 60, "h": 3600}[match[2]]
+        if delay > 7 * 86400:
+            return 1, "The longest wake time is 7 days (168h)."
     if not path:
         return 1, OUTSIDE
     try:
@@ -226,13 +228,6 @@ def move(db, old, new):
     if old != new:
         with db:
             db.execute("UPDATE chat_wakes SET native_id=? WHERE native_id=?", (new, old))
-
-
-def cancel_due(db, conversation):
-    for request in reversed(pending(db, conversation)):
-        if request["due"] is not None and cancel(db, conversation, token=request["token"]):
-            return request
-    return None
 
 
 def _due(row, runs, now, opened, first):

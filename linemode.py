@@ -1063,8 +1063,6 @@ def _run_lines(db, reader, window, update, restart):
             recovered = []
             select_target(saved.get("recipient"))
             return saved["text"]
-        if not reader.draft_text and (request := wake.cancel_due(db, ws.thread.id)):
-            out(f"\n  Wake for {wake_name(request)} canceled.", flush=True)
 
     def recall_parked():
         if ws.busy:

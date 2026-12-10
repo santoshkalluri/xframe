@@ -288,7 +288,7 @@ class Wakes(unittest.TestCase):
         second = Window(self.box.db)
         self.addCleanup(first.close)
         self.addCleanup(second.close)
-        first.show_chat(ws.thread.id, time.time())
+        first.show_chat(ws.thread.id, time.time() - 5)      # open well before the worker ends
         self.finish(record)
         opened = time.time()
         second.show_chat(ws.thread.id, opened)
@@ -333,7 +333,8 @@ class Wakes(unittest.TestCase):
 
         self.screen(scenario)
 
-    def test_esc_takes_back_a_due_wake_while_entry_is_busy(self):
+    def test_esc_interrupts_the_reply_and_never_drops_the_wake(self):
+        # The owner did not type the wake, so a key meant for the reply must not lose it: only /wake off cancels.
         record = self.worker("runner")
         self.command("runner")
 
@@ -345,14 +346,18 @@ class Wakes(unittest.TestCase):
             self.finish(record)
             await until(pilot, lambda: self.box.db.execute("SELECT due FROM chat_wakes").fetchone()[0])
             await pilot.press("escape")
-            self.assertTrue(app.running)
-            self.assertEqual(app.composer.text, "")
-            await pilot.press("alt+x")
-            await settle(pilot, app, 2)
-            await pilot.pause(.5)
-            self.assertEqual(self.automatic(), [])
+            self.assertNotIn("canceled", plain_screen(app))
+            if app.running:
+                await pilot.press("alt+x")
+            await self.wait_for_wake(pilot, app)
+            self.assertEqual(len(self.automatic()), 1)
 
         self.screen(scenario)
+
+    def test_a_wake_time_has_a_ceiling(self):
+        import wake
+        self.assertEqual(wake.register(str(self.box.db_path), [], "999999999h"),
+                         (1, "The longest wake time is 7 days (168h)."))
 
     def test_job_and_review_turns_cannot_register(self):
         from controller.run import TryRun

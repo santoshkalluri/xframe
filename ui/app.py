@@ -3181,8 +3181,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if not any(a == agent for a, _ in self.queue):
                 self.panes[agent].paused = False
             self.show_queue()
-        elif not self.composer.text and self.cancel_waiting_wake():
-            return
         elif self.terminal_run is not None:
             run = self.terminal_run
             run.stop()
@@ -5356,13 +5354,6 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.drop_tagged_rows(*stale)
             self.wake_tags.difference_update(stale)
         return requests
-
-    def cancel_waiting_wake(self):
-        if request := wake.cancel_due(self.entry_db, self.thread.id):
-            self.refresh_wake_rows()
-            self.run_worker(self.note(f"Wake for {self.wake_name(request)} canceled."))
-            return True
-        return False
 
     def wake_input_free(self, conversation):
         return (not (self.leaving or self._closing or self._closed or self.find_preview or self.editing
