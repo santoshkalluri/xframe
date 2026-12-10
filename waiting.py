@@ -5,6 +5,7 @@ import time
 import uuid
 
 import catchup
+import private_files
 import redact
 import saved_find
 import sessions
@@ -39,6 +40,24 @@ def banner(n):
     return f"{n} {noun} waiting when xframe closed · enter sends the first · esc turns them into a draft"
 
 
+def chat_marker_prefix(conversation):
+    return "wake-" + hashlib.sha256(conversation.encode()).hexdigest() + "-"
+
+
+def oldest_chat_view(db, conversation, opened):
+    """Transient presence lives with window locks, outside the saved chat."""
+    prefix = chat_marker_prefix(conversation)
+    for marker in sessions.database_lock_dir(db).glob(prefix + "*"):
+        try:
+            if sessions.database_lock_held(db, marker.name.removeprefix(prefix)):
+                opened = min(opened, float(marker.read_text()))
+            else:
+                marker.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+    return opened
+
+
 class Window:
     def __init__(self, db):
         self.db = db
@@ -46,12 +65,38 @@ class Window:
 
     def leave(self):
         """Let another window claim this chat, even if we later hold a different chat."""
-        self.lock.release()
+        self.close()
         self._new_owner()
 
     def _new_owner(self):
         self.id = str(uuid.uuid4())
         self.lock = sessions.SessionLock(self.db, self.id)
+        self.chat_marker = None
+
+    def show_chat(self, conversation, opened):
+        if not conversation or not self.db.execute("PRAGMA database_list").fetchone()[2]:
+            return
+        marker = sessions.database_lock_dir(self.db) / (chat_marker_prefix(conversation) + self.id)
+        if self.chat_marker == marker:
+            return
+        if self.chat_marker is not None:
+            self.close()
+        try:
+            self.hold()
+            private_files.write_text(marker, str(opened))
+        except (OSError, sessions.ProtocolError):
+            return
+        self.chat_marker = marker
+
+    def close(self):
+        try:
+            if self.chat_marker is not None:
+                self.chat_marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+        finally:
+            self.chat_marker = None
+            self.lock.release()
 
     def hold(self):
         if not self.lock.handles:

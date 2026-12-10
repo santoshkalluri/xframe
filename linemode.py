@@ -5,7 +5,7 @@ are no menus: /claude or /codex (one command per agent), /resume 3f2a9c1e.
 """
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import aclosing, contextmanager, nullcontext
 from hashlib import sha256
 import json
@@ -37,6 +37,7 @@ import saved_find
 import sessions
 import skills
 import usage
+import wake
 import waiting
 import build_update
 from sessions import ProtocolError
@@ -70,6 +71,8 @@ HELP = f"""  /new               start a new chat
   /review show      show the review request without sending it
   /constraints      list rules, add WORDS, drop ID or mark a question answered TURN
   /aware [on|off]   show or set automatic chat awareness
+  /wake            list this chat's pending worker wakes
+  /wake off        cancel this chat's pending wakes
   /skills           list skills, named and used counts, and cue totals
   /skills on|off|why  set additions or explain the last decision
   /skills block|unblock|pin|unpin NAME  manage skills for this folder (up to three pins)
@@ -107,7 +110,7 @@ Plain line mode
   /resume continues the chat without printing its old turns. The full screen shows them."""
 
 
-LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/model", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/machine", "/workers", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/edit", "/aware", "/skills", "/knowledge", "/resume",
+LINE_COMMANDS = {"/constraints", "/setup", "/new", "/help", "/model", "/sessions", "/find", "/compact-at", "/tool-cap", "/usage", "/machine", "/workers", "/metrics", "/evidence", "/review", "/catchup", "/fresh", "/edit", "/aware", "/wake", "/wake off", "/skills", "/knowledge", "/resume",
                  "/native", "/trust", "/restart", "/exit", "/quit", "/agent", "/agents"}
 
 
@@ -164,8 +167,12 @@ async def _show_turn(ws, prompt):
     empty = None
     edited = None
     pending_hint = None
+    wake_heading = isinstance(prompt, wake.Message)
     async with aclosing(ws.send(prompt)) as stream:
         async for event in stream:
+            if wake_heading:
+                out("  " + wake.quiet(ws.name, prompt.reason), flush=True)
+                wake_heading = False
             if isinstance(event, SessionStarted):
                 continue
             if quote_line:
@@ -233,6 +240,9 @@ async def _show_turn(ws, prompt):
             show(event)
     if pending_hint:
         out("\n  " + pending_hint.shown)
+    for request in wake.pending(ws.db, ws.thread.id):
+        if request["turn_id"] == ws.turn_id:
+            out("  " + wake.pending_line(request, ws.name), flush=True)
     return edited or empty
 
 
@@ -858,19 +868,39 @@ def run(db, *, restart=None):
             if reader:
                 reader.flush_edit()
         finally:
-            window.lock.release()
+            window.close()
             for number, handler in handlers.items():
                 signal.signal(number, handler)
 
 
 def _run_lines(db, reader, window, update, restart):
     def run_async(operation):
-        return asyncio.run(reader.collect(operation) if reader else operation)
+        async def run_with_wakes():
+            loop = asyncio.get_running_loop()
+            tick = None
+
+            def look():
+                nonlocal tick
+                poll_wakes()
+                tick = loop.call_later(.5, look)
+
+            tick = loop.call_soon(look)
+            try:
+                return await (reader.collect(operation) if reader else operation)
+            finally:
+                tick.cancel()
+
+        return asyncio.run(run_with_wakes())
 
     def send_line(prompt):
+        nonlocal wake_read, next_wake
         try:
             return send(ws, prompt, run_async)
         finally:
+            wake_read = None
+            wake_messages.clear()
+            if next_wake:
+                next_wake = time.monotonic()
             update.check_soon()
 
     ws = Workspace(db)
@@ -883,6 +913,78 @@ def _run_lines(db, reader, window, update, restart):
     recovered = []
     next_agent = None
     editing = None
+    wake_opened = time.time()
+    wake_chat = None
+    wake_read = None
+    next_wake = 0
+    wake_messages = []
+    wake_recipient = None
+
+    def wake_name(request):
+        return agents.name(request["agent"])
+
+    def poll_wakes():
+        nonlocal wake_chat, wake_read, next_wake
+        if wake_chat != ws.thread.id:
+            wake_chat = ws.thread.id
+            wake_read, next_wake = None, 0
+            wake_messages.clear()
+            window.show_chat(wake_chat, wake_opened)
+        if wake_read is not None and wake_read.done():
+            wake_messages[:] = wake_read.result()
+            wake_read = None
+        if wake_read is None and time.monotonic() >= next_wake and wake_chat:
+            first = next_wake == 0
+            next_wake = time.monotonic() + wake.SECONDS
+            path = wake.database_path(db)
+            future = wake_read = Future()
+            chat, opened = wake_chat, wake_opened
+            threading.Thread(target=lambda: future.set_result(wake.scan(path, chat, opened, first=first)),
+                             daemon=True, name="chat-wakes").start()
+
+    def take_wake(ready=True):
+        poll_wakes()
+        if not (ready and wake_messages) or recovered or editing is not None or find_draft(ws)[1].get("attachment"):
+            return None
+        live = {request["token"] for request in wake.pending(db, wake_chat)}
+        while wake_messages:
+            if (message := wake_messages.pop(0)).token in live:
+                return message
+        return None
+
+    def send_wake(message):
+        nonlocal wake_recipient
+        recipient = Workspace(db, ws.path)
+        try:
+            recipient.resume(message.native_id, remember=False)
+            wake_recipient = recipient
+            if reader:
+                message.can_send = lambda: not reader.draft_waiting()
+            send(recipient, message, run_async)
+        except ProtocolError:
+            pass        # changed, busy in another window or unable to start; it stays pending if unclaimed
+        finally:
+            wake_recipient = None
+            update.check_soon()
+
+    def read_stream(draft):
+        if draft or not wake_chat:
+            return input_line(draft)
+        line = Future()
+
+        def read():
+            try:
+                line.set_result(input_line(draft))
+            except BaseException as exc:
+                line.set_exception(exc)
+
+        threading.Thread(target=read, daemon=True, name="line-input").start()
+        while True:
+            try:
+                return line.result(timeout=.1)
+            except TimeoutError:
+                if (message := take_wake()) is not None and not line.done():
+                    send_wake(message)
 
     def target():
         if next_agent and next_agent != ws.agent:
@@ -961,6 +1063,8 @@ def _run_lines(db, reader, window, update, restart):
             recovered = []
             select_target(saved.get("recipient"))
             return saved["text"]
+        if not reader.draft_text and (request := wake.cancel_due(db, ws.thread.id)):
+            out(f"\n  Wake for {wake_name(request)} canceled.", flush=True)
 
     def recall_parked():
         if ws.busy:
@@ -976,7 +1080,7 @@ def _run_lines(db, reader, window, update, restart):
 
     if reader:
         reader.on_parked = recall_parked
-        reader.collecting = lambda: ws.busy
+        reader.collecting = lambda: ws.busy or wake_recipient is not None and wake_recipient.busy
         reader.on_enter, reader.on_edit, reader.on_escape = enter_line, edit_line, recover_draft
     if restart is not None and "entry" in restart:
         try:
@@ -1046,7 +1150,13 @@ def _run_lines(db, reader, window, update, restart):
     while True:
         try:
             machine_words()
-            entry = reader.read(draft, notice=update_notice if update.program else None) if reader else input_line(draft)
+            poll_wakes()
+            entry = (reader.read(draft, notice=update_notice if update.program else None,
+                                 idle=take_wake if wake_chat else None)
+                     if reader else read_stream(draft))
+            if isinstance(entry, wake.Message):
+                send_wake(entry)
+                continue
             draft = ""
         except (EOFError, KeyboardInterrupt):
             out()
@@ -1130,6 +1240,9 @@ def _run_lines(db, reader, window, update, restart):
                 out("  " + build_update.FAILED)
             elif command == "/help":
                 out(HELP.replace("{agents}", "  ".join(agents.commands(LINE_COMMANDS))))
+            elif command == "/wake":
+                for words in wake.command(db, ws.thread.id, argument, wake_name):
+                    out("  " + words)
             elif command == "/model":
                 model_command(ws, argument)
             elif command == "/setup":
@@ -1138,6 +1251,7 @@ def _run_lines(db, reader, window, update, restart):
             elif command == "/new":
                 window.leave()
                 ws.new_conversation()
+                wake_opened = time.time()
                 draft = find_draft(ws)[1].get("text", "")
                 recovered.clear()
                 selected.clear()
@@ -1187,6 +1301,7 @@ def _run_lines(db, reader, window, update, restart):
                     window.leave()
                     draft = open_waiting()
                     selected.clear()
+                    wake_opened = time.time()
             elif command == "/compact-at":
                 out(run_async(ws.compact_at(argument)))
             elif command == "/tool-cap":
@@ -1215,6 +1330,7 @@ def _run_lines(db, reader, window, update, restart):
                     if ws.thread.id != previous:
                         window.leave()
                         selected.clear()
+                        wake_opened = time.time()
                     recover_turns(db, ws.thread.id)
                     draft = open_waiting()
                     name = sessions.conversation_name(ws.db, ws.thread.id)

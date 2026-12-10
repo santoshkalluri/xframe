@@ -11,3 +11,9 @@ if os.path.basename(sys.argv[0]) == "cli.py":
         pass  # compatibility tests run older copies that only search PATH
     else:
         discovery.SYSTEM_BINS = ()
+    if records := os.environ.get("FAKE_WORKER_HOLDERS"):
+        import json
+        from pathlib import Path
+        import worker_book
+
+        worker_book.holders = lambda: json.loads(Path(records).read_text())

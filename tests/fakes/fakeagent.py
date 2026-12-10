@@ -16,6 +16,9 @@ Environment:
   FAKE_NATIVE_SECONDS  how long the interactive form waits for a key (default 30)
   FAKE_NATIVE_QUICK    the interactive form ends at once with exit 0
   FAKE_CODEX_RESET     the moment (epoch seconds) Codex says its week resets
+  FAKE_COMMAND        command to run for [fake:runcommand], with its output saved in FAKE_STATE
+  FAKE_COMMAND_ON     optional prompt text to trigger that command during another fake mode
+  FAKE_COMMAND_DELAY  seconds to wait before running that command
 """
 
 import json
@@ -123,6 +126,14 @@ def add_mode(prompt):
 
 def mode_for(prompt):
     prompt = (prompt or "").partition("\n\nxframe's record of this chat for ")[0]
+    marker = os.environ.get("FAKE_COMMAND_ON", "[fake:runcommand]")
+    if marker in prompt and os.environ.get("FAKE_COMMAND"):
+        time.sleep(float(os.environ.get("FAKE_COMMAND_DELAY", "0")))
+        result = subprocess.run(shlex.split(os.environ["FAKE_COMMAND"]), text=True, capture_output=True, timeout=10)
+        with (state() / "command-results").open("a") as log:
+            log.write(json.dumps([result.returncode, result.stdout + result.stderr]) + "\n")
+        if marker == "[fake:runcommand]":
+            return "say|I ran the command and ended my turn."
     if (prompt or "").startswith("Owner's message\n"):
         return "review"
     if (prompt or "").strip() == "/compact":
@@ -1060,7 +1071,8 @@ def claude_turn(native_id, mode, prompt="", *, hook_events=False):
         result(response)
         return
     if mode == "workersecho":
-        block = re.search(r"\n\nxframe · worker runs outside this chat,.*?xframe workers NAME", prompt, re.S)
+        block = re.search(r"\n\nxframe · workers outside this chat,.*?xframe sends you a message when it ends\.",
+                          prompt, re.S)
         response = "Generated echo." + (block[0] if block else "") + "\n\nGenerated answer after the echo."
         stream_text(response, size=7)
         result(response)
@@ -1466,9 +1478,10 @@ def codex(argv):
             fail(f"Error: thread/resume: no rollout found for thread id {rest[0]}", 1)
         record = codex_record(rest[0])
         codex_turn_record(record, rest[2])
-        if mode_for(rest[2]) == "untrusted":
+        mode = mode_for(rest[2])
+        if mode == "untrusted":
             fail("Not inside a trusted directory and --skip-git-repo-check was not specified.", 1)
-        codex_turn(rest[0], mode_for(rest[2]))
+        codex_turn(rest[0], mode)
         return
     if argv[:1] == ["resume"]:
         rest = argv[1:]

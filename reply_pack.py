@@ -36,6 +36,8 @@ DIFF_NOTE = ("A diff against the last commit can include earlier uncommitted cha
 
 
 def owner_words(asked):
+    if asked.get("wake"):
+        return ""
     owner = asked.get("text", "")
     if asked.get("relay"):
         # Older attachments may only have the assembled prompt in history.

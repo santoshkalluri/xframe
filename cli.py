@@ -334,6 +334,9 @@ def main():
     workers_parser.add_argument("name", nargs="?", default="", help="One worker (unit, folder name or session); 'all' lists every worker")
     workers_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     workers_parser.add_argument("--days", type=int, default=1, metavar="N", help="Days back besides today")
+    wake_parser = cmds.add_parser("wake", help="Ask xframe to wake this chat when workers end or a timer runs out")
+    wake_parser.add_argument("names", nargs="*", metavar="NAME")
+    wake_parser.add_argument("--in", dest="wake_in", metavar="TIME", help="Latest time to wake, like 30m")
     metrics_parser = cmds.add_parser("metrics", help="Summarize saved chat activity")
     metrics_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     metrics_parser.add_argument("--days", type=int, default=7, metavar="N", help="Calendar days including today")
@@ -436,6 +439,16 @@ def main():
         finally:
             if update is not None:
                 update.close()
+    if args.action == "wake":
+        import wake
+        if extra:
+            parser.error("unrecognized arguments: " + " ".join(extra))
+        path = args.db or Path(os.environ.get("XFRAME_FIND_DB") or ROOT / "database/state.db")
+        code, words = wake.register(path.resolve(), args.names, args.wake_in)
+        out(words)
+        if code:
+            sys.exit(code)
+        return
     if args.action == "workers":
         import worker_book
         if extra:

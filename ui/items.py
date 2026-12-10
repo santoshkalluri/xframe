@@ -485,7 +485,7 @@ class UserMessage(Widget):
     SHOWN_LINES = 6
 
     def __init__(self, text, glyphs, agent=None, terminal=False, relay=None, label=None, *,
-                 single=False, divider="", earlier_turn="", awareness="", skill_hint=""):
+                 single=False, divider="", earlier_turn="", awareness="", skill_hint="", quiet=False):
         super().__init__()
         masked = (redact.command if terminal else redact.terminal)(text)
         self.text = text if masked == text else masked  # keep a saved hand-over's width-aware label
@@ -496,6 +496,7 @@ class UserMessage(Widget):
         self.skill_hint = skill_hint
         self.glyphs = glyphs
         self.single = single
+        self.quiet = quiet
         self.divider = divider
         self.agent = agent              # who it went to: "→ Codex" at the right of the first line
         self.terminal = terminal        # a terminal-mode command: "$ " and "terminal", in green
@@ -528,6 +529,8 @@ class UserMessage(Widget):
         from ui.theme import agent_style
         g = self.glyphs
         width = max(12, width)
+        if self.quiet:
+            return [Text(cut("  " + clean(self.text), width, g.ellipsis), style=DIM)]
         text, extra = self.shown_text()
         looks = self.styles_of_band()
         arrow = "→" if g.fancy else "->"
@@ -2477,7 +2480,8 @@ def item_row(widget):
     if isinstance(widget, UserMessage):
         make = partial(UserMessage, widget.text, widget.glyphs, widget.agent, widget.terminal,
                        widget.relay, widget.label, single=widget.single, divider=widget.divider,
-                       earlier_turn=widget.earlier_turn, awareness=widget.awareness, skill_hint=widget.skill_hint)
+                       earlier_turn=widget.earlier_turn, awareness=widget.awareness, skill_hint=widget.skill_hint,
+                       quiet=widget.quiet)
         return Row(make=make, top=top)
     from ui.terminal import CommandOutput
     if isinstance(widget, CommandOutput) and widget.stored_end is not None:

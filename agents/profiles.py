@@ -247,6 +247,7 @@ class Provider:
         if not secret:
             raise ProtocolError(f"Set the credential in {self.key_env} before using {self.name}.")
         # The native runtime gets one selected credential and its own persistent home.
+        # Turn.process_env adds the wake turn ID at launch, after this filter.
         env = {k: v for k, v in os.environ.items() if k in {
             "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR", "XDG_RUNTIME_DIR", "XFRAME_FIND_DB",
             "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
