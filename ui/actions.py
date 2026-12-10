@@ -240,7 +240,7 @@ class Actions(ProviderMenu):
     async def close_chat_review(self, root):
         message = review.close(self.ws.db, self.thread.id, root)
         if message == review.CLOSED:
-            self.drop_review_hints(("review-step", root), ("review-offer", root))
+            self.drop_tagged_rows(("review-step", root), ("review-offer", root))
             closed = review.chain_row(self.ws.db, self.thread.id, root)
             await self.mark_review_closed(closed[2], json.loads(closed[1]))
             self.refresh_review_count()
