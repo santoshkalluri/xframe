@@ -16,7 +16,7 @@ INTERVAL = 60
 READY_TIMEOUT = 2
 RESUME = "XFRAME_RESTART_CHAT"
 RESTARTED = "restarted · now on the installed build"
-BUSY = "a reply is still running · /restart when it is done"
+BUSY = "xframe is busy here (a reply, a waiting message or a job) · /restart when it is done"
 FAILED = "could not restart xframe · this window is still open"
 
 
@@ -106,8 +106,8 @@ class BuildUpdate:
             if self.closed:
                 return
             current = file_state(program)
-            if current == state:
-                continue
+            if current == state or current is None:
+                continue            # a launcher that is gone for a moment (an install in progress) is not an update
             if current is not None and build_folder(program) == ROOT:
                 state = current
                 continue
@@ -137,5 +137,16 @@ def take_restart():
         state = json.loads(os.environ.pop(RESUME, "null"))
     except ValueError:
         return None
-    if isinstance(state, dict) and "chat" in state and ("entry" in state or {"entries", "selected"} <= state.keys()):
+    # Written by another build of xframe, maybe an older or a newer one: take it only in the exact shape
+    # this build reads, else start as usual.
+    if not isinstance(state, dict) or not isinstance(state.get("chat"), (str, int, type(None))):
+        return None
+    if len(str(state.get("chat"))) > 200:
+        return None
+    entry = state.get("entry")
+    if "entry" in state:
+        return state if isinstance(entry, list) and len(entry) == 5 else None
+    entries = state.get("entries")
+    if (isinstance(entries, list) and entries and "selected" in state
+            and all(isinstance(row, list) and len(row) == 6 and isinstance(row[0], str) for row in entries)):
         return state

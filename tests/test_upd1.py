@@ -15,7 +15,7 @@ from test_route1 import TMUX, Terminal, received, turns
 
 NOTICE = "xframe was updated at "
 RESTARTED = "restarted · now on the installed build"
-BUSY = "a reply is still running · /restart when it is done"
+BUSY = "xframe is busy here (a reply, a waiting message or a job) · /restart when it is done"
 FAILED = "could not restart xframe"
 
 
@@ -190,6 +190,31 @@ class Launchers(unittest.TestCase):
             app.send("/restart")
             app.wait_screen(FAILED)
             self.finish(app, "Still usable [fake:lines]")
+            time.sleep(1.5)                  # the check after a reply has run by now
+            self.assertNotIn(NOTICE, app.screen())      # a launcher that is gone is not an update
+
+    def test_restart_data_from_another_build_is_taken_only_in_the_exact_shape(self):
+        import build_update
+        entry = ["session", "choice", "claude", "model", "high"]
+        good = ({"chat": "c1", "entry": entry},
+                {"chat": "c1", "selected": "claude", "entries": [["claude", *entry]]},
+                {"chat": None, "selected": "claude", "entries": [["claude", *entry]]})
+        bad = ("garbage", "[]", '"words"', json.dumps({"chat": "c1"}),
+               json.dumps({"chat": "nonexistent", "entries": [["claude"]], "selected": "claude"}),
+               json.dumps({"chat": "c1", "entries": [], "selected": "claude"}),
+               json.dumps({"chat": "c1", "entries": "claude", "selected": "claude"}),
+               json.dumps({"chat": "c1", "entry": ["too", "short"]}),
+               json.dumps({"chat": "x" * 99000, "selected": "claude", "entries": [["claude", *entry]]}),
+               json.dumps({"chat": {"a": 1}, "entry": entry}))
+        for state in good:
+            os.environ[build_update.RESUME] = json.dumps(state)
+            self.assertEqual(build_update.take_restart(), state)
+            self.assertNotIn(build_update.RESUME, os.environ)
+        for value in bad:
+            with self.subTest(value=value[:60]):
+                os.environ[build_update.RESUME] = value
+                self.assertIsNone(build_update.take_restart())
+                self.assertNotIn(build_update.RESUME, os.environ)
 
     @unittest.skipUnless(TMUX, "requires tmux")
     def test_plain_terminal_shows_the_notice_once(self):

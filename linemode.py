@@ -979,10 +979,15 @@ def _run_lines(db, reader, window, update, restart):
         reader.collecting = lambda: ws.busy
         reader.on_enter, reader.on_edit, reader.on_escape = enter_line, edit_line, recover_draft
     if restart is not None and "entry" in restart:
-        ws.thread.id = restart.get("chat")
-        select_target(restart["entry"])
-        ws.entry_model, ws.entry_effort = restart["entry"][3:]
-        out("  " + build_update.RESTARTED, flush=True)
+        try:
+            if restart["entry"][2] not in agents.ids():
+                raise ValueError("an entry of an agent this build does not have")
+            ws.thread.id = restart.get("chat")
+            select_target(restart["entry"])
+            ws.entry_model, ws.entry_effort = restart["entry"][3:]
+            out("  " + build_update.RESTARTED, flush=True)
+        except Exception:               # handed over by another build in a shape this one cannot use
+            out("  restarted · the chat could not be reopened here, /sessions has it", flush=True)
     elif chat := window.latest(ws.path):
         row = db.execute("SELECT native_id FROM agent_sessions WHERE conversation=? ORDER BY updated DESC LIMIT 1",
                          (chat,)).fetchone()

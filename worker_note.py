@@ -14,7 +14,8 @@ from textsafe import one_line
 import worker_book
 
 TIME_LIMIT = 0.5                # a send is followed by seconds of agent work; a busy machine needs the room
-TEXT_LIMIT = 700
+TEXT_LIMIT = 1200
+EXCERPT_ROOM = 60               # what an ended worker said is the point of its row: fewer rows before empty ones
 NAME_LIMIT = 120
 HEADER = ("xframe · worker runs outside this chat, as of {} "
           "(xframe keeps this book; no need to check units or tail logs by hand):")
@@ -28,9 +29,11 @@ class Note:
     running: int
     ended: int
     live: tuple
+    paused: int = 0
 
     def saved(self):
-        return {"text": self.text, "running": self.running, "ended": self.ended, "live": self.live}
+        return {"text": self.text, "running": self.running, "ended": self.ended, "live": self.live,
+                **({"paused": self.paused} if self.paused else {})}
 
 
 def _previous(db, native_id):
@@ -135,9 +138,18 @@ def _note(now, runs, since, told):
                 parts.append(f"and {hidden} more")
         return "\n".join((*parts, FOOTER))
 
+    def wanted():
+        return sum(min(len(words), EXCERPT_ROOM) + len(" · ") for _, words in end_rows[:end_shown] if words)
+
     room = TEXT_LIMIT - len(sections())
-    while room < 0:
+    while room < wanted() and (live_shown > 1 or end_shown > 1):
         if live_shown > 1 and (live_shown >= end_shown or end_shown == 1):
+            live_shown -= 1
+        else:
+            end_shown -= 1
+        room = TEXT_LIMIT - len(sections())
+    while room < 0:                    # one very long name on each side: the cap still holds
+        if live_shown:
             live_shown -= 1
         else:
             end_shown -= 1
@@ -153,4 +165,5 @@ def _note(now, runs, since, told):
                 excerpt = one_line(words, space)
                 room -= len(excerpt) + len(" · ")
         excerpts.append(excerpt)
-    return Note(sections(excerpts), len(running), len(ended), live)
+    paused = sum(run["state"] == "paused" for run in running)
+    return Note(sections(excerpts), len(running) - paused, len(ended), live, paused)

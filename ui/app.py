@@ -1702,7 +1702,15 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     async def reopen_after_restart(self):
         state, self.restart_state = self.restart_state, None
-        await self.resume_conversation(state.get("chat"), restart=state)
+        try:
+            if any(row[3] not in agents.ids() for row in state["entries"]):
+                raise ValueError("an entry of an agent this build does not have")
+            await self.resume_conversation(state.get("chat"), restart=state)
+        except Exception:
+            # What the build before us handed over does not fit this build: a plain start, never a crash.
+            await self.clear_transcript(welcome=True)
+            await self.note("restarted · the chat could not be reopened here, /sessions has it")
+            return
         await self.note(build_update.RESTARTED)
 
     def restart_entries(self, entries):

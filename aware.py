@@ -132,7 +132,10 @@ def saved_row(asked):
     if kept is not None:
         memory_row = f"kept: {kept} of your rules"
     workers = asked.get("workers_note")
-    worker_row = f"workers note sent · {workers['running']} running, {workers['ended']} ended" if workers else ""
+    worker_row = ""
+    if workers:
+        paused = f", {workers['paused']} paused" if workers.get("paused") else ""
+        worker_row = f"workers note sent · {workers['running']} running{paused}, {workers['ended']} ended"
     return " · ".join(filter(None, (memory_row, row, worker_row)))
 
 

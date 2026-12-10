@@ -100,11 +100,28 @@ class Notes(unittest.TestCase):
         prompt = self.ask()
         self.assertIn(HEADER, prompt)
         note = prompt.split(HEADER, 1)[1]
-        self.assertLessEqual(len(HEADER + note), 700)
+        self.assertLessEqual(len(HEADER + note), 1200)
         self.assertEqual(note.count("and 2 more"), 2)
         self.assertIn("e6", note)
         self.assertLess(note.index("e6"), note.index("e2"))
         self.assertNotIn("result-1", note)
+        self.assertTrue(note.endswith(FOOTER))
+
+    def test_a_crowded_note_keeps_what_the_ended_workers_said(self):
+        now = time.time()
+        for index in range(12):
+            self.worker(f"a-running-lane-with-a-long-folder-name-{index:02d}", running=True)
+        for index in range(9):
+            self.worker(f"an-ended-lane-with-a-long-folder-name-{index:02d}", started=now - 120 + index).done(
+                f"result-{index} " + "what the worker found, in its own words. " * 4)
+        prompt = self.ask()
+        note = HEADER + prompt.split(HEADER, 1)[1]
+        self.assertLessEqual(len(note), 1200)
+        rows = [row for row in note.splitlines() if " ago · ended" in row]
+        self.assertTrue(rows)
+        self.assertIn("result-8", rows[0])          # the newest one first, with its words
+        for row in rows:
+            self.assertGreaterEqual(len(row.split(" · ended · ", 1)[-1]), 50, row)
         self.assertTrue(note.endswith(FOOTER))
 
     def test_job_review_catchup_and_fresh_do_not_read_or_send_a_note(self):
@@ -194,6 +211,13 @@ class Notes(unittest.TestCase):
         self.assertEqual(worker_book.holding_unit(1, proc=proc, cgroups=cgroups), (name, True))
         (group / "cgroup.freeze").write_text("0\n")
         self.assertEqual(worker_book.holding_unit(1, proc=proc, cgroups=cgroups), (name, False))
+        # The owner's quiet row counts a paused worker as paused, as /workers does.
+        saved = [json.loads(row[0]) for row in self.box.db.execute(
+            "SELECT payload FROM turn_events WHERE kind='user' ORDER BY id")]
+        told = [row["workers_note"] for row in saved if row.get("workers_note")][-1]
+        self.assertEqual((told["running"], told.get("paused")), (0, 1))
+        import aware
+        self.assertIn("workers note sent · 0 running, 1 paused, 0 ended", aware.saved_row({"workers_note": told}))
         self.live[str(record.path)]["paused"] = False
         self.assertIn("running: frozen-worker", self.ask("Has it resumed?"))
         self.assertNotIn(PAUSED, last_prompt(self.box))
