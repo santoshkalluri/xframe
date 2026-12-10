@@ -1002,6 +1002,13 @@ class Turn:
         self._echoed = False         # stdin_stream: the agent's own echo of the first message was seen
         self._stop = asyncio.Event()
         self.reports = []            # its keepers' reports (agents/keeper.py)
+        self.turn_env = {}
+
+    def process_env(self):
+        env = self.adapter.process_env()
+        if not self.turn_env:
+            return env
+        return {**(os.environ if env is None else env), **self.turn_env}
 
     def notify_delivery(self):
         if self.on_sent is not None:
@@ -1145,7 +1152,7 @@ class Turn:
                 self.sent_at_ns = time.time_ns()
             self.process = await asyncio.create_subprocess_exec(
                 *argv,
-                cwd=self.workspace, env=self.adapter.process_env(),
+                cwd=self.workspace, env=self.process_env(),
                 stdin=asyncio.subprocess.PIPE if on_stdin else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, pass_fds=self.lock_fds, limit=LINE_LIMIT,

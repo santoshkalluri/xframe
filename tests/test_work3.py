@@ -20,8 +20,10 @@ from test_route1 import received, terminal, turns
 from test_worker_book import Record, command
 from workspace import Workspace
 
-HEADER = "xframe · worker runs outside this chat, as of "
-FOOTER = "more: xframe workers  ·  one worker with its last commands and its full last message: xframe workers NAME"
+HEADER = "xframe · workers outside this chat, as of "
+FOOTER = ("more: xframe workers · commands and full last message: xframe workers NAME. "
+          "To wait for a worker, do not sleep or poll: run xframe wake NAME (or xframe wake --in 30m) "
+          "and end your turn; xframe sends you a message when it ends.")
 SINCE = "ended since your last turn here:"
 DAY = "ended in the last day:"
 PAUSED = "paused (frozen; it makes no progress until someone resumes it)"

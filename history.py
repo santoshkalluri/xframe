@@ -47,6 +47,11 @@ def initialize(db):
         -- The saved-chats list counts open reviews: it must find them without reading every message.
         CREATE INDEX IF NOT EXISTS turn_events_review ON turn_events(turn_id) WHERE kind='chat_review';
         CREATE INDEX IF NOT EXISTS turn_events_review_offer ON turn_events(turn_id) WHERE kind='chat_review_offer';
+        CREATE TABLE IF NOT EXISTS chat_wakes (
+            native_id TEXT PRIMARY KEY, conversation TEXT NOT NULL, turn_id INTEGER NOT NULL,
+            token TEXT UNIQUE, requested REAL NOT NULL, deadline REAL, delay INTEGER,
+            targets TEXT NOT NULL, due REAL, reason TEXT, last_sent REAL);
+        CREATE INDEX IF NOT EXISTS chat_wakes_chat ON chat_wakes(conversation) WHERE token IS NOT NULL;
     """)
     if db.execute("SELECT 1 FROM pragma_table_info('turns') WHERE name='conversation'").fetchone():
         chat_memory.initialize(db)
@@ -590,7 +595,7 @@ def first_chat_message(db, conversation):
                 payload = json.loads(raw)
             except ValueError:
                 continue
-            if not isinstance(payload, dict) or payload.get("advice") or payload.get("review_turn"):
+            if not isinstance(payload, dict) or payload.get("advice") or payload.get("review_turn") or payload.get("wake"):
                 continue
             words = payload.get("shown", "" if payload.get("relay") else payload.get("text", ""))
             if not isinstance(words, str):

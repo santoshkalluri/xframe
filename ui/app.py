@@ -51,6 +51,7 @@ import reply_pack
 import review
 import saved_find
 import sessions
+import wake
 import waiting
 from waiting import Outgoing, relay_prompt
 import tasks
@@ -87,6 +88,8 @@ COMMANDS = [
                 "/review show previews it. /review revise sends the points back. /review done closes it.", "verdict second opinion"),
     ("/constraints", "List chat rules, add WORDS, drop ID or use answered TURN", "owner decisions memory"),
     ("/aware", "Show or set automatic chat awareness (on/off)", "history automatic lookup"),
+    ("/wake", "Show this chat's pending worker wakes", "worker timer pending"),
+    ("/wake off", "Cancel this chat's pending wakes", "worker timer cancel"),
     ("/skills", "List skills, named and used counts, and cue totals", "guidance instructions"),
     ("/knowledge", "List knowledge commands and how often they were offered and run", "retrieval rag"),
     ("/catchup", "Use /catchup show to see turns xframe has not sent this agent. Send with /catchup send [message].",
@@ -474,6 +477,9 @@ def render_turn(g, row, logged, show_cost=False, seen=None, label=None):
             items.append(Line("›", read))
             continue
         if kind == "user":
+            if details := data.get("wake"):
+                items.append(UserMessage(wake.quiet(label or name, details), g, quiet=True))
+                continue
             plan = "advice" if data.get("advice") else bool(data.get("plan"))
             divider = redact.terminal(data.get("fresh_divider", ""))
             refreshing = refreshing or bool(divider)
@@ -1105,6 +1111,7 @@ class Fold(OutsideSelection, Static):
 
 
 class XframeApp(Team, Jobs, Actions, Find, App):
+    WAKE_SECONDS = wake.SECONDS
     ENABLE_COMMAND_PALETTE = False
     TITLE = "XFRAME"
     CSS = """
@@ -1148,6 +1155,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.input_action_done = None
         self.input_action_allows_typing = False
         self.started_at = time.time()
+        self.wake_opened = self.started_at
+        self.wake_checked = None
+        self.wake_polling = False
+        self.wake_tags = set()
         self.register_theme(THEME)
         self.theme = "xframe"
         first = Workspace(db, path)
@@ -1677,6 +1688,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if self.typeahead:
             self.composer.insert(self.typeahead)
         self.set_interval(0.08, self.tick)
+        self.set_interval(self.WAKE_SECONDS, self.next_wake)
         if not self.typeahead and self.restart_state is None:
             self.start_intro()           # someone already typing does not get an animation
         self.check_agents()
@@ -2744,6 +2756,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         """Empty the window (another conversation). welcome=True: a new, empty conversation,
         so the welcome comes back; otherwise it is gone too."""
         self.thread.shown_reviews.clear()
+        self.wake_tags.clear()
         self.cancel_structure()
         self.cancel_find()
         self.evidence_request = None
@@ -3160,6 +3173,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if not any(a == agent for a, _ in self.queue):
                 self.panes[agent].paused = False
             self.show_queue()
+        elif not self.composer.text and self.cancel_waiting_wake():
+            return
         elif self.terminal_run is not None:
             run = self.terminal_run
             run.stop()
@@ -3767,8 +3782,11 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return
         if not same_chat:
             self.waiting.leave()
+            self.wake_opened = time.time()
         self.thread.id = conversation
         self.find_preview = hit is not None
+        if not self.find_preview:
+            self.waiting.show_chat(conversation, self.wake_opened)
         if hit is None or not same_chat:
             self.attachment = None
         self.order = list(placed.values())
@@ -3816,6 +3834,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.refresh_status()                     # the line must show this conversation now
         if hit is None:
             self.update_view()                    # its folder may be another one
+            self.next_wake()
 
     @property
     def thread(self):
@@ -3848,6 +3867,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         mark = None
         show_offers = not review.job_active(self.ws.db, conversation)
         pending_steps = review.pending_steps(self.ws.db, conversation)
+        wakes = {request["turn_id"]: request for request in wake.pending(self.entry_db, conversation)}
         for row in turns:
             logged = history.turn_events(self.ws.db, row["id"])
             if hit is not None:
@@ -3888,6 +3908,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     if hint:
                         self.thread.shown_reviews[row["id"]] = review.KeyRow(row["id"]).version
                         items.append(hint)
+            if request := wakes.get(row["id"]):
+                items.append(self.wake_row(request, label or agents.name(row["agent"])))
             asked = [item_row(w) for w in items if isinstance(w, UserMessage)]
             said = [item_row(w) if isinstance(w, Widget) else w for w in items
                     if not isinstance(w, UserMessage)]
@@ -3943,6 +3965,8 @@ class XframeApp(Team, Jobs, Actions, Find, App):
     @local_output
     @guarded
     async def command(self, name, argument, *, recipient=None, typed=None):
+        if name == "/wake off":
+            name, argument = "/wake", "off"
         if name == "/evidence structure":     # the command picker can pass the whole name
             name, argument = "/evidence", "structure"
         name = ALIASES.get(name, name)
@@ -3982,6 +4006,10 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.show_open_questions()
         elif name == "/aware":
             await self.note(aware.command(self.ws.db, argument))
+        elif name == "/wake":
+            for words in wake.command(self.entry_db, self.thread.id, argument, self.wake_name):
+                await self.note(words, tight=True)
+            self.refresh_wake_rows()
         elif name == "/skills":
             await self.note(await skills.command(self.ws.db, self.ws.run_folder(), argument))
         elif name == "/knowledge":
@@ -4056,6 +4084,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         self.save_draft()
         self.find_preview = False
         self.waiting.leave()
+        self.wake_opened = time.time()
         self.reset_entries(self.start_entries())
         for pane in self.panes.values():
             pane.ws.new_conversation()
@@ -4672,10 +4701,12 @@ class XframeApp(Team, Jobs, Actions, Find, App):
         if pane.band_label is None:
             pane.band_label = EntryLabel(self, agent)
         compact = isinstance(text, (catchup.Send, fresh.Send))
-        pane.turn_user = UserMessage(getattr(text, "shown", text), self.glyphs,
+        waking = isinstance(text, wake.Message)
+        shown = wake.quiet(self.entry_name(agent), text.reason) if waking else getattr(text, "shown", text)
+        pane.turn_user = UserMessage(shown, self.glyphs,
                                      None if compact or isinstance(text, review.Request) else pane.agent,
                                      relay=getattr(text, "relay", None), label=pane.band_label, single=compact,
-                                     earlier_turn=getattr(text, "earlier_turn", ""))
+                                     earlier_turn=getattr(text, "earlier_turn", ""), quiet=waking)
         # Textual registers the widgets immediately. Keep the pane reserved
         # before yielding, including when a message just left the queue.
         self.transcript.mount(pane.turn_user)
@@ -4935,7 +4966,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     await add(Line("", event.text, style=DIM, single=True, tight=True))
                 elif isinstance(event, review.Offer):
                     if event.revision:
-                        self.drop_review_hints(("review-step", prompt.root))
+                        self.drop_tagged_rows(("review-step", prompt.root))
                     if hint := self.review_offer_row(pane.key, event.root, event.revision):
                         self.thread.shown_reviews[ws.turn_id] = review.KeyRow(ws.turn_id).version
                         pane.block.insert_row(hint, pane.running_line)
@@ -4943,7 +4974,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     self.refresh_review_count()
                     self.thread.shown_reviews[event.source_id] = review.KeyRow(event.source_id, event.result).version
                     root = event.result["root"]
-                    self.drop_review_hints(("review-offer", root), ("review-step", root))
+                    self.drop_tagged_rows(("review-offer", root), ("review-step", root))
                     original = next((row for row in self.transcript.rows.entries if row.data == event.source_id), None)
                     if original is not None and original.nested is not None:
                         original.nested.register([review_row(event.result)])
@@ -4985,7 +5016,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.drop_user_band(pane)
             from workspace import NeedsTrust, StoppedBeforeStart
             from sessions import StaleSession
-            if isinstance(prompt, fresh.Send):
+            if isinstance(exc, wake.Skipped):
+                pass
+            elif isinstance(prompt, fresh.Send):
                 if not isinstance(exc, StoppedBeforeStart):
                     await self.note(str(exc), in_turn=pane)
                 if str(exc) != fresh.TEAM_ONLY:
@@ -5002,8 +5035,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
                     await self.note(message, in_turn=pane)
             elif isinstance(exc, NeedsTrust):
                 # It waits at the front of its entry's line until the owner answered the agent.
-                self.queue.insert(next((i for i, (a, _) in enumerate(self.queue) if a == pane.key),
-                                       len(self.queue)), (pane.key, self.save_waiting(pane.key, prompt, first=True)))
+                if not isinstance(prompt, wake.Message):
+                    self.queue.insert(next((i for i, (a, _) in enumerate(self.queue) if a == pane.key),
+                                           len(self.queue)), (pane.key, self.save_waiting(pane.key, prompt, first=True)))
                 pane.paused = False
                 await self.mark_needs(pane.key, "trust")
             elif isinstance(exc, StoppedBeforeStart):
@@ -5042,6 +5076,9 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.drop_running_line(pane)
             if not (self._closing or self._closed):
                 try:
+                    for request in self.refresh_wake_rows():
+                        if request["turn_id"] == ws.turn_id and ("wake", request["token"]) not in self.wake_tags:
+                            pane.block.insert_row(self.wake_row(request, self.entry_name(pane.key)))
                     self.settle_exchange(pane, "replied" if clean_end else "stopped" if stopped else "failed")
                 except Exception:            # a widget already gone: nothing to move
                     pass
@@ -5236,7 +5273,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
 
     def give_back(self, prompt, agent=None, *, stop_notice=None):
         """Put an unsent message in the shared input or park it until Up."""
-        if isinstance(prompt, (review.Request, review.Revision)) or self.leaving and getattr(prompt, "waiting_id", None):
+        if isinstance(prompt, (review.Request, review.Revision, wake.Message)) or self.leaving and getattr(prompt, "waiting_id", None):
             return
         agent = agent or self.current
         pane = self.panes.get(agent)
@@ -5292,6 +5329,66 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             await self.note(f"{count} message{'s' if count != 1 else ''} for {self.entry_name(pane.key)} waiting "
                             f"{self.glyphs.dot} enter sends the next {self.glyphs.dot} esc takes them back")
         await self.send_next()
+
+    def wake_name(self, request):
+        key = self.target_entry(request["native_id"])
+        return self.entry_name(key) if key is not None else agents.name(request["agent"])
+
+    def wake_row(self, request, name):
+        tag = ("wake", request["token"])
+        self.wake_tags.add(tag)
+        row = item_row(Line("", wake.pending_line(request, name), style=DIM, single=True, tight=True))
+        row.data = tag
+        return row
+
+    def refresh_wake_rows(self):
+        requests = wake.pending(self.entry_db, self.thread.id)
+        stale = self.wake_tags - {("wake", request["token"]) for request in requests}
+        if stale:
+            self.drop_tagged_rows(*stale)
+            self.wake_tags.difference_update(stale)
+        return requests
+
+    def cancel_waiting_wake(self):
+        if request := wake.cancel_due(self.entry_db, self.thread.id):
+            self.refresh_wake_rows()
+            self.run_worker(self.note(f"Wake for {self.wake_name(request)} canceled."))
+            return True
+        return False
+
+    def wake_input_free(self, conversation):
+        return (not (self.leaving or self._closing or self._closed or self.find_preview or self.editing
+                     or self.job_run is not None or self.input_action_done is not None)
+                and self.thread.id == conversation and self.input_free_for_return()
+                and not any(p.job_turn or isinstance(p.turn_prompt, (review.Request, review.Revision))
+                            for p in self.replying_panes))
+
+    def next_wake(self):
+        if self.wake_polling or self.leaving or self.find_preview or not self.thread.id:
+            return
+        self.waiting.show_chat(self.thread.id, self.wake_opened)
+        self.wake_polling = True
+        self.run_worker(self.deliver_wakes(self.thread.id, self.wake_opened), group="wakes")
+
+    async def deliver_wakes(self, conversation, opened):
+        try:
+            first = self.wake_checked != opened
+            self.wake_checked = opened
+            messages = await asyncio.to_thread(wake.scan, wake.database_path(self.entry_db), conversation, opened,
+                                               first=first)
+            if self.thread.id != conversation or self.wake_opened != opened or self.leaving:
+                return
+            if self.wake_tags:
+                self.refresh_wake_rows()
+            for message in messages:
+                key = self.target_entry(message.native_id)
+                if (key is None or not self.wake_input_free(conversation) or not self.free_for_next(key)
+                        or any(entry == key for entry, _ in self.queue)):
+                    continue
+                message.can_send = lambda: self.wake_input_free(conversation)
+                await self.start_turn(message, key)
+        finally:
+            self.wake_polling = False
 
     async def send_next(self):
         """Every free agent (not replying, not paused, its own window not open) starts its
@@ -5402,7 +5499,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             self.close_windows_now()                     # and every window it opened
             self.save_draft()
         finally:
-            self.waiting.lock.release()
+            self.waiting.close()
 
     # -- "needs you": the agent cannot go on without the owner -------------------------
     async def provider_blocked(self, pane):
@@ -5680,7 +5777,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             if label := review.open_label(review.open_counts(self.ws.db, self.thread.id).get(self.thread.id)):
                 transcript.append_rows([review_hint(label, "review-count")])
 
-    def drop_review_hints(self, *tags):
+    def drop_tagged_rows(self, *tags):
         for block in list(self.transcript.rows.entries):
             if block.data in tags:
                 self.transcript.remove_row(block)
@@ -5707,7 +5804,7 @@ class XframeApp(Team, Jobs, Actions, Find, App):
             return
         if row.result:
             root = row.result.get("root", row.turn)
-            self.drop_review_hints(("review-offer", root), ("review-step", root))
+            self.drop_tagged_rows(("review-offer", root), ("review-step", root))
             if row.result.get("closed"):
                 await self.mark_review_closed(row.turn, row.result)
             self.transcript.append_rows([review_row(row.result)])

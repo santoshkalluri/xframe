@@ -452,7 +452,7 @@ class AppServerTurn(Turn):
             argv, report = kept([binary, *self.launch_options, *args])
             self.reports.append(report)
             self.process = await asyncio.create_subprocess_exec(
-                *argv, cwd=self.workspace, env=self.adapter.process_env(),
+                *argv, cwd=self.workspace, env=self.process_env(),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, limit=LINE_LIMIT, preexec_fn=die_with_parent)
         except (OSError, ProtocolError) as exc:

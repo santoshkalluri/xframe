@@ -16,9 +16,10 @@ import worker_book
 TIME_LIMIT = 0.5                # a send is followed by seconds of agent work; a busy machine needs the room
 TEXT_LIMIT = 700
 NAME_LIMIT = 120
-HEADER = ("xframe · worker runs outside this chat, as of {} "
-          "(xframe keeps this book; no need to check units or tail logs by hand):")
-FOOTER = "more: xframe workers  ·  one worker with its last commands and its full last message: xframe workers NAME"
+HEADER = "xframe · workers outside this chat, as of {}:"
+FOOTER = ("more: xframe workers · commands and full last message: xframe workers NAME. "
+          "To wait for a worker, do not sleep or poll: run xframe wake NAME (or xframe wake --in 30m) "
+          "and end your turn; xframe sends you a message when it ends.")
 _READING = threading.Lock()
 
 
@@ -33,17 +34,22 @@ class Note:
         return {"text": self.text, "running": self.running, "ended": self.ended, "live": self.live}
 
 
-def _previous(db, native_id):
+def previous(db, native_id):
     # The last message went out at the start of its turn. Include work that ended during its reply.
     previous = db.execute("""SELECT t.started FROM turns t WHERE t.native_id=? AND EXISTS
                              (SELECT 1 FROM turn_events e WHERE e.turn_id=t.id AND e.kind='user')
                              ORDER BY t.id DESC LIMIT 1""", (native_id,)).fetchone()
-    told = db.execute("""SELECT json_extract(e.payload, '$.workers_note.live')
+    _, told = previous_note(db, native_id)
+    return previous[0] if previous else None, told
+
+
+def previous_note(db, native_id):
+    told = db.execute("""SELECT t.started, json_extract(e.payload, '$.workers_note.live')
                          FROM turns t JOIN turn_events e ON e.turn_id=t.id
                          WHERE t.native_id=? AND e.kind='user' AND json_valid(e.payload)
                            AND json_type(e.payload, '$.workers_note.live')='array'
                          ORDER BY t.id DESC, e.seq DESC LIMIT 1""", (native_id,)).fetchone()
-    return previous[0] if previous else None, json.loads(told[0]) if told else []
+    return (told[0], json.loads(told[1])) if told else (None, [])
 
 
 async def prepare(db, native_id):
@@ -63,11 +69,11 @@ async def prepare(db, native_id):
         try:
             chat = sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True, timeout=0.02)
             try:
-                since, told = _previous(chat, native_id)
+                since, told = previous(chat, native_id)
             finally:
                 chat.close()
             now, runs = worker_book.prompt_snapshot(database, since, deadline)
-            note = _note(now, runs, since, told) if time.monotonic() < deadline else None
+            note = make_note(now, runs, since, told) if time.monotonic() < deadline else None
         except Exception:
             note = None             # this extra context must never prevent the send
         finally:
@@ -86,7 +92,7 @@ async def prepare(db, native_id):
         return None
 
 
-def _note(now, runs, since, told):
+def make_note(now, runs, since, told, *, force=False):
     running = [run for run in runs if run["state"] in worker_book.LIVE_STATES]
     # Use the same worker name across runs, and prefer its newest live run.
     running, _ = worker_book.newest_per_worker(running)
@@ -100,12 +106,12 @@ def _note(now, runs, since, told):
         if run["state"] in worker_book.LIVE_STATES:
             continue
         stamp = run["ended"] or run["started"] or 0
-        if run["state"] == "cut off" and run["id"] in before and stamp <= cutoff:
-            stamp = now              # the process was present last time, but left no end event
+        if run["id"] in before and stamp <= cutoff:
+            stamp = now              # it was seen live, but has no precise recent end time
         if cutoff < stamp <= now:
             ended.append((stamp, run))
     ended.sort(key=lambda item: item[0], reverse=True)
-    if not ended and (not live or [(name, state) for _, name, state in live] ==
+    if not force and not ended and (not live or [(name, state) for _, name, state in live] ==
                       [(name, state) for _, name, state in told]):
         return None
 
@@ -127,12 +133,16 @@ def _note(now, runs, since, told):
             parts.append("running: " + ", ".join(names))
             if any(state == "paused" for _, state in shown):
                 parts.append(worker_book.PAUSED)
+        elif force:
+            parts.append("running: none")
         if end_shown:
             parts.append(label)
             for index, (words, _) in enumerate(end_rows[:end_shown]):
                 parts.append(words + (" · " + excerpts[index] if excerpts and excerpts[index] else ""))
             if hidden := len(end_rows) - end_shown:
                 parts.append(f"and {hidden} more")
+        elif force:
+            parts.append(label + " none")
         return "\n".join((*parts, FOOTER))
 
     room = TEXT_LIMIT - len(sections())

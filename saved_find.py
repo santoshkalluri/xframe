@@ -345,6 +345,9 @@ def sources(db, turn_id, entry, *, files_only=False, show_attachment=False):
                 yield Source(data.get("name") or agents.name(data["agent"]), review.line(data))
             continue
         if kind == "user":
+            if data.get("wake"):
+                yield Source("xframe", data.get("shown") or data["wake"])
+                continue
             speaker = data.get("relay") or ("xframe saw" if data.get("advice") else "owner")
             text = data.get("shown", data.get("text")) if data.get("relay") else data.get("text")
             if isinstance(text, str) and text:

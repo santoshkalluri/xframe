@@ -37,6 +37,7 @@ import trust
 import tasks
 import textsafe
 import usage
+import wake
 import waiting
 from sessions import ProtocolError
 
@@ -849,6 +850,11 @@ class Workspace:
             if ordinary and not native_command and not isinstance(prompt, review.Revision):
                 addition = await aware.with_workers(self.db, native_id, addition)
             self._stopped_before_start()
+            waking = isinstance(prompt, wake.Message)
+            chat_turn = (ordinary and not isinstance(prompt, review.Revision) or waking) and self.task is None
+            if waking and (not getattr(prompt, "can_send", lambda: True)()
+                           or not wake.claim(self.db, self.thread.id, native_id, prompt)):
+                raise wake.Skipped()
         except BaseException:
             lock.release()
             raise
@@ -877,13 +883,15 @@ class Workspace:
 
         log = history.TurnLog(self.db, native_id, self.agent, self.task, on_save=saved)
         self.turn_id = log.turn_id
+        if chat_turn:
+            log.event("wake_context")
         relay = getattr(prompt, "relay", None)        # a message with another agent's reply attached
         reviewing = isinstance(prompt, review.Request)
         catching_up = isinstance(prompt, catchup.Request)
         # The plan prompt asks for JSON only: no style line. The supervisor's advice is talk to the
         # owner (a short report): his style line goes with it.
         advice = plan and prompt.plan.get("advice") is not None
-        style = ("" if reviewing or catching_up or fresh_from or prepared_quote is not None or (plan and not advice)
+        style = ("" if waking or reviewing or catching_up or fresh_from or prepared_quote is not None or (plan and not advice)
                  else simple_line(self.db))
         # What is stored as your message is your own words; the added style line is kept apart.
         item = getattr(prompt, "item", None)          # the attached reply: which turn it was (never sent twice)
@@ -895,6 +903,8 @@ class Workspace:
                         "edit_original": prompt.target.turn_id} if edit_from else {}),
                     **({"earlier_turn": earlier_turn} if earlier_turn else {}),
                     **({"automatic": True} if getattr(prompt, "automatic", False) else {}),
+                    **({"wake": prompt.reason, "shown": wake.quiet(self.name, prompt.reason),
+                        "workers_note": prompt.note.saved()} if waking else {}),
                     **({"review_root": prompt.root, "review_round": prompt.round,
                         "revision_of": prompt.source_id} if isinstance(prompt, review.Revision) else {}),
                     **({"review_turn": prompt.source_id} if reviewing else {}),
@@ -946,6 +956,8 @@ class Workspace:
             recorder.aware_cue = addition.cue
         if hint:
             recorder.echoes.add_block(hint.block)
+        if waking:
+            recorder.echoes.add_block(str(prompt))
         accesses = skills.Accesses(folder, catalog.entries) if catalog is not None else None
         offer_sent = False
         hint_delivered = False
@@ -1006,6 +1018,9 @@ class Workspace:
             self.turn = adapter.send_message(native_id, starting, sent, folder, (),
                                              settings.model if caps.model else None,
                                              settings.effort if caps.effort else None)
+            self.turn.turn_env[wake.TURN_ENV] = str(log.turn_id) if chat_turn and log.turn_id else ""
+            if database := wake.database_path(self.db):
+                self.turn.turn_env["XFRAME_FIND_DB"] = database
             if hint and hint.offered:
                 self.turn.on_sent = record_offer
             self.turn.launch_options = self.launch_options(adapter, caps)
@@ -1295,6 +1310,7 @@ class Workspace:
                     if actual != native_id:
                         sessions.rename_session(self.db, native_id, actual)
                     edit.mark_replaced(self.db, self.thread.id, prompt.target.replaced_turns, log.turn_id)
+                    wake.move(self.db, edit_from, actual)
                     self.session, self.fresh = actual, False
                     sessions.set_entry(self.db, actual, model=self.entry_model, effort=self.entry_effort)
                 else:
@@ -1303,6 +1319,7 @@ class Workspace:
                 # Decide once the reply and its evidence are done. Never switch the pane to a
                 # candidate whose completed outcome was not saved.
                 if result == "completed" and log.finish(code, result, immediate=True):
+                    wake.move(self.db, fresh_from, native_id)
                     self.session, self.fresh = native_id, False
                     sessions.set_entry(self.db, native_id, model=self.entry_model, effort=self.entry_effort)
                 else:

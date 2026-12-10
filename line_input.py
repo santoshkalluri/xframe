@@ -96,6 +96,7 @@ class TerminalInput:
         self.history = []
         self.pending = ""
         self.paste = None
+        self.draft_text = ""
         self.closed = False
         self.editor = None
         self.lines = deque()
@@ -239,7 +240,7 @@ class TerminalInput:
                 if line is not None:
                     self.lines.append(line)
 
-    def read(self, draft, *, notice=None):
+    def read(self, draft, *, notice=None, idle=None):
         if self.lines:
             line = self.lines.popleft()
             _paint(self.fd, getattr(line, "shown", line), len(line), submit=True)
@@ -269,13 +270,21 @@ class TerminalInput:
                 if escape_at is not None and now >= escape_at:
                     self._feed(b"", escape=self.on_escape, expired=True)
                     break
+                if idle is not None:
+                    if message := idle(not self.draft_waiting()):
+                        _paint(self.fd, "", 0, submit=True)
+                        return message
                 deadlines = [t for t in (escape_at, self.edit_deadline) if t is not None]
                 timeout = max(0, min(deadlines) - now) if deadlines else None
-                if notice is not None:
+                if notice is not None or idle is not None:
                     timeout = .5 if timeout is None else min(.5, timeout)
                 if select.select([self.fd], [], [], timeout)[0]:
                     self._take_input(self.on_escape)
                     break
+
+    def draft_waiting(self):
+        return (bool(self.draft_text or self.pending or self.keys or self.lines or self.paste is not None)
+                or bool(select.select([self.fd], [], [], 0)[0]))
 
     def flush_edit(self):
         if self.edit_deadline is not None:
@@ -297,6 +306,7 @@ class TerminalInput:
                     _paint(self.fd, draft, cursor, submit=True)
                     return self.REVIEW
                 if key == "enter":
+                    self.draft_text = ""
                     if draft.strip() and command(draft) is None:
                         self.history.append(draft)
                     if not draft and self.on_edit and (previous or self.edit_deadline is not None):
@@ -353,4 +363,5 @@ class TerminalInput:
                 self.edited_text = previous = draft
                 if self.edit_deadline is None:
                     self.edit_deadline = time.monotonic() + .2
+            self.draft_text = draft
             yield draft, cursor
