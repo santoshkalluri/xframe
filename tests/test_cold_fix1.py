@@ -48,12 +48,12 @@ class NextSend(unittest.TestCase):
             lines = [line.strip() for line in screen.splitlines()]
             self.assertTrue({f"❯ Message {name}", f"❯ Message {name} {model}"} & set(lines), lines[-8:])
 
-    async def check_send(self, box, pilot, app, model, effort, *, agent="codex", session=None):
+    async def check_send(self, box, pilot, app, model, effort, *, agent="codex", session=None, label=None):
         screen = plain_screen(app)
         prompt = "Send with the choice shown"
         await say(pilot, app, prompt)
         call = box.turn_calls()[-1]
-        self.assert_screen(screen, "Codex" if agent == "codex" else "Claude Code", model, effort)
+        self.assert_screen(screen, "Codex" if agent == "codex" else "Claude Code", label or model, effort)
         with self.subTest(surface="agent arguments", model=model):
             self.assertEqual(call["agent"], agent)
             argv = call["argv"]
@@ -102,7 +102,7 @@ class NextSend(unittest.TestCase):
 
             async def again(pilot, app):
                 await reopen(pilot, app, chat)
-                await self.check_send(box, pilot, app, "sonnet", "medium", agent="claude")
+                await self.check_send(box, pilot, app, "sonnet", "medium", agent="claude", label="sonnet 5.5")
 
             run(box, again)
 
@@ -263,6 +263,10 @@ class NextSend(unittest.TestCase):
                 await reopen(pilot, app, chat)
                 for command in ("/model", "/effort"):
                     await send(pilot, app, command)
+                    await until(pilot, lambda: app.chooser.is_open)
+                    if app.chooser.index:
+                        await pilot.press(*(["up"] * app.chooser.index))
+                    self.assertEqual(app.chooser.current().value, "")  # Default
                     await pilot.press("enter")
                     await pilot.pause()
                 await self.check_send(box, pilot, app, ASTRA, "high", session=session)

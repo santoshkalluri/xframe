@@ -60,6 +60,7 @@ class OtherWindows(unittest.TestCase):
     def test_footer_and_usage(self):
         bottom, report = self.run_turn()
         self.assertRegex(bottom, r"Claude Code  week ▰▱{9} 12% used · resets")
+        self.assertRegex(report, r"Claude Code\s+week\s+▰{2}▱{18}\s+12% used · resets")
         self.assertNotIn("overage", bottom)
         self.assertNotIn("seven day", report)                     # never the raw key turned into words
         self.assertNotIn("other limit", report)                   # under 80%: not listed at all
@@ -225,13 +226,14 @@ class FastCommandsWithAListOpen(unittest.TestCase):
     ("+ new job", the review line) a leading "/" is plain text, and their hint says so."""
     R = test_tmux.RealTerminalTest
     setUp, tmux, screen, wait_for, keys, started = R.setUp, R.tmux, R.screen, R.wait_for, R.keys, R.started
+    HELP_ROW = re.compile(r"ctrl\+t\s+open the chosen agent in its own window")
 
     def fast(self, *keys):
         self.keys(*keys)                 # one tmux call: the keys reach XFRAME together
 
     def ran_help(self):
-        self.wait_for("ctrl+t", 10)
-        screen = self.wait_for("step to the next entry on the agents line", 10)
+        screen = self.wait_for(self.HELP_ROW, 10)
+        self.assertRegex(screen, r"/tasks\s+the jobs, and the card that waits for you")
         self.assertNotIn("no match for", screen)
         return screen
 
@@ -244,16 +246,16 @@ class FastCommandsWithAListOpen(unittest.TestCase):
             for opener, marker in (("/sessions", "saved chats"), ("/model", "Default"), ("/effort", "Default"),
                                    ("/tasks", "+ new job")):
                 self.fast(opener, "Enter")
-                self.wait_for(marker)
+                self.assertNotRegex(self.wait_for(marker), self.HELP_ROW)
                 self.fast("/help", "Enter")
                 self.ran_help()
                 self.fast("/new", "Enter")
                 deadline = time.monotonic() + 15      # a clean window: the overview, no /help left
                 while time.monotonic() < deadline and not (
-                        "AGENT ORCHESTRATION FRAMEWORK" in self.screen() and "XFRAME_ASCII=1" not in self.screen()):
+                        "AGENT ORCHESTRATION FRAMEWORK" in self.screen() and not self.HELP_ROW.search(self.screen())):
                     time.sleep(0.15)
                 self.assertIn("AGENT ORCHESTRATION FRAMEWORK", self.screen())
-                self.assertNotIn("XFRAME_ASCII=1", self.screen())
+                self.assertNotRegex(self.screen(), self.HELP_ROW)
             # a task card, then "/tasks" fast: the task list, not "no match"
             self.fast("/task write the README", "Enter")
             self.wait_for("open in Claude Code")
@@ -261,6 +263,7 @@ class FastCommandsWithAListOpen(unittest.TestCase):
             screen = self.wait_for("+ new job")
             self.assertNotIn("no match for", screen)
             self.fast("Escape")
+            self.wait_for("Message Claude Code")  # the terminal has finished reading Esc before the next slash
             # /trust asks nothing (step 27): "/help" fast right after it runs /help
             (box.workspace / ".claude").mkdir()
             (box.workspace / ".claude" / "settings.json").write_text(_json.dumps({"model": "x"}))

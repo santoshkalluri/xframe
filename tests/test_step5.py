@@ -402,24 +402,31 @@ class StateTruth(unittest.TestCase):
             self.assertEqual(history.last_model(box.db, "s"), "claude-good")
 
     def test_last_seen_model_is_from_completed_turns_and_resets(self):
+        import history
+
         with Sandbox() as box:
             async def scenario(pilot, app):
                 await send(pilot, app, "hi")
+                session = app.ws.session
                 app.composer.set_value("/model bogus-model-x")
                 await pilot.press("enter")
                 await send(pilot, app, "again")
+                self.assertEqual(app.ws.session, session)
+                self.assertEqual(history.last_model(box.db, session), "claude-haiku-5-5")
                 after_bad = agents_and_footer(plain_screen(app))
                 app.composer.set_value("/model")
                 await pilot.press("enter")
-                await pilot.pause(0.1)
-                await pilot.press("enter")                # CLI default
+                await until(pilot, lambda: app.chooser.is_open)
+                self.assertEqual(app.chooser.current().value, "bogus-model-x")
+                await pilot.press(*(["up"] * app.chooser.index))
+                self.assertEqual(app.chooser.current().value, "")  # Default
+                await pilot.press("enter")
                 await pilot.pause(0.2)
+                self.assertEqual(app.ws.session, session)
                 after_reset = agents_and_footer(plain_screen(app))
                 return after_bad, after_reset, app.ws.status("claude"), app.current, app.shown_model("claude")
             after_bad, after_reset, status, current, shown = run_app(box, (140, 34), scenario)
             self.assertNotIn("bogus-model-x (last seen)", after_bad)
-            # Step 26: the bogus choice is its own entry; Default selects the first entry again,
-            # which never shows the failed turn's model.
             self.assertEqual(current, "claude")
             self.assertNotIn("bogus", shown)
             self.assertNotIn("last seen", after_reset)

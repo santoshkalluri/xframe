@@ -96,7 +96,9 @@ class TeamJob(unittest.TestCase):
                 await pilot.press("enter")                        # task 1
                 await pilot.pause(0.3)
                 rows = [c.cells[0][0] for c in app.chooser.matches]
-                target = next(i for i, r in enumerate(rows) if r == "Claude Code · sonnet")
+                worker = "Claude Code · sonnet 5.5"
+                self.assertIn(worker, rows)
+                target = rows.index(worker)
                 for _ in range(target):
                     await pilot.press("down")
                 await pilot.press("enter")
@@ -110,7 +112,7 @@ class TeamJob(unittest.TestCase):
             self.assertIn("Codex · gpt-6.2-sol", plan_card)
             self.assertIn("why: small edit, cheap", plan_card)
             self.assertRegex(plan_card, r"change a worker\s+w\s+pick another worker for a task")   # its menu row
-            self.assertRegex(changed, r"build the login form\s*\n\s*Claude Code · sonnet\s+why: your pick")
+            self.assertRegex(changed, r"build the login form\s*\n\s*Claude Code · sonnet 5\.5\s+why: your pick")
             calls = [c for c in box.turn_calls() if c["agent"] == "claude"]
             self.assertEqual(calls[-1]["argv"][calls[-1]["argv"].index("--model") + 1], "sonnet")  # its model
             self.assertIn("─ team · add a login page", review)
@@ -366,7 +368,7 @@ class TeamRecord(unittest.TestCase):
             screen = run(box, scenario, size=(146, 40))
             self.assertRegex(screen, r"Codex · gpt-6\.2-sol\s+6 tries\s+matched 4\s+did not match 1\s+changed tests 1"
                                      r"\s+no report 1")
-            self.assertRegex(screen, r"Claude Code · sonnet\s+1 try\s+not enough tries yet")
+            self.assertRegex(screen, r"Claude Code · sonnet 5\.5\s+1 try\s+not enough tries yet")
             self.assertIn("not a ranking", screen)
 
 

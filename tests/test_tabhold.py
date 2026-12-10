@@ -117,21 +117,21 @@ def terminal():
 class TabHold(unittest.TestCase):
     def check_arrow(self, tty, box, pause, arrow, repeats, repeat_delay=REPEAT_DELAY):
         tty.type(b"/model sonnet\r")
-        tty.until(lambda: "Claude Code sonnet" in tty.agents)
+        tty.until(lambda: "Claude Code sonnet 5.5 " in tty.agents)
         codex_model = tty.agents.split("Codex ", 1)[1].split(" ── ", 1)[0].split()[0]
         tty.chord(pause, arrow, repeats, repeat_delay)
         tty.wait(0.25)
         self.assertIn("Message Claude Code", tty.text)
         self.assertIn(f"Codex {codex_model}", tty.agents)
         if arrow in ("up", "down"):
-            model = "opus" if arrow == "up" else "haiku"
-            self.assertIn(f"Claude Code {model}", tty.agents)
+            model = "fable 5.2" if arrow == "up" else "haiku 5.5"
+            self.assertIn(f"Claude Code {model} ", tty.agents)
         else:
             agent = "codex" if arrow == "left" else "claude"
             native_screen = box.dir / "terminal.log.screen"
             tty.until(lambda: native_screen.exists()
                       and f"FAKE {agent.upper()} INTERACTIVE".encode() in native_screen.read_bytes())
-            self.assertIn("Claude Code sonnet", tty.agents)
+            self.assertIn("Claude Code sonnet 5.5 ", tty.agents)
 
     def test_each_arrow_at_each_pause_with_and_without_repeats(self):
         for pause in PAUSES:

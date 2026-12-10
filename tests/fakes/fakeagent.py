@@ -964,8 +964,10 @@ def claude(argv):
 
 
 def claude_turn(native_id, mode, prompt="", *, hook_events=False):
+    weekly_reset = int(time.time()) + 6 * 86400
     recorded = fixture_lines("claude_turn.jsonl", {CLAUDE_RECORDED_ID: native_id,
                                                    RECORDED_WORKSPACE: os.getcwd(),
+                                                   '"resetsAt":1796097600': f'"resetsAt":{weekly_reset}',
                                                    '"utilization":0.01': '"utilization":'
                                                    + os.environ.get("FAKE_CLAUDE_UTIL", "0.01"),
                                                    "claude-haiku-5-5": os.environ.get("FAKE_REPORTED_MODEL",
@@ -974,7 +976,7 @@ def claude_turn(native_id, mode, prompt="", *, hook_events=False):
                                                    '"status":"allowed"}}},"uuid"':
                                                    '"status":"allowed"},"seven_day_overage_included":{"utilization":'
                                                    + os.environ.get("FAKE_CLAUDE_OVERAGE_UTIL", "0.05")
-                                                   + ',"resetsAt":1796097600,"status":"'
+                                                   + f',"resetsAt":{weekly_reset},"status":"'
                                                    + os.environ.get("FAKE_CLAUDE_OVERAGE_STATUS", "allowed")
                                                    + '"}}},"uuid"'})
     init = recorded[0]

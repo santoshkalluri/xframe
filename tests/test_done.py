@@ -3,7 +3,9 @@
 every fact; "close this job" ends a job for good. Stand-in agents only."""
 
 import json
+import shlex
 import sqlite3
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -67,23 +69,28 @@ class SupervisorReports(unittest.TestCase):
             self.assertNotIn("the supervisor is looking", after)
             self.assertIn("● Supervisor   Done boss", after)
 
-    def test_xframe_says_it_in_red_when_its_facts_disagree_with_an_accept(self):
-        cases = (                     # not blocking: accepted, named in red · blocking: xframe blocks it
+    def test_xframe_requires_a_decision_when_its_facts_disagree_with_an_accept(self):
+        cases = (
             ({"build the login form": {"write": "form.html", "report": "yes,no,yes"}},
-             "accepted by the supervisor   xframe: the worker said it failed", "accept"),     # the panel
+             "Task 1 needs your review: the check passed but the worker reported incomplete or failing work."),
             ({"build the login form": {"report": "yes,yes,yes"}},                  # no form.html: the check fails
-             "accepts: the check failed → back to the worker", "accept anyway"),     # every try blocked
+             "accepts: the check failed → back to the worker"),
         )
-        for script, red, first in cases:
-            with team_box(script, [PLAN[0]], FAKE_ADVICE=ACCEPT) as box:
+        for script, reason in cases:
+            with self.subTest(reason=reason), team_box(script, [PLAN[0]], FAKE_ADVICE=ACCEPT) as box:
                 async def scenario(pilot, app):
-                    await team_try(pilot, app)
+                    await start_team(pilot, app)
+                    await pilot.press("enter")
+                    await until(pilot, lambda: "Alt+T: accept or reject" in plain_screen(app)
+                                or app.jobs.task(1)["state"] == "completed", timeout=30)
+                    state = app.jobs.task(1)["state"]
+                    self.assertEqual(state, "awaiting_review")
                     await pilot.press("alt+t")
                     await pilot.pause(0.4)
                     return plain_screen(app), [c.cells[0][0] for c in app.chooser.matches]
                 screen, rows = run(box, scenario, size=(146, 44))
-                self.assertIn(red, screen)
-                self.assertEqual(rows[0], first, red)
+                self.assertIn(reason, screen)
+                self.assertEqual(rows[0], "accept anyway")
 
     def test_no_usable_reply_gives_xframes_own_line_and_never_blocks(self):
         line = "one thing needs you: the supervisor's advice on task 1 could not be read"
@@ -179,36 +186,46 @@ class TheMenu(unittest.TestCase):
             self.assertTrue(any("make the title blue" in p for p in prompts))   # it reached the worker
 
     def test_details_hold_every_fact(self):
-        check = "test -s form.html && test -f tests/test_form.py"
+        check = f"test -s form.html && {shlex.quote(sys.executable)} tests/test_form.py"
         plan_tasks = [dict(PLAN[0], check=check), PLAN[1]]
-        script = {"build the login form": {"write": ["form.html", "tests/test_form.py"], "report": "yes,no,yes",
-                                           "machine": ["docker", "c9", "web"]}}
-        with team_box(script, plan_tasks, XFRAME_NO_MACHINES="") as box:
-            import os
-            for tool in ("docker", "podman", "virsh", "VBoxManage"):
-                (box.bin / tool).symlink_to(FAKES / tool)
-            os.environ["FAKE_MACHINES"] = str(box.dir / "machines.json")
-            (box.workspace / "tests").mkdir()
-            (box.workspace / "tests" / "test_form.py").write_text("print('the old test')\n")
+        for changed_test in (False, True):
+            changed_files = ["form.html", "tests/test_form.py"] if changed_test else ["form.html"]
+            script = {"build the login form": {"write": changed_files, "report": "yes,no,yes",
+                                               "machine": ["docker", "c9", "web"]}}
+            with self.subTest(changed_test=changed_test), team_box(script, plan_tasks, XFRAME_NO_MACHINES="") as box:
+                import os
+                for tool in ("docker", "podman", "virsh", "VBoxManage"):
+                    (box.bin / tool).symlink_to(FAKES / tool)
+                os.environ["FAKE_MACHINES"] = str(box.dir / "machines.json")
+                (box.workspace / "tests").mkdir()
+                (box.workspace / "tests" / "test_form.py").write_text("print('the old test')\n")
 
-            async def scenario(pilot, app):
-                await team_try(pilot, app)
-                await card(pilot, app, "review", 1)
-                return plain_screen(app), await view_of(pilot, app)
-            said, view = run(box, scenario, size=(146, 130))
-            self.assertIn("stop the docker container web", said)          # its stop/keep rows in the menu
-            for words in ("I did the task.",                                         # the worker's own words
-                          f"check command, run by xframe   {check}", "exit 0",          # the check and its output
-                          "files changed", "form.html", "tests/test_form.py",           # changed files
-                          "tests run: yes · all passed: no · done: yes",                # its three report lines
-                          "does not match: Codex says not all passed; xframe saw exit 0",
-                          "! changed a test: tests/test_form.py (its own check uses it)",
-                          "the supervisor's reply", "no advice",                       # its reply (none usable)
-                          "its answer was not in the asked form",
-                          "supervisor: 41k tokens", "Codex · gpt-6.2-sol: ",              # tokens
-                          "disk (free space", "biggest new files in the job folder",      # disk
-                          "container web (docker): still running"):                     # left running
-                self.assertIn(words, view)
+                async def scenario(pilot, app):
+                    await team_try(pilot, app)
+                    await card(pilot, app, "review", 1)
+                    attempt = app.jobs.newest_attempt(1)
+                    return plain_screen(app), await view_of(pilot, app), app.jobs.newest_check(attempt["id"])
+                said, view, recorded = run(box, scenario, size=(146, 130))
+                self.assertIn("stop the docker container web", said)
+                _, heading, details = view.partition("task 1 · try 1 · build the login form")
+                self.assertTrue(heading, view)
+                for words in ("I did the task.", "files changed", "form.html",
+                              "tests run: yes · all passed: no · done: yes",
+                              "the supervisor's reply", "no advice", "its answer was not in the asked form",
+                              "supervisor: 41k tokens", "Codex · gpt-6.2-sol: ",
+                              "disk (free space", "biggest new files in the job folder",
+                              "container web (docker): still running"):
+                    self.assertIn(words, details)
+                if changed_test:
+                    self.assertIsNone(recorded)
+                    self.assertIn("check command, run by xframe   not run: a locked check file changed", details)
+                    self.assertIn("! changed a test: tests/test_form.py (its own check uses it)", details)
+                else:
+                    self.assertIsNotNone(recorded)
+                    self.assertIn(f"check command, run by xframe   {check}", details)
+                    self.assertIn("exit 0", details)
+                    self.assertIn("the old test", details)
+                    self.assertIn("does not match: Codex says not all passed; xframe saw exit 0", details)
 
     def test_with_no_tries_left_reject_says_so(self):
         plan_json = json.dumps([{"task": "build the login form", "agent": "codex", "after": [], "check": "true"}])

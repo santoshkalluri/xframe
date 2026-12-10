@@ -208,7 +208,7 @@ class ChatNames(unittest.TestCase):
         cases = (
             (self.app.palette(), {"/sessions": ["/sessions"], "/q": ["/exit"], "/saved-chat": []}),
             (self.app.agents_picker(), {"claude": ["claude"], "cod": ["codex", "claude"], "claude-code": []}),
-            (self.app.model_picker(), {"default": [""], "claude": ["", model], model: []}),
+            (self.app.model_picker(), {"default": [""], "claude": [model, ""], model: [model]}),
         )
         for picker, queries in cases:
             for query, expected in queries.items():

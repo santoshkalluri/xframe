@@ -60,16 +60,19 @@ class ShowTest(unittest.TestCase):
             # Step 10: never seen, nothing made up: the reason instead of a number.
             self.assertNotIn("% used", before)
             self.assertIn("Claude Code  ▱▱▱▱▱▱▱▱▱▱ no reading yet", before)
-            self.assertRegex(after.splitlines()[-1], r"Claude Code  week \S+ 1% used")   # usage line, from the stream
+            self.assertIn("Claude Code  week ▰▱▱▱▱▱▱▱▱▱ 1% used", after.splitlines()[-1])
             with box.db:
-                box.db.execute("UPDATE usage SET observed=observed-3*3600")
+                box.db.execute("UPDATE usage SET observed=observed-3*3600 WHERE agent='claude' AND window='7d'")
 
             async def later(pilot, app):
+                app.composer.set_value("/usage")
+                await pilot.press("enter")
+                await until(pilot, lambda: "as each agent reports it" in plain_screen(app))
                 return plain_screen(app)
-            restarted = run_app(box, (130, 34), later)
-            # Step 9 (D2): the model an earlier turn reported is history, not the next turn's.
+            restarted = run_app(box, (146, 40), later)
             self.assertIn("Claude Code 2.1.331", restarted)
-            self.assertRegex(restarted.splitlines()[-1], r"Claude Code  week \S+ 1% used")
+            self.assertIn("Claude Code  week ▰▱▱▱▱▱▱▱▱▱ 1% used", restarted.splitlines()[-1])
+            self.assertRegex(restarted, r"Claude Code\s+week\s+▰▱{19}\s+1% used[^\n]*\bseen 3h ago\b")
 
     def test_codex_is_read_at_start_without_a_turn(self):
         with Sandbox(FAKE_CODEX_RATE="fivehour") as box:

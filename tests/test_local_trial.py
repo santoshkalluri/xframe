@@ -15,6 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from helpers import ROOT
+
 import bench
 import local_trial
 
@@ -65,7 +67,7 @@ class LocalTrial(unittest.TestCase):
             server.listen()
             server.settimeout(8)
             path = Path(folder) / "run.db"
-            cmd = [sys.executable, str(Path(bench.__file__).with_name("cli.py")), "--json", "--db", str(path)]
+            cmd = [sys.executable, str(ROOT / "cli.py"), "--json", "--db", str(path)]
             with subprocess.Popen([*cmd, "local-trial", "--model", "fixture", "--port", str(server.getsockname()[1])],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
                 try:

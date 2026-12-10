@@ -138,14 +138,15 @@ class Truth4(unittest.TestCase):
             self.assertLess(owner.index("Please include the exact value."), owner.index("End of the note."))
             self.assertIn("`note.txt` contained `PLUM-204`", account)
 
-    def test_first_verdict_can_follow_six_prose_lines(self):
-        response = "\n".join(["Generated prose."] * 6 + ["   > - VeRdIcT: needs revision", "verdict: accepted"])
+    def test_verdict_can_follow_six_prose_lines(self):
+        response = "\n".join(["Generated prose."] * 6 + ["   - VeRdIcT: needs revision", "verdict: accepted"])
         with Sandbox(FAKE_REVIEW_FIRST=response) as box:
             codex = plain_source(box, "First reply [fake:bookquiet]")
             claude = add_entry(box, codex, "claude")
             turn(claude, "Open reviewer [fake:bookquiet]")
             out = line_mode(box, f"/resume {codex.session}", "/review claude", "/evidence")
             self.assertIn("reviewed by Claude Code: needs revision", out)
+            self.assertNotIn("reviewed by Claude Code: accepted", out)
 
     def test_look_only_phrases_and_separate_change_requests(self):
         for message in LOOK_REQUESTS:

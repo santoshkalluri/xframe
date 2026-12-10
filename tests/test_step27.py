@@ -216,7 +216,8 @@ class CloseKeepsEverything(unittest.TestCase):
         self.assertEqual(text, ["typed meanwhile", "never had it", "still waiting"])
         self.assertEqual(queue, [])
         self.assertEqual(current, "claude")
-        self.assertRegex(screen, r"Claude Code \S+ closed here\. Its chat is kept \(/sessions\)\.")
+        self.assertIn("Claude Code opus 5.5 closed here. Its chat is kept (/sessions). "
+                      "Next message goes to Claude Code.", screen)
         self.assertNotIn("enter sends the next", screen)                 # no stray line for anyone
         self.assertNotIn("dropped", screen)
         self.assertNotIn("still waiting", " ".join(prompts))              # never sent

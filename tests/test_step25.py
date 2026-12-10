@@ -12,7 +12,7 @@ from test_step16 import run, send, settle, to  # noqa: E402
 
 
 def claude_prompts(box):
-    return [c["argv"][-1] for c in box.calls() if c["agent"] == "claude" and c["argv"][:1] == ["-p"]]
+    return [call["argv"][-1] for call in box.turn_calls() if call["agent"] == "claude"]
 
 
 def relay_rows(app):
@@ -77,8 +77,8 @@ class Attach(unittest.TestCase):
             prompts = claude_prompts(box)
         codex = next(r for r in replies if r["id"] == item["id"])
         self.assertEqual(codex["agent"], "codex")
-        self.assertEqual(prompts[0], "do you agree with this?\n\n[Reply from Codex (gpt-6.2-astra):]\n" + codex["text"])
-        self.assertEqual(prompts[1], "[Reply from Codex (gpt-6.2-astra):]\n" + codex["text"])
+        framed = "[Reply from Codex (gpt-6.2-astra):]\n" + codex["text"]
+        self.assertEqual(prompts, ["do you agree with this?\n\n" + framed, framed])
         self.assertNotIn("✓ Shell", prompts[0])                          # only the agent's words
         self.assertRegex(screen, r"❯ do you agree with this\?   ↪ with Codex's reply +→ Claude Code")
         band = next(row for row in screen.splitlines() if "do you agree with this?" in row)

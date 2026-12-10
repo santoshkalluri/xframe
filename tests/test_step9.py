@@ -651,8 +651,8 @@ class NextModel(unittest.TestCase):
                 screen = flat(app)
                 return first, screen
             first, screen = run_app(box, scenario)
-            self.assertEqual(first, "fable · high effort")
-            self.assertIn("Claude Code 2.1.331 · fable · high effort", screen)
+            self.assertEqual(first, "fable 5.2 · high effort")
+            self.assertIn("Claude Code 2.1.331 · fable 5.2 · high effort", screen)
         with Sandbox(ANTHROPIC_MODEL="opus-x") as box:
             (box.claude_home / "settings.json").write_text(json.dumps({"model": "fable"}))
             self.assertEqual(run_app(box, lambda pilot, app: asyncio.sleep(0, app.shown_model("claude"))),

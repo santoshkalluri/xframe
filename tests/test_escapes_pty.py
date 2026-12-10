@@ -2,8 +2,8 @@
 
 The terminal's raw input is recorded byte for byte. Each source carries its own visible
 marker next to the same hostile payload (CSI, OSC 52 clipboard, OSC 2 title, OSC 8 link,
-DCS, C1 bytes, a bidi override). The test proves each marker was really drawn (so the
-source was covered) and that no hostile sequence ever reached the terminal.
+DCS, C1 bytes, a bidi override). The test checks for the markers the app displays and
+requires the invalid effort setting and all hostile sequences to stay off the terminal.
 
 Sources: workspace (cwd) name, file names listed by /trust, session title, task objective,
 task note, model name (stored setting and stream report), effort, usage window and plan
@@ -174,14 +174,15 @@ class HostileBytesNeverReachTheTerminal(unittest.TestCase):
                 term.wait_for("SRC-NOTE")
                 term.type("\x1b", enter=False)
                 term.type("/codex")
-                term.wait_for("SRC-EFFORT")
+                self.assertTrue(term.wait_for("Message Codex"), bytes(term.data[-2000:]))
                 term.type("/exit")
             finally:
                 term.close()
             # The exit printout came after the screen was gone: it must be clean too.
             self.assertIn(b"Back to these chats", term.data)
+            self.assertNotIn(b"SRC-EFFORT", term.data)
             self.check(term.data, ["SRC-CWD", "SRC-FILE", "SRC-VERSION", "SRC-TITLE", "SRC-TASK", "SRC-NOTE",
-                                   "SRC-MODEL", "SRC-EFFORT", "SRC-WINDOW", "SRC-PLAN", "SRC-STDERR",
+                                   "SRC-MODEL", "SRC-WINDOW", "SRC-PLAN", "SRC-STDERR",
                                    "SRC-TOOLNAME", "SRC-TOOLIN", "SRC-TOOLOUT", "SRC-REPLY", "SRC-REPLAY",
                                    "SRC-STREAMWINDOW"])
 

@@ -364,11 +364,16 @@ class RealTerminalTest(unittest.TestCase):
         self.keep("tmux-welcome-120x34")
 
         # A message streams in; the banner is not printed again.
+        self.keys("-l", "/model claude-haiku-5-5")
+        self.keys("Enter")
+        self.wait_for("Claude Code haiku 5.5")
         self.keys("-l", "Why does the parser drop the last line? [fake:showcase]")
         self.keys("Enter")
         screen = self.wait_for(re.compile(r"●  Claude Code  [^\n]*\d+ tools"))
         self.assertNotIn("$0.0042", screen)                 # a subscription: no dollar figure
         self.wait_for("must stay visible")
+        initial = box.turn_calls()[-1]["argv"]
+        session = initial[initial.index("--session-id") + 1]
         self.keep("tmux-chat-120x34")
 
         # The palette opens on "/", filters, and Esc closes it.
@@ -383,13 +388,14 @@ class RealTerminalTest(unittest.TestCase):
         # Native handoff: the fake full-screen CLI takes the terminal, a key exits it.
         self.keys("C-t")
         native = self.wait_window("FAKE CLAUDE INTERACTIVE")   # in its own window
-        session = re.search(r"session ([0-9a-f-]{36})", native).group(1)
+        self.assertIn(f"session {session}", native)
         self.keep("tmux-native-120x34")
         self.close_window("m")                           # "m": a message is sent in there
         back = self.wait_for(re.compile(r"Claude Code( \([^)]+\))? window closed"))
         self.assertIn("must stay visible", back)        # this window was never taken over
-        native_calls = [c for c in box.calls() if c["argv"][:1] == ["--resume"]]
-        self.assertEqual(native_calls[-1]["argv"], ["--resume", session])
+        native_calls = [c["argv"] for c in box.calls()
+                        if c["agent"] == "claude" and c["argv"][-2:-1] == ["--resume"]]
+        self.assertEqual(native_calls, [["--model", "claude-haiku-5-5", "--resume", session]])
         self.keep("tmux-after-native-120x34")
 
         # The next interactive message resumes the same session.
@@ -397,7 +403,8 @@ class RealTerminalTest(unittest.TestCase):
         self.keys("Enter")
         self.wait_for(re.compile(r"one more.*\n(?:.*\n)*.*context [\d.]+k / 1M"))
         resumed = box.turn_calls()[-1]["argv"]
-        self.assertEqual(resumed[5:7], ["--resume", session])
+        self.assertEqual(resumed[resumed.index("--model") + 1], "claude-haiku-5-5")
+        self.assertEqual(resumed[resumed.index("--resume") + 1], session)
 
         # Ctrl+C twice leaves cleanly with exit status 0.
         self.keys("C-c")

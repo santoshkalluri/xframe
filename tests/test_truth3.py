@@ -146,11 +146,17 @@ class Truth3(unittest.TestCase):
                 self.assertTrue(list(history.chat_reviews(box.db, completed)))
                 self.assertFalse(list(history.chat_reviews(box.db, later.turn_id)))
                 evidence = line_mode(box, f"/resume {source.session}", "/evidence")
-                self.assertIn("Reply stopped" if outcome == "interrupted" else "Reply failed", evidence)
-                self.assertNotIn("reviewed by Claude Code: accepted", evidence)
+                status = "Reply stopped" if outcome == "interrupted" else "Reply failed"
+                resumed, heading, details = evidence.partition(f"\n  {status}\n")
+                verdict = "reviewed by Claude Code: accepted"
+                self.assertTrue(heading, evidence)
+                self.assertIn(verdict, resumed)
+                self.assertIn("xframe has no saved evidence for this reply", details)
+                self.assertNotIn(verdict, details)
                 earlier = line_mode(box, f"/resume {source.session}", "/evidence earlier", "/evidence 3")
-                self.assertIn("3  Completed source", earlier)
-                self.assertIn("reviewed by Claude Code: accepted", earlier)
+                _, choice, details = earlier.partition("3  Completed source")
+                self.assertTrue(choice, earlier)
+                self.assertIn(verdict, details)
 
     def test_review_and_fresh_refuse_a_running_team_job(self):
         with team_box({"build the login form": {"mode": "gate"}}) as box:
@@ -178,22 +184,21 @@ class Truth3(unittest.TestCase):
 
             run(box, scenario)
 
-    def test_verdict_uses_first_label_anywhere_in_reply(self):
-        aliases = {
-            "accepted": ("accepted", "accept", "approve", "approved", "lgtm", "looks good"),
-            "needs revision": ("needs revision", "needs changes", "revise", "reject", "rejected",
-                               "changes requested"),
-        }
-        for result, words in aliases.items():
-            for word in words:
-                with self.subTest(word=word):
-                    answer = f"First sentence.\n\n  > - **VeRdIcT:** {word.upper()}\nverdict: other"
-                    self.assertEqual(review.verdict_for(answer), result)
-        self.assertEqual(review.verdict_for("verdict: Need More Time\nverdict: accept"),
+    def test_verdict_uses_exact_labels_in_the_reviewers_own_words(self):
+        for verdict in ("accepted", "needs revision", "insufficient evidence", "incorrect conclusion",
+                        "blocked", "human judgment required"):
+            with self.subTest(verdict=verdict):
+                answer = f"First sentence.\n\n> Verdict: other\n\n  - **VeRdIcT:** {verdict.upper()}"
+                self.assertEqual(review.verdict_for(answer), verdict)
+        for alias in ("accept", "approve", "approved", "lgtm", "looks good", "needs changes", "revise",
+                      "reject", "rejected", "changes requested"):
+            with self.subTest(alias=alias):
+                self.assertEqual(review.verdict_for(f"verdict: {alias}"), f"verdict not understood: {alias}")
+        self.assertEqual(review.verdict_for("verdict: Need More Time\nverdict: accepted"),
                          "verdict not understood: Need More Time")
-        self.assertEqual(review.verdict_for("one\n\ntwo\nthree\nfour\n5. verdict: lgtm"), "accepted")
-        self.assertEqual(review.verdict_for("Review summary\n“**Verdict**: Looks good”"), "accepted")
-        self.assertEqual(review.verdict_for("one\n\ntwo\nthree\nfour\nfive\n> verdict: approve"), "accepted")
+        self.assertEqual(review.verdict_for("one\n\ntwo\nthree\nfour\n5. verdict: accepted"), "accepted")
+        self.assertEqual(review.verdict_for("Review summary\n“**Verdict**: accepted”"), "none given")
+        self.assertEqual(review.verdict_for("one\n\ntwo\nthree\nfour\nfive\n> verdict: accepted"), "none given")
         self.assertEqual(review.verdict_label({"verdict": "insufficient evidence"}), "insufficient evidence")
 
     def test_handover_pairs_reread_content_with_its_fingerprint(self):

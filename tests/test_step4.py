@@ -296,7 +296,8 @@ class CodexModelsAndStreaming(unittest.TestCase):
             ws = Workspace(box.db, box.workspace)
             ws.set_agent("codex")
             got = asyncio.run(drain(ws, "hello"))
-            self.assertTrue(any(isinstance(e, ev.Notice) and "runs through codex exec" in e.text for e in got))
+            self.assertIn("Codex is using its fallback mode for this try.",
+                          [e.text for e in got if isinstance(e, ev.Notice)])
             self.assertTrue(any(isinstance(e, ev.Done) and e.ok for e in got))
             self.assertTrue(any(c["argv"][:3] == ["exec", "resume", "--json"] for c in box.calls()))
 
