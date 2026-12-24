@@ -18,7 +18,7 @@ import worker_note
 LIMIT = 1200
 CUE = ('xframe keeps a searchable record of earlier work in this folder by both agents: '
        'run xframe find "words" when earlier work matters.')
-CUE_ROW = "lookup cue sent"
+CUE_ROW = "xframe added a note: how to search your earlier chats"
 RECALL = ('This chat was compacted, so details of its earlier turns may be missing from your context. xframe kept '
           'every turn in full{turns}. Before you rely on an earlier decision, command, result or instruction that '
           'you cannot see, run xframe find "words", or xframe find --turn N to read one turn.')

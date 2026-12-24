@@ -161,6 +161,15 @@ class WatchService(unittest.TestCase):
         self.assertEqual(self.verbs()[4:], ["show"])
         self.assertFalse(self.state()["running"])
 
+    def test_disabled_by_you_stays_off_when_xframe_starts_from_another_path(self):
+        self.watch_row(RUNNING)
+        self.state(enabled="disabled", running=False)
+        unit = next(self.config.rglob("xframe-watch.service"))
+        unit.write_text(unit.read_text().replace("ExecStart=", "ExecStart=/elsewhere"))
+        self.watch_row(OFF)
+        self.assertEqual(self.verbs()[4:], ["show"])
+        self.assertFalse(self.state()["running"])
+
     def test_enabled_service_that_is_down_starts(self):
         self.watch_row(RUNNING)
         self.state(running=False)

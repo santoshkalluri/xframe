@@ -113,6 +113,7 @@ class SupervisorReports(unittest.TestCase):
         script = {"build the login form": {"write": "form.html", "report": "yes,yes,yes"}}
         with team_box(script, FAKE_ADVICE=ACCEPT, XFRAME_NO_SIMPLE="") as box:
             async def scenario(pilot, app):
+                workspace.sessions.set_setting(app.ws.db, "simple", "on")
                 await team_try(pilot, app)
                 return workspace.simple_line(app.ws.db)
             style = run(box, scenario, size=(146, 44))

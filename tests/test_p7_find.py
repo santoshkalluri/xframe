@@ -543,6 +543,6 @@ class SavedFind(unittest.IsolatedAsyncioTestCase):
             commands = [choice for choice in app.palette().choices if choice.value == "/find"]
             self.assertTrue(commands, "/find is missing from the command list")
             description = commands[0].cells[1][0]
-        for guide in (help_text, full_help, description, (ROOT / "README.md").read_text()):
+        for guide in (help_text, full_help, description, (ROOT / "docs/GUIDE.md").read_text()):
             self.assertIn('/find "Q317: pane is busy"', guide)
             self.assertIn("/find file:ui/app.py by:codex", guide)

@@ -596,7 +596,7 @@ class LeavingIsQuiet(unittest.TestCase):
         import time
         for agent in ("claude", "codex"):
             with self.subTest(agent=agent), Sandbox() as box, self.started(box, after="sleep 30"):
-                self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                self.wait_for("Claude Code and Codex. One window. One chat.")
                 self.keys("-l", f"/{agent}")
                 self.keys("Enter")
                 time.sleep(0.3)

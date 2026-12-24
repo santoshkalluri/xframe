@@ -294,7 +294,7 @@ class FullWindow(unittest.TestCase):
                 self.assertNotIn("Default (recommended)", all_rows)
                 capture_screen("model-list-146x32", all_rows)
 
-                app.keys(*(["Down"] * 11))
+                app.keys(*(["Down"] * 15))        # the list opens on Default, which is in use
                 lower_rows = visible(app, "sonnet 4.6")
                 self.assertIn("mythos 5.1", lower_rows)
                 capture_screen("model-list-lower-146x32", lower_rows)

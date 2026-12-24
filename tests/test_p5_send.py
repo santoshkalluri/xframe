@@ -176,7 +176,7 @@ class CatchupSend(unittest.TestCase):
                 if words:
                     expected = shown.removesuffix(default_ending) + "\n\nWhat to do now\n" + words
                 with box.db:
-                    sessions.set_setting(box.db, "simple", "1")
+                    sessions.set_setting(box.db, "simple", "on")
                 os.environ.pop("XFRAME_NO_SIMPLE")
                 output = line_mode(box, f"/resume {claude.session}", f"/catchup send {words}")
                 self.assertEqual(last_prompt(box), expected)
@@ -379,7 +379,7 @@ class CatchupSend(unittest.TestCase):
             help_text = line_mode(box, "/help")
             self.assertIn("/catchup show", help_text)
             self.assertIn("/catchup send", help_text)
-            self.assertIn("/catchup send", (ROOT / "README.md").read_text())
+            self.assertIn("/catchup send", (ROOT / "docs/GUIDE.md").read_text())
 
             async def scenario(pilot, app):
                 self.assertIn("/catchup show", app.help_text()[0])

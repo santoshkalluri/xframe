@@ -22,7 +22,7 @@ MANUAL = "Chat compacted here by Claude Code (manual) · 370,246 tokens before c
 CODEX = "Chat compacted here by Codex"
 ACTIVE = "compacting the chat…"
 WARNING = "This chat is close to where Claude Code compacts it (about 370k)."
-BASE = "9d536923298ab5af5e116fa6182b09776232a1b0"
+BASE = "4cc3c6626530460d7973ac737a3a7ffdcbb49728"
 
 
 def saved(box, kind=None):

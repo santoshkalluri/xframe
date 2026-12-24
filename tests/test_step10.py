@@ -252,9 +252,9 @@ class FastCommandsWithAListOpen(unittest.TestCase):
                 self.fast("/new", "Enter")
                 deadline = time.monotonic() + 15      # a clean window: the overview, no /help left
                 while time.monotonic() < deadline and not (
-                        "AGENT ORCHESTRATION FRAMEWORK" in self.screen() and not self.HELP_ROW.search(self.screen())):
+                        "Claude Code and Codex. One window. One chat." in self.screen() and not self.HELP_ROW.search(self.screen())):
                     time.sleep(0.15)
-                self.assertIn("AGENT ORCHESTRATION FRAMEWORK", self.screen())
+                self.assertIn("Claude Code and Codex. One window. One chat.", self.screen())
                 self.assertNotRegex(self.screen(), self.HELP_ROW)
             # a task card, then "/tasks" fast: the task list, not "no match"
             self.fast("/task write the README", "Enter")

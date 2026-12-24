@@ -293,7 +293,7 @@ class ChatEvidence(unittest.TestCase):
             self.assertEqual(book(box).get("method"), "where-the-reply-worked")
             old = box.dir / "old"
             old.mkdir()
-            archive = subprocess.check_output(["git", "archive", "3f63a00"], cwd=ROOT)
+            archive = subprocess.check_output(["git", "archive", "8f3e32e"], cwd=ROOT)
             subprocess.run(["tar", "-xf", "-"], input=archive, cwd=old, check=True)
             child = subprocess.run([sys.executable, "-c", """
 import sys

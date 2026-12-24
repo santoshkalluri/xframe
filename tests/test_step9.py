@@ -468,7 +468,7 @@ class TerminalGone(unittest.TestCase):
         import time
         for agent in ("claude", "codex"):
             with self.subTest(agent=agent), Sandbox() as box, self.started(box, after="sleep 1"):
-                self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                self.wait_for("Claude Code and Codex. One window. One chat.")
                 self.wait_for(re.compile(r"new chat .*ready"))
                 self.keys("-l", f"/{agent}")
                 self.keys("Enter")
@@ -492,7 +492,7 @@ class TerminalGone(unittest.TestCase):
         with Sandbox() as box:
             term = Pty([str(ROOT / "xframe"), "--db", str(box.db_path)], box.workspace, dict(os.environ))
             try:
-                self.assertTrue(term.wait_for("AGENT ORCHESTRATION FRAMEWORK", 30))
+                self.assertTrue(term.wait_for("Claude Code and Codex. One window. One chat.", 30))
                 time.sleep(1)
                 term.type("x [fake:stubborn]")
                 agent_pid, child = self.stubborn_turn(box)
@@ -555,7 +555,7 @@ class TerminalRepliesNeverBecomeText(unittest.TestCase):
                     os.write(term.master, part)
                     if index < len(parts) - 1:
                         time.sleep(0.05)
-                self.assertTrue(term.wait_for("AGENT ORCHESTRATION FRAMEWORK", 30))
+                self.assertTrue(term.wait_for("Claude Code and Codex. One window. One chat.", 30))
                 term.pump(1.5)
                 term.type("zz")
                 deadline = time.monotonic() + 20
@@ -866,7 +866,7 @@ class PrivateMarkerReplies(unittest.TestCase):
             env = dict(os.environ)
             term = ControllingPty([str(ROOT / "xframe"), "--db", str(box.db_path)], box.workspace, env)
             try:
-                self.assertTrue(term.wait_for("AGENT ORCHESTRATION FRAMEWORK", 30))
+                self.assertTrue(term.wait_for("Claude Code and Codex. One window. One chat.", 30))
                 term.pump(1.5)
                 os.write(term.master, b"a")
                 term.pump(0.3)

@@ -171,6 +171,9 @@ class Simple(unittest.TestCase):
 
             async def scenario(pilot, app):
                 await to(pilot, app, "claude")
+                self.assertRegex(plain_screen(app).splitlines()[-1], r"simple off\s*$")   # off until you ask for it
+                await pilot.press("ctrl+s")
+                await pilot.pause(0.5)
                 await say(pilot, app, "how does the login work?")
                 on = plain_screen(app)
                 await pilot.press("ctrl+s")
@@ -212,6 +215,7 @@ class Simple(unittest.TestCase):
         import test_phase2_screen as screen_tests
         with screen_tests.box_for() as box:
             os.environ.pop("XFRAME_NO_SIMPLE")
+            sessions.set_setting(box.db, "simple", "on")
 
             async def scenario(pilot, app):
                 await screen_tests.plan(pilot, app)
@@ -370,7 +374,7 @@ class HandCheckFixes(unittest.TestCase):
                     run(box, restart, size=(146, 32))
             for short, scroll, screen in results:
                 self.assertTrue(short or scroll == 0, (short, scroll))      # never a logo cut in half
-                self.assertTrue("AGENT ORCHESTRATION FRAMEWORK" in screen or short)
+                self.assertTrue("Claude Code and Codex. One window. One chat." in screen or short)
             self.assertIn("! task 1 was cut off", results[0][2])
             self.assertIn("✅ task 1 ended · xframe's check passed · Alt+T: accept or reject", results[1][2])
 

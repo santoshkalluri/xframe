@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS job_worker_limits (
     job_id INTEGER PRIMARY KEY REFERENCES jobs(id), tokens INTEGER NOT NULL CHECK(tokens > 0));
 """
 
-# The picture of a task's life (docs/PHASE2-PLAN.md section 5). Nothing else is allowed.
+# The picture of a task's life Nothing else is allowed.
 FINISHED = ("completed", "cancelled")
 ALLOWED = {
     ("pending", "ready"), ("pending", "blocked"),

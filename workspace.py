@@ -189,12 +189,16 @@ class Workspace:
     def model(self, key=None):
         agent = key or self.agent
         if self.entry_model is not None and (key is None or key == self.agent):
-            return self.entry_model or sessions.setting(self.db, f"default-model:{agent}") or None
+            return self.entry_model or None
         return self.starting_model(agent)
 
     def starting_model(self, agent):
-        return (sessions.setting(self.db, f"default-model:{agent}")
-                or sessions.setting(self.db, f"model:{agent}") or None)
+        """The model you chose for new chats, or None: the agent's own default, sent without --model."""
+        return sessions.setting(self.db, f"model:{agent}") or None
+
+    def reported_default(self, agent):
+        """What the agent last said its default is. For display only: it may have changed since."""
+        return sessions.setting(self.db, f"default-model:{agent}") or ""
 
     def effort(self, key=None):
         if self.entry_effort is not None and (key is None or key == self.agent):
@@ -211,7 +215,7 @@ class Workspace:
         chosen = model if caps.model else None
         chosen_effort = effort if caps.effort else None
         default_model, default_effort, _ = self.model_defaults()
-        shown_model = chosen or default_model
+        shown_model = chosen or default_model or self.reported_default(self.agent)
         levels = self.adapter.effort_levels_for(shown_model or None, caps)
         if chosen_effort and chosen_effort not in levels:
             chosen_effort = effort = None
@@ -222,7 +226,7 @@ class Workspace:
         shown_effort = chosen_effort or default_effort
         # A resumed Codex thread can carry different defaults. Apply the settings we show.
         if self.session and self.adapter.conversation_keeps_model:
-            model = model or shown_model
+            model = model or default_model
             effort = effort or shown_effort
         return TurnSettings(model, effort, (shown_model, shown_effort))
 
@@ -1562,10 +1566,8 @@ class NeedsTrust(ProtocolError):
 OK_STATES = ("clean", "xframe", "agent", "once")
 
 # /simple: a standing style line added under every message xframe sends to an agent (never to the
-# plan prompt, never in an agent's own window). On unless switched off; the owner may set his own.
-# The line was rewritten on 2026-12-09 after the owner said simple mode "puts a whole dump on my head":
-# under the first line ("keep every detail", "one idea per line") half of the real replies were longer
-# than one window. What it asks for now: understood on the first read, the answer first, a bounded length.
+# plan prompt, never in an agent's own window). Off unless switched on with /simple on or ctrl+s; you
+# can set your own. It asks for: understood on the first read, the answer first, a bounded length.
 SIMPLE_LINE = ("Talk like a normal person: friendly, a bit funny, emojis are fine. I must understand it the first "
                "time I read it: easy words, short sentences, and say what a thing is before you use its name (no "
                "short forms, labels or names I have not seen). Answer first, in one or two lines. Then only what I "
@@ -1576,7 +1578,7 @@ SIMPLE_LINE = ("Talk like a normal person: friendly, a bit funny, emojis are fin
 
 
 def simple_on(db):
-    return sessions.setting(db, "simple") != "off" and not os.environ.get("XFRAME_NO_SIMPLE")
+    return sessions.setting(db, "simple") == "on" and not os.environ.get("XFRAME_NO_SIMPLE")
 
 
 def simple_line(db):

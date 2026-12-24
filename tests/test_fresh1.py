@@ -49,7 +49,7 @@ class FreshSession(unittest.TestCase):
             with self.subTest(words=words), Sandbox() as box:
                 _, claude = conversation(box)
                 original = claude.session
-                sessions.set_setting(box.db, "simple", "1")
+                sessions.set_setting(box.db, "simple", "on")
                 os.environ.pop("XFRAME_NO_SIMPLE")
                 line_mode(box, f"/resume {original}")
                 before = saved(box.db)
@@ -394,7 +394,7 @@ class FreshSession(unittest.TestCase):
 
     def test_help_command_list_and_readme_name_both_forms(self):
         with Sandbox() as box:
-            for chunk in (line_mode(box, "/help"), (ROOT / "README.md").read_text()):
+            for chunk in (line_mode(box, "/help"), (ROOT / "docs/GUIDE.md").read_text()):
                 self.assertIn("/fresh show", chunk)
                 self.assertIn("/fresh [", chunk)
 

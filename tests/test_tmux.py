@@ -138,7 +138,7 @@ class RealTerminalTest(unittest.TestCase):
     def test_signals_mid_turn_stop_the_agent_and_leave_the_terminal_sane(self):
         for number, name in ((signal.SIGTERM, "TERM"), (signal.SIGHUP, "HUP")):
             with self.subTest(signal=name), Sandbox() as box, self.started(box, after="stty -a; sleep 30"):
-                self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                self.wait_for("Claude Code and Codex. One window. One chat.")
                 self.keys("-l", "wait [fake:hang]")
                 self.keys("Enter")
                 deadline = time.monotonic() + 15
@@ -160,7 +160,7 @@ class RealTerminalTest(unittest.TestCase):
 
     def test_sigkill_of_xframe_takes_the_agent_with_it(self):
         with Sandbox() as box, self.started(box, after="sleep 30"):
-            self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+            self.wait_for("Claude Code and Codex. One window. One chat.")
             self.keys("-l", "wait [fake:hang]")
             self.keys("Enter")
             deadline = time.monotonic() + 15
@@ -181,14 +181,14 @@ class RealTerminalTest(unittest.TestCase):
 
     def test_native_program_crashing_in_full_screen_is_cleaned_up(self):
         with Sandbox() as box, self.started(box, "FAKE_NATIVE_CRASH=1", after="stty -a; sleep 30"):
-            self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+            self.wait_for("Claude Code and Codex. One window. One chat.")
             self.keys("C-t")                              # its own window: this one stays as it is
             crashed = self.wait_window(re.compile(r"Claude Code ended after \d+ s \(exit -9\)\. Press Enter to close this window\."))
             self.assertIn("Press Enter to close this window.", crashed)
             self.assertIn("⧉", self.screen())             # the agents line: its own window is open
             self.window_keys("Enter")
             back = self.wait_for(re.compile(r"Claude Code( \([^)]+\))? window closed"))
-            self.assertIn("AGENT ORCHESTRATION FRAMEWORK", back)
+            self.assertIn("Claude Code and Codex. One window. One chat.", back)
             self.keys("-l", "still works [fake:normal]")
             self.keys("Enter")
             self.wait_for(re.compile(r"[●*]  (Claude Code|Codex)  [^\n]*  \d[\d.ms]*s(  | *[│|]? *$)", re.M))    # the reply's last line: it is over
@@ -208,7 +208,7 @@ class RealTerminalTest(unittest.TestCase):
                 screen = self.screen(ansi=True)
                 if not frames or screen != frames[-1]:
                     frames.append(screen)
-                if "AGENT ORCHESTRATION FRAMEWORK" in screen and "0.167.0" in screen and len(frames) > 3 \
+                if "Claude Code and Codex. One window. One chat." in screen and "0.167.0" in screen and len(frames) > 3 \
                         and frames[-1] == self.screen(ansi=True):
                     time.sleep(0.3)
                     if self.screen(ansi=True) == frames[-1]:
@@ -217,7 +217,7 @@ class RealTerminalTest(unittest.TestCase):
             plain = [re.sub(r"\x1b\[[0-9;]*m", "", f) for f in frames]
             moving = len({f for f in plain if "▀" in f or "▄" in f})
             self.assertGreater(moving, 3, "no frames of the logo were caught")
-            self.assertIn("AGENT ORCHESTRATION FRAMEWORK", plain[-1])
+            self.assertIn("Claude Code and Codex. One window. One chat.", plain[-1])
             if self.capture_dir:
                 chosen = [f for f in frames if "██" in re.sub(r"\x1b\[[0-9;]*m", "", f)]
                 picks = [chosen[round(i * (len(chosen) - 1) / 7)] for i in range(8)] if chosen else []
@@ -237,7 +237,7 @@ class RealTerminalTest(unittest.TestCase):
                 for delay, key in ((0.0, "a"), (0.05, "b"), (0.15, "c"), (0.3, "d"), (0.6, "e"), (1.2, "f")):
                     time.sleep(max(0, started + delay - time.monotonic()))
                     self.keys("-l", key)
-                self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                self.wait_for("Claude Code and Codex. One window. One chat.")
                 time.sleep(1.5)
                 prompt = [line for line in self.screen().splitlines() if line.startswith("\u276f ")]
                 self.assertEqual(prompt[-1].strip(), "\u276f abcdef", self.screen())
@@ -260,7 +260,7 @@ class RealTerminalTest(unittest.TestCase):
         for name, text, extra in cases:
             with self.subTest(case=name), Sandbox() as box, self.started(box, *([extra] if extra else [])):
                 if not extra:
-                    self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                    self.wait_for("Claude Code and Codex. One window. One chat.")
                     time.sleep(0.3)
                 else:
                     time.sleep(0.25)        # the app is starting: the intro is about to play
@@ -288,7 +288,7 @@ class RealTerminalTest(unittest.TestCase):
             for how in ("sigterm", "/exit", "C-c", "C-d"):
                 with self.subTest(agent=agent, how=how), Sandbox() as box, \
                         self.started(box, after="sleep 30"):
-                    self.wait_for("AGENT ORCHESTRATION FRAMEWORK", 40)      # slow under load
+                    self.wait_for("Claude Code and Codex. One window. One chat.", 40)      # slow under load
                     self.keys("-l", f"/{agent}")
                     self.keys("Enter")
                     time.sleep(0.3)
@@ -317,7 +317,7 @@ class RealTerminalTest(unittest.TestCase):
 
     def test_native_failing_at_once_shows_its_reason(self):
         with Sandbox() as box, self.started(box, "FAKE_NATIVE_FAIL=1"):
-            self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+            self.wait_for("Claude Code and Codex. One window. One chat.")
             self.keys("C-t")
             failed = self.wait_window("Press Enter to close")     # its words stay in its own window
             self.assertRegex(failed, r"Claude Code ended after \d+ s \(exit 1\)\. Press Enter to close this window\.")
@@ -357,7 +357,7 @@ class RealTerminalTest(unittest.TestCase):
             self.wait_for("XFRAME-EXITED-0")
 
     def run_flow(self, box):
-        welcome = self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+        welcome = self.wait_for("Claude Code and Codex. One window. One chat.")
         self.wait_for("0.167.0")
         self.assertNotIn("██╗", welcome)                        # never the old block banner
         self.assertTrue(any(ch in welcome for ch in "▀▄▌▐"))     # the logo, mapped to 256 colours in tmux

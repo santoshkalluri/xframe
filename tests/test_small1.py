@@ -20,7 +20,7 @@ from workspace import Workspace
 
 
 def readme():
-    return (ROOT / "README.md").read_text()
+    return (ROOT / "docs/GUIDE.md").read_text()
 
 
 class HelpAndQueue(unittest.TestCase):
@@ -137,7 +137,7 @@ class RealTerminal(unittest.TestCase):
         with Sandbox(agents=("codex",)) as box, patch.dict(os.environ, TMUX_TMPDIR=str(box.dir)):
             os.environ["FAKE_BOOK_LITERAL"] = json.dumps([(cmd, str(box.workspace)) for cmd in (*runners, *mentions)])
             with self.started(box):
-                self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                self.wait_for("Claude Code and Codex. One window. One chat.")
                 prompt = "Report these shell commands [fake:bookliteral]"
                 self.enter(prompt)
                 self.turn(box, prompt)
@@ -153,7 +153,7 @@ class RealTerminal(unittest.TestCase):
 
     def test_native_visit_without_send_in_live_reopened_and_exit_text(self):
         with Sandbox(agents=("codex",)) as box, patch.dict(os.environ, TMUX_TMPDIR=str(box.dir)), self.started(box):
-            self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+            self.wait_for("Claude Code and Codex. One window. One chat.")
             prompt = "Before the native visit [fake:bookquiet]"
             self.enter(prompt)
             self.turn(box, prompt)
@@ -165,7 +165,7 @@ class RealTerminal(unittest.TestCase):
             self.assertIs(next(data["grew"] for kind, data in history.turn_events(box.db, visit)
                                if kind == "native"), False)
             self.enter("/new")
-            self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+            self.wait_for("Claude Code and Codex. One window. One chat.")
             self.enter("/sessions")
             self.wait_for("saved chats")
             self.keys("Enter")
@@ -182,7 +182,7 @@ class RealTerminal(unittest.TestCase):
             gate = box.dir / "release"
             os.environ["FAKE_GATE"] = str(gate)
             with self.started(box):
-                self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                self.wait_for("Claude Code and Codex. One window. One chat.")
                 prompts = [f"Order {index:02} [fake:{'gate' if index == 1 else 'bookquiet'}]"
                            for index in range(1, 5)]
                 for index, prompt in enumerate(prompts):

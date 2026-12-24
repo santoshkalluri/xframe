@@ -277,7 +277,7 @@ class Jobs1(unittest.TestCase):
                 return app.chooser.matches[0].cells[0][0]
 
             new_row = run(box, scenario)
-        readme = (ROOT / "README.md").read_text()
+        readme = (ROOT / "docs/GUIDE.md").read_text()
         self.assertIn(f'"{new_row}"', readme)
         self.assertIn('"/task some', readme)
         self.assertNotIn('"+ new task"', readme)

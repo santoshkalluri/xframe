@@ -361,5 +361,5 @@ async def main(out, is_light):
 
 
 if __name__ == "__main__":
-    target = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else str(ROOT / "docs/screens")
+    target = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else str(ROOT / "screens")
     asyncio.run(main(target, "--light" in sys.argv))

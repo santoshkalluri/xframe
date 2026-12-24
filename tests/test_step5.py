@@ -545,7 +545,7 @@ class LeavingKillsEverything(unittest.TestCase):
         from helpers import alive
         for number in (signal.SIGHUP, signal.SIGTERM):
             with self.subTest(signal=number.name), Sandbox() as box, self.started(box, after="sleep 30"):
-                self.wait_for("AGENT ORCHESTRATION FRAMEWORK")
+                self.wait_for("Claude Code and Codex. One window. One chat.")
                 self.keys("-l", "tool [fake:ignoreterm]")
                 self.keys("Enter")
                 deadline = time.monotonic() + 10

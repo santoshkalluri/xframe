@@ -37,7 +37,7 @@ from test_step16 import run, send, settle, to
 from ui.items import Line
 from workspace import Recorder, Workspace
 
-START = "3a3645348a3e20a70c80f05c174a1101f9e87e4a"
+START = "b1dc4483e3b4b1fa8d5d5c6cfdb44b96719433a9"
 OWNER = "Update the generated notes."
 HEADINGS = ("Owner's message", "Review instructions", "Files xframe saw",
             "Commands xframe saw (run by the first agent)", "The first agent's account (not evidence)")
@@ -811,7 +811,7 @@ class Review(unittest.TestCase):
             self.assertTrue(data["model"])
             self.assertEqual(data["verdict"], "accepted")
             self.assertGreater(data["time"], 0)
-            for revision in ("3f63a00", START):
+            for revision in ("8f3e32e", START):
                 with self.subTest(revision=revision):
                     old = box.dir / revision
                     old.mkdir()

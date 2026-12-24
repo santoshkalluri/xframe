@@ -345,4 +345,4 @@ class EarlierTurnQuote(unittest.IsolatedAsyncioTestCase):
             await until(pilot, lambda: "ctrl+r attaches" in plain_screen(app).lower())
         self.assertIn("/find attach 1", linemode.HELP)
         from helpers import ROOT
-        self.assertIn("/find attach 1", (ROOT / "README.md").read_text())
+        self.assertIn("/find attach 1", (ROOT / "docs/GUIDE.md").read_text())

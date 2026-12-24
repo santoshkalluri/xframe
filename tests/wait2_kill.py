@@ -12,6 +12,10 @@ from helpers import ROOT, Sandbox
 from test_route1 import terminal, received
 
 
+SCREENS = ROOT / "screens/wait2"
+SCREENS.mkdir(parents=True, exist_ok=True)
+
+
 def trial(index):
     rng = random.Random(21082 + index)
     mid = index % 2 == 0
@@ -36,7 +40,7 @@ def trial(index):
                              "handoff")
                 time.sleep(rng.uniform(0, .35))
             if index == 0:
-                (ROOT / "docs/screens/wait2/before.txt").write_text(app.screen())
+                (SCREENS / "before.txt").write_text(app.screen())
             app.stop(signal.SIGKILL)
             app.start()
             # Wait for the chat to open, even if all messages were already read.
@@ -47,7 +51,7 @@ def trial(index):
                          not box.db.execute("SELECT 1 FROM waiting_messages").fetchone(), "recovery")
             screen = app.screen()
             if index == 0:
-                (ROOT / "docs/screens/wait2/recovered.txt").write_text(screen)
+                (SCREENS / "recovered.txt").write_text(screen)
             pending = [line for line in screen.splitlines() if " → " in line and "Claude Code " in line
                        and line.lstrip().startswith(("waiting ", "Claude Code "))]
             receipts = [c["argv"][-1] for c in box.turn_calls()]

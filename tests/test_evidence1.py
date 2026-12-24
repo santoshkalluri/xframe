@@ -161,13 +161,13 @@ class Evidence(unittest.TestCase):
         self.assertIn("2  Plain book", output)
         expected = "/evidence earlier lists recent replies by number."
         self.assertIn(expected, output)
-        readme = (ROOT / "README.md").read_text().replace("`", "")
+        readme = (ROOT / "docs/GUIDE.md").read_text().replace("`", "")
         self.assertIn(expected, readme)
         self.assertIn("/evidence all prints the usage for /evidence N", output)
 
     def test_hard_kill_docs_describe_lost_tail_unfinished_turn_and_evidence(self):
         self.assertEqual(Recorder.CHECKPOINT_SECONDS, 1)
-        for path in (ROOT / "docs/STATUS.md", ROOT / "README.md"):
+        for path in (ROOT / "docs/GUIDE.md",):
             with self.subTest(path=path.name):
                 text = " ".join(path.read_text().split())
                 self.assertIn("about once a second", text)

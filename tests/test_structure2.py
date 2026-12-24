@@ -199,7 +199,7 @@ class Structure2(unittest.TestCase):
             output = line_view(ws, "/evidence structure")
             self.assertEqual(output.rstrip().splitlines()[-2:], ["  " + warning for warning in WARNINGS])
         for help_text in (linemode.HELP, next(row[1] for row in COMMANDS if row[0] == "/evidence structure"),
-                          (ROOT / "README.md").read_text()):
+                          (ROOT / "docs/GUIDE.md").read_text()):
             for warning in WARNINGS:
                 self.assertIn(warning, help_text)
 

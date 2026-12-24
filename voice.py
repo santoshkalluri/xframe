@@ -1,7 +1,7 @@
 """Voice: hold Space, speak, release; the words land in XFRAME's input.
 
-It uses Claude Code's own speech-to-text through a hidden Claude Code session (proved with the
-real program in tools/voice_trial.py). The hidden session runs in a pseudo-terminal read
+It uses Claude Code's own speech-to-text through a hidden Claude Code session (proved with
+the real program). The hidden session runs in a pseudo-terminal read
 through an in-process screen model (pyte); it has no tools, its auto-send is off and a hook
 refuses every prompt, so it can never send a message. Only three keys are ever written to
 it: Space, Ctrl+U and Backspace (write() is the one place that writes, with an allow-list).

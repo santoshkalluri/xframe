@@ -246,7 +246,7 @@ class Book(Fixture):
 
 
 class ColdRound(Fixture):
-    """What the fresh tester of the worker book broke (docs/COLD15-2026-12-08.md)."""
+    """What the fresh tester of the worker book broke."""
 
     def test_no_line_of_a_record_is_ever_an_error(self):
         record, lane = self.producer()

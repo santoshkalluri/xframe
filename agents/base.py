@@ -1,7 +1,6 @@
 """The agent adapter interface, the common turn events, and the turn runner.
 
-The owner's architecture (docs/ARCHITECTURE.md, section 5) asks for one interface
-around every agent CLI:
+One interface around every agent CLI:
 
     detect()          locate the executable (returns its path or None)
     capabilities()    an explicit report: what is supported, with a reason when not

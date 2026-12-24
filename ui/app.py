@@ -848,7 +848,7 @@ class AgentsLine(OutsideSelection, Static):
             elif plain_look:
                 chip.append(g.dot_on if working else g.dot_off)
             else:
-                chip.append(g.dot_on, style=meta_style("green" if working else "red"))
+                chip.append(g.dot_on, style=meta_style("green" if working else "grey"))
             name = agents.get(agent).short_name if level >= 3 else agents.name(agent)
             chip.append("  " + name, style=agent_style(agent, bold=key == app.input_target))   # wide circles
             _, effort = app.next_model(key)

@@ -86,7 +86,7 @@ class FirstStart(unittest.TestCase):
                 self.assertEqual(rows["codex"]["state"], "not found")
                 if expected:
                     self.assertIsNone(rows["claude"]["path"])
-                    readme = (ROOT / "README.md").read_text()
+                    readme = (ROOT / "docs/GUIDE.md").read_text()
                     for row in rows.values():
                         self.assertIn(row["next_step"], readme)
                         self.assertIn(row["docs"], readme)

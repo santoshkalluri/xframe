@@ -89,7 +89,7 @@ class WelcomeTest(unittest.TestCase):
             self.assertIn("2.1.331", text)            # probed from the (fake) installed CLI
             self.assertIn("not installed", text)      # codex is not on PATH here
             self.assertNotIn("██╗", text)                 # the old block banner is gone (step 13)
-            self.assertIn("AGENT ORCHESTRATION FRAMEWORK", text)
+            self.assertIn("Claude Code and Codex. One window. One chat.", text)
             small = asyncio.run(scenario(box, (50, 14)))
             self.assertNotIn("██╗", small)
             self.assertIn("[X] FRAME", small)

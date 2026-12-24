@@ -184,9 +184,9 @@ class Masking(unittest.TestCase):
         # Baseline medians were 0.91 s, 1.14 s and 1.45 s on this fixture.
         for mask, limit in ((redact.text, 1.25), (redact.terminal, 1.50), (redact.command, 1.90)):
             with self.subTest(mask=mask.__name__):
-                started = time.perf_counter()
+                started = time.process_time()             # this process only: a busy machine does not count
                 masked = mask(NEAR_MISSES)
-                elapsed = time.perf_counter() - started
+                elapsed = time.process_time() - started
                 self.assertEqual(masked, NEAR_MISSES)
                 self.assertLess(elapsed, limit, f"{mask.__name__} took {elapsed:.3f}s")
 
@@ -286,7 +286,7 @@ class RealKeys(unittest.TestCase):
         self.tmux("-f", "/dev/null", "new-session", "-d", "-s", "main", "-x", "146", "-y", "32",
                   "-c", str(box.workspace), command + "; echo XFRAME-EXITED; sleep 30")
         try:
-            self.wait("XFRAME " if plain else "AGENT ORCHESTRATION FRAMEWORK")
+            self.wait("XFRAME " if plain else "Claude Code and Codex. One window. One chat.")
             yield
         finally:
             self.tmux("kill-server", check=False)

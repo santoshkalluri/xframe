@@ -560,7 +560,7 @@ VOICE_ARGV = ["--model", "haiku", "--tools", "", "--strict-mcp-config", "--setti
 
 def voice_session(argv):
     """A stand-in for Claude Code's interactive screen with voice in hold mode (what the real
-    2.1.332 showed in tools/voice_trial.py): a box between two rule lines, "❯ " and a grey
+    2.1.332 showed): a box between two rule lines, "❯ " and a grey
     suggestion when empty, "keep holding…" under the box while Space repeats, "listening…"
     above it, the words written into the box live, "Transcribing…" after the release, then the
     final words. Ctrl+U empties the box, Backspace removes a character, Enter is refused by the

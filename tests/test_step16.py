@@ -250,8 +250,8 @@ class Welcome(unittest.TestCase):
             self.assertRegex(screen1, r"❯ hi +→ Codex")
             self.assertRegex(screen2, r"❯ hello +→ Claude Code")
             self.assertTrue(QUADRANTS & set(top))                      # the logo, scrolled up, still there
-            self.assertIn("AGENT ORCHESTRATION FRAMEWORK", top)
-            self.assertLess(top.index("AGENT ORCHESTRATION FRAMEWORK"), at(top, "hi", "Codex"))
+            self.assertIn("Claude Code and Codex. One window. One chat.", top)
+            self.assertLess(top.index("Claude Code and Codex. One window. One chat."), at(top, "hi", "Codex"))
 
     def test_new_brings_the_welcome_back_and_fresh_sessions(self):
         with Sandbox() as box:
@@ -267,7 +267,7 @@ class Welcome(unittest.TestCase):
                 return first, cleared, app.ws.session
             first, (screen, ids), second = run(box, scenario)
             self.assertNotRegex(screen, r"❯ hi +→ ")
-            self.assertIn("AGENT ORCHESTRATION FRAMEWORK", screen)
+            self.assertIn("Claude Code and Codex. One window. One chat.", screen)
             self.assertIn("· 1 chat", screen)                          # the welcome's facts are of now
             self.assertEqual(set(ids.values()), {None})
             self.assertTrue(second and second != first)
@@ -326,7 +326,7 @@ class Conversations(unittest.TestCase):
                 return before, ids, listed, opened
             before, ids, listed, (after, selected, screen, reconnected) = run(box, scenario)
             self.assertEqual(after, before)                             # the same stream, in time order
-            self.assertNotIn("AGENT ORCHESTRATION FRAMEWORK", screen)   # an opened chat: just the chat
+            self.assertNotIn("Claude Code and Codex. One window. One chat.", screen)   # an opened chat: just the chat
             self.assertEqual(selected, "codex")     # the chat's saved selection, not who spoke last
             self.assertEqual(reconnected, ids)
             self.assertNotIn("Chat:", screen)
@@ -417,7 +417,7 @@ class Migration(unittest.TestCase):
             old = {}
             for name in ("sessions", "history"):
                 path = Path(folder, f"old_{name}.py")
-                path.write_text(subprocess.run(["git", "show", f"05bb1e1:{name}.py"], cwd=root, check=True,
+                path.write_text(subprocess.run(["git", "show", f"d08cb84:{name}.py"], cwd=root, check=True,
                                                capture_output=True, text=True).stdout)
                 spec = importlib.util.spec_from_file_location(f"old_{name}", path)
                 old[name] = importlib.util.module_from_spec(spec)

@@ -103,6 +103,8 @@ def _install():
     except FileNotFoundError:
         old = None
     changed = desired != old
+    if old is not None and not transient and fields.get("UnitFileState") == "disabled":
+        return OFF               # the user switched it off: a moved or renamed launcher never turns it on again
     if not changed and not transient:
         if fields.get("UnitFileState") == "disabled":
             return OFF

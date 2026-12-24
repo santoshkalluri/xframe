@@ -1618,7 +1618,7 @@ LOGO_STOPS = ("#ff8c3d", "#d7e03d", "#5fd75f", "#3dd7c0", "#5f8fff", "#b46bff") 
 
 
 def rainbow_subtitle(glyphs):
-    """AGENT ORCHESTRATION FRAMEWORK under the big logo in the logo's rainbow, bold, one colour per
+    """The one-line description under the big logo in the logo's rainbow, bold, one colour per
     letter (blended between the stops; each kept readable on the reported background). Plain
     without colour, without fancy glyphs, when the big logo is not shown in colour, or when the
     terminal did not report its colours (then no colour can be made sure to be readable)."""

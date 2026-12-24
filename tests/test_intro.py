@@ -56,7 +56,7 @@ class IntroTest(unittest.TestCase):
         finally:
             box.__exit__(None, None, None)
         self.assertNotEqual(early, final)                             # a frame of the logo, then the still
-        self.assertIn("AGENT ORCHESTRATION FRAMEWORK", final)
+        self.assertIn("Claude Code and Codex. One window. One chat.", final)
         self.assertEqual(early.count("\n"), final.count("\n"))         # same height: nothing jumps
         self.assertLess(took, 2.6)                                      # 39 frames at 24 a second, and a hold
         self.assertIsNone(after)                                        # /new and resize do not replay it
@@ -76,7 +76,7 @@ class IntroTest(unittest.TestCase):
         self.assertTrue(running)
         self.assertIsNone(intro)
         self.assertEqual(text, "hi")
-        self.assertIn("AGENT ORCHESTRATION FRAMEWORK", screen)
+        self.assertIn("Claude Code and Codex. One window. One chat.", screen)
 
     def test_off_where_it_would_look_wrong_or_is_unwanted(self):
         cases = [({"XFRAME_NO_ANIMATION": "1"}, (120, 34)), ({"NO_COLOR": "1"}, (120, 34)),
@@ -118,7 +118,7 @@ class IntroTest(unittest.TestCase):
             box.__exit__(None, None, None)
         self.assertTrue(stopped)
         self.assertIn("FRAME", small)
-        self.assertIn("AGENT ORCHESTRATION FRAMEWORK", back)
+        self.assertIn("Claude Code and Codex. One window. One chat.", back)
         from rich.text import Text
         self.assertTrue(all(Text(line).cell_len <= 100 for line in wide.split("\n")))
         self.assertTrue(all(Text(line).cell_len <= 50 for line in small.split("\n")))

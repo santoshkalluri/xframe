@@ -44,8 +44,8 @@ class WelcomeStaysPut(unittest.TestCase):
                 await pilot.pause(0.5)
                 return before, opened, scrolled, plain_screen(app).splitlines()
             before, opened, (scroll_y, bar), after = run(box, scenario)
-        top = next(i for i, row in enumerate(before) if "AGENT ORCHESTRATION FRAMEWORK" in row)
-        self.assertIn("AGENT ORCHESTRATION FRAMEWORK", opened[top])       # the banner did not move
+        top = next(i for i, row in enumerate(before) if "Claude Code and Codex. One window. One chat." in row)
+        self.assertIn("Claude Code and Codex. One window. One chat.", opened[top])       # the banner did not move
         self.assertEqual(opened[:top + 1], before[:top + 1])
         self.assertIn("commands", "\n".join(opened))                       # the list is open
         self.assertEqual(scroll_y, 0)
@@ -310,7 +310,8 @@ class NewChatModels(unittest.TestCase):
 
             async def scenario(pilot, app):
                 await to(pilot, app, "claude")
-                self.assertEqual(app.pane.ws.model(), "claude-opus-5-5")
+                self.assertIsNone(app.pane.ws.model())                      # the default: nothing is sent
+                self.assertIn("opus 5.5", app.display_model(app.current))   # its last known name is only shown
                 self.assertEqual(next(w["model"] for w in app.team_workers() if w["agent"] == "claude"),
                                  "claude-opus-5-5")
                 await send(pilot, app, "/model sonnet")

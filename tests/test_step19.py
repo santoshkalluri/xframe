@@ -263,7 +263,7 @@ class AgentsLineTest(unittest.TestCase):
     def test_the_line_follows_selection_model_replies_and_own_windows(self):
         import tempfile
         from ui.app import meta_style
-        green, red = colour_of(meta_style("green")), colour_of(meta_style("red"))
+        green, grey = colour_of(meta_style("green")), colour_of(meta_style("grey")) or "●"
         with tempfile.TemporaryDirectory() as folder:
             from test_step17 import Window
             window = Window(folder)
@@ -304,8 +304,8 @@ class AgentsLineTest(unittest.TestCase):
                 seen = run(box, scenario)
         line, looks = seen["start"]
         self.assertRegex(line, r"^── ●  Codex gpt-6.2-astra high ── ●  Claude Code default ─+$")
-        self.assertEqual(looks, [(red, True), (red, False)])               # nobody working: red; Codex bold
-        self.assertEqual(seen["claude"][1], [(red, False), (red, True)])  # bold follows Tab
+        self.assertEqual(looks, [(grey, True), (grey, False)])               # nobody working: grey; Codex bold
+        self.assertEqual(seen["claude"][1], [(grey, False), (grey, True)])  # bold follows Tab
         (line, _), model = seen["model"]
         self.assertIn(f"●  Codex {model} high ──", line)                     # Tab+Down: at once
         self.assertNotIn("astra", line)
@@ -315,7 +315,7 @@ class AgentsLineTest(unittest.TestCase):
         self.assertIn("working 2s", seen["later"][0])                       # live
         line, looks = seen["done"]
         self.assertNotIn("working", line)
-        self.assertEqual(looks[0][0], red)
+        self.assertEqual(looks[0][0], grey)
         self.assertIn("⧉  Codex", seen["window"][0])
         self.assertEqual(seen["window"][1][0][0], "⧉")
         self.assertIn("●  Codex", seen["closed"][0])

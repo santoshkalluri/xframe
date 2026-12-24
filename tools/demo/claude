@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Stand-in claude for the README pictures. See demo_agent.py."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import demo_agent  # noqa: E402
+
+demo_agent.fakeagent.claude(sys.argv[1:])

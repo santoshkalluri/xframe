@@ -68,7 +68,7 @@ class Opening(unittest.TestCase):
                 self.assertEqual(clean(animated_plain), clean(static_plain))
                 self.assertEqual([s.style for s in animated.spans][:400], [s.style for s in static.spans][:400])
                 self.assertIn("▀", static_plain)                             # the logo, not the solid banner
-                self.assertIn("AGENT ORCHESTRATION FRAMEWORK", static_plain)
+                self.assertIn("Claude Code and Codex. One window. One chat.", static_plain)
                 self.assertIn(f"tip        {TIP}", static_plain)
 
     def test_where_the_logo_cannot_show_one_line_mark(self):

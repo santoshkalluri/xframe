@@ -473,7 +473,7 @@ class Structure(unittest.TestCase):
         self.assertIn("proof", linemode.HELP)
         self.assertTrue(any("/evidence structure" in " ".join(row) and "proof" in " ".join(row)
                             for row in COMMANDS))
-        readme = (ROOT / "README.md").read_text()
+        readme = (ROOT / "docs/GUIDE.md").read_text()
         self.assertIn("/evidence structure", readme)
         self.assertIn("proof that tests passed", readme)
 
